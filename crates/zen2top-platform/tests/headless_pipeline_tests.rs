@@ -1145,9 +1145,7 @@ fn profiler_keeps_overlapping_same_start_symbols_separate_in_both_sample_orders(
         .map(|entry| {
             (
                 entry.name.as_str(),
-                entry.blocked_ms,
-                entry.wakes,
-                entry.top_waker.as_deref(),
+                (entry.blocked_ms, entry.wakes, entry.top_waker.as_deref()),
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
