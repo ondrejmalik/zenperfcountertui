@@ -14,6 +14,7 @@ const CSTR_LESS_THAN: i32 = 1;
 const CSTR_GREATER_THAN: i32 = 3;
 
 #[cfg(windows)]
+// SAFETY: This declaration matches the Windows kernel32 CompareStringOrdinal ABI.
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CompareStringOrdinal(
