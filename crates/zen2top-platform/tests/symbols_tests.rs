@@ -95,7 +95,7 @@ fn symbol_resolver_enforces_half_open_boundaries_and_va_lookup() {
     assert_eq!(before_start.name, "client.dll!0x14A1FF");
 
     let at_start = resolver.resolve("client.dll", 0x14_A200);
-    let at_last_byte = resolver.resolve("client.dll", 0x14_A47F);
+    let at_last_byte = resolver.resolve("CLIENT.DLL", 0x14_A47F);
     assert_eq!(at_start.tier, SymbolTier::Pdata);
     assert_eq!(at_last_byte.tier, SymbolTier::Pdata);
     assert_eq!(at_start.name, "client.dll!fn_0x14A200");
@@ -112,6 +112,7 @@ fn symbol_resolver_enforces_half_open_boundaries_and_va_lookup() {
     assert_eq!(va_hit.tier, SymbolTier::Pdata);
     assert_eq!(va_hit.name, "client.dll!fn_0x14A200");
     assert_eq!(va_hit.va, 0x7FFA_1200_0000 + 0x14_A240);
+    assert_eq!(va_hit.key, at_start.key);
 
     let va_outside = resolver.resolve_va(0x7FFA_1200_0000 + 64 * 1024 * 1024);
     assert_eq!(va_outside.tier, SymbolTier::Raw);
@@ -205,4 +206,87 @@ fn symbol_lookup_preserves_enclosing_ranges_and_distinguishes_same_names() {
     assert_eq!(first.file_line, None);
     assert_eq!(first.key, resolver.resolve("X.DLL", 0x490).key);
     assert_ne!(first.key, resolver.resolve("x.dll", 0x620).key);
+}
+
+#[test]
+fn symbol_keys_distinguish_overlapping_same_start_ranges_without_changing_precedence() {
+    let mut resolver = TieredSymbolResolver::new();
+    let range = |start, end, name: &str| SymbolRange {
+        rva_start: start,
+        rva_end: end,
+        name: name.into(),
+        ..Default::default()
+    };
+    resolver.register_module(ModuleSymbols {
+        name: "client.dll".into(),
+        pdb_loaded: true,
+        pdb_symbols: vec![
+            SymbolRange {
+                signature: Some("void pdb_fn()".into()),
+                ..range(0x100, 0x120, "pdb_fn")
+            },
+            // Same-start entries retain the existing last-matching-range rule:
+            // the later inner range wins only while its shorter span contains the RVA.
+            range(0x300, 0x400, "pdb_overlap"),
+            range(0x300, 0x350, "pdb_overlap"),
+        ],
+        exports: vec![ExportSymbol {
+            rva_start: 0x100,
+            rva_end: 0x200,
+            name: "export_fn".into(),
+            ordinal: Some(7),
+        }],
+        ..Default::default()
+    });
+
+    let pdb = resolver.resolve("client.dll", 0x110);
+    let pdb_same_range = resolver.resolve("CLIENT.DLL", 0x115);
+    let export = resolver.resolve("client.dll", 0x180);
+    assert_eq!(pdb.tier, SymbolTier::Pdb);
+    assert_eq!(pdb.name, "pdb_fn");
+    assert_eq!(export.tier, SymbolTier::PeExport);
+    assert_eq!(export.name, "export_fn");
+    assert_eq!(pdb.fn_start_rva, export.fn_start_rva);
+    assert_eq!(pdb.key, pdb_same_range.key);
+    assert_ne!(pdb.key, export.key);
+
+    let inner = resolver.resolve("client.dll", 0x320);
+    let inner_same_range = resolver.resolve("CLIENT.DLL", 0x340);
+    let outer = resolver.resolve("client.dll", 0x380);
+    let outer_same_range = resolver.resolve("client.dll", 0x390);
+    assert_eq!(inner.name, "pdb_overlap");
+    assert_eq!(inner.fn_start_rva, 0x300);
+    assert_eq!(inner.fn_end_rva, 0x350);
+    assert_eq!(outer.name, "pdb_overlap");
+    assert_eq!(outer.fn_start_rva, 0x300);
+    assert_eq!(outer.fn_end_rva, 0x400);
+    assert_eq!(inner.key, inner_same_range.key);
+    assert_eq!(outer.key, outer_same_range.key);
+    assert_ne!(inner.key, outer.key);
+}
+
+#[test]
+fn symbol_keys_preserve_case_normalized_identity_for_unregistered_modules() {
+    let mut resolver = TieredSymbolResolver::new();
+    resolver
+        .load_sidecar_json(
+            r#"[
+              {"module":"x.dll","rva_start":1,"rva_end":8,"name":"sidecar_wait"},
+              {"module":"x.dll","rva_start":16,"rva_end":24,"name":"sidecar_custom","signature":"x.dll!custom"}
+            ]"#,
+        )
+        .unwrap();
+
+    assert_eq!(
+        resolver.resolve("x.dll", 1).key,
+        resolver.resolve("X.DLL", 7).key
+    );
+    assert_eq!(
+        resolver.resolve("x.dll", 16).key,
+        resolver.resolve("X.DLL", 23).key
+    );
+    assert_eq!(
+        resolver.resolve("raw.dll", 0x20).key,
+        resolver.resolve("RAW.DLL", 0x20).key
+    );
 }

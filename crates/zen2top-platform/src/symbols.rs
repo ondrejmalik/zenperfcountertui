@@ -15,6 +15,18 @@ pub enum SymbolTier {
     Raw,
 }
 
+impl SymbolTier {
+    fn identity_tag(self) -> &'static str {
+        match self {
+            Self::Pdb => "pdb",
+            Self::PeExport => "pe-export",
+            Self::SidecarMap => "sidecar-map",
+            Self::Pdata => "pdata",
+            Self::Raw => "raw",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeFunction {
@@ -68,6 +80,7 @@ pub struct ResolvedSymbol {
     pub signature: String,
     pub file_line: Option<String>,
     pub tier: SymbolTier,
+    /// Stable selected-range identity, independent of the sampled RVA.
     pub key: String,
 }
 
@@ -244,6 +257,41 @@ struct ResolvedRange {
     file_line: Option<String>,
 }
 
+fn strip_module_qualifier<'a>(signature: &'a str, module_name: &str) -> Option<&'a str> {
+    let prefix = signature.get(..module_name.len())?;
+    if !prefix.eq_ignore_ascii_case(module_name) {
+        return None;
+    }
+    signature.get(module_name.len()..)?.strip_prefix('!')
+}
+
+fn resolved_identity_key(module_key: &str, module_name: &str, range: &ResolvedRange) -> String {
+    let (name, signature) = match range.tier {
+        SymbolTier::Pdb => (range.name.as_str(), range.signature.as_str()),
+        SymbolTier::PeExport | SymbolTier::SidecarMap => (
+            range.name.as_str(),
+            strip_module_qualifier(&range.signature, module_name).unwrap_or(&range.signature),
+        ),
+        // These names/signatures are synthesized with the caller's module
+        // spelling. The normalized module and selected bounds are sufficient.
+        SymbolTier::Pdata | SymbolTier::Raw => ("", ""),
+    };
+    // Text fields are length-prefixed (in UTF-8 bytes) so separators in a
+    // module, symbol name, or signature cannot make distinct identities alias.
+    format!(
+        "{}:{}:{}:{:X}:{:X}:{}:{}:{}:{}",
+        module_key.len(),
+        module_key,
+        range.tier.identity_tag(),
+        range.start,
+        range.end,
+        name.len(),
+        name,
+        signature.len(),
+        signature,
+    )
+}
+
 fn resolve_range(
     module_name: &str,
     rva: u32,
@@ -339,7 +387,7 @@ impl SymbolResolver for TieredSymbolResolver {
         let va = if b > 0 { b + u64::from(rva) } else { 0 };
         let sidecar = self.sidecar.get(&module_key);
         let range = resolve_range(module_name, rva, module_symbols, sidecar);
-        let key = format!("{module_key}!0x{:X}", range.start);
+        let key = resolved_identity_key(&module_key, module_name, &range);
         ResolvedSymbol {
             module: module_name.into(),
             base_addr: b,
@@ -373,5 +421,75 @@ impl SymbolResolver for TieredSymbolResolver {
             key: format!("unknown!{t}"),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_key_tests {
+    use super::*;
+
+    fn resolved_range(name: &str, signature: &str) -> ResolvedRange {
+        ResolvedRange {
+            tier: SymbolTier::Pdb,
+            start: 0x100,
+            end: 0x200,
+            name: name.into(),
+            display_name: name.into(),
+            signature: signature.into(),
+            file_line: None,
+        }
+    }
+
+    #[test]
+    fn identity_key_length_prefixes_delimiter_bearing_module_and_symbol_fields() {
+        let module = r"C:\symbols:cache\client.dll";
+        let normalized_module = module_key(module);
+        let left = resolved_range("a:b|c", "d!e");
+        // Without lengths, both name/signature pairs collapse to `a:b|c:d!e`
+        // when joined with the field separator `:`.
+        let right = resolved_range("a", "b|c:d!e");
+
+        assert_ne!(
+            resolved_identity_key(&normalized_module, module, &left),
+            resolved_identity_key(&normalized_module, module, &right)
+        );
+
+        let other_module = r"C:\symbols\cache:client.dll";
+        assert_ne!(
+            resolved_identity_key(&normalized_module, module, &left),
+            resolved_identity_key(&module_key(other_module), other_module, &left)
+        );
+    }
+
+    #[test]
+    fn identity_key_distinguishes_missing_pdb_signature_from_explicit_empty() {
+        let module = r"C:\symbols:cache\client.dll";
+        let registered = |signature| RegisteredModule {
+            name: module.into(),
+            base_addr: 0,
+            size_bytes: 0,
+            pdb_loaded: true,
+            pdb_symbols: RangeIndex::new(vec![SymbolRange {
+                rva_start: 0x100,
+                rva_end: 0x200,
+                name: "same_fn".into(),
+                signature,
+                ..Default::default()
+            }]),
+            exports: RangeIndex::default(),
+            pdata: RangeIndex::default(),
+        };
+        let missing = registered(None);
+        let explicit_empty = registered(Some(String::new()));
+        let missing_range = resolve_range(module, 0x110, Some(&missing), None);
+        let empty_range = resolve_range(module, 0x110, Some(&explicit_empty), None);
+
+        assert_eq!(missing_range.signature, "same_fn");
+        assert_eq!(empty_range.signature, "");
+        let normalized_module = module_key(module);
+        assert_ne!(
+            resolved_identity_key(&normalized_module, module, &missing_range),
+            resolved_identity_key(&normalized_module, module, &empty_range)
+        );
     }
 }

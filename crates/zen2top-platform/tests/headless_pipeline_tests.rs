@@ -16,7 +16,9 @@ use zen2top_platform::headless::{
 };
 use zen2top_platform::pmu::contention::{classify_occupant, PmcContentionReport, PmcOccupantKind};
 use zen2top_platform::pmu::{PmuBackend, PmuCoordinator, PmuSample};
-use zen2top_platform::symbols::{ModuleSymbols, RuntimeFunction, TieredSymbolResolver};
+use zen2top_platform::symbols::{
+    ExportSymbol, ModuleSymbols, RuntimeFunction, SymbolRange, TieredSymbolResolver,
+};
 
 struct QueuePmuBackend {
     running: bool,
@@ -1024,6 +1026,135 @@ fn profiler_waker_is_selected_by_total_blocked_time_and_sidecar_is_used_without_
         profiler.off_cpu_top[0].top_waker.as_deref(),
         Some("dominant")
     );
+}
+
+#[test]
+fn profiler_keeps_overlapping_same_start_symbols_separate_in_both_sample_orders() {
+    let mut symbols = TieredSymbolResolver::new();
+    let range = |start, end, name: &str| SymbolRange {
+        rva_start: start,
+        rva_end: end,
+        name: name.into(),
+        ..Default::default()
+    };
+    symbols.register_module(ModuleSymbols {
+        name: "x.dll".into(),
+        pdb_loaded: true,
+        pdb_symbols: vec![
+            range(0x100, 0x120, "pdb_fn"),
+            // Preserve the existing same-start overlap selection order.
+            range(0x300, 0x400, "pdb_outer"),
+            range(0x300, 0x350, "pdb_inner"),
+        ],
+        exports: vec![ExportSymbol {
+            rva_start: 0x100,
+            rva_end: 0x200,
+            name: "export_fn".into(),
+            ordinal: Some(7),
+        }],
+        ..Default::default()
+    });
+
+    let on_cpu = |rva, weight| RawProfilerSample {
+        module: "x.dll".into(),
+        rva,
+        weight,
+        ..Default::default()
+    };
+    let off_cpu = |rva, blocked_ms, waker: &str| RawProfilerSample {
+        module: "x.dll".into(),
+        rva,
+        blocked_ms: Some(blocked_ms),
+        waker: Some(waker.into()),
+        ..Default::default()
+    };
+    let samples = vec![
+        on_cpu(0x110, 2),
+        on_cpu(0x115, 3),
+        on_cpu(0x180, 5),
+        on_cpu(0x190, 7),
+        on_cpu(0x320, 11),
+        on_cpu(0x330, 13),
+        on_cpu(0x380, 17),
+        on_cpu(0x390, 19),
+        off_cpu(0x110, 1.0, "pdb-small"),
+        off_cpu(0x115, 2.0, "pdb-top"),
+        off_cpu(0x180, 4.0, "export"),
+        off_cpu(0x190, 5.0, "export"),
+        off_cpu(0x320, 6.0, "inner"),
+        off_cpu(0x330, 7.0, "inner"),
+        off_cpu(0x380, 8.0, "outer"),
+        off_cpu(0x390, 9.0, "outer"),
+    ];
+
+    let request = |profiler_samples| CaptureRequest {
+        no_pmu: true,
+        include_profiler: true,
+        profiler_samples,
+        ..Default::default()
+    };
+    let (_, first_report) =
+        run_no_pmu_capture_with_symbols(&request(samples.clone()), Some(&symbols)).unwrap();
+    let mut reversed_samples = samples;
+    reversed_samples.reverse();
+    let (_, reversed_report) =
+        run_no_pmu_capture_with_symbols(&request(reversed_samples), Some(&symbols)).unwrap();
+    let first = first_report.profiler.unwrap();
+    let reversed = reversed_report.profiler.unwrap();
+    assert_eq!(first, reversed);
+
+    assert_eq!(first.on_cpu_top.len(), 4);
+    assert_eq!(
+        first
+            .on_cpu_top
+            .iter()
+            .map(|entry| entry.samples)
+            .sum::<u64>(),
+        77
+    );
+    let on_cpu = first
+        .on_cpu_top
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.samples))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(on_cpu.get("pdb_fn"), Some(&5));
+    assert_eq!(on_cpu.get("export_fn"), Some(&12));
+    assert_eq!(on_cpu.get("pdb_inner"), Some(&24));
+    assert_eq!(on_cpu.get("pdb_outer"), Some(&36));
+
+    assert_eq!(first.off_cpu_top.len(), 4);
+    assert_eq!(
+        first
+            .off_cpu_top
+            .iter()
+            .map(|entry| entry.blocked_ms)
+            .sum::<f64>(),
+        42.0
+    );
+    assert_eq!(
+        first
+            .off_cpu_top
+            .iter()
+            .map(|entry| entry.wakes)
+            .sum::<u64>(),
+        8
+    );
+    let off_cpu = first
+        .off_cpu_top
+        .iter()
+        .map(|entry| {
+            (
+                entry.name.as_str(),
+                entry.blocked_ms,
+                entry.wakes,
+                entry.top_waker.as_deref(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(off_cpu.get("pdb_fn"), Some(&(3.0, 2, Some("pdb-top"))));
+    assert_eq!(off_cpu.get("export_fn"), Some(&(9.0, 2, Some("export"))));
+    assert_eq!(off_cpu.get("pdb_inner"), Some(&(13.0, 2, Some("inner"))));
+    assert_eq!(off_cpu.get("pdb_outer"), Some(&(17.0, 2, Some("outer"))));
 }
 
 #[test]
