@@ -419,6 +419,8 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             priority_class: win32.priority_class.clone(),
             has_lock_memory_privilege: target.has_lock_memory_privilege,
             target_present: target.pid.is_some() || target.name.is_some(),
+            // A name-only target remains unresolved. The Advisor must not
+            // treat same-name processes as known competitors without a PID.
             target_pid: target.pid,
             target_name: target.name.clone(),
             target_ws_mib: req.allocator_obs.as_ref().map_or(0.0, |o| o.ws_mib),
@@ -725,7 +727,7 @@ fn ratio(n: f64, d: f64) -> Option<f64> {
 }
 
 fn add_l3(total: &mut CcxL3Row, row: &CcxL3Row) {
-    total.present.retain(|name| row.present.contains(name));
+    total.present.intersect_assign(row.present);
     total.l3_access += row.l3_access;
     total.l3_miss += row.l3_miss;
     total.l3_lat += row.l3_lat;
@@ -1129,8 +1131,11 @@ fn collect_pmu<B: PmuBackend>(
         Some(&l3),
         measured,
     );
-    let mut present = totals.present.clone();
-    present.extend(l3.present.iter().cloned());
+    let mut observed = totals.present;
+    observed.union_assign(l3.present);
+    // Keep baseline/report provenance in its existing serialized string form.
+    // Expand names only at the persistence boundary, not per counter/sample.
+    let present: BTreeSet<String> = observed.names().map(str::to_owned).collect();
     let raw = RawCumulativeCounters {
         cpu_ids: core.per_cpu.iter().map(|row| row.cpu_id).collect(),
         base_mhz,

@@ -47,9 +47,81 @@ that their authors intentionally optimized a proxy.
   insufficient/nonfinite observations, inconsistent verdicts and post-run
   revision mutation; a slower result still requires human approval.
 
+## Follow-up: performance and name-only target correctness
+
+The first published head, `1d878bab654066beb44bf0d6e4d04cdbdcaa0752`,
+passed independent software checks but failed the comparative performance
+gate. The review also identified a name-only target ambiguity in the noisy
+neighbor rule. This follow-up is limited to those findings and their affected
+measurement contracts; it does not reopen the entire stage audit.
+
+Before optimization, a separate release profiling probe compared the same
+synthetic inputs on `07d86e6` and `1d878bab` with exclusive timing windows
+and matching common-output checksums. Allocation instrumentation measured:
+
+| Workload | Original allocations/op | Remediation allocations/op | Requested bytes/op (original → remediation) |
+| --- | ---: | ---: | ---: |
+| Core CSV (12 CPUs, 27 counters) | 75 | 1544 | 23796 → 63453 |
+| L3 CSV (2 CCXs, 4 counters) | 14 | 60 | 1282 → 2945 |
+| Full metrics | 0 | 0 | 0 → 0 |
+
+Five alternating diagnostic pairs showed counter clone cost rising from
+5.661 to 1668.303 ns, clone plus accumulation from 9.903 to 2485.456 ns,
+and CPI stack computation from 28.071 to 589.606 ns. Full metrics increased
+from 51.002 to 843.053 ns. Throughput (10.044 → 77.771 ns) and Retiring
+(8.085 → 124.487 ns) also regressed. These are component-isolation
+measurements, not additive call-stack percentages or the acceptance BAAB
+benchmark. The measured ownership and allocation overhead is consistent with
+per-cell strings, decimal normalization strings, repeated string-keyed
+event dispatch, cloned tree sets and repeated intersection. Metrics make
+no allocations, but repeatedly look up string keys and validate the same
+count inputs.
+
+The original acceptance probe is archived byte-for-byte at
+[`benchmarks/foundation-paired-probe.rs`](benchmarks/foundation-paired-probe.rs)
+(SHA-256 `b3f88aa634c7858fa0f99a5a889bf19062fb73ec65ca042cd2530cc53acc0002`).
+The full five workloads, iteration counts, 5% warmup and checksum are
+unchanged. Do not substitute narrower component probes for acceptance evidence.
+
+The follow-up replaces allocated string sets with a typed counter bitset,
+retains the canonical serialized names, borrows ordinary CSV fields, reuses
+row storage, and parses integer and decimal counts exactly without allocating
+normalization strings. Quoted fields still follow the strict grammar. Metrics
+reuse validated instruction and cycle inputs and the selected-pack mask;
+missing, invalid and zero measurements remain distinct. A bounded integer
+round trip replaces repeated floating-point truncation calls, without changing
+the accepted domain. The isolated original full-metrics loop measured
+98.52 → 90.33 ns median in five diagnostic blocks for this last change.
+An additional bounded-ratio specialization was tested in seven diagnostic
+blocks and rejected: original full-workload medians were 92.72 → 95.09 ns
+despite modest paired improvements, with mixed results and an outlier retained.
+The more direct checked-ratio implementation remains. A 968-case executable
+reference regression checks rate, IPC, CPI and Retiring values and validity
+across zero, fractional, nonfinite, range-boundary and interval-overflow inputs.
+
+Preliminary integrated release diagnostics (one observation, **not** final BAAB
+evidence) measured core CSV 14.82 µs, L3 CSV 0.936 µs and metrics 88.02 ns
+before the final predicate change. Core allocation/reallocation counts fell
+to 12/9, L3 to 5/1; metrics still made no allocations. These observations
+motivated the final exact-head rerun rather than a threshold change. The
+unchanged five-workload probe and runner are preserved in `benchmarks/`;
+raw diagnostic observations and reproduction details are alongside them.
+The exact-head acceptance results, raw paired observations and disposition
+are published in [PR #28](https://github.com/ondrejmalik/zenperfcountertui/pull/28)
+to avoid changing the revision after measuring it.
+
+Name-only targets now exclude potentially matching executable basenames
+from competing-process recommendations and suppress health certification
+when such an observation is ambiguous. Known target PIDs take precedence;
+definite competitors remain actionable. Regression tests cover whitespace,
+path and Unicode case variants, same-name different-PID competitors, aligned
+headless observations, and overflow in a partially observed L3 aggregate.
+Actual Windows filesystem aliases are not resolved by the pure Advisor.
+
 ## Local verification results
 
-On the integrated Windows worktree, with ambient Rust compiler flags removed:
+Historical initial integrated Windows worktree results, with ambient Rust
+compiler flags removed (superseded by the later exact-head PR evidence):
 
 | Check | Observed result |
 | --- | --- |
@@ -84,9 +156,9 @@ required check.
   orientation, scaling and event format must be validated with captured
   hardware fixtures before claiming live producer compatibility.
 - Windows executable lifecycle tests are real host tests; PMU, ETW and allocator
-  measurements remain fixture/mock based. No live PMU/calibration/ETW verdict,
-  comparative hot-path BAAB measurement, or actual hosted workflow result is
-  established by these local tests.
+  measurements remain fixture/mock based. Comparative synthetic BAAB and hosted
+  CI are separately reported in the PR; neither establishes live PMU,
+  calibration or ETW compatibility.
 - Exact-head policy ancestry is not a substitute for required CODEOWNERS review
   of changed policy. Hosted branch protection settings and native GraphQL
   behavior have not been verified live. GitHub concurrency can cancel a pending

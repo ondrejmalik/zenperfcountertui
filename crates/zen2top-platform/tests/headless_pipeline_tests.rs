@@ -308,6 +308,34 @@ fn partial_affinity_cannot_normalize_whole_ccx_uncore_counters() {
 }
 
 #[test]
+fn incomplete_l3_coverage_does_not_hide_per_ccx_count_overflow() {
+    let req = CaptureRequest {
+        duration_sec: 2,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0), (6, 1)])),
+        ..Default::default()
+    };
+    let core = "cpu,inst,aperf,mperf\n0,4000000000,2000000000,1900000000\n6,4000000000,2000000000,1900000000";
+    // Each interval's CCX0 count is exact, but their sum is outside the raw
+    // count domain. CCX1 is missing, so the system-wide L3 total is absent.
+    let l3 = "ccx,l3_access,l3_miss\n0,4503599627370496,0";
+    let mut coordinator = PmuCoordinator::new(QueuePmuBackend {
+        running: false,
+        samples: [
+            sample(1000, 1, Some(core), Some(l3)),
+            sample(2000, 1, Some(core), Some(l3)),
+        ]
+        .into_iter()
+        .collect(),
+    });
+    let error = run_headless_capture(&req, Some(&mut coordinator), None, None).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("CCX 0 l3_access"),
+        "{error:#}"
+    );
+    assert!(!coordinator.backend().is_running());
+}
+
+#[test]
 fn no_pmu_requires_timestamped_os_evidence_and_complete_topology() {
     let mut req = CaptureRequest {
         no_pmu: true,
@@ -486,6 +514,58 @@ fn no_pmu_uses_config_defaults_and_does_not_create_false_baseline_or_healthy_che
         report.meta.profiler_status.as_deref(),
         Some("unavailable_no_samples")
     );
+}
+
+#[test]
+fn headless_name_only_target_does_not_certify_or_recommend_pausing_ambiguous_process() {
+    let mut req = CaptureRequest {
+        no_pmu: true,
+        duration_sec: 10,
+        win32_sample_count: 10,
+        win32_window_ms: Some((0, 10000)),
+        avg_c0_override_pct: Some(30.0),
+        target_name: Some(" Worker.EXE ".into()),
+        ..Default::default()
+    };
+    req.win32_etw
+        .available_metrics
+        .push("noisy_neighbors".into());
+    req.win32_etw.noisy_neighbors = vec![("worker.exe".into(), 4242, 50.0)];
+    let (_, report) = run_no_pmu_capture(&req).unwrap();
+    assert!(report.meta.evidence_gate_passed);
+    assert!(!report
+        .advisor
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.noisy_neighbor"));
+    assert!(!report
+        .advisor
+        .verified_healthy
+        .iter()
+        .any(|h| h.rule_id == "win32.noisy_neighbor"));
+
+    req.win32_etw
+        .noisy_neighbors
+        .push(("other.exe".into(), 999, 20.0));
+    let (_, report) = run_no_pmu_capture(&req).unwrap();
+    let finding = report
+        .advisor
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "win32.noisy_neighbor")
+        .unwrap();
+    assert!(finding.key_metric.contains("999"));
+
+    req.target_pid = Some(4242);
+    req.win32_etw.noisy_neighbors[1].0 = "worker.exe".into();
+    let (_, report) = run_no_pmu_capture(&req).unwrap();
+    let finding = report
+        .advisor
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "win32.noisy_neighbor")
+        .unwrap();
+    assert!(finding.key_metric.contains("999"));
 }
 
 #[test]

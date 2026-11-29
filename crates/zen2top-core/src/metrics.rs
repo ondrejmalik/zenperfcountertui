@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{LatencyConfig, Zen2Config};
 use crate::csv_parser::{
-    checked_ratio, checked_raw_count, CcxL3Row, CoreCounters, CoreCsvRow, ParsedCoreCsv,
+    checked_ratio, valid_raw_count, CcxL3Row, CoreCounters, CoreCsvRow, CounterId, ParsedCoreCsv,
     ParsedL3Csv,
 };
 use crate::diagnostics::TierCpiSummary;
@@ -23,16 +23,16 @@ pub const SMT_ACTIVE_C0_PCT: f64 = 15.0;
 /// A logical CPU below this C0% counts as idle.
 pub const SMT_IDLE_C0_PCT: f64 = 2.0;
 
-fn observed_count(c: &CoreCounters, key: &str, value: f64) -> Option<f64> {
-    (c.has(key) && checked_raw_count(value).is_ok()).then_some(value)
+fn observed_count(c: &CoreCounters, key: CounterId, value: f64) -> Option<f64> {
+    (c.has_counter(key) && valid_raw_count(value)).then_some(value)
 }
 
 /// Cycles used for CPI/IPC. A measured zero or invalid APERF is not an absent counter.
 pub fn effective_cycles(c: &CoreCounters) -> Option<f64> {
-    if c.has("aperf") {
-        observed_count(c, "aperf", c.aperf)
+    if c.has_counter(CounterId::Aperf) {
+        valid_raw_count(c.aperf).then_some(c.aperf)
     } else {
-        observed_count(c, "cycles", c.cycles)
+        observed_count(c, CounterId::Cycles, c.cycles)
     }
 }
 
@@ -51,8 +51,14 @@ pub struct Throughput {
 
 /// Derives `Inst/s`, `Cyc/s`, IPC and Actual CPI from one sample window of `interval_sec`.
 pub fn compute_throughput(c: &CoreCounters, interval_sec: f64) -> Throughput {
-    let cyc = effective_cycles(c);
-    let inst = observed_count(c, "inst", c.inst);
+    throughput_from_counts(
+        observed_count(c, CounterId::Inst, c.inst),
+        effective_cycles(c),
+        interval_sec,
+    )
+}
+
+fn throughput_from_counts(inst: Option<f64>, cyc: Option<f64>, interval_sec: f64) -> Throughput {
     let ips = inst.and_then(|v| checked_ratio(v, interval_sec));
     let cps = cyc.and_then(|v| checked_ratio(v, interval_sec));
     let ipc = inst.zip(cyc).and_then(|(i, c)| checked_ratio(i, c));
@@ -81,16 +87,28 @@ pub struct Retiring {
 /// `IPC * uops_per_inst / 6` (zero extra PMCs). Both are clamped to `0..=100`.
 pub fn compute_retiring(c: &CoreCounters, uops_per_inst: f64, exact_active: bool) -> Retiring {
     let cyc = effective_cycles(c);
-    let exact = exact_active && c.has("ret_uops");
+    retiring_from_counts(c, cyc, uops_per_inst, exact_active, || {
+        observed_count(c, CounterId::Inst, c.inst)
+            .zip(cyc)
+            .and_then(|(inst, cycles)| checked_ratio(inst, cycles))
+    })
+}
+
+fn retiring_from_counts(
+    c: &CoreCounters,
+    cyc: Option<f64>,
+    uops_per_inst: f64,
+    exact_active: bool,
+    ipc: impl FnOnce() -> Option<f64>,
+) -> Retiring {
+    let exact = exact_active && c.has_counter(CounterId::RetUops);
     let ratio = if exact {
-        observed_count(c, "ret_uops", c.ret_uops)
+        valid_raw_count(c.ret_uops)
+            .then_some(c.ret_uops)
             .zip(cyc)
             .and_then(|(ops, cycles)| checked_ratio(ops, ZEN2_RETIRE_WIDTH * cycles))
     } else if uops_per_inst.is_finite() && uops_per_inst > 0.0 {
-        observed_count(c, "inst", c.inst)
-            .zip(cyc)
-            .and_then(|(inst, cycles)| checked_ratio(inst, cycles))
-            .and_then(|ipc| checked_ratio(ipc * uops_per_inst, ZEN2_RETIRE_WIDTH))
+        ipc().and_then(|ipc| checked_ratio(ipc * uops_per_inst, ZEN2_RETIRE_WIDTH))
     } else {
         None
     };
@@ -110,21 +128,16 @@ pub struct TierStall {
     pub valid: bool,
 }
 
-fn tier(c: &CoreCounters, required: &[(&str, f64)], events: f64, latency_cyc: f64) -> TierStall {
-    if !latency_cyc.is_finite()
-        || latency_cyc <= 0.0
-        || !required
-            .iter()
-            .all(|(key, value)| observed_count(c, key, *value).is_some())
-    {
+fn tier(events: Option<f64>, inst: f64, latency_cyc: f64) -> TierStall {
+    if !latency_cyc.is_finite() || latency_cyc <= 0.0 {
         return TierStall::default();
     }
-    let Some(inst) = observed_count(c, "inst", c.inst) else {
+    let Some(events) = events else {
         return TierStall::default();
     };
-    let Some(mpki) = checked_ratio(events.max(0.0) * 1000.0, inst) else {
-        return TierStall::default();
-    };
+    // Both counts have already been validated as exact integers below 2^53;
+    // inst is positive, so MPKI cannot overflow or have a zero denominator.
+    let mpki = events.max(0.0) * 1000.0 / inst;
     let cpi = mpki / 1000.0 * latency_cyc;
     if !cpi.is_finite() {
         return TierStall::default();
@@ -184,76 +197,96 @@ pub fn compute_cpi_stack(
     lat: &LatencyConfig,
     live_dram_lat_cyc: Option<f64>,
 ) -> CpiStack {
-    compute_selected_cpi_stack(c, lat, live_dram_lat_cyc, |_| true)
+    let inst = observed_count(c, CounterId::Inst, c.inst);
+    let actual_cpi = effective_cycles(c)
+        .zip(inst)
+        .and_then(|(cycles, inst)| checked_ratio(cycles, inst));
+    compute_selected_cpi_stack(c, lat, live_dram_lat_cyc, inst, actual_cpi, |_| true)
 }
 
 fn compute_selected_cpi_stack(
     c: &CoreCounters,
     lat: &LatencyConfig,
     live_dram_lat_cyc: Option<f64>,
+    inst: Option<f64>,
+    actual_cpi: Option<f64>,
     active: impl Fn(MetricPack) -> bool,
 ) -> CpiStack {
     use MetricPack::*;
+    let Some(inst) = inst.filter(|v| *v > 0.0) else {
+        return CpiStack::default();
+    };
     let live = live_dram_lat_cyc.filter(|l| l.is_finite() && *l > 0.0);
-    let selected_tier = |pack, required: &[(&str, f64)], events, latency| {
+    let single_tier = |pack, key, events, latency| {
         if active(pack) {
-            tier(c, required, events, latency)
+            tier(observed_count(c, key, events), inst, latency)
         } else {
             TierStall::default()
         }
     };
-    let branch = selected_tier(
+    let exclusive_tier = |pack, l1_key, l1, l2_key, l2| {
+        if active(pack) {
+            let events = observed_count(c, l1_key, l1)
+                .zip(observed_count(c, l2_key, l2))
+                .map(|(l1, l2)| l1 - l2);
+            tier(events, inst, lat.l2_hit)
+        } else {
+            TierStall::default()
+        }
+    };
+    let branch = single_tier(
         Branches,
-        &[("branch_miss", c.branch_miss)],
+        CounterId::BranchMiss,
         c.branch_miss,
         lat.branch_mispredict,
     );
-    let l2_ic = selected_tier(
+    let l2_ic = exclusive_tier(
         L1L2Ic,
-        &[("l1_ic_miss", c.l1_ic_miss), ("l2_ic_miss", c.l2_ic_miss)],
-        c.l1_ic_miss - c.l2_ic_miss,
-        lat.l2_hit,
+        CounterId::L1IcMiss,
+        c.l1_ic_miss,
+        CounterId::L2IcMiss,
+        c.l2_ic_miss,
     );
-    let l2_itlb = selected_tier(
+    let l2_itlb = single_tier(
         ItlbFull,
-        &[("l2_itlb_miss", c.l2_itlb_miss)],
+        CounterId::L2ItlbMiss,
         c.l2_itlb_miss,
         lat.l2_itlb_walk,
     );
-    let l2_dc = selected_tier(
+    let l2_dc = exclusive_tier(
         L1L2Dc,
-        &[("l1_dc_miss", c.l1_dc_miss), ("l2_dc_miss", c.l2_dc_miss)],
-        c.l1_dc_miss - c.l2_dc_miss,
-        lat.l2_hit,
+        CounterId::L1DcMiss,
+        c.l1_dc_miss,
+        CounterId::L2DcMiss,
+        c.l2_dc_miss,
     );
-    let l3_hit = selected_tier(
+    let l3_hit = single_tier(DcDemand, CounterId::DcDemL3, c.dc_dem_l3, lat.l3_hit);
+    let dram = single_tier(
         DcDemand,
-        &[("dc_dem_l3", c.dc_dem_l3)],
-        c.dc_dem_l3,
-        lat.l3_hit,
-    );
-    let dram = selected_tier(
-        DcDemand,
-        &[("dc_dem_dram", c.dc_dem_dram)],
+        CounterId::DcDemDram,
         c.dc_dem_dram,
         live.unwrap_or(lat.dram_fallback),
     );
-    let l2_dtlb = selected_tier(
+    let l2_dtlb = single_tier(
         DtlbFull,
-        &[("l2_dtlb_miss", c.l2_dtlb_miss)],
+        CounterId::L2DtlbMiss,
         c.l2_dtlb_miss,
         lat.l2_dtlb_walk,
     );
-    let all_tiers = [branch, l2_ic, l2_itlb, l2_dc, l3_hit, dram, l2_dtlb];
     let flush_cpi = branch.cpi + l2_ic.cpi + l2_itlb.cpi;
     let mlp_cpi = l2_dc.cpi + l3_hit.cpi + dram.cpi + l2_dtlb.cpi;
     let modeled_cpi = flush_cpi + mlp_cpi;
-    let modeled_complete = all_tiers.iter().all(|tier| tier.valid) && modeled_cpi.is_finite();
+    let modeled_complete = branch.valid
+        && l2_ic.valid
+        && l2_itlb.valid
+        && l2_dc.valid
+        && l3_hit.valid
+        && dram.valid
+        && l2_dtlb.valid
+        && modeled_cpi.is_finite();
     let finite_or_zero = |value: f64| if value.is_finite() { value } else { 0.0 };
-    let throughput = compute_throughput(c, 1.0);
-    let actual_cpi = throughput.actual_cpi;
     CpiStack {
-        actual_cpi,
+        actual_cpi: actual_cpi.unwrap_or_default(),
         branch,
         l2_ic,
         l2_itlb,
@@ -264,14 +297,14 @@ fn compute_selected_cpi_stack(
         flush_cpi: finite_or_zero(flush_cpi),
         mlp_cpi: finite_or_zero(mlp_cpi),
         modeled_cpi: finite_or_zero(modeled_cpi),
-        hidden_ooo_mlp: if throughput.actual_cpi_valid && modeled_complete {
-            (modeled_cpi - actual_cpi).max(0.0)
+        hidden_ooo_mlp: if let Some(actual) = actual_cpi.filter(|_| modeled_complete) {
+            (modeled_cpi - actual).max(0.0)
         } else {
             0.0
         },
         dram_latency_live: dram.valid && live.is_some(),
         modeled_complete,
-        actual_cpi_valid: throughput.actual_cpi_valid,
+        actual_cpi_valid: actual_cpi.is_some(),
     }
 }
 
@@ -291,15 +324,29 @@ pub fn compute_core_metrics(
     l3: Option<&CcxL3Row>,
     interval_sec: f64,
 ) -> CoreMetrics {
-    let exact = packs.contains(&MetricPack::ExactRetiring);
+    let inst = observed_count(c, CounterId::Inst, c.inst);
+    let cycles = effective_cycles(c);
+    let throughput = throughput_from_counts(inst, cycles, interval_sec);
+    let active_packs = packs
+        .iter()
+        .fold(0u16, |mask, pack| mask | (1 << pack.canonical_index()));
+    let active = |pack: MetricPack| active_packs & (1 << pack.canonical_index()) != 0;
     CoreMetrics {
-        throughput: compute_throughput(c, interval_sec),
-        retiring: compute_retiring(c, cfg.retiring.uops_per_inst, exact),
+        throughput,
+        retiring: retiring_from_counts(
+            c,
+            cycles,
+            cfg.retiring.uops_per_inst,
+            active(MetricPack::ExactRetiring),
+            || throughput.ipc_valid.then_some(throughput.ipc),
+        ),
         cpi_stack: compute_selected_cpi_stack(
             c,
             &cfg.latencies,
             l3.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
-            |pack| packs.contains(&pack),
+            inst,
+            throughput.actual_cpi_valid.then_some(throughput.actual_cpi),
+            active,
         ),
     }
 }
@@ -538,8 +585,8 @@ pub fn summarize_ccx(core: &ParsedCoreCsv, l3: &ParsedL3Csv) -> Vec<CcxSummary> 
                 l3_hit_pct: l3_row.filter(|r| r.hit_valid).map(|r| r.l3_hit_pct),
                 l3_lat_cyc: l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
                 l3_lat_ns: l3_row.filter(|r| r.lat_ns_valid).map(|r| r.lat_ns),
-                dram_mpki: observed_count(c, "inst", c.inst)
-                    .zip(observed_count(c, "dc_dem_dram", c.dc_dem_dram))
+                dram_mpki: observed_count(c, CounterId::Inst, c.inst)
+                    .zip(observed_count(c, CounterId::DcDemDram, c.dc_dem_dram))
                     .and_then(|(inst, events)| checked_ratio(events * 1000.0, inst)),
             })
         })

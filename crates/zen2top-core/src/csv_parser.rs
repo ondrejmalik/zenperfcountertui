@@ -1,5 +1,6 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maps logical CPU IDs to CCX IDs on AMD Zen 2 topologies.
@@ -57,12 +58,252 @@ impl Default for CsvSampleOptions {
     }
 }
 
+/// Canonical hardware counter identity. Discriminants index the availability bitset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterId {
+    Aperf,
+    BranchMiss,
+    Branches,
+    Cycles,
+    DcCrossCcx,
+    DcDemDram,
+    DcDemL3,
+    DcHwpfDram,
+    DcHwpfL3,
+    DecUops,
+    Inst,
+    L1DcMiss,
+    L1DtlbMissL2Hit,
+    L1IcMiss,
+    L1ItlbHit,
+    L1ItlbMissL2Hit,
+    L2DcMiss,
+    L2DtlbMiss,
+    L2IcMiss,
+    L2ItlbMiss,
+    L2PfDram,
+    L2PfL3,
+    L3Access,
+    L3Lat,
+    L3Miss,
+    L3Mtype,
+    LocksSerial,
+    MisalAccess,
+    Mperf,
+    OcUops,
+    RetUops,
+    StlfInterlock,
+}
+
+impl CounterId {
+    // Alphabetical order preserves the previous serialized BTreeSet order.
+    const ALL: [Self; 32] = [
+        Self::Aperf,
+        Self::BranchMiss,
+        Self::Branches,
+        Self::Cycles,
+        Self::DcCrossCcx,
+        Self::DcDemDram,
+        Self::DcDemL3,
+        Self::DcHwpfDram,
+        Self::DcHwpfL3,
+        Self::DecUops,
+        Self::Inst,
+        Self::L1DcMiss,
+        Self::L1DtlbMissL2Hit,
+        Self::L1IcMiss,
+        Self::L1ItlbHit,
+        Self::L1ItlbMissL2Hit,
+        Self::L2DcMiss,
+        Self::L2DtlbMiss,
+        Self::L2IcMiss,
+        Self::L2ItlbMiss,
+        Self::L2PfDram,
+        Self::L2PfL3,
+        Self::L3Access,
+        Self::L3Lat,
+        Self::L3Miss,
+        Self::L3Mtype,
+        Self::LocksSerial,
+        Self::MisalAccess,
+        Self::Mperf,
+        Self::OcUops,
+        Self::RetUops,
+        Self::StlfInterlock,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Aperf => "aperf",
+            Self::BranchMiss => "branch_miss",
+            Self::Branches => "branches",
+            Self::Cycles => "cycles",
+            Self::DcCrossCcx => "dc_cross_ccx",
+            Self::DcDemDram => "dc_dem_dram",
+            Self::DcDemL3 => "dc_dem_l3",
+            Self::DcHwpfDram => "dc_hwpf_dram",
+            Self::DcHwpfL3 => "dc_hwpf_l3",
+            Self::DecUops => "dec_uops",
+            Self::Inst => "inst",
+            Self::L1DcMiss => "l1_dc_miss",
+            Self::L1DtlbMissL2Hit => "l1_dtlb_miss_l2_hit",
+            Self::L1IcMiss => "l1_ic_miss",
+            Self::L1ItlbHit => "l1_itlb_hit",
+            Self::L1ItlbMissL2Hit => "l1_itlb_miss_l2_hit",
+            Self::L2DcMiss => "l2_dc_miss",
+            Self::L2DtlbMiss => "l2_dtlb_miss",
+            Self::L2IcMiss => "l2_ic_miss",
+            Self::L2ItlbMiss => "l2_itlb_miss",
+            Self::L2PfDram => "l2_pf_dram",
+            Self::L2PfL3 => "l2_pf_l3",
+            Self::L3Access => "l3_access",
+            Self::L3Lat => "l3_lat",
+            Self::L3Miss => "l3_miss",
+            Self::L3Mtype => "l3_mtype",
+            Self::LocksSerial => "locks_serial",
+            Self::MisalAccess => "misal_access",
+            Self::Mperf => "mperf",
+            Self::OcUops => "oc_uops",
+            Self::RetUops => "ret_uops",
+            Self::StlfInterlock => "stlf_interlock",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "aperf" => Some(Self::Aperf),
+            "branch_miss" => Some(Self::BranchMiss),
+            "branches" => Some(Self::Branches),
+            "cycles" => Some(Self::Cycles),
+            "dc_cross_ccx" => Some(Self::DcCrossCcx),
+            "dc_dem_dram" => Some(Self::DcDemDram),
+            "dc_dem_l3" => Some(Self::DcDemL3),
+            "dc_hwpf_dram" => Some(Self::DcHwpfDram),
+            "dc_hwpf_l3" => Some(Self::DcHwpfL3),
+            "dec_uops" => Some(Self::DecUops),
+            "inst" => Some(Self::Inst),
+            "l1_dc_miss" => Some(Self::L1DcMiss),
+            "l1_dtlb_miss_l2_hit" => Some(Self::L1DtlbMissL2Hit),
+            "l1_ic_miss" => Some(Self::L1IcMiss),
+            "l1_itlb_hit" => Some(Self::L1ItlbHit),
+            "l1_itlb_miss_l2_hit" => Some(Self::L1ItlbMissL2Hit),
+            "l2_dc_miss" => Some(Self::L2DcMiss),
+            "l2_dtlb_miss" => Some(Self::L2DtlbMiss),
+            "l2_ic_miss" => Some(Self::L2IcMiss),
+            "l2_itlb_miss" => Some(Self::L2ItlbMiss),
+            "l2_pf_dram" => Some(Self::L2PfDram),
+            "l2_pf_l3" => Some(Self::L2PfL3),
+            "l3_access" => Some(Self::L3Access),
+            "l3_lat" => Some(Self::L3Lat),
+            "l3_miss" => Some(Self::L3Miss),
+            "l3_mtype" => Some(Self::L3Mtype),
+            "locks_serial" => Some(Self::LocksSerial),
+            "misal_access" => Some(Self::MisalAccess),
+            "mperf" => Some(Self::Mperf),
+            "oc_uops" => Some(Self::OcUops),
+            "ret_uops" => Some(Self::RetUops),
+            "stlf_interlock" => Some(Self::StlfInterlock),
+            _ => None,
+        }
+    }
+
+    const fn is_l3(self) -> bool {
+        matches!(
+            self,
+            Self::L3Access | Self::L3Miss | Self::L3Lat | Self::L3Mtype
+        )
+    }
+
+    const fn bit(self) -> u64 {
+        1 << self as u32
+    }
+}
+
+/// A set of observed canonical counters. Serialized as a sorted array of names,
+/// never as implementation-specific bit positions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CounterSet(u64);
+
+impl CounterSet {
+    pub fn contains(&self, name: &str) -> bool {
+        CounterId::from_name(name).is_some_and(|id| self.contains_counter(id))
+    }
+
+    #[inline]
+    pub const fn contains_counter(self, id: CounterId) -> bool {
+        self.0 & id.bit() != 0
+    }
+
+    pub fn insert_counter(&mut self, id: CounterId) -> bool {
+        let was_present = self.contains_counter(id);
+        self.0 |= id.bit();
+        !was_present
+    }
+
+    pub fn remove_counter(&mut self, id: CounterId) {
+        self.0 &= !id.bit();
+    }
+
+    pub fn intersect_assign(&mut self, other: Self) {
+        self.0 &= other.0;
+    }
+
+    pub fn union_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        CounterId::ALL
+            .into_iter()
+            .filter(move |&id| self.contains_counter(id))
+            .map(CounterId::name)
+    }
+}
+
+impl FromIterator<CounterId> for CounterSet {
+    fn from_iter<T: IntoIterator<Item = CounterId>>(iter: T) -> Self {
+        let mut set = Self::default();
+        for id in iter {
+            set.insert_counter(id);
+        }
+        set
+    }
+}
+
+impl Serialize for CounterSet {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.names())
+    }
+}
+
+impl<'de> Deserialize<'de> for CounterSet {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let names = Vec::<String>::deserialize(deserializer)?;
+        let mut set = Self::default();
+        for name in names {
+            let id = CounterId::from_name(&name)
+                .ok_or_else(|| serde::de::Error::custom(format!("unknown counter name: {name}")))?;
+            set.insert_counter(id);
+        }
+        Ok(set)
+    }
+}
+
 /// Shared Core PMC and fixed MSR counters for per-CPU rows and aggregates.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CoreCounters {
     /// Canonical counter names measured in every constituent row/window.
     #[serde(default)]
-    pub present: BTreeSet<String>,
+    pub present: CounterSet,
     pub inst: f64,
     pub aperf: f64,
     pub mperf: f64,
@@ -98,44 +339,49 @@ impl CoreCounters {
         self.present.contains(key)
     }
 
+    #[inline]
+    pub fn has_counter(&self, id: CounterId) -> bool {
+        self.present.contains_counter(id)
+    }
+
     pub fn has_all(&self, keys: &[&str]) -> bool {
         keys.iter().all(|key| self.has(key))
     }
 
     /// Reject aggregates whose counts cannot be persisted without loss.
     pub fn validate_raw_counts(&self) -> Result<()> {
-        for (name, value) in [
-            ("inst", self.inst),
-            ("aperf", self.aperf),
-            ("mperf", self.mperf),
-            ("cycles", self.cycles),
-            ("ret_uops", self.ret_uops),
-            ("dc_dem_l3", self.dc_dem_l3),
-            ("dc_dem_dram", self.dc_dem_dram),
-            ("dc_hwpf_l3", self.dc_hwpf_l3),
-            ("dc_hwpf_dram", self.dc_hwpf_dram),
-            ("l1_dc_miss", self.l1_dc_miss),
-            ("l2_dc_miss", self.l2_dc_miss),
-            ("l1_ic_miss", self.l1_ic_miss),
-            ("l2_ic_miss", self.l2_ic_miss),
-            ("l2_pf_l3", self.l2_pf_l3),
-            ("l2_pf_dram", self.l2_pf_dram),
-            ("branches", self.branches),
-            ("branch_miss", self.branch_miss),
-            ("l1_itlb_hit", self.l1_itlb_hit),
-            ("l1_itlb_miss_l2_hit", self.l1_itlb_miss_l2_hit),
-            ("l2_itlb_miss", self.l2_itlb_miss),
-            ("l1_dtlb_miss_l2_hit", self.l1_dtlb_miss_l2_hit),
-            ("l2_dtlb_miss", self.l2_dtlb_miss),
-            ("dc_cross_ccx", self.dc_cross_ccx),
-            ("locks_serial", self.locks_serial),
-            ("dec_uops", self.dec_uops),
-            ("oc_uops", self.oc_uops),
-            ("stlf_interlock", self.stlf_interlock),
-            ("misal_access", self.misal_access),
+        for (id, value) in [
+            (CounterId::Inst, self.inst),
+            (CounterId::Aperf, self.aperf),
+            (CounterId::Mperf, self.mperf),
+            (CounterId::Cycles, self.cycles),
+            (CounterId::RetUops, self.ret_uops),
+            (CounterId::DcDemL3, self.dc_dem_l3),
+            (CounterId::DcDemDram, self.dc_dem_dram),
+            (CounterId::DcHwpfL3, self.dc_hwpf_l3),
+            (CounterId::DcHwpfDram, self.dc_hwpf_dram),
+            (CounterId::L1DcMiss, self.l1_dc_miss),
+            (CounterId::L2DcMiss, self.l2_dc_miss),
+            (CounterId::L1IcMiss, self.l1_ic_miss),
+            (CounterId::L2IcMiss, self.l2_ic_miss),
+            (CounterId::L2PfL3, self.l2_pf_l3),
+            (CounterId::L2PfDram, self.l2_pf_dram),
+            (CounterId::Branches, self.branches),
+            (CounterId::BranchMiss, self.branch_miss),
+            (CounterId::L1ItlbHit, self.l1_itlb_hit),
+            (CounterId::L1ItlbMissL2Hit, self.l1_itlb_miss_l2_hit),
+            (CounterId::L2ItlbMiss, self.l2_itlb_miss),
+            (CounterId::L1DtlbMissL2Hit, self.l1_dtlb_miss_l2_hit),
+            (CounterId::L2DtlbMiss, self.l2_dtlb_miss),
+            (CounterId::DcCrossCcx, self.dc_cross_ccx),
+            (CounterId::LocksSerial, self.locks_serial),
+            (CounterId::DecUops, self.dec_uops),
+            (CounterId::OcUops, self.oc_uops),
+            (CounterId::StlfInterlock, self.stlf_interlock),
+            (CounterId::MisalAccess, self.misal_access),
         ] {
-            if self.has(name) {
-                checked_raw_count(value).map_err(|err| anyhow::anyhow!("{name}: {err}"))?;
+            if self.has_counter(id) {
+                checked_raw_count(value).map_err(|err| anyhow::anyhow!("{}: {err}", id.name()))?;
             }
         }
         Ok(())
@@ -143,7 +389,7 @@ impl CoreCounters {
 
     /// Accumulates all counter fields from `other` into `self`.
     pub fn add_assign(&mut self, o: &Self) {
-        self.present.retain(|key| o.present.contains(key));
+        self.present.intersect_assign(o.present);
         self.inst += o.inst;
         self.aperf += o.aperf;
         self.mperf += o.mperf;
@@ -174,73 +420,70 @@ impl CoreCounters {
         self.misal_access += o.misal_access;
     }
 
-    fn canonical_key(key: &str) -> Option<&'static str> {
+    fn canonical_key(key: &str) -> Option<CounterId> {
         Some(match key {
-            "inst" | "irperf" => "inst",
-            "aperf" => "aperf",
-            "mperf" => "mperf",
-            "cycles" => "cycles",
-            "ret_uops" | "0x4300c1" => "ret_uops",
-            "dc_dem_l3" | "0x430243" => "dc_dem_l3",
-            "dc_dem_dram" | "0x430843" => "dc_dem_dram",
-            "dc_hwpf_l3" | "0x43025a" => "dc_hwpf_l3",
-            "dc_hwpf_dram" | "0x43085a" => "dc_hwpf_dram",
-            "l1_dc_miss" | "0x43c860" => "l1_dc_miss",
-            "l2_dc_miss" | "0x430864" => "l2_dc_miss",
-            "l1_ic_miss" | "0x431060" => "l1_ic_miss",
-            "l2_ic_miss" | "0x430164" => "l2_ic_miss",
-            "l2_pf_l3" | "0x431f71" => "l2_pf_l3",
-            "l2_pf_dram" | "0x431f72" => "l2_pf_dram",
-            "branches" | "0x4300c2" => "branches",
-            "branch_miss" | "0x4300c3" => "branch_miss",
-            "l1_itlb_hit" | "0x430794" => "l1_itlb_hit",
-            "l1_itlb_miss_l2_hit" | "0x430084" => "l1_itlb_miss_l2_hit",
-            "l2_itlb_miss" | "0x430785" => "l2_itlb_miss",
-            "l1_dtlb_miss_l2_hit" | "0x430f45" => "l1_dtlb_miss_l2_hit",
-            "l2_dtlb_miss" | "0x43f045" => "l2_dtlb_miss",
-            "dc_cross_ccx" | "0x430443" => "dc_cross_ccx",
-            "locks_serial" | "0x430325" => "locks_serial",
-            "dec_uops" | "0x4301aa" => "dec_uops",
-            "oc_uops" | "0x4302aa" => "oc_uops",
-            "stlf_interlock" | "0x430224" => "stlf_interlock",
-            "misal_access" | "0x430047" => "misal_access",
-            _ => return None,
+            "irperf" => CounterId::Inst,
+            "0x4300c1" => CounterId::RetUops,
+            "0x430243" => CounterId::DcDemL3,
+            "0x430843" => CounterId::DcDemDram,
+            "0x43025a" => CounterId::DcHwpfL3,
+            "0x43085a" => CounterId::DcHwpfDram,
+            "0x43c860" => CounterId::L1DcMiss,
+            "0x430864" => CounterId::L2DcMiss,
+            "0x431060" => CounterId::L1IcMiss,
+            "0x430164" => CounterId::L2IcMiss,
+            "0x431f71" => CounterId::L2PfL3,
+            "0x431f72" => CounterId::L2PfDram,
+            "0x4300c2" => CounterId::Branches,
+            "0x4300c3" => CounterId::BranchMiss,
+            "0x430794" => CounterId::L1ItlbHit,
+            "0x430084" => CounterId::L1ItlbMissL2Hit,
+            "0x430785" => CounterId::L2ItlbMiss,
+            "0x430f45" => CounterId::L1DtlbMissL2Hit,
+            "0x43f045" => CounterId::L2DtlbMiss,
+            "0x430443" => CounterId::DcCrossCcx,
+            "0x430325" => CounterId::LocksSerial,
+            "0x4301aa" => CounterId::DecUops,
+            "0x4302aa" => CounterId::OcUops,
+            "0x430224" => CounterId::StlfInterlock,
+            "0x430047" => CounterId::MisalAccess,
+            _ => return CounterId::from_name(key).filter(|id| !id.is_l3()),
         })
     }
 
-    fn apply_key(&mut self, key: &str, v: f64) {
+    fn apply_key(&mut self, key: CounterId, v: f64) {
         match key {
-            "inst" => self.inst = v,
-            "aperf" => self.aperf = v,
-            "mperf" => self.mperf = v,
-            "cycles" => self.cycles = v,
-            "ret_uops" => self.ret_uops = v,
-            "dc_dem_l3" => self.dc_dem_l3 = v,
-            "dc_dem_dram" => self.dc_dem_dram = v,
-            "dc_hwpf_l3" => self.dc_hwpf_l3 = v,
-            "dc_hwpf_dram" => self.dc_hwpf_dram = v,
-            "l1_dc_miss" => self.l1_dc_miss = v,
-            "l2_dc_miss" => self.l2_dc_miss = v,
-            "l1_ic_miss" => self.l1_ic_miss = v,
-            "l2_ic_miss" => self.l2_ic_miss = v,
-            "l2_pf_l3" => self.l2_pf_l3 = v,
-            "l2_pf_dram" => self.l2_pf_dram = v,
-            "branches" => self.branches = v,
-            "branch_miss" => self.branch_miss = v,
-            "l1_itlb_hit" => self.l1_itlb_hit = v,
-            "l1_itlb_miss_l2_hit" => self.l1_itlb_miss_l2_hit = v,
-            "l2_itlb_miss" => self.l2_itlb_miss = v,
-            "l1_dtlb_miss_l2_hit" => self.l1_dtlb_miss_l2_hit = v,
-            "l2_dtlb_miss" => self.l2_dtlb_miss = v,
-            "dc_cross_ccx" => self.dc_cross_ccx = v,
-            "locks_serial" => self.locks_serial = v,
-            "dec_uops" => self.dec_uops = v,
-            "oc_uops" => self.oc_uops = v,
-            "stlf_interlock" => self.stlf_interlock = v,
-            "misal_access" => self.misal_access = v,
-            _ => unreachable!("validated counter key"),
+            CounterId::Inst => self.inst = v,
+            CounterId::Aperf => self.aperf = v,
+            CounterId::Mperf => self.mperf = v,
+            CounterId::Cycles => self.cycles = v,
+            CounterId::RetUops => self.ret_uops = v,
+            CounterId::DcDemL3 => self.dc_dem_l3 = v,
+            CounterId::DcDemDram => self.dc_dem_dram = v,
+            CounterId::DcHwpfL3 => self.dc_hwpf_l3 = v,
+            CounterId::DcHwpfDram => self.dc_hwpf_dram = v,
+            CounterId::L1DcMiss => self.l1_dc_miss = v,
+            CounterId::L2DcMiss => self.l2_dc_miss = v,
+            CounterId::L1IcMiss => self.l1_ic_miss = v,
+            CounterId::L2IcMiss => self.l2_ic_miss = v,
+            CounterId::L2PfL3 => self.l2_pf_l3 = v,
+            CounterId::L2PfDram => self.l2_pf_dram = v,
+            CounterId::Branches => self.branches = v,
+            CounterId::BranchMiss => self.branch_miss = v,
+            CounterId::L1ItlbHit => self.l1_itlb_hit = v,
+            CounterId::L1ItlbMissL2Hit => self.l1_itlb_miss_l2_hit = v,
+            CounterId::L2ItlbMiss => self.l2_itlb_miss = v,
+            CounterId::L1DtlbMissL2Hit => self.l1_dtlb_miss_l2_hit = v,
+            CounterId::L2DtlbMiss => self.l2_dtlb_miss = v,
+            CounterId::DcCrossCcx => self.dc_cross_ccx = v,
+            CounterId::LocksSerial => self.locks_serial = v,
+            CounterId::DecUops => self.dec_uops = v,
+            CounterId::OcUops => self.oc_uops = v,
+            CounterId::StlfInterlock => self.stlf_interlock = v,
+            CounterId::MisalAccess => self.misal_access = v,
+            _ => unreachable!("validated core counter key"),
         }
-        self.present.insert(key.to_owned());
+        self.present.insert_counter(key);
     }
 }
 
@@ -294,7 +537,7 @@ pub struct ParsedCoreCsv {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CcxL3Row {
     #[serde(default)]
-    pub present: BTreeSet<String>,
+    pub present: CounterSet,
     #[serde(default)]
     pub hit_valid: bool,
     #[serde(default)]
@@ -315,6 +558,11 @@ impl CcxL3Row {
     pub fn has(&self, key: &str) -> bool {
         self.present.contains(key)
     }
+
+    #[inline]
+    pub fn has_counter(&self, id: CounterId) -> bool {
+        self.present.contains_counter(id)
+    }
 }
 
 /// Complete parsed result for a `report_l3.csv` sample.
@@ -325,6 +573,7 @@ pub struct ParsedL3Csv {
 }
 
 /// A ratio is available only with a finite, nonnegative numerator and positive denominator.
+#[inline]
 pub(crate) fn checked_ratio(num: f64, den: f64) -> Option<f64> {
     if num.is_finite() && num >= 0.0 && den.is_finite() && den > 0.0 {
         let value = num / den;
@@ -337,13 +586,17 @@ pub(crate) fn checked_ratio(num: f64, den: f64) -> Option<f64> {
 /// the shared domain to exact integers below 2^53 so neither conversion nor
 /// an accumulated counter silently rounds to another integer.
 pub fn checked_raw_count(value: f64) -> Result<u64> {
-    if !value.is_finite()
-        || !(0.0..9_007_199_254_740_992.0).contains(&value)
-        || value.fract() != 0.0
-    {
+    if !valid_raw_count(value) {
         bail!("counter is outside the exact raw-count domain: {value}");
     }
     Ok(value as u64)
+}
+
+#[inline]
+pub(crate) fn valid_raw_count(value: f64) -> bool {
+    // Within this range every integer fits i64 and round-trips exactly in f64.
+    // The range check also excludes non-finite values before conversion.
+    (0.0..9_007_199_254_740_992.0).contains(&value) && (value as i64) as f64 == value
 }
 
 fn parse_counter(cell: &str) -> Result<f64> {
@@ -351,44 +604,66 @@ fn parse_counter(cell: &str) -> Result<f64> {
     // Scientific notation and trailing decimal zeros are accepted, but a
     // fractional count must not become an integer through f64 rounding.
     let clean = cell.trim();
+    // Ordinary integer counters dominate real captures. Keep the exact
+    // decimal/scientific fallback for all other representations.
+    if let Ok(count) = clean.parse::<u64>() {
+        if count >= (1u64 << 53) {
+            bail!("raw counter exceeds exact integer range: {cell}");
+        }
+        return Ok(count as f64);
+    }
     let clean = clean.strip_prefix('+').unwrap_or(clean);
     let (mantissa, exponent) = match clean.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>()?),
         None => (clean, 0),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if whole.is_empty() && fraction.is_empty()
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
+    if whole.is_empty() && fraction.is_empty() {
         bail!("invalid raw counter: {cell}");
     }
-    let digits = format!("{whole}{fraction}");
-    let mut significant = digits.trim_start_matches('0').to_owned();
-    if significant.is_empty() {
+    // Track the first 16 significant digits and trailing zeros separately.
+    // A large mantissa can still represent an exact count after scaling.
+    let mut significant_len = 0usize;
+    let mut trailing_zeros = 0usize;
+    let mut prefix = 0u64;
+    for digit in whole.bytes().chain(fraction.bytes()) {
+        if !digit.is_ascii_digit() {
+            bail!("invalid raw counter: {cell}");
+        }
+        if significant_len == 0 && digit == b'0' {
+            continue;
+        }
+        significant_len += 1;
+        if significant_len <= 16 {
+            prefix = prefix * 10 + u64::from(digit - b'0');
+        }
+        if digit == b'0' {
+            trailing_zeros += 1;
+        } else {
+            trailing_zeros = 0;
+        }
+    }
+    if significant_len == 0 {
         return Ok(0.0);
     }
     let scale = i64::from(exponent) - fraction.len() as i64;
-    if scale < 0 {
+    let count = if scale < 0 {
         let remove = usize::try_from(-scale)?;
-        if remove > significant.len()
-            || !significant[significant.len() - remove..]
-                .bytes()
-                .all(|b| b == b'0')
-        {
+        if remove > trailing_zeros {
             bail!("fractional raw counter: {cell}");
         }
-        significant.truncate(significant.len() - remove);
-    } else {
-        let zeros = usize::try_from(scale)?;
-        if zeros > 16 || significant.len() + zeros > 16 {
+        let retained = significant_len - remove;
+        if retained > 16 {
             bail!("raw counter exceeds exact integer range: {cell}");
         }
-        significant.extend(std::iter::repeat_n('0', zeros));
-    }
-    let count: u64 = significant.parse()?;
+        prefix / 10u64.pow((significant_len.min(16) - retained) as u32)
+    } else {
+        let zeros = usize::try_from(scale)?;
+        if significant_len > 16 || zeros > 16 - significant_len {
+            bail!("raw counter exceeds exact integer range: {cell}");
+        }
+        prefix * 10u64.pow(zeros as u32)
+    };
     if count >= (1u64 << 53) {
         bail!("raw counter exceeds exact integer range: {cell}");
     }
@@ -396,75 +671,113 @@ fn parse_counter(cell: &str) -> Result<f64> {
 }
 
 fn parse_id_token(cell: &str, prefixes: &[&str]) -> Result<usize> {
-    let clean = cell.trim().to_ascii_lowercase();
+    let clean = cell.trim();
     let token = prefixes
         .iter()
-        .find_map(|prefix| clean.strip_prefix(prefix))
+        .find_map(|prefix| {
+            let head = clean.get(..prefix.len())?;
+            head.eq_ignore_ascii_case(prefix)
+                .then(|| &clean[prefix.len()..])
+        })
         .map(str::trim)
-        .unwrap_or(&clean);
+        .unwrap_or(clean);
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
         bail!("invalid row identity: {cell}");
     }
     Ok(token.parse()?)
 }
 
-/// Counter CSVs contain scalar fields; quoted commas are handled and invalid quoting rejected.
-fn cells(line: &str) -> Result<Vec<String>> {
-    let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut quoted = false;
-    let mut closed = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted => {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
+/// Borrow ordinary scalar cells, reusing the caller's field buffer. Only
+/// doubled quotes need an owned, unescaped value.
+fn cells<'a>(line: &'a str, fields: &mut Vec<Cow<'a, str>>) -> Result<()> {
+    fields.clear();
+    if !line.contains('"') {
+        fields.extend(line.split(',').map(Cow::Borrowed));
+        return Ok(());
+    }
+
+    let mut rest = line;
+    loop {
+        if let Some(quoted) = rest.trim_start().strip_prefix('"') {
+            let mut remaining = quoted;
+            let mut decoded: Option<String> = None;
+            let (value, suffix) = loop {
+                let Some(end) = remaining.find('"') else {
+                    bail!("unterminated CSV quote");
+                };
+                let (part, tail) = remaining.split_at(end);
+                if let Some(next) = tail[1..].strip_prefix('"') {
+                    let field = decoded.get_or_insert_with(String::new);
+                    field.push_str(part);
                     field.push('"');
+                    remaining = next;
                 } else {
-                    quoted = false;
-                    closed = true;
+                    let value = if let Some(mut field) = decoded {
+                        field.push_str(part);
+                        Cow::Owned(field)
+                    } else {
+                        Cow::Borrowed(part)
+                    };
+                    break (value, tail[1..].trim_start());
                 }
+            };
+            fields.push(value);
+            if suffix.is_empty() {
+                break;
             }
-            '"' if !closed && field.trim().is_empty() => {
-                field.clear();
-                quoted = true;
+            rest = suffix
+                .strip_prefix(',')
+                .ok_or_else(|| anyhow::anyhow!("unexpected text after CSV quote"))?;
+        } else {
+            let (field, next) = match rest.split_once(',') {
+                Some((field, next)) => (field, Some(next)),
+                None => (rest, None),
+            };
+            if field.contains('"') {
+                bail!("unexpected quote in CSV field");
             }
-            '"' => bail!("unexpected quote in CSV field"),
-            ',' if !quoted => {
-                fields.push(std::mem::take(&mut field));
-                closed = false;
+            fields.push(Cow::Borrowed(field));
+            if let Some(next) = next {
+                rest = next;
+            } else {
+                break;
             }
-            c if closed && !c.is_whitespace() => bail!("unexpected text after CSV quote"),
-            c if !closed => field.push(c),
-            _ => {}
         }
     }
-    if quoted {
-        bail!("unterminated CSV quote");
-    }
-    fields.push(field);
-    Ok(fields)
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Identity,
+    Counter(CounterId),
 }
 
 fn parse_headers(
     line: &str,
     namespace: &str,
-    identity: &str,
-    canonical: impl Fn(&str) -> Option<&'static str>,
-) -> Result<Vec<&'static str>> {
-    let mut seen = BTreeSet::new();
-    cells(line)?
+    canonical: impl Fn(&str) -> Option<Column>,
+) -> Result<Vec<Column>> {
+    let mut seen = CounterSet::default();
+    let mut seen_identity = false;
+    let mut fields = Vec::new();
+    cells(line, &mut fields)?;
+    fields
         .iter()
         .map(|raw| {
-            let clean = raw.trim().to_ascii_lowercase();
+            let raw = raw.trim();
+            let clean = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(raw.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(raw)
+            };
             let (header, qualified) = if let Some((prefix, rest)) = clean.split_once('/') {
                 if prefix != namespace || rest.contains('/') {
                     bail!("wrong CSV event namespace: {raw}");
                 }
                 (rest, true)
             } else {
-                (clean.as_str(), false)
+                (clean.as_ref(), false)
             };
             let (key, assigned) = match header.split_once('=') {
                 Some((lhs, rhs)) => {
@@ -494,11 +807,19 @@ fn parse_headers(
                     false,
                 ),
             };
-            if key == identity && (qualified || assigned) {
-                bail!("row identity is not an event: {raw}");
-            }
-            if !seen.insert(key) {
-                bail!("duplicate CSV header: {key}");
+            match key {
+                Column::Identity => {
+                    if qualified || assigned {
+                        bail!("row identity is not an event: {raw}");
+                    }
+                    if std::mem::replace(&mut seen_identity, true) {
+                        bail!("duplicate CSV row identity");
+                    }
+                }
+                Column::Counter(id) if !seen.insert_counter(id) => {
+                    bail!("duplicate CSV header: {}", id.name())
+                }
+                Column::Counter(_) => {}
             }
             Ok(key)
         })
@@ -514,26 +835,25 @@ fn derive_core_metrics(
     base_mhz: f64,
     interval_sec: f64,
 ) -> (f64, f64, f64, f64, CoreMetricValidity) {
-    let cycles = if c.has("aperf") {
+    let cycles = if c.has_counter(CounterId::Aperf) {
         Some(c.aperf)
-    } else if c.has("cycles") {
+    } else if c.has_counter(CounterId::Cycles) {
         Some(c.cycles)
     } else {
         None
     };
     let ipc = cycles
-        .filter(|_| c.has("inst"))
+        .filter(|_| c.has_counter(CounterId::Inst))
         .and_then(|cyc| checked_ratio(c.inst, cyc));
     let cpi = cycles
-        .filter(|_| c.has("inst"))
+        .filter(|_| c.has_counter(CounterId::Inst))
         .and_then(|cyc| checked_ratio(cyc, c.inst));
-    let ghz = c
-        .has_all(&["aperf", "mperf"])
+    let ghz = (c.has_counter(CounterId::Aperf) && c.has_counter(CounterId::Mperf))
         .then(|| checked_ratio(c.aperf, c.mperf))
         .flatten()
         .and_then(|ratio| checked_ratio(ratio * base_mhz, 1000.0));
     let c0 = c
-        .has("mperf")
+        .has_counter(CounterId::Mperf)
         .then(|| checked_ratio(c.mperf, base_mhz * 1e6 * interval_sec))
         .flatten()
         .map(|v| (v * 100.0).clamp(0.0, 100.0));
@@ -592,30 +912,33 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
     let Some(header) = lines.next() else {
         bail!("report_core.csv missing header");
     };
-    let headers = parse_headers(header, "core", "cpu", |key| match key {
-        "cpu" | "core" | "cpu_id" | "core_id" | "logical_cpu" => Some("cpu"),
-        _ => CoreCounters::canonical_key(key),
+    let headers = parse_headers(header, "core", |key| match key {
+        "cpu" | "core" | "cpu_id" | "core_id" | "logical_cpu" => Some(Column::Identity),
+        _ => CoreCounters::canonical_key(key).map(Column::Counter),
     })?;
-    if !headers.contains(&"cpu")
-        || !headers.contains(&"inst")
-        || !headers.contains(&"mperf")
-        || !(headers.contains(&"aperf") || headers.contains(&"cycles"))
+    if !headers.contains(&Column::Identity)
+        || !headers.contains(&Column::Counter(CounterId::Inst))
+        || !headers.contains(&Column::Counter(CounterId::Mperf))
+        || !(headers.contains(&Column::Counter(CounterId::Aperf))
+            || headers.contains(&Column::Counter(CounterId::Cycles)))
     {
         bail!("core CSV missing CPU identity or required fixed counter");
     }
     let mut per_cpu = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut fields = Vec::with_capacity(headers.len());
     for line in lines {
-        let fields = cells(line)?;
+        cells(line, &mut fields)?;
         if fields.len() != headers.len() {
             bail!("invalid core CSV row width");
         }
         let mut row = CoreCsvRow::default();
         for (&key, cell) in headers.iter().zip(&fields) {
-            if key == "cpu" {
-                row.cpu_id = parse_id_token(cell, &["logical cpu ", "core ", "cpu "])?;
-            } else {
-                row.counters.apply_key(key, parse_counter(cell)?);
+            match key {
+                Column::Identity => {
+                    row.cpu_id = parse_id_token(cell, &["logical cpu ", "core ", "cpu "])?
+                }
+                Column::Counter(id) => row.counters.apply_key(id, parse_counter(cell)?),
             }
         }
         if !seen.insert(row.cpu_id) {
@@ -631,11 +954,12 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
         // A contradictory observed pair cannot become usable when added to a
         // different CPU or sample with a compensating count. Keep its raw
         // values for inspection but exclude both from usable counter coverage.
-        if row.counters.has_all(&["branches", "branch_miss"])
+        if row.counters.has_counter(CounterId::Branches)
+            && row.counters.has_counter(CounterId::BranchMiss)
             && row.counters.branch_miss > row.counters.branches
         {
-            row.counters.present.remove("branches");
-            row.counters.present.remove("branch_miss");
+            row.counters.present.remove_counter(CounterId::Branches);
+            row.counters.present.remove_counter(CounterId::BranchMiss);
         }
         (row.ipc, row.actual_cpi, row.eff_ghz, row.c0_pct, row.valid) =
             derive_core_metrics(&row.counters, opts.base_mhz, opts.interval_sec);
@@ -663,10 +987,12 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
 }
 
 fn finalize_l3_row(row: &mut CcxL3Row, eff_ghz: f64) {
-    let hit = (row.has("l3_access") && row.has("l3_miss") && row.l3_miss <= row.l3_access)
+    let hit = (row.has_counter(CounterId::L3Access)
+        && row.has_counter(CounterId::L3Miss)
+        && row.l3_miss <= row.l3_access)
         .then(|| checked_ratio(row.l3_access - row.l3_miss, row.l3_access))
         .flatten();
-    let lat = (row.has("l3_lat") && row.has("l3_mtype"))
+    let lat = (row.has_counter(CounterId::L3Lat) && row.has_counter(CounterId::L3Mtype))
         .then(|| checked_ratio(row.l3_lat * 16.0, row.l3_mtype))
         .flatten();
     let ns = lat.and_then(|v| checked_ratio(v, eff_ghz));
@@ -687,55 +1013,63 @@ pub fn parse_report_l3_csv(csv: &str, eff_ghz: f64) -> Result<ParsedL3Csv> {
     let Some(header) = lines.next() else {
         bail!("report_l3.csv missing header");
     };
-    let headers = parse_headers(header, "l3", "ccx", |key| {
+    let headers = parse_headers(header, "l3", |key| {
         Some(match key {
-            "ccx" | "ccx_id" | "l3" | "socket_ccx" => "ccx",
-            "l3_access" | "0xff0f00000040ff04" => "l3_access",
-            "l3_miss" | "0xff0f000000400104" => "l3_miss",
-            "l3_lat" | "0xff0f000000400090" => "l3_lat",
-            "l3_mtype" | "0xff0f000000401f9a" => "l3_mtype",
-            _ => return None,
+            "ccx" | "ccx_id" | "l3" | "socket_ccx" => Column::Identity,
+            "0xff0f00000040ff04" => Column::Counter(CounterId::L3Access),
+            "0xff0f000000400104" => Column::Counter(CounterId::L3Miss),
+            "0xff0f000000400090" => Column::Counter(CounterId::L3Lat),
+            "0xff0f000000401f9a" => Column::Counter(CounterId::L3Mtype),
+            _ => {
+                return CounterId::from_name(key)
+                    .filter(|id| id.is_l3())
+                    .map(Column::Counter)
+            }
         })
     })?;
-    if !headers.contains(&"ccx") || headers.len() < 2 {
+    if !headers.contains(&Column::Identity) || headers.len() < 2 {
         bail!("L3 CSV missing identity or counters");
     }
     let mut per_ccx = Vec::new();
     let mut seen = BTreeSet::new();
     let mut total = CcxL3Row::default();
+    let mut fields = Vec::with_capacity(headers.len());
     for line in lines {
-        let fields = cells(line)?;
+        cells(line, &mut fields)?;
         if fields.len() != headers.len() {
             bail!("invalid L3 CSV row width");
         }
         let mut row = CcxL3Row::default();
         for (&key, cell) in headers.iter().zip(&fields) {
-            if key == "ccx" {
+            let Column::Counter(id) = key else {
                 row.ccx_id = parse_id_token(cell, &["ccx "])?;
                 continue;
-            }
+            };
             let value = parse_counter(cell)?;
-            match key {
-                "l3_access" => row.l3_access = value,
-                "l3_miss" => row.l3_miss = value,
-                "l3_lat" => row.l3_lat = value,
-                "l3_mtype" => row.l3_mtype = value,
+            match id {
+                CounterId::L3Access => row.l3_access = value,
+                CounterId::L3Miss => row.l3_miss = value,
+                CounterId::L3Lat => row.l3_lat = value,
+                CounterId::L3Mtype => row.l3_mtype = value,
                 _ => unreachable!("validated L3 header"),
             }
-            row.present.insert(key.to_owned());
+            row.present.insert_counter(id);
         }
         if !seen.insert(row.ccx_id) {
             bail!("duplicate CCX {}", row.ccx_id);
         }
-        if row.has("l3_access") && row.has("l3_miss") && row.l3_miss > row.l3_access {
-            row.present.remove("l3_access");
-            row.present.remove("l3_miss");
+        if row.has_counter(CounterId::L3Access)
+            && row.has_counter(CounterId::L3Miss)
+            && row.l3_miss > row.l3_access
+        {
+            row.present.remove_counter(CounterId::L3Access);
+            row.present.remove_counter(CounterId::L3Miss);
         }
         finalize_l3_row(&mut row, eff_ghz);
         if per_ccx.is_empty() {
-            total.present = row.present.clone();
+            total.present = row.present;
         } else {
-            total.present.retain(|key| row.present.contains(key));
+            total.present.intersect_assign(row.present);
         }
         total.l3_access += row.l3_access;
         total.l3_miss += row.l3_miss;

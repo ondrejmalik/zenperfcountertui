@@ -271,6 +271,27 @@ fn evaluate_gpu_interrupts(
     }
 }
 
+fn executable_basename(name: &str) -> &str {
+    name.trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+}
+
+fn possibly_same_executable(target: &str, candidate: &str) -> bool {
+    let target = executable_basename(target);
+    let candidate = executable_basename(candidate);
+    // The pure Advisor has no OS file identity API. Use a conservative
+    // basename/case comparison, including Unicode, for unresolved targets.
+    !target.is_empty()
+        && (target.eq_ignore_ascii_case(candidate)
+            || target
+                .chars()
+                .flat_map(char::to_uppercase)
+                .eq(candidate.chars().flat_map(char::to_uppercase)))
+}
+
 fn evaluate_scheduling(
     input: &DiagnosticInput,
     findings: &mut Vec<Finding>,
@@ -284,6 +305,21 @@ fn evaluate_scheduling(
         None
     };
     if input.has_metric("noisy_neighbors") {
+        // A name-only target cannot distinguish its process from another
+        // instance of the same executable. Only a known PID resolves that
+        // ambiguity; never suggest pausing a potentially matching target.
+        let ambiguous_target = |name: &str| {
+            input.target_pid.is_none()
+                && input
+                    .target_name
+                    .as_deref()
+                    .is_some_and(|target| possibly_same_executable(target, name))
+        };
+        let has_ambiguous_candidate = input.noisy_neighbors.iter().any(|(name, pid, _)| {
+            *pid != 0
+                && !name.trim().eq_ignore_ascii_case("System Idle Process")
+                && ambiguous_target(name)
+        });
         let top = input
             .noisy_neighbors
             .iter()
@@ -292,6 +328,7 @@ fn evaluate_scheduling(
                     && !name.trim().is_empty()
                     && !name.trim().eq_ignore_ascii_case("System Idle Process")
                     && input.target_pid != Some(*pid)
+                    && !ambiguous_target(name)
                     && super::valid_pct(*pct)
             })
             .max_by(|a, b| a.2.total_cmp(&b.2));
@@ -320,6 +357,7 @@ fn evaluate_scheduling(
             finding.impact = *pct * 3.0;
             findings.push(finding);
         } else if (top.is_none() || logical.is_some())
+            && !has_ambiguous_candidate
             && input.noisy_neighbors.iter().all(|(name, pid, pct)| {
                 (*pid == 0 || !name.trim().is_empty()) && super::valid_pct(*pct)
             })

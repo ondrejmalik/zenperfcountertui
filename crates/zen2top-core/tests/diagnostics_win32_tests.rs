@@ -597,3 +597,61 @@ fn noisy_neighbor_excludes_only_the_target_pid_not_its_executable_name() {
         .unwrap();
     assert!(finding.key_metric.contains("999"));
 }
+
+#[test]
+fn name_only_target_is_ambiguous_but_other_processes_can_be_identified() {
+    let mut input = base_win32_input();
+    input.target_present = true;
+    input
+        .available_metrics
+        .extend(["noisy_neighbors".into(), "logical_cpus".into()]);
+    input.noisy_neighbors = vec![
+        ("worker.exe".into(), 4242, 50.0),
+        ("other.exe".into(), 999, 0.1),
+    ];
+    for (target, candidate) in [
+        (" Worker.EXE ", "worker.exe"),
+        (r"C:\app\Worker.EXE", "worker.exe"),
+        ("Žlutý.exe", r"C:\app\žlutý.exe"),
+    ] {
+        input.target_name = Some(target.into());
+        input.noisy_neighbors[0].0 = candidate.into();
+        let report = DiagnosticEngine::evaluate(&input);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "win32.noisy_neighbor"),
+            "{target}"
+        );
+        assert!(
+            !report
+                .verified_healthy
+                .iter()
+                .any(|h| h.rule_id == "win32.noisy_neighbor"),
+            "{target}"
+        );
+    }
+
+    input.noisy_neighbors[1].2 = 20.0;
+    let report = DiagnosticEngine::evaluate(&input);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "win32.noisy_neighbor")
+        .unwrap();
+    assert!(finding.key_metric.contains("999"));
+    assert!(!finding.action.contains("4242"));
+
+    input.noisy_neighbors.pop();
+    input.target_pid = Some(4242);
+    let report = DiagnosticEngine::evaluate(&input);
+    assert!(!report
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.noisy_neighbor"));
+    assert!(report
+        .verified_healthy
+        .iter()
+        .any(|h| h.rule_id == "win32.noisy_neighbor"));
+}

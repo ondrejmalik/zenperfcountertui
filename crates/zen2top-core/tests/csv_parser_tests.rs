@@ -1,5 +1,6 @@
 use zen2top_core::csv_parser::{
-    parse_report_core_csv, parse_report_l3_csv, CcxTopology, CsvSampleOptions,
+    parse_report_core_csv, parse_report_l3_csv, CcxTopology, CounterId, CounterSet,
+    CsvSampleOptions,
 };
 
 fn approx_eq(a: f64, b: f64, eps: f64) {
@@ -228,4 +229,224 @@ fn impossible_branch_pair_stays_unavailable_across_cpus() {
     let parsed = parse_report_core_csv(csv, &CsvSampleOptions::default()).unwrap();
     assert!(!parsed.total.counters.has("branch_miss"));
     assert!(parsed.per_cpu[1].counters.has("branch_miss"));
+}
+
+#[test]
+fn quoted_and_unquoted_samples_have_identical_observations() {
+    let opts = CsvSampleOptions::default();
+    let plain = parse_report_core_csv(
+        "cpu,inst,aperf,mperf,branch_miss\n0,1000,1000,1000,0\n1,2000,1000,1000,1",
+        &opts,
+    )
+    .unwrap();
+    let quoted = parse_report_core_csv(
+        "\"CPU\", \"CORE/INST=(IRPERF)\",\"aperf\",\"mperf\",\"custom,\"\"alias=(0x4300C3)\"\r\n \"CoRe 0\" , \"+001000\" ,\"1e3\",\"1000.0\",\"0\"\r\n\"logical CPU 1\",2000,1000,1000,1",
+        &opts,
+    ).unwrap();
+    assert_eq!(quoted, plain);
+    assert!(quoted.total.counters.has_counter(CounterId::BranchMiss));
+    assert!(!quoted.total.counters.has_counter(CounterId::Branches));
+    assert_eq!(
+        parse_report_l3_csv("ccx,l3_access,l3_miss\n0,100,5", 4.0).unwrap(),
+        parse_report_l3_csv(
+            "\"CCX\",\"L3/l3_access=(0xFF0F00000040FF04)\",\"l3_miss\"\n\"CCX 0\",\"100\",5",
+            4.0
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn malformed_quotes_widths_and_integer_syntax_still_fail() {
+    let opts = CsvSampleOptions::default();
+    for row in [
+        "0,\"1,2,3",
+        "0,1\"2,2,3",
+        "0,\"1\"x,2,3",
+        "0,\"1\"\"2\",2,3",
+        "0,1,2,3,",
+        "0,1,2,",
+        "0,++1,2,3",
+        "0,-0,2,3",
+        "0,18446744073709551616,2,3",
+        "0,9007199254740992,2,3",
+        "0,9007199254740991.0000000001,2,3",
+    ] {
+        assert!(
+            parse_report_core_csv(&format!("cpu,inst,aperf,mperf\n{row}"), &opts).is_err(),
+            "{row}"
+        );
+    }
+    let maximum = parse_report_core_csv(
+        "cpu,inst,aperf,mperf\n0,+0009007199254740991,1.,.1e1",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(maximum.total.counters.inst, 9007199254740991.0);
+    assert_eq!(maximum.total.counters.aperf, 1.0);
+    assert_eq!(maximum.total.counters.mperf, 1.0);
+    for csv in [
+        "ccx,l3_access\n0,\"1\"x",
+        "ccx,l3_access\n0,1,",
+        "ccx,l3_access\n0,1\n0,2",
+        "ccx,l3_access,l3/alias=(0xff0f00000040ff04)\n0,1,2",
+    ] {
+        assert!(parse_report_l3_csv(csv, 4.0).is_err(), "{csv}");
+    }
+}
+
+#[test]
+fn counter_set_keeps_canonical_json_and_intersection_semantics() {
+    use CounterId::*;
+    let mut set: CounterSet = [Inst, StlfInterlock, Aperf, BranchMiss, Branches, Inst]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        serde_json::to_string(&set).unwrap(),
+        r#"["aperf","branch_miss","branches","inst","stlf_interlock"]"#
+    );
+    let other: CounterSet = [Inst, StlfInterlock, L3Access].into_iter().collect();
+    set.intersect_assign(other);
+    assert_eq!(set.names().collect::<Vec<_>>(), ["inst", "stlf_interlock"]);
+    set.union_assign(other);
+    assert!(set.contains_counter(L3Access));
+    set.remove_counter(StlfInterlock);
+    assert_eq!(
+        serde_json::from_str::<CounterSet>(&serde_json::to_string(&set).unwrap()).unwrap(),
+        set
+    );
+    assert!(serde_json::from_str::<CounterSet>(r#"["inst","unknown"]"#).is_err());
+    assert!(serde_json::from_str::<CounterSet>(r#"["irperf"]"#).is_err());
+    assert!(serde_json::from_str::<CounterSet>("1").is_err());
+    assert!(!set.contains("unknown"));
+    let parsed = parse_report_core_csv(
+        "cpu,inst,aperf,mperf\n0,0,1,1",
+        &CsvSampleOptions::default(),
+    )
+    .unwrap();
+    let mut value = serde_json::to_value(&parsed.total.counters).unwrap();
+    value.as_object_mut().unwrap().remove("present");
+    let legacy: zen2top_core::csv_parser::CoreCounters = serde_json::from_value(value).unwrap();
+    assert!(legacy.present.is_empty());
+    assert_eq!(parsed.total.counters.inst, 0.0);
+    assert!(parsed.total.counters.has_counter(Inst));
+}
+
+#[test]
+fn decimal_scaling_handles_long_mantissas_without_rounding() {
+    let opts = CsvSampleOptions::default();
+    let zeros = "0".repeat(128);
+    for (count, expected) in [
+        (
+            format!("{zeros}9007199254740991{zeros}e-128"),
+            9007199254740991.0,
+        ),
+        (format!("0.{zeros}123000e131"), 123.0),
+        (format!("123.{zeros}"), 123.0),
+        ("0e2147483647".into(), 0.0),
+        ("0e-2147483648".into(), 0.0),
+        ("9007199254740991000.000e-3".into(), 9007199254740991.0),
+    ] {
+        let csv = format!("cpu,inst,aperf,mperf\n0,{count},1,1");
+        let parsed = parse_report_core_csv(&csv, &opts).unwrap();
+        assert_eq!(parsed.total.counters.inst, expected, "{count}");
+    }
+    for count in [
+        format!("9007199254740991{zeros}1e-129"),
+        format!("9007199254740992{zeros}e-128"),
+        format!("0.{zeros}1e128"),
+        "1e2147483647".into(),
+        "1e-2147483648".into(),
+        "0e2147483648".into(),
+        "1.0.0".into(),
+    ] {
+        let csv = format!("ccx,l3_access\n0,{count}");
+        assert!(parse_report_l3_csv(&csv, 4.0).is_err(), "{count}");
+    }
+    assert!(parse_report_core_csv("cpu,inst,aperf,mperf,l3_access\n0,1,1,1,1", &opts).is_err());
+    assert!(parse_report_l3_csv("ccx,inst\n0,1", 4.0).is_err());
+}
+
+#[test]
+fn every_canonical_counter_has_distinct_availability_and_stable_json() {
+    let names = [
+        "aperf",
+        "branch_miss",
+        "branches",
+        "cycles",
+        "dc_cross_ccx",
+        "dc_dem_dram",
+        "dc_dem_l3",
+        "dc_hwpf_dram",
+        "dc_hwpf_l3",
+        "dec_uops",
+        "inst",
+        "l1_dc_miss",
+        "l1_dtlb_miss_l2_hit",
+        "l1_ic_miss",
+        "l1_itlb_hit",
+        "l1_itlb_miss_l2_hit",
+        "l2_dc_miss",
+        "l2_dtlb_miss",
+        "l2_ic_miss",
+        "l2_itlb_miss",
+        "l2_pf_dram",
+        "l2_pf_l3",
+        "l3_access",
+        "l3_lat",
+        "l3_miss",
+        "l3_mtype",
+        "locks_serial",
+        "misal_access",
+        "mperf",
+        "oc_uops",
+        "ret_uops",
+        "stlf_interlock",
+    ];
+    let mut all = CounterSet::default();
+    for name in names {
+        let id = CounterId::from_name(name).unwrap();
+        assert_eq!(id.name(), name);
+        let singleton: CounterSet = [id].into_iter().collect();
+        assert_eq!(singleton.names().collect::<Vec<_>>(), [name]);
+        for other in names {
+            assert_eq!(singleton.contains(other), other == name);
+        }
+        assert!(all.insert_counter(id), "duplicate counter bit: {name}");
+    }
+    assert_eq!(all.names().collect::<Vec<_>>(), names);
+    assert_eq!(serde_json::to_value(all).unwrap(), serde_json::json!(names));
+    for name in names {
+        let id = CounterId::from_name(name).unwrap();
+        let mut intersection = all;
+        intersection.intersect_assign([id].into_iter().collect());
+        assert_eq!(intersection.names().collect::<Vec<_>>(), [name]);
+        intersection.remove_counter(id);
+        assert!(intersection.is_empty());
+    }
+}
+
+#[test]
+fn raw_count_conversion_preserves_exact_domain_boundaries() {
+    use zen2top_core::csv_parser::checked_raw_count;
+    for (value, expected) in [
+        (-0.0, 0),
+        (0.0, 0),
+        (1.0, 1),
+        (9007199254740991.0, 9007199254740991),
+    ] {
+        assert_eq!(checked_raw_count(value).unwrap(), expected);
+    }
+    for value in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -1.0,
+        0.5,
+        f64::from_bits(1),
+        9007199254740992.0,
+        f64::MAX,
+    ] {
+        assert!(checked_raw_count(value).is_err(), "invalid count {value:?}");
+    }
 }
