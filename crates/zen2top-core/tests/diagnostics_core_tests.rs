@@ -53,6 +53,47 @@ fn active_base_input() -> DiagnosticInput {
     }
 }
 
+fn selected_pmu_finding(
+    _input: &DiagnosticInput,
+    findings: &mut Vec<Finding>,
+    _healthy: &mut Vec<HealthyCheck>,
+    _signals: &mut RuleSignals,
+) {
+    findings.push(Finding {
+        rule_id: "pmu.demand_dram_pointer_chase".into(),
+        category: "Memory Latency".into(),
+        severity: Severity::Hi,
+        title: "Demand DRAM pointer chase".into(),
+        key_metric: "stale key metric 99.0".into(),
+        why: "Static rule explanation, not a measurement".into(),
+        observed_metrics: vec![("DRAM MPKI".into(), "12.0".into())],
+        ..Finding::default()
+    });
+}
+
+fn equal_why_findings(
+    _input: &DiagnosticInput,
+    findings: &mut Vec<Finding>,
+    _healthy: &mut Vec<HealthyCheck>,
+    _signals: &mut RuleSignals,
+) {
+    for (title, mpki, impact) in [
+        ("Lower impact candidate", "10.0 DRAM MPKI", 10.0),
+        ("Selected higher impact candidate", "20.0 DRAM MPKI", 20.0),
+    ] {
+        findings.push(Finding {
+            rule_id: "pmu.demand_dram_pointer_chase".into(),
+            severity: Severity::Hi,
+            impact,
+            title: title.into(),
+            key_metric: mpki.into(),
+            why: "same static explanation".into(),
+            observed_metrics: vec![("DRAM MPKI".into(), mpki.into())],
+            ..Finding::default()
+        });
+    }
+}
+
 #[test]
 fn evidence_gate_blocks_insufficient_samples_and_idle_load() {
     let mut low_samples = active_base_input();
@@ -64,6 +105,14 @@ fn evidence_gate_blocks_insufficient_samples_and_idle_load() {
     assert_eq!(r1.verdict_label, "Insufficient Data");
     assert!(r1.findings.is_empty());
     assert!(!r1.proof.is_empty());
+    assert!(r1.proof.contains("Retiring ~32.0% (estimated)"));
+
+    let mut unavailable_retiring = low_samples.clone();
+    unavailable_retiring
+        .available_metrics
+        .retain(|metric| metric != "retiring_pct");
+    let unavailable = DiagnosticEngine::evaluate(&unavailable_retiring);
+    assert!(unavailable.proof.contains("Retiring unavailable"));
 
     let mut idle = active_base_input();
     idle.avg_c0_pct = 4.0;
@@ -73,6 +122,7 @@ fn evidence_gate_blocks_insufficient_samples_and_idle_load() {
     assert!(!r2.evidence_gate_passed);
     assert_eq!(r2.verdict_id, "insufficient_data");
     assert!(r2.findings.is_empty());
+    assert!(r2.proof.contains("Retiring ~32.0% (estimated)"));
 }
 
 #[test]
@@ -224,7 +274,7 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
     assert_eq!(report.verdict_id, "data_dependency_ilp_bound");
     assert_eq!(report.verdict_label, "Data-Dependency / ILP-Bound");
     assert!(report.proof.contains("0.78"));
-    assert!(report.proof.contains("15.5%"));
+    assert!(report.proof.contains("Retiring ~15.5% (estimated)"));
     assert_eq!(report.findings.len(), 1);
 
     let f = &report.findings[0];
@@ -248,6 +298,10 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
     assert_eq!(mem_report.verdict_id, "memory_latency_bound");
     assert_eq!(mem_report.verdict_label, "Memory Latency Bound");
     assert!(!mem_report.proof.is_empty());
+    assert!(mem_report
+        .proof
+        .contains("modeled, not direct stall attribution"));
+    assert!(mem_report.proof.contains("Retiring ~32.0% (estimated)"));
     assert!(!mem_report.findings.is_empty());
     assert!(mem_report.findings[0].is_primary_anchor);
     assert_eq!(
@@ -272,6 +326,9 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
     assert!(gpu_report.gpu_bound);
     assert_eq!(gpu_report.verdict_id, "gpu_bound");
     assert!(!gpu_report.findings.is_empty());
+    assert!(gpu_report.findings[0].is_primary_anchor);
+    assert!(gpu_report.proof.contains("GPU 3D 98.0%"));
+    assert!(gpu_report.proof.contains("Retiring ~32.0% (estimated)"));
 
     set_cpu_activity(&mut gpu, &[75.0, 20.0]);
     let non_gpu = DiagnosticEngine::evaluate(&gpu);
@@ -308,10 +365,87 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
     let hooked = DiagnosticEngine::evaluate_with_rules(&active_base_input(), &[custom_rule]);
     assert_eq!(hooked.verdict_id, "tlb_translation_bound");
     assert_eq!(hooked.verdict_label, "TLB Translation Bound");
-    assert_eq!(hooked.proof, "Custom hook proof: L2 dTLB 4.2 MPKI");
+    assert!(hooked
+        .proof
+        .contains("Selected finding \"High L2 dTLB Walk Rate\""));
+    assert!(hooked.proof.contains("key metric: 4.2 MPKI"));
+    assert!(hooked.proof.contains("Retiring ~32.0% (estimated)"));
     assert_eq!(hooked.findings.len(), 1);
     assert_eq!(hooked.findings[0].rule_id, "pmu.dtlb_pressure");
+    assert!(hooked.findings[0].is_primary_anchor);
     assert_eq!(hooked.verified_healthy.len(), 1);
+}
+
+#[test]
+fn selected_pmu_finding_proof_uses_observations_and_preserves_exact_zero_retiring() {
+    let mut input = active_base_input();
+    input.tier_cpi.dram = 0.65;
+    input.retiring_pct = 0.0;
+    input.retiring_exact = true;
+
+    let report = DiagnosticEngine::evaluate_with_rules(&input, &[selected_pmu_finding]);
+
+    assert_eq!(report.verdict_id, "memory_latency_bound");
+    assert_eq!(report.findings.len(), 1);
+    assert!(report.findings[0].is_primary_anchor);
+    assert_eq!(report.findings[0].rule_id, "pmu.demand_dram_pointer_chase");
+    assert_eq!(report.winning_stall_line, "DRAM MPKI: 12.0");
+    assert!(report
+        .proof
+        .contains("Selected finding \"Demand DRAM pointer chase\""));
+    assert!(report.proof.contains("DRAM MPKI: 12.0"));
+    assert!(report.proof.contains("Retiring 0.0% (exact)"));
+    assert!(!report.proof.contains("99.0"));
+    assert!(!report.proof.contains("Static rule explanation"));
+}
+
+#[test]
+fn selected_win32_finding_proof_uses_observed_metrics_and_marks_retiring_unavailable() {
+    let mut input = active_base_input();
+    input.no_pmu = true;
+    input.hard_page_faults_per_sec = 25.0;
+    input.avail_phys_pct = 4.2;
+    input
+        .available_metrics
+        .extend(["hard_page_faults_per_sec".into(), "avail_phys_pct".into()]);
+    input
+        .available_metrics
+        .retain(|metric| metric != "retiring_pct");
+
+    let report = DiagnosticEngine::evaluate(&input);
+
+    assert_eq!(report.verdict_id, "win32_hard_page_faults");
+    assert_eq!(report.findings[0].rule_id, "win32.hard_page_faults");
+    assert!(report.findings[0].is_primary_anchor);
+    assert!(report
+        .proof
+        .contains("Selected finding \"Hard Page Faults / Critical Physical RAM Pressure\""));
+    assert!(report.proof.contains("25.0 hard faults/s"));
+    assert!(report.proof.contains("4.2% available RAM"));
+    assert!(report.proof.contains("Retiring unavailable"));
+}
+
+#[test]
+fn equal_why_findings_keep_the_exact_selected_identity_and_evidence() {
+    let mut input = active_base_input();
+    input.tier_cpi.dram = 0.65;
+
+    let report = DiagnosticEngine::evaluate_with_rules(&input, &[equal_why_findings]);
+
+    assert_eq!(report.verdict_id, "memory_latency_bound");
+    let selected = report
+        .findings
+        .iter()
+        .find(|finding| finding.is_primary_anchor)
+        .expect("the selected finding remains the primary anchor");
+    assert_eq!(selected.title, "Selected higher impact candidate");
+    assert_eq!(selected.key_metric, "20.0 DRAM MPKI");
+    assert!(report
+        .proof
+        .contains("Selected finding \"Selected higher impact candidate\""));
+    assert!(report.proof.contains("20.0 DRAM MPKI"));
+    assert!(!report.proof.contains("10.0 DRAM MPKI"));
+    assert!(!report.proof.contains("same static explanation"));
 }
 #[test]
 fn configured_thresholds_cannot_weaken_hard_floors_or_invent_activity() {

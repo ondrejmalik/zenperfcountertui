@@ -457,9 +457,12 @@ impl DiagnosticEngine {
                 evidence_gate_reason: reason.clone(),
                 verdict_id: "insufficient_data".into(),
                 verdict_label: "Insufficient Data".into(),
-                proof: format!(
-                    "Waiting for {min_samples} samples ({}/{min_samples}).",
-                    input.sample_count
+                proof: append_retiring_status(
+                    format!(
+                        "Waiting for {min_samples} samples ({}/{min_samples}).",
+                        input.sample_count
+                    ),
+                    input,
                 ),
                 winning_stall_line: reason,
                 inactive_rules,
@@ -479,7 +482,7 @@ impl DiagnosticEngine {
                 evidence_gate_reason: reason.clone(),
                 verdict_id: "insufficient_data".into(),
                 verdict_label: "Insufficient Data".into(),
-                proof: reason,
+                proof: append_retiring_status(reason, input),
                 winning_stall_line: "Workload mostly idle".into(),
                 inactive_rules,
                 ..DiagnosticReport::default()
@@ -492,29 +495,21 @@ impl DiagnosticEngine {
             rule(input, &mut findings, &mut verified_healthy, &mut signals);
         }
         let gpu_bound = findings.iter().any(|f| f.rule_id == "win32.gpu_bound");
-        let (verdict_id, verdict_label, winning_stall_line, proof) =
+        let (verdict_id, verdict_label, winning_stall_line, proof, selected_finding) =
             resolve_verdict(input, &findings, &verified_healthy, &signals, gpu_bound);
         let needs_anchor = !matches!(
             verdict_id.as_str(),
             "win32_only_clear" | "insufficient_data" | "no_bottleneck_identified"
         );
         let matching = if needs_anchor {
-            findings
-                .iter()
-                .position(|f| {
-                    finding_verdict(f) == Some(verdict_id.as_str())
-                        && f.why == proof
-                        && matches!(f.severity, Severity::Hi | Severity::Md)
-                })
-                .or_else(|| {
-                    findings.iter().position(|f| {
-                        f.is_primary_anchor
-                            && signals.preferred_verdict_id.as_deref() == Some(verdict_id.as_str())
-                    })
-                })
+            selected_finding.filter(|index| *index < findings.len())
         } else {
             None
         };
+        let proof = matching.map_or_else(
+            || append_retiring_status(proof, input),
+            |index| selected_finding_proof(&findings[index], input),
+        );
         for (index, finding) in findings.iter_mut().enumerate() {
             finding.is_primary_anchor = matching == Some(index);
         }
@@ -651,20 +646,75 @@ fn finding_verdict(finding: &Finding) -> Option<&'static str> {
     })
 }
 
+fn retiring_status(input: &DiagnosticInput) -> String {
+    if !input.has_metric("retiring_pct") {
+        return "Retiring unavailable".into();
+    }
+
+    let (approximation, qualifier) = if input.retiring_exact {
+        ("", "exact")
+    } else {
+        ("~", "estimated")
+    };
+    format!(
+        "Retiring {approximation}{:.1}% ({qualifier})",
+        input.retiring_pct
+    )
+}
+
+fn append_retiring_status(proof: String, input: &DiagnosticInput) -> String {
+    format!("{proof}; {}", retiring_status(input))
+}
+
+fn selected_finding_evidence(finding: &Finding) -> String {
+    let observed = finding
+        .observed_metrics
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = name.trim();
+            let value = value.trim();
+            (!name.is_empty() && !value.is_empty() && !value.eq_ignore_ascii_case("unavailable"))
+                .then(|| format!("{name}: {value}"))
+        })
+        .collect::<Vec<_>>();
+    let evidence = if observed.is_empty() {
+        let key_metric = finding.key_metric.trim();
+        if key_metric.is_empty() || key_metric.eq_ignore_ascii_case("unavailable") {
+            "no observed winning metric available".into()
+        } else {
+            format!("key metric: {key_metric}")
+        }
+    } else {
+        observed.join(" | ")
+    };
+    evidence
+}
+
+fn selected_finding_proof(finding: &Finding, input: &DiagnosticInput) -> String {
+    format!(
+        "Selected finding \"{}\": Observed: {}; {}",
+        finding.title,
+        selected_finding_evidence(finding),
+        retiring_status(input)
+    )
+}
+
 fn resolve_verdict(
     input: &DiagnosticInput,
     findings: &[Finding],
     healthy: &[HealthyCheck],
     signals: &RuleSignals,
     gpu_bound: bool,
-) -> (String, String, String, String) {
+) -> (String, String, String, String, Option<usize>) {
     if gpu_bound {
-        if let Some(finding) = findings.iter().find(|f| f.rule_id == "win32.gpu_bound") {
+        if let Some(index) = findings.iter().position(|f| f.rule_id == "win32.gpu_bound") {
+            let finding = &findings[index];
             return (
                 "gpu_bound".into(),
                 verdict_meta("gpu_bound").label.into(),
-                finding.key_metric.clone(),
-                finding.why.clone(),
+                selected_finding_evidence(finding),
+                String::new(),
+                Some(index),
             );
         }
     }
@@ -674,11 +724,22 @@ fn resolve_verdict(
                 .preferred_verdict_label
                 .clone()
                 .unwrap_or_else(|| verdict_meta(id).label.into());
+            let selected_finding = findings
+                .iter()
+                .position(|finding| finding.is_primary_anchor);
             let stall = signals
                 .preferred_winning_stall
                 .clone()
+                .or_else(|| {
+                    selected_finding.map(|index| selected_finding_evidence(&findings[index]))
+                })
                 .unwrap_or_else(|| label.clone());
-            return (id.clone(), label, stall, proof.clone());
+            let proof = if selected_finding.is_some() {
+                String::new()
+            } else {
+                "Preferred verdict has no selected finding evidence".into()
+            };
+            return (id.clone(), label, stall, proof, selected_finding);
         }
     }
     if !input.no_pmu {
@@ -741,13 +802,14 @@ fn resolve_verdict(
         if let Some((id, _, _, cpi, _, description)) = dominant {
             let matching = findings
                 .iter()
-                .filter(|f| {
-                    matches!(f.severity, Severity::Hi | Severity::Md)
-                        && (finding_verdict(f) == Some(id)
+                .enumerate()
+                .filter(|(_, finding)| {
+                    matches!(finding.severity, Severity::Hi | Severity::Md)
+                        && (finding_verdict(finding) == Some(id)
                             || (id == "memory_latency_bound"
-                                && finding_verdict(f) == Some("memory_bandwidth_queueing")))
+                                && finding_verdict(finding) == Some("memory_bandwidth_queueing")))
                 })
-                .min_by(|a, b| {
+                .min_by(|(_, a), (_, b)| {
                     let rank =
                         |f: &Finding| usize::from(f.rule_id == "pmu.dram_queueing_inflation");
                     rank(b)
@@ -755,13 +817,14 @@ fn resolve_verdict(
                         .then_with(|| a.severity.cmp(&b.severity))
                         .then_with(|| b.impact.total_cmp(&a.impact))
                 });
-            if let Some(finding) = matching {
+            if let Some((index, finding)) = matching {
                 let selected = finding_verdict(finding).expect("matching");
                 return (
                     selected.into(),
                     verdict_meta(selected).label.into(),
-                    finding.key_metric.clone(),
-                    finding.why.clone(),
+                    selected_finding_evidence(finding),
+                    String::new(),
+                    Some(index),
                 );
             }
             let proof =
@@ -771,36 +834,40 @@ fn resolve_verdict(
                 verdict_meta(id).label.into(),
                 proof.clone(),
                 proof,
+                None,
             );
         }
         if ilp_exclusion(input, findings, healthy) {
-            let approx = if input.retiring_exact { "" } else { "~" };
-            let proof = format!("IPC {:.2} (< 1.10), Retiring {approx}{:.1}% (< 22.0%), and measured competing stall indicators below thresholds suggest a core execution/ILP ceiling; dependency chains are not directly observed.", input.ipc, input.retiring_pct);
+            let proof = format!("IPC {:.2} (< 1.10), and measured competing stall indicators below thresholds suggest a core execution/ILP ceiling; dependency chains are not directly observed.", input.ipc);
             return (
                 "data_dependency_ilp_bound".into(),
                 verdict_meta("data_dependency_ilp_bound").label.into(),
                 "Low IPC and Retiring with no measured dominant stall".into(),
                 proof,
+                None,
             );
         }
     }
     let top = findings
         .iter()
-        .filter(|f| {
-            matches!(f.severity, Severity::Hi | Severity::Md) && finding_verdict(f).is_some()
+        .enumerate()
+        .filter(|(_, finding)| {
+            matches!(finding.severity, Severity::Hi | Severity::Md)
+                && finding_verdict(finding).is_some()
         })
-        .min_by(|a, b| {
+        .min_by(|(_, a), (_, b)| {
             a.severity
                 .cmp(&b.severity)
                 .then_with(|| b.impact.total_cmp(&a.impact))
         });
-    if let Some(top) = top {
+    if let Some((index, top)) = top {
         let id = finding_verdict(top).expect("filtered");
         return (
             id.into(),
             verdict_meta(id).label.into(),
-            top.key_metric.clone(),
-            top.why.clone(),
+            selected_finding_evidence(top),
+            String::new(),
+            Some(index),
         );
     }
     let (id, label) = if input.no_pmu {
@@ -808,8 +875,13 @@ fn resolve_verdict(
     } else {
         ("no_bottleneck_identified", "No bottleneck identified")
     };
-    (id.into(), label.into(), "No supported dominant bottleneck".into(),
-        "Available evidence does not establish a dominant bottleneck; unavailable metrics are not healthy observations.".into())
+    (
+        id.into(),
+        label.into(),
+        "No supported dominant bottleneck".into(),
+        "Available evidence does not establish a dominant bottleneck; unavailable metrics are not healthy observations.".into(),
+        None,
+    )
 }
 
 fn ilp_exclusion(input: &DiagnosticInput, findings: &[Finding], healthy: &[HealthyCheck]) -> bool {
