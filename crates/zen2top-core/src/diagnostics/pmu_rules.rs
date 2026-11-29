@@ -413,8 +413,11 @@ fn eval_tlb(cx: &mut RuleContext<'_>) {
     {
         let (ok, req) = (i.has_lock_memory_privilege, i.requested_huge_mib);
         let r = if ok { LARGE_FRAG } else { LARGE_PRIV };
-        let s = format!("{req:.0}M req, 0");
-        let k = if ok { s } else { NO_PRIV.into() };
+        let k = if ok {
+            format!("{req:.0}M req, 0")
+        } else {
+            NO_PRIV.into()
+        };
         let f = cx.emit(
             &r,
             Hi,
@@ -442,7 +445,6 @@ fn eval_tlb(cx: &mut RuleContext<'_>) {
         "cand_4k_dlls",
     ]) && itlb
         && i.has_pack(ItlbFull)
-        && !sil
         && !i.ifeo_enabled
         && !i.cand_4k_dlls.is_empty()
     {
@@ -470,25 +472,23 @@ fn eval_tlb(cx: &mut RuleContext<'_>) {
         );
     }
     let hp = i.mimalloc_huge_free_pct.filter(|p| super::valid_pct(*p));
-    if (i.has_metric("mimalloc_os_arenas") && i.mimalloc_os_arenas > 0)
-        || hp.is_some_and(|p| super::valid_pct(p) && p < 10.0)
-    {
-        let q = cx.q("dTLB / faults", "Eliminates 4 KiB OS arena spillover.");
-        let am = cx.am("tier_cpi.l2_dtlb", t.l2_dtlb, 0.80, Mlp, "80% L2 dTLB cut");
-        let g = if i.has_pack(DtlbFull) { am } else { q };
+    let arenas_known = i.has_metric("mimalloc_os_arenas");
+    let spilling = arenas_known && i.mimalloc_os_arenas > 0;
+    if spilling || hp.is_some_and(|p| p < 10.0) {
+        let g = if i.has_pack(DtlbFull) {
+            cx.am("tier_cpi.l2_dtlb", t.l2_dtlb, 0.80, Mlp, "80% L2 dTLB cut")
+        } else {
+            cx.q("dTLB / faults", "Eliminates 4 KiB OS arena spillover.")
+        };
         let fr = hp.map_or_else(|| "unavailable".into(), |p| format!("{p:.1}%"));
-        let arenas = if i.has_metric("mimalloc_os_arenas") {
+        let arenas = if arenas_known {
             i.mimalloc_os_arenas.to_string()
         } else {
             "unavailable".into()
         };
         cx.emit(
             &MI_SPILL,
-            if i.has_metric("mimalloc_os_arenas") && i.mimalloc_os_arenas > 0 {
-                Hi
-            } else {
-                Md
-            },
+            if spilling { Hi } else { Md },
             cx.tier_impact("tier_cpi.l2_dtlb", t.l2_dtlb, 0.12),
             format!("OS={arenas} | free={fr}"),
             g,
@@ -549,10 +549,8 @@ fn eval_topo(cx: &mut RuleContext<'_>) {
         .values()
         .filter(|siblings| siblings.len() == 2 && siblings.iter().all(|c0| *c0 < 20.0))
         .count();
-    let saturated = physical
-        .values()
-        .all(|siblings| siblings.iter().any(|c0| *c0 > 85.0));
-    if !saturated && hot > 0 && spare > 0 {
+    // A spare core already rules out saturation.
+    if hot > 0 && spare > 0 {
         cx.emit(
             &SMT,
             Md,
@@ -891,7 +889,7 @@ fn eval_uarch(cx: &mut RuleContext<'_>) {
         }
     }
     if i.has_pack(StlfSplits) {
-        if i.has_metrics(&["stlf_interlock_mpki"]) && i.stlf_interlock_mpki >= 3.0 {
+        if i.has_metric("stlf_interlock_mpki") && i.stlf_interlock_mpki >= 3.0 {
             let c = (i.stlf_interlock_mpki / 1000.0) * i.config.latencies.stlf_penalty;
             cx.emit(
                 &STLF,
@@ -911,7 +909,7 @@ fn eval_uarch(cx: &mut RuleContext<'_>) {
                 ],
             );
         }
-        if i.has_metrics(&["misal_access_mpki"]) && i.misal_access_mpki >= 10.0 {
+        if i.has_metric("misal_access_mpki") && i.misal_access_mpki >= 10.0 {
             let s = if i.misal_access_mpki >= 20.0 { Md } else { Lo };
             cx.emit(
                 &SPLITS,

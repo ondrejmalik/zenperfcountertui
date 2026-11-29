@@ -133,6 +133,14 @@ pub struct DiagnosticCpu {
     pub irq_pct: Option<f64>,
 }
 
+impl DiagnosticCpu {
+    fn valid_interrupts(&self) -> Option<(f64, f64)> {
+        let dpc = self.dpc_pct.filter(|p| valid_pct(*p))?;
+        let irq = self.irq_pct.filter(|p| valid_pct(*p))?;
+        (dpc + irq <= 100.0).then_some((dpc, irq))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticCcxLatency {
     pub ccx: u32,
@@ -482,11 +490,12 @@ impl DiagnosticEngine {
         let gpu_bound = findings.iter().any(|f| f.rule_id == "win32.gpu_bound");
         let (verdict_id, verdict_label, winning_stall_line, proof) =
             resolve_verdict(input, &findings, &verified_healthy, &signals, gpu_bound);
-        if !matches!(
+        let needs_anchor = !matches!(
             verdict_id.as_str(),
             "win32_only_clear" | "insufficient_data" | "no_bottleneck_identified"
-        ) {
-            let matching = findings
+        );
+        let matching = if needs_anchor {
+            findings
                 .iter()
                 .position(|f| {
                     finding_verdict(f) == Some(verdict_id.as_str())
@@ -498,24 +507,20 @@ impl DiagnosticEngine {
                         f.is_primary_anchor
                             && signals.preferred_verdict_id.as_deref() == Some(verdict_id.as_str())
                     })
-                });
-            for f in &mut findings {
-                f.is_primary_anchor = false;
-            }
-            if let Some(index) = matching {
-                findings[index].is_primary_anchor = true;
-            } else {
-                findings.push(build_primary_anchor(
-                    input,
-                    &verdict_id,
-                    &verdict_label,
-                    &proof,
-                ));
-            }
+                })
         } else {
-            for f in &mut findings {
-                f.is_primary_anchor = false;
-            }
+            None
+        };
+        for (index, finding) in findings.iter_mut().enumerate() {
+            finding.is_primary_anchor = matching == Some(index);
+        }
+        if needs_anchor && matching.is_none() {
+            findings.push(build_primary_anchor(
+                input,
+                &verdict_id,
+                &verdict_label,
+                &proof,
+            ));
         }
         findings.sort_by(|a, b| {
             b.is_primary_anchor
@@ -863,18 +868,10 @@ fn ilp_exclusion(input: &DiagnosticInput, findings: &[Finding], healthy: &[Healt
     required_packs.into_iter().all(|pack| input.has_pack(pack))
         && input.has_metrics(&required_metrics)
         && input.complete_topology()
-        && input
-            .cpu_topology
-            .iter()
-            .all(|cpu| match (cpu.dpc_pct, cpu.irq_pct) {
-                (Some(dpc), Some(irq)) => {
-                    valid_pct(dpc)
-                        && valid_pct(irq)
-                        && dpc + irq <= 100.0
-                        && (cpu.c0_pct < 60.0 || dpc + irq < 5.0)
-                }
-                _ => false,
-            })
+        && input.cpu_topology.iter().all(|cpu| {
+            cpu.valid_interrupts()
+                .is_some_and(|(dpc, irq)| cpu.c0_pct < 60.0 || dpc + irq < 5.0)
+        })
         && [
             "win32.gpu_bound",
             "win32.noisy_neighbor",

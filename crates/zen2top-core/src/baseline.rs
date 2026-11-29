@@ -132,6 +132,21 @@ impl DerivedBaselineRates {
     pub fn has(&self, name: &str) -> bool {
         self.available.contains(name)
     }
+
+    // A composite is available only when all of its selected constituents are observed.
+    fn dram_mpki_for_packs(&self, packs: &[MetricPack]) -> Option<f64> {
+        if !packs.contains(&MetricPack::DcDemand) {
+            return None;
+        }
+        let mut total = self.dem_dram_mpki?;
+        if packs.contains(&MetricPack::DcHwpf) {
+            total += self.hwpf_dram_mpki?;
+        }
+        if packs.contains(&MetricPack::L2Hwpf) {
+            total += self.l2_pf_dram_mpki?;
+        }
+        Some(total)
+    }
 }
 
 impl RawCumulativeCounters {
@@ -201,16 +216,6 @@ impl RawCumulativeCounters {
         let dem_dram_mpki = mpki(MetricPack::DcDemand, "dc_dem_dram", self.dc_dem_dram);
         let hwpf_dram_mpki = mpki(MetricPack::DcHwpf, "dc_hwpf_dram", self.dc_hwpf_dram);
         let l2_pf_dram_mpki = mpki(MetricPack::L2Hwpf, "l2_pf_dram", self.l2_pf_dram);
-        let dram_mpki = dem_dram_mpki.and_then(|demand| {
-            let mut total = demand;
-            if has_pack(MetricPack::DcHwpf) {
-                total += hwpf_dram_mpki?;
-            }
-            if has_pack(MetricPack::L2Hwpf) {
-                total += l2_pf_dram_mpki?;
-            }
-            Some(total)
-        });
         let mut available = BTreeSet::new();
         for (name, value) in [
             ("ipc", ipc),
@@ -224,7 +229,7 @@ impl RawCumulativeCounters {
                 available.insert(name.to_owned());
             }
         }
-        DerivedBaselineRates {
+        let mut rates = DerivedBaselineRates {
             available,
             ipc: ipc.unwrap_or_default(),
             actual_cpi: actual_cpi.unwrap_or_default(),
@@ -232,7 +237,7 @@ impl RawCumulativeCounters {
             l3_hit_pct: l3_hit_pct.unwrap_or_default(),
             l3_lat_cyc: l3_lat_cyc.unwrap_or_default(),
             l3_lat_ns: l3_lat_ns.unwrap_or_default(),
-            dram_mpki,
+            dram_mpki: None,
             dem_dram_mpki,
             hwpf_dram_mpki,
             l2_pf_dram_mpki,
@@ -285,7 +290,9 @@ impl RawCumulativeCounters {
                         .map(|v| v.clamp(0.0, 100.0))
                 })
                 .flatten(),
-        }
+        };
+        rates.dram_mpki = rates.dram_mpki_for_packs(enabled_packs);
+        rates
     }
 }
 
@@ -427,8 +434,7 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         .copied()
         .filter(|pack| current.enabled_packs.contains(pack))
         .collect();
-    let b_shared = baseline.counters.derived_rates(&shared_packs);
-    let c_shared = current.counters.derived_rates(&shared_packs);
+    let same_cycle_source = baseline.counters.has("aperf") == current.counters.has("aperf");
     let comparable =
         baseline.is_measured() && current.is_measured() && baseline.same_cpu_scope(current);
 
@@ -443,7 +449,6 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         ("l3_lat_cyc", "L3 Latency (cyc)", b.l3_lat_cyc, c.l3_lat_cyc),
         ("l3_lat_ns", "L3 Latency (ns)", b.l3_lat_ns, c.l3_lat_ns),
     ] {
-        let same_cycle_source = baseline.counters.has("aperf") == current.counters.has("aperf");
         if comparable
             && b.has(key)
             && c.has(key)
@@ -459,8 +464,8 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         (
             "dram_mpki",
             "DRAM MPKI (shared packs)",
-            b_shared.dram_mpki,
-            c_shared.dram_mpki,
+            b.dram_mpki_for_packs(&shared_packs),
+            c.dram_mpki_for_packs(&shared_packs),
         ),
         (
             "dem_dram_mpki",
@@ -556,11 +561,7 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         ("retiring_pct", "Retiring %", b.retiring_pct, c.retiring_pct),
     ] {
         match (bv, cv) {
-            (Some(bv), Some(cv))
-                if comparable
-                    && (key != "retiring_pct"
-                        || baseline.counters.has("aperf") == current.counters.has("aperf")) =>
-            {
+            (Some(bv), Some(cv)) if comparable && (key != "retiring_pct" || same_cycle_source) => {
                 deltas.push(metric_delta(key, label, bv, cv))
             }
             (None, None) => {}

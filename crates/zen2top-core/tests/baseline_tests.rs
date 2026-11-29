@@ -278,6 +278,23 @@ fn composite_comparison_uses_common_constituents_and_zero_baseline_is_undefined(
     assert!(compare_baselines(&baseline, &BaselineSnapshot::default())
         .deltas
         .is_empty());
+
+    // An unshared prefetch pack must not affect the composite, even if its counter is absent.
+    current.counters.present.remove("dc_hwpf_dram");
+    let diff = compare_baselines(&baseline, &current);
+    assert_eq!(
+        diff.deltas
+            .iter()
+            .find(|d| d.key == "dram_mpki")
+            .unwrap()
+            .delta_pct,
+        Some(0.0)
+    );
+    // Once shared, an absent constituent invalidates the composite comparison.
+    baseline.enabled_packs.push(MetricPack::DcHwpf);
+    let diff = compare_baselines(&baseline, &current);
+    assert!(!diff.deltas.iter().any(|d| d.key == "dram_mpki"));
+    assert!(diff.skipped_metrics.iter().any(|key| key == "dram_mpki"));
 }
 
 #[test]

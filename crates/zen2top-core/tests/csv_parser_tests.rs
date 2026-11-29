@@ -142,6 +142,8 @@ fn malformed_or_ambiguous_counter_input_is_rejected() {
     let opts = CsvSampleOptions::default();
     for csv in [
         "garbage\n42",
+        "aperf,mperf,inst\n1,2,3",
+        "cpu,core,aperf,mperf,inst\n0,0,1,2,3",
         "cpu,aperf,mperf,inst\n0,1,2",
         "cpu,aperf,mperf,inst\nfoo 1,1,2,3",
         "cpu,aperf,mperf,inst\n0,1,2,NaN",
@@ -152,6 +154,9 @@ fn malformed_or_ambiguous_counter_input_is_rejected() {
         assert!(parse_report_core_csv(csv, &opts).is_err(), "{csv}");
     }
     assert!(parse_report_l3_csv("ccx,l3_access,l3_miss\n0,10", 4.0).is_err());
+    assert!(parse_report_l3_csv("l3_access\n10", 4.0).is_err());
+    assert!(parse_report_l3_csv("ccx\n0", 4.0).is_err());
+    assert!(parse_report_l3_csv("ccx,ccx_id,l3_access\n0,0,10", 4.0).is_err());
     let core = parse_report_core_csv("cpu,aperf,mperf,inst,ret_uops\n0,1,2,3,0", &opts).unwrap();
     assert!(core.total.counters.has("ret_uops"));
     assert!(!core.total.counters.has("branch_miss"));

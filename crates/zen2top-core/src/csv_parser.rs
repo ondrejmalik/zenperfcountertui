@@ -483,7 +483,6 @@ impl CoreCounters {
             CounterId::MisalAccess => self.misal_access = v,
             _ => unreachable!("validated core counter key"),
         }
-        self.present.insert_counter(key);
     }
 }
 
@@ -563,6 +562,15 @@ impl CcxL3Row {
     pub fn has_counter(&self, id: CounterId) -> bool {
         self.present.contains_counter(id)
     }
+
+    /// Accumulate raw counts, retaining only shared observations. Recompute derived metrics afterward.
+    pub fn add_assign(&mut self, row: &Self) {
+        self.present.intersect_assign(row.present);
+        self.l3_access += row.l3_access;
+        self.l3_miss += row.l3_miss;
+        self.l3_lat += row.l3_lat;
+        self.l3_mtype += row.l3_mtype;
+    }
 }
 
 /// Complete parsed result for a `report_l3.csv` sample.
@@ -574,13 +582,15 @@ pub struct ParsedL3Csv {
 
 /// A ratio is available only with a finite, nonnegative numerator and positive denominator.
 #[inline]
-pub(crate) fn checked_ratio(num: f64, den: f64) -> Option<f64> {
+pub fn checked_ratio(num: f64, den: f64) -> Option<f64> {
     if num.is_finite() && num >= 0.0 && den.is_finite() && den > 0.0 {
         let value = num / den;
         return value.is_finite().then_some(value);
     }
     None
 }
+
+const RAW_COUNT_LIMIT: u64 = 1 << 53;
 
 /// Raw baseline counts use u64, while live aggregation uses f64. Restrict
 /// the shared domain to exact integers below 2^53 so neither conversion nor
@@ -596,7 +606,7 @@ pub fn checked_raw_count(value: f64) -> Result<u64> {
 pub(crate) fn valid_raw_count(value: f64) -> bool {
     // Within this range every integer fits i64 and round-trips exactly in f64.
     // The range check also excludes non-finite values before conversion.
-    (0.0..9_007_199_254_740_992.0).contains(&value) && (value as i64) as f64 == value
+    (0.0..RAW_COUNT_LIMIT as f64).contains(&value) && (value as i64) as f64 == value
 }
 
 fn parse_counter(cell: &str) -> Result<f64> {
@@ -607,7 +617,7 @@ fn parse_counter(cell: &str) -> Result<f64> {
     // Ordinary integer counters dominate real captures. Keep the exact
     // decimal/scientific fallback for all other representations.
     if let Ok(count) = clean.parse::<u64>() {
-        if count >= (1u64 << 53) {
+        if count >= RAW_COUNT_LIMIT {
             bail!("raw counter exceeds exact integer range: {cell}");
         }
         return Ok(count as f64);
@@ -664,7 +674,7 @@ fn parse_counter(cell: &str) -> Result<f64> {
         }
         prefix * 10u64.pow(zeros as u32)
     };
-    if count >= (1u64 << 53) {
+    if count >= RAW_COUNT_LIMIT {
         bail!("raw counter exceeds exact integer range: {cell}");
     }
     Ok(count as f64)
@@ -698,7 +708,7 @@ fn cells<'a>(line: &'a str, fields: &mut Vec<Cow<'a, str>>) -> Result<()> {
 
     let mut rest = line;
     loop {
-        if let Some(quoted) = rest.trim_start().strip_prefix('"') {
+        let (field, next) = if let Some(quoted) = rest.trim_start().strip_prefix('"') {
             let mut remaining = quoted;
             let mut decoded: Option<String> = None;
             let (value, suffix) = loop {
@@ -721,13 +731,16 @@ fn cells<'a>(line: &'a str, fields: &mut Vec<Cow<'a, str>>) -> Result<()> {
                     break (value, tail[1..].trim_start());
                 }
             };
-            fields.push(value);
-            if suffix.is_empty() {
-                break;
-            }
-            rest = suffix
-                .strip_prefix(',')
-                .ok_or_else(|| anyhow::anyhow!("unexpected text after CSV quote"))?;
+            let next = if suffix.is_empty() {
+                None
+            } else {
+                Some(
+                    suffix
+                        .strip_prefix(',')
+                        .ok_or_else(|| anyhow::anyhow!("unexpected text after CSV quote"))?,
+                )
+            };
+            (value, next)
         } else {
             let (field, next) = match rest.split_once(',') {
                 Some((field, next)) => (field, Some(next)),
@@ -736,13 +749,11 @@ fn cells<'a>(line: &'a str, fields: &mut Vec<Cow<'a, str>>) -> Result<()> {
             if field.contains('"') {
                 bail!("unexpected quote in CSV field");
             }
-            fields.push(Cow::Borrowed(field));
-            if let Some(next) = next {
-                rest = next;
-            } else {
-                break;
-            }
-        }
+            (Cow::Borrowed(field), next)
+        };
+        fields.push(field);
+        let Some(next) = next else { break };
+        rest = next;
     }
     Ok(())
 }
@@ -753,16 +764,27 @@ enum Column {
     Counter(CounterId),
 }
 
+struct Headers {
+    columns: Vec<Column>,
+    present: CounterSet,
+}
+
+fn csv_lines(csv: &str) -> impl Iterator<Item = &str> {
+    csv.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
 fn parse_headers(
     line: &str,
     namespace: &str,
     canonical: impl Fn(&str) -> Option<Column>,
-) -> Result<Vec<Column>> {
+) -> Result<Headers> {
     let mut seen = CounterSet::default();
     let mut seen_identity = false;
     let mut fields = Vec::new();
     cells(line, &mut fields)?;
-    fields
+    let columns = fields
         .iter()
         .map(|raw| {
             let raw = raw.trim();
@@ -823,7 +845,14 @@ fn parse_headers(
             }
             Ok(key)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if !seen_identity {
+        bail!("missing CSV row identity");
+    }
+    Ok(Headers {
+        columns,
+        present: seen,
+    })
 }
 
 fn included_by_mask(cpu_id: usize, mask: Option<u64>) -> bool {
@@ -842,12 +871,9 @@ fn derive_core_metrics(
     } else {
         None
     };
-    let ipc = cycles
-        .filter(|_| c.has_counter(CounterId::Inst))
-        .and_then(|cyc| checked_ratio(c.inst, cyc));
-    let cpi = cycles
-        .filter(|_| c.has_counter(CounterId::Inst))
-        .and_then(|cyc| checked_ratio(cyc, c.inst));
+    let cycles_with_inst = cycles.filter(|_| c.has_counter(CounterId::Inst));
+    let ipc = cycles_with_inst.and_then(|cyc| checked_ratio(c.inst, cyc));
+    let cpi = cycles_with_inst.and_then(|cyc| checked_ratio(cyc, c.inst));
     let ghz = (c.has_counter(CounterId::Aperf) && c.has_counter(CounterId::Mperf))
         .then(|| checked_ratio(c.aperf, c.mperf))
         .flatten()
@@ -905,10 +931,7 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
     {
         bail!("invalid core sample clock or interval");
     }
-    let mut lines = csv
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let mut lines = csv_lines(csv);
     let Some(header) = lines.next() else {
         bail!("report_core.csv missing header");
     };
@@ -916,24 +939,29 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
         "cpu" | "core" | "cpu_id" | "core_id" | "logical_cpu" => Some(Column::Identity),
         _ => CoreCounters::canonical_key(key).map(Column::Counter),
     })?;
-    if !headers.contains(&Column::Identity)
-        || !headers.contains(&Column::Counter(CounterId::Inst))
-        || !headers.contains(&Column::Counter(CounterId::Mperf))
-        || !(headers.contains(&Column::Counter(CounterId::Aperf))
-            || headers.contains(&Column::Counter(CounterId::Cycles)))
+    if !headers.present.contains_counter(CounterId::Inst)
+        || !headers.present.contains_counter(CounterId::Mperf)
+        || !(headers.present.contains_counter(CounterId::Aperf)
+            || headers.present.contains_counter(CounterId::Cycles))
     {
-        bail!("core CSV missing CPU identity or required fixed counter");
+        bail!("core CSV missing required fixed counter");
     }
     let mut per_cpu = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut fields = Vec::with_capacity(headers.len());
+    let mut fields = Vec::with_capacity(headers.columns.len());
     for line in lines {
         cells(line, &mut fields)?;
-        if fields.len() != headers.len() {
+        if fields.len() != headers.columns.len() {
             bail!("invalid core CSV row width");
         }
-        let mut row = CoreCsvRow::default();
-        for (&key, cell) in headers.iter().zip(&fields) {
+        let mut row = CoreCsvRow {
+            counters: CoreCounters {
+                present: headers.present,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (&key, cell) in headers.columns.iter().zip(&fields) {
             match key {
                 Column::Identity => {
                     row.cpu_id = parse_id_token(cell, &["logical cpu ", "core ", "cpu "])?
@@ -1006,10 +1034,7 @@ fn finalize_l3_row(row: &mut CcxL3Row, eff_ghz: f64) {
 
 /// Parse a CCX L3 sample. Missing optional counter columns stay unavailable.
 pub fn parse_report_l3_csv(csv: &str, eff_ghz: f64) -> Result<ParsedL3Csv> {
-    let mut lines = csv
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let mut lines = csv_lines(csv);
     let Some(header) = lines.next() else {
         bail!("report_l3.csv missing header");
     };
@@ -1027,20 +1052,23 @@ pub fn parse_report_l3_csv(csv: &str, eff_ghz: f64) -> Result<ParsedL3Csv> {
             }
         })
     })?;
-    if !headers.contains(&Column::Identity) || headers.len() < 2 {
-        bail!("L3 CSV missing identity or counters");
+    if headers.present.is_empty() {
+        bail!("L3 CSV missing counters");
     }
     let mut per_ccx = Vec::new();
     let mut seen = BTreeSet::new();
     let mut total = CcxL3Row::default();
-    let mut fields = Vec::with_capacity(headers.len());
+    let mut fields = Vec::with_capacity(headers.columns.len());
     for line in lines {
         cells(line, &mut fields)?;
-        if fields.len() != headers.len() {
+        if fields.len() != headers.columns.len() {
             bail!("invalid L3 CSV row width");
         }
-        let mut row = CcxL3Row::default();
-        for (&key, cell) in headers.iter().zip(&fields) {
+        let mut row = CcxL3Row {
+            present: headers.present,
+            ..Default::default()
+        };
+        for (&key, cell) in headers.columns.iter().zip(&fields) {
             let Column::Counter(id) = key else {
                 row.ccx_id = parse_id_token(cell, &["ccx "])?;
                 continue;
@@ -1053,7 +1081,6 @@ pub fn parse_report_l3_csv(csv: &str, eff_ghz: f64) -> Result<ParsedL3Csv> {
                 CounterId::L3Mtype => row.l3_mtype = value,
                 _ => unreachable!("validated L3 header"),
             }
-            row.present.insert_counter(id);
         }
         if !seen.insert(row.ccx_id) {
             bail!("duplicate CCX {}", row.ccx_id);
@@ -1068,13 +1095,8 @@ pub fn parse_report_l3_csv(csv: &str, eff_ghz: f64) -> Result<ParsedL3Csv> {
         finalize_l3_row(&mut row, eff_ghz);
         if per_ccx.is_empty() {
             total.present = row.present;
-        } else {
-            total.present.intersect_assign(row.present);
         }
-        total.l3_access += row.l3_access;
-        total.l3_miss += row.l3_miss;
-        total.l3_lat += row.l3_lat;
-        total.l3_mtype += row.l3_mtype;
+        total.add_assign(&row);
         per_ccx.push(row);
     }
     if per_ccx.is_empty() {

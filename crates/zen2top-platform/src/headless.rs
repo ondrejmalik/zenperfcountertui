@@ -1,5 +1,6 @@
 //! Full `schema_version: 1` headless capture pipeline (`--no-pmu` and mock PMU backends).
 
+use crate::core::csv_parser::checked_ratio as ratio;
 use crate::core::{baseline::*, config::*, csv_parser::*, diagnostics::*, metrics::*, packs::*, *};
 use crate::{allocator::*, pmu::contention::*, pmu::*, symbols::*};
 use anyhow::Context;
@@ -299,20 +300,10 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             "OS sample count requires matching observed timestamp window"
         );
         let mut s = CaptureSummary::default();
-        let c0_from_topology = valid_os_topology(req)
-            .then(|| {
-                let cpus = &req.win32_etw.cpu_topology;
-                if cpus.is_empty() || !cpus.iter().all(|cpu| (0.0..=100.0).contains(&cpu.c0_pct)) {
-                    return None;
-                }
-                let unique = cpus
-                    .iter()
-                    .map(|cpu| cpu.logical_cpu)
-                    .collect::<BTreeSet<_>>();
-                (unique.len() == cpus.len())
-                    .then(|| cpus.iter().map(|cpu| cpu.c0_pct).sum::<f64>() / cpus.len() as f64)
-            })
-            .flatten();
+        let c0_from_topology = valid_os_topology(req).then(|| {
+            let cpus = &req.win32_etw.cpu_topology;
+            cpus.iter().map(|cpu| cpu.c0_pct).sum::<f64>() / cpus.len() as f64
+        });
         if let Some(c0) = req
             .avg_c0_override_pct
             .or(c0_from_topology)
@@ -360,14 +351,8 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         window_ms,
     } = window;
     let win32 = &req.win32_etw;
-    let os_window_aligned = req.win32_sample_count > 0
-        && req
-            .win32_sample_count
-            .checked_mul(interval_sec)
-            .is_some_and(|seconds| seconds as f64 == elapsed_sec)
+    let os_window_aligned = os_window_matches(req, interval_sec, window_ms, elapsed_sec)
         && (req.no_pmu || summary.measurement_elapsed_sec == elapsed_sec);
-    let os_window_aligned =
-        os_window_aligned && window_ms.is_some() && window_ms == req.win32_window_ms;
     let advisor = if let Some(m) = abort_reason {
         DiagnosticReport {
             evidence_gate_reason: m.into(),
@@ -379,6 +364,13 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         let counters = &summary.raw_cumulative_counters;
         let r = counters.derived_rates(&plan.effective_packs);
         let image_mib = win32.va_map.image_2m_mib + win32.va_map.image_4k_mib;
+        let comparable_baseline = req.baseline.as_ref().filter(|b| {
+            !req.no_pmu
+                && b.is_measured()
+                && b.affinity_mask == req.affinity_mask
+                && b.counters.cpu_ids == counters.cpu_ids
+                && b.counters.has("aperf") == counters.has("aperf")
+        });
         let mut d = DiagnosticInput {
             avg_c0_pct: summary.avg_c0_pct,
             inst_per_sec: summary.inst_per_sec,
@@ -433,31 +425,11 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             },
             frametime_spikes: win32.present_etw.spike_correlations.len() as u64,
             noisy_neighbors: win32.noisy_neighbors.clone(),
-            baseline_mux_groups: req
-                .baseline
-                .as_ref()
-                .filter(|b| {
-                    !req.no_pmu
-                        && b.is_measured()
-                        && b.affinity_mask == req.affinity_mask
-                        && b.counters.cpu_ids == counters.cpu_ids
-                        && b.counters.has("aperf") == counters.has("aperf")
-                })
-                .map(|b| b.mux_groups),
-            baseline_ipc: req
-                .baseline
-                .as_ref()
-                .filter(|b| {
-                    !req.no_pmu
-                        && b.is_measured()
-                        && b.affinity_mask == req.affinity_mask
-                        && b.counters.cpu_ids == counters.cpu_ids
-                        && b.counters.has("aperf") == counters.has("aperf")
-                })
-                .and_then(|b| {
-                    let rates = b.counters.derived_rates(&b.enabled_packs);
-                    rates.has("ipc").then_some(rates.ipc)
-                }),
+            baseline_mux_groups: comparable_baseline.map(|b| b.mux_groups),
+            baseline_ipc: comparable_baseline.and_then(|b| {
+                let rates = b.counters.derived_rates(&b.enabled_packs);
+                rates.has("ipc").then_some(rates.ipc)
+            }),
             top_on_cpu_fn: profiler
                 .as_ref()
                 .and_then(|p| p.on_cpu_top.first())
@@ -718,22 +690,6 @@ fn map_pmu_diagnostics(
     }
 }
 
-fn ratio(n: f64, d: f64) -> Option<f64> {
-    if !n.is_finite() || n < 0.0 || !d.is_finite() || d <= 0.0 {
-        return None;
-    }
-    let value = n / d;
-    value.is_finite().then_some(value)
-}
-
-fn add_l3(total: &mut CcxL3Row, row: &CcxL3Row) {
-    total.present.intersect_assign(row.present);
-    total.l3_access += row.l3_access;
-    total.l3_miss += row.l3_miss;
-    total.l3_lat += row.l3_lat;
-    total.l3_mtype += row.l3_mtype;
-}
-
 fn finish_l3(row: &mut CcxL3Row, ghz: Option<f64>) {
     let hit = (row.has("l3_access") && row.has("l3_miss") && row.l3_miss <= row.l3_access)
         .then(|| {
@@ -770,12 +726,9 @@ fn finish_cpu(row: &mut CoreCsvRow, base_mhz: f64, elapsed: f64) {
     } else {
         None
     };
-    let ipc = cyc
-        .filter(|_| c.has("inst"))
-        .and_then(|cyc| ratio(c.inst, cyc));
-    let cpi = cyc
-        .filter(|_| c.has("inst"))
-        .and_then(|cyc| ratio(cyc, c.inst));
+    let cyc_with_inst = cyc.filter(|_| c.has("inst"));
+    let ipc = cyc_with_inst.and_then(|cyc| ratio(c.inst, cyc));
+    let cpi = cyc_with_inst.and_then(|cyc| ratio(cyc, c.inst));
     let ghz = effective_ghz(c, base_mhz);
     let c0 = c
         .has("mperf")
@@ -833,6 +786,21 @@ fn selected_cpu_ids(req: &CaptureRequest) -> Option<BTreeSet<usize>> {
     req.topology
         .as_ref()
         .map(|topology| topology.cpu_ids().collect())
+}
+
+fn os_window_matches(
+    req: &CaptureRequest,
+    interval_sec: u64,
+    window_ms: Option<(u64, u64)>,
+    elapsed_sec: f64,
+) -> bool {
+    req.win32_sample_count > 0
+        && window_ms.is_some()
+        && window_ms == req.win32_window_ms
+        && req
+            .win32_sample_count
+            .checked_mul(interval_sec)
+            .is_some_and(|seconds| seconds as f64 == elapsed_sec)
 }
 
 fn valid_os_topology(req: &CaptureRequest) -> bool {
@@ -1041,7 +1009,7 @@ fn collect_pmu<B: PmuBackend>(
             } else {
                 l3_rows.retain(|id, total| {
                     if let Some(row) = rows.get(id) {
-                        add_l3(total, row);
+                        total.add_assign(row);
                         true
                     } else {
                         false
@@ -1115,7 +1083,7 @@ fn collect_pmu<B: PmuBackend>(
         if let Some((first, rest)) = per_ccx.split_first() {
             l3 = first.clone();
             for row in rest {
-                add_l3(&mut l3, row);
+                l3.add_assign(row);
             }
             finish_l3(&mut l3, effective_ghz(totals, base_mhz));
         }
@@ -1231,13 +1199,8 @@ fn collect_pmu<B: PmuBackend>(
     };
     let window_ms = window_start.zip(last_timestamp);
     let elapsed_sec = elapsed_ms as f64 / 1000.0;
-    let os_aligned = measured == elapsed_sec
-        && window_ms.is_some()
-        && window_ms == req.win32_window_ms
-        && req
-            .win32_sample_count
-            .checked_mul(interval_sec)
-            .is_some_and(|secs| secs as f64 == elapsed_sec);
+    let os_aligned =
+        measured == elapsed_sec && os_window_matches(req, interval_sec, window_ms, elapsed_sec);
     let (cpu_topology, complete_topology) = complete_cpu_topology(req, &core.per_cpu, os_aligned);
     let ccx_latency = parsed_l3
         .per_ccx

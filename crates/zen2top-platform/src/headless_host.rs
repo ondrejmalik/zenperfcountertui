@@ -245,7 +245,7 @@ mod windows {
         }
         // SAFETY: OpenProcess returned an owned non-null handle.
         let process = unsafe { OwnedHandle::from_raw_handle(raw) };
-        if exited(&process)? {
+        if wait_process(&process, 0)? {
             return Ok(None);
         }
         let mut image = vec![0u16; 32768];
@@ -256,7 +256,7 @@ mod windows {
         } == 0
         {
             let error = io::Error::last_os_error();
-            return if exited(&process)? {
+            return if wait_process(&process, 0)? {
                 Ok(None)
             } else {
                 Err(error)
@@ -267,7 +267,7 @@ mod windows {
             .rsplit(|&unit| unit == b'\\' as u16 || unit == b'/' as u16)
             .next()
             .unwrap_or(full_name);
-        if exited(&process)? {
+        if wait_process(&process, 0)? {
             return Ok(None);
         }
         Ok(Some(TargetProcess {
@@ -277,9 +277,9 @@ mod windows {
         }))
     }
 
-    fn exited(process: &OwnedHandle) -> io::Result<bool> {
+    fn wait_process(process: &OwnedHandle, milliseconds: u32) -> io::Result<bool> {
         // SAFETY: The live process handle has SYNCHRONIZE access.
-        match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), milliseconds) } {
             WAIT_OBJECT_0 => Ok(true),
             WAIT_TIMEOUT => Ok(false),
             _ => Err(io::Error::last_os_error()),
@@ -292,20 +292,13 @@ mod windows {
         loop {
             let remaining = duration.saturating_sub(started.elapsed());
             let milliseconds = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
-            // SAFETY: The process handle is live and has SYNCHRONIZE access.
-            match unsafe { WaitForSingleObject(process.as_raw_handle(), milliseconds) } {
-                WAIT_OBJECT_0 => return Ok(true),
-                WAIT_TIMEOUT
-                    if remaining <= std::time::Duration::from_millis(u64::from(milliseconds)) =>
-                {
-                    return Ok(false)
-                }
-                WAIT_TIMEOUT => {
-                    if started.elapsed() >= duration {
-                        return Ok(false);
-                    }
-                }
-                _ => return Err(io::Error::last_os_error()).context("wait for target exit"),
+            if wait_process(process, milliseconds).context("wait for target exit")? {
+                return Ok(true);
+            }
+            if remaining <= std::time::Duration::from_millis(u64::from(milliseconds))
+                || started.elapsed() >= duration
+            {
+                return Ok(false);
             }
         }
     }

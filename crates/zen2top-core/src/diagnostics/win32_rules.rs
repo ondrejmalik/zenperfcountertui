@@ -183,12 +183,6 @@ impl Meta {
     }
 }
 
-fn valid_interrupts(cpu: &super::DiagnosticCpu) -> Option<(f64, f64)> {
-    let dpc = cpu.dpc_pct.filter(|p| super::valid_pct(*p))?;
-    let irq = cpu.irq_pct.filter(|p| super::valid_pct(*p))?;
-    (dpc + irq <= 100.0).then_some((dpc, irq))
-}
-
 fn measured(input: &DiagnosticInput, name: &str, value: f64, suffix: &str) -> String {
     if input.has_metric(name) {
         format!("{value:.1}{suffix}")
@@ -246,7 +240,7 @@ fn evaluate_gpu_interrupts(
     let worst = hot
         .iter()
         .filter_map(|cpu| {
-            let (dpc, irq) = valid_interrupts(cpu)?;
+            let (dpc, irq) = cpu.valid_interrupts()?;
             Some((*cpu, dpc, irq, dpc + irq))
         })
         .max_by(|a, b| a.3.total_cmp(&b.3));
@@ -265,7 +259,7 @@ fn evaluate_gpu_interrupts(
         );
         finding.impact = total * 5.0;
         findings.push(finding);
-    } else if !hot.is_empty() && hot.iter().all(|cpu| valid_interrupts(cpu).is_some()) {
+    } else if !hot.is_empty() && hot.iter().all(|cpu| cpu.valid_interrupts().is_some()) {
         let peak = worst.map_or(0.0, |(_, _, _, total)| total);
         healthy.push(DPC_IRQ.healthy("DPC/IRQ <5%", format!("Peak hot-core DPC+IRQ {peak:.1}%")));
     }
@@ -372,7 +366,8 @@ fn evaluate_scheduling(
         }
     }
     let priority = input.priority_class.trim().to_ascii_uppercase();
-    let low = input.has_metric("priority_class")
+    let priority_known = input.has_metric("priority_class");
+    let low = priority_known
         && matches!(
             priority.as_str(),
             "BELOW_NORMAL"
@@ -381,7 +376,7 @@ fn evaluate_scheduling(
                 | "IDLE"
                 | "IDLE_PRIORITY_CLASS"
         );
-    let normal = input.has_metric("priority_class")
+    let normal = priority_known
         && matches!(
             priority.as_str(),
             "NORMAL"
@@ -397,7 +392,7 @@ fn evaluate_scheduling(
     let eco = input.ecoqos_active == Some(true);
     let evidence = format!(
         "Priority: {}; EcoQoS: {}",
-        if input.has_metric("priority_class") && !priority.is_empty() {
+        if priority_known && !priority.is_empty() {
             priority.as_str()
         } else {
             "unavailable"

@@ -370,7 +370,7 @@ impl RingBuffer {
 
     /// Appends a sample; invalid observations are gaps, not zero measurements.
     pub fn push(&mut self, v: f64) {
-        self.push_observation(v.is_finite().then_some(v));
+        self.push_observation(Some(v));
     }
 
     pub fn push_observation(&mut self, v: Option<f64>) {
