@@ -21,6 +21,9 @@ enum CallEvent {
 
 struct MockPmuBackend {
     running: bool,
+    acquired: bool,
+    fail_start: bool,
+    fail_stop: bool,
     fail_resume: bool,
     fail_pause: bool,
     panic_pause: bool,
@@ -31,6 +34,9 @@ impl MockPmuBackend {
     fn new(log: Arc<Mutex<Vec<CallEvent>>>) -> Self {
         Self {
             running: false,
+            acquired: false,
+            fail_start: false,
+            fail_stop: false,
             fail_resume: false,
             fail_pause: false,
             panic_pause: false,
@@ -41,14 +47,20 @@ impl MockPmuBackend {
 
 impl PmuBackend for MockPmuBackend {
     fn start(&mut self) -> anyhow::Result<()> {
-        self.running = true;
+        self.acquired = true;
         self.log.lock().expect("log lock").push(CallEvent::Start);
+        if self.fail_start {
+            return Err(std::io::Error::other("simulated partial start failure").into());
+        }
+        self.running = true;
         Ok(())
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.running = false;
         self.log.lock().expect("log lock").push(CallEvent::Stop);
+        anyhow::ensure!(!self.fail_stop, "simulated stop failure");
+        self.running = false;
+        self.acquired = false;
         Ok(())
     }
 
@@ -142,6 +154,34 @@ fn sample_burst_request() -> BurstRequest {
         kind: BurstKind::IbsOp,
         pid: Some(1234),
         duration_sec: 3,
+    }
+}
+
+#[test]
+fn partial_start_failure_stops_even_when_backend_is_not_running() {
+    for fail_stop in [false, true] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = MockPmuBackend::new(Arc::clone(&log));
+        backend.fail_start = true;
+        backend.fail_stop = fail_stop;
+        let mut coordinator = PmuCoordinator::new(backend);
+
+        let error = coordinator.start().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+            "simulated partial start failure"
+        );
+        assert_eq!(
+            format!("{error:#}").contains("simulated stop failure"),
+            fail_stop
+        );
+        assert_eq!(
+            coordinator.last_stop_error(),
+            fail_stop.then_some("simulated stop failure")
+        );
+        assert!(!coordinator.backend().is_running());
+        assert_eq!(coordinator.backend().acquired, fail_stop);
+        assert_eq!(*log.lock().unwrap(), [CallEvent::Start, CallEvent::Stop]);
     }
 }
 
