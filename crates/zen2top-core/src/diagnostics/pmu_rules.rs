@@ -196,8 +196,8 @@ const MUX_NOISE: Spec = Spec {
     scope: OsTui,
     confidence: High,
     tab: 1,
-    title: "Small A/B IPC delta within PMU multiplexing noise floor",
-    why: "Sub-3% IPC differences can be masked by time-sliced counter multiplexing error.",
+    title: "Small A/B metric deltas within PMU multiplexing noise floor",
+    why: "Sub-3% differences can be masked by time-sliced counter multiplexing error.",
     action: "Switch to a 0-mux (1 group) preset to verify small A/B optimizations cleanly.",
     cascade: "Noisy A/B deltas risk chasing measurement jitter instead of real wins.",
 };
@@ -760,7 +760,41 @@ fn eval_mem_clk(cx: &mut RuleContext<'_>) {
             ],
         );
     }
-    if let Some(bm) = i
+    if let Some(diff) = &i.baseline_diff {
+        if let Some(reason) = diff
+            .mux_diff_reason
+            .as_ref()
+            .filter(|_| diff.mux_diff_warning)
+        {
+            cx.emit(
+                &MUX_DIFF,
+                Hi,
+                0.05,
+                reason.clone(),
+                EstGain::Qualitative {
+                    label: "A/B accuracy".into(),
+                    detail: "Prevents mux skew in A/B comparisons.".into(),
+                },
+                &[("Comparison", reason.clone())],
+            );
+        } else if let Some(reason) = diff
+            .small_delta_reason
+            .as_ref()
+            .filter(|_| diff.small_delta_mux_warning && !diff.mux_diff_warning)
+        {
+            cx.emit(
+                &MUX_NOISE,
+                Lo,
+                0.02,
+                reason.clone(),
+                EstGain::Qualitative {
+                    label: "A/B accuracy".into(),
+                    detail: "Re-measuring at 1x isolates sub-3% shifts.".into(),
+                },
+                &[("Comparison", reason.clone())],
+            );
+        }
+    } else if let Some(bm) = i
         .baseline_mux_groups
         .filter(|bm| *bm > 0 && i.mux_groups > 0)
     {

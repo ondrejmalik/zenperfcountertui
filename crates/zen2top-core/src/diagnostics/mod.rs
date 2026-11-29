@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::baseline::BaselineDiff;
 use crate::config::Zen2Config;
 use crate::packs::MetricPack;
 
@@ -232,6 +233,9 @@ pub struct DiagnosticInput {
     pub disk_read_iops: f64,
     pub frametime_spikes: u64,
     pub noisy_neighbors: Vec<(String, u32, f64)>,
+    /// Canonical comparison evidence, when a complete baseline comparison is available.
+    pub baseline_diff: Option<BaselineDiff>,
+    /// Legacy IPC-only evidence for callers without a complete comparison.
     pub baseline_mux_groups: Option<u8>,
     pub baseline_ipc: Option<f64>,
     pub top_on_cpu_fn: Option<String>,
