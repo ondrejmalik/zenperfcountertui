@@ -111,8 +111,8 @@ fn windows_session_names_equal_ignore_case(first: &str, second: &str) -> Option<
     let second: Vec<_> = second.encode_utf16().collect();
     let first_len = i32::try_from(first.len()).ok()?;
     let second_len = i32::try_from(second.len()).ok()?;
-    // SAFETY: Both slices contain the stated number of readable UTF-16 code units.
     let result =
+        // SAFETY: Both slices contain the stated number of readable UTF-16 code units.
         unsafe { CompareStringOrdinal(first.as_ptr(), first_len, second.as_ptr(), second_len, 1) };
     match result {
         0 => None,
