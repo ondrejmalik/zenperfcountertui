@@ -385,8 +385,16 @@ fn capture_detects_failed_stop_postcondition_without_masking_primary_failure() {
     for (duration_sec, poll_fault, calls) in [
         (1, None, &["start", "poll", "stop"][..]),
         (2, None, &["start", "poll", "poll", "stop"][..]),
-        (2, Some(LifecycleFault::Error), &["start", "poll", "stop"][..]),
-        (2, Some(LifecycleFault::Panic), &["start", "poll", "stop"][..]),
+        (
+            2,
+            Some(LifecycleFault::Error),
+            &["start", "poll", "stop"][..],
+        ),
+        (
+            2,
+            Some(LifecycleFault::Panic),
+            &["start", "poll", "stop"][..],
+        ),
     ] {
         for stop_check_panics in [false, true] {
             let req = CaptureRequest {
