@@ -197,10 +197,7 @@ impl RawCumulativeCounters {
         ];
 
         for name in &self.present {
-            let Some((_, value)) = values
-                .iter()
-                .find(|(field, _)| *field == name.as_str())
-            else {
+            let Some((_, value)) = values.iter().find(|(field, _)| *field == name.as_str()) else {
                 return Err(anyhow::anyhow!("Unknown present raw counter: {name}"));
             };
             // The 2^53 boundary is exactly representable; every u64 at or above it remains

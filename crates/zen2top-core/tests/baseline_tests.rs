@@ -519,7 +519,8 @@ fn raw_baseline_validation_preserves_valid_zero_and_absent_legacy_fields() {
     assert!(serialize_baseline_json(&zero).is_ok());
 
     let legacy = BaselineSnapshot::default();
-    let legacy_json = serialize_baseline_json(&legacy).expect("absent legacy counters remain valid");
+    let legacy_json =
+        serialize_baseline_json(&legacy).expect("absent legacy counters remain valid");
     let decoded = deserialize_baseline_json(&legacy_json).expect("legacy round trip");
     assert!(decoded.counters.present.is_empty());
     assert!(!decoded.is_measured());
