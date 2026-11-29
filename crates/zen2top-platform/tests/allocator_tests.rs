@@ -308,6 +308,17 @@ fn allocator_evidence_preserves_profile_and_import_distinctions() {
         assert!(!report.rminject_eligibility.can_relaunch);
         assert_eq!(report.rminject_eligibility.recommended_huge_gib, 0);
 
+        assert_eq!(
+            report.rminject_eligibility.state,
+            RminjectState::CustomAllocator
+        );
+        if kind == AllocatorKind::DirectVirtualAlloc {
+            assert_eq!(
+                report.rminject_eligibility.reason,
+                "Skipped: PE IAT VirtualAlloc + Private RW profile; relaunch eligibility unverified."
+            );
+        }
+
         // Verified malloc retains precedence even with VirtualAlloc imports.
         let report = classify_layer1(&AllocatorObservation {
             has_crt_malloc: true,

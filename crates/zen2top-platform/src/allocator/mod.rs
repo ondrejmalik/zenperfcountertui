@@ -251,6 +251,12 @@ pub fn classify_layer1(obs: &AllocatorObservation) -> AllocatorReport {
         (false, Mimalloc) => (AlreadyMimalloc, false, m_mim),
         (false, ManagedJitRuntime) => (GcVirtualAlloc, false, m_gc),
         (false, StandardCrtHeapAlloc) => (Eligible, true, String::new()),
+        (false, DirectVirtualAlloc) => (
+            CustomAllocator,
+            false,
+            format!("Skipped: {detection_method}; relaunch eligibility unverified."),
+        ),
+        // Keep the historical JSON v1 noneligible bucket for unknown allocators.
         (false, UnknownFallback) => (
             CustomAllocator,
             false,
