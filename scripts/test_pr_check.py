@@ -198,7 +198,10 @@ class PrCheckTests(unittest.TestCase):
         self.assertTrue(any("HANDOFF.md" in e for e in validate_pr(ctx)))
 
     def test_rejects_slower_baab_without_override_label(self) -> None:
-        baab = f"\n{FENCE}baab\nformat: baab v1\nname: parser\nenv: windows-amd64\nhead_sha: {HEAD}\nbase_sha: {'a' * 40}\npairs: 6\ndirty: false\ndiff: +1.0 ms\nci95: [+0.5, +1.5]\nverdict: slower\n{FENCE}\n"
+        blocks = [(arm, 10.0 if arm == "A" else 11.0) for i in range(6)
+                  for arm in (("B", "A") if i % 2 == 0 else ("A", "B"))]
+        result = bench_baab.evaluate_baab(blocks)
+        baab = "\n" + bench_baab.format_markdown_report("parser", result, HEAD, "a" * 40, False, "release") + "\n"
         ctx = PrContext(
             body=make_valid_body(extra=baab),
             head_sha=HEAD,
@@ -216,10 +219,81 @@ class PrCheckTests(unittest.TestCase):
         self.assertTrue(any("six valid pairs" in e for e in validate_pr(ctx)))
         ctx.body = make_valid_body(extra=baab + baab.replace("verdict: slower", "verdict: bogus"))
         self.assertTrue(any("BAAB verdict" in e for e in validate_pr(ctx)))
-        ctx.body = make_valid_body(extra=baab.replace("ci95: [+0.5, +1.5]", "ci95: [-1.5, -0.5]"))
+        ctx.body = make_valid_body(extra=baab.replace("ci95: [1.0, 1.0]", "ci95: [-1.5, -0.5]"))
         self.assertTrue(any("contradicts" in e for e in validate_pr(ctx)))
-        ctx.body = make_valid_body(extra=baab.replace("diff: +1.0 ms", "diff: NaN ms"))
+        ctx.body = make_valid_body(extra=baab.replace("diff: 1.0 ms", "diff: NaN ms"))
         self.assertTrue(any("finite difference" in e for e in validate_pr(ctx)))
+
+
+class BaabRegressionTests(unittest.TestCase):
+    @staticmethod
+    def blocks(baseline, differences):
+        return [(arm, baseline if arm == "A" else baseline + difference)
+                for i, difference in enumerate(differences)
+                for arm in (("B", "A") if i % 2 == 0 else ("A", "B"))]
+
+    def test_negligible_requires_bounded_confidence_interval_and_relative_cost(self):
+        self.assertEqual(bench_baab.evaluate_baab(self.blocks(10.0, [0.01] * 8)).verdict, "negligible")
+        wide = bench_baab.evaluate_baab(self.blocks(10.0, [0.01] * 6 + [0.5] * 2))
+        self.assertLess(wide.diff, 0.05)
+        self.assertGreater(wide.ci95[1], 0.05)
+        self.assertEqual(wide.verdict, "slower")
+        self.assertEqual(bench_baab.evaluate_baab(self.blocks(0.001, [0.001] * 8)).verdict, "slower")
+        for kwargs in ({"abs_floor": 100.0}, {"rel_floor": 1.0}, {"unit": "ns", "abs_floor": 0.05},
+                       {"abs_floor": float("inf")}, {"rel_floor": float("nan")}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                bench_baab.evaluate_baab(self.blocks(10.0, [1.0] * 8), **kwargs)
+
+    def test_nonfinite_raw_samples_cannot_disappear_in_block_median(self):
+        for value in (float("nan"), float("inf"), -1.0, True):
+            for warmup in (0, 1):
+                with self.subTest(value=value, warmup=warmup):
+                    with patch.object(bench_baab, "measure_one_sample", side_effect=[value, 1.0, 1.0]):
+                        with self.assertRaises(ValueError):
+                            bench_baab.run_baab_schedule("a", "b", pairs=1, samples_per_block=3,
+                                                         warmup_samples=warmup)
+        for stdout in ("NaN", "inf", "1e999", '{"value": NaN}', '{"value": "bad"}', '{"other": 10}', "{bad"):
+            with self.subTest(stdout=stdout), patch.object(
+                bench_baab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=stdout)
+            ):
+                with self.assertRaises(ValueError):
+                    bench_baab.measure_one_sample("benchmark")
+
+    def test_intermediate_overflow_is_rejected(self):
+        for blocks in (
+            self.blocks(1e308, [0.0] * 6),   # even-sized arm median
+            self.blocks(0.0, [1e308] * 7),   # Walsh sums
+            self.blocks(1e-308, [1e308] * 7), # Walsh sums and percentage
+            self.blocks(1e-308, [1e100] * 7), # percentage alone
+        ):
+            with self.subTest(blocks=blocks), self.assertRaises(ValueError):
+                bench_baab.evaluate_baab(blocks)
+        with patch.object(bench_baab, "measure_one_sample", return_value=1e308):
+            with self.assertRaises(ValueError):
+                bench_baab.run_baab_schedule("a", "b", pairs=1, samples_per_block=2, warmup_samples=0)
+
+    def test_pr_gate_recomputes_exact_evidence_and_rejects_threshold_tampering(self):
+        blocks = self.blocks(0.001, [0.001] * 8)
+        result = bench_baab.evaluate_baab(blocks)
+        report = "\n" + bench_baab.format_markdown_report("probe", result, HEAD, "a" * 40, False, "release")
+        def validate(evidence, approved=False):
+            labels = {"perf-override-approved"} if approved else set()
+            return validate_pr(PrContext(make_valid_body(extra=evidence), HEAD, [], labels,
+                                         DiffSize(240, 18, 0, (), ())))
+        self.assertTrue(validate(report))
+        self.assertEqual(validate(report, approved=True), [])
+        for before, after in (
+            ("verdict: slower", "verdict: negligible"),
+            ("rel_floor: 0.02", "rel_floor: 100"),
+            ("abs_floor: 0.05", "abs_floor: 100"),
+            ("format: baab v2", "format: baab v1"),
+            ("diff: 0.001 ms", "diff: 0.002 ms"),
+            ("ci95: [0.001, 0.001]", "ci95: [0.0, 0.001]"),
+            ('["B",0.002]', '["B",NaN]'),
+        ):
+            with self.subTest(before=before):
+                self.assertIn(before, report)
+                self.assertTrue(validate(report.replace(before, after), approved=True))
 
 
 class GovernanceHelpersTests(unittest.TestCase):

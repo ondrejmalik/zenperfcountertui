@@ -180,7 +180,7 @@ def main() -> int:
         baseline.write_text(json.dumps({
             "name": "measured fixture", "sample_count": 10, "elapsed_sec": 10,
             "enabled_packs": ["DcDemand"], "core_pmc_slots": 2, "mux_groups": 1,
-            "counters": {"present": ["inst", "aperf"], "inst": 100, "aperf": 50},
+            "counters": {"present": ["inst", "aperf"], "cpu_ids": [0], "inst": 100, "aperf": 50},
         }), encoding="utf-8")
         rc, out, err = run_and_capture(headless + ["--duration", "1", "--baseline", str(baseline)])
         if rc != 0 or json.loads(out).get("baseline_diff") is not None:

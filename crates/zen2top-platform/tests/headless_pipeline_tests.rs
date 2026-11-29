@@ -417,6 +417,37 @@ fn counters_and_l3_availability_are_intersections_of_aligned_windows() {
 }
 
 #[test]
+fn impossible_counter_pairs_cannot_be_repaired_by_later_intervals() {
+    let req = CaptureRequest {
+        duration_sec: 2,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        packs: Some(vec![MetricPack::Branches]),
+        ..Default::default()
+    };
+    let invalid = "cpu,inst,aperf,mperf,branches,branch_miss\n0,1000,1000,1000,100,101";
+    let valid = "cpu,inst,aperf,mperf,branches,branch_miss\n0,1000,1000,1000,100,0";
+    let report = capture(
+        &req,
+        [
+            sample(
+                1000,
+                1,
+                Some(invalid),
+                Some("ccx,l3_access,l3_miss\n0,100,101"),
+            ),
+            sample(2000, 1, Some(valid), Some("ccx,l3_access,l3_miss\n0,100,0")),
+        ],
+    );
+    assert_eq!(report.meta.sample_count, 2);
+    assert!(!report.summary.raw_cumulative_counters.has("branch_miss"));
+    assert!(!report.summary.raw_cumulative_counters.has("l3_miss"));
+    assert!(!report
+        .summary
+        .available_metrics
+        .contains(&"l3_hit_pct".into()));
+}
+
+#[test]
 fn no_pmu_uses_config_defaults_and_does_not_create_false_baseline_or_healthy_checks() {
     let req = CaptureRequest {
         no_pmu: true,
@@ -617,6 +648,35 @@ fn profiler_waker_is_selected_by_total_blocked_time_and_sidecar_is_used_without_
         profiler.off_cpu_top[0].top_waker.as_deref(),
         Some("dominant")
     );
+}
+
+#[test]
+fn profiler_rejects_overflow_and_does_not_invent_zero_weight_observations() {
+    let mut req = CaptureRequest {
+        no_pmu: true,
+        include_profiler: true,
+        profiler_samples: vec![RawProfilerSample::default()],
+        ..Default::default()
+    };
+    let (_, report) = run_no_pmu_capture(&req).unwrap();
+    assert!(report.profiler.is_none());
+    for sample in [
+        RawProfilerSample {
+            weight: u64::MAX,
+            ..Default::default()
+        },
+        RawProfilerSample {
+            blocked_ms: Some(f64::MAX),
+            waker: Some("wake".into()),
+            ..Default::default()
+        },
+    ] {
+        req.profiler_samples = vec![sample.clone(), sample];
+        assert!(run_no_pmu_capture(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("overflow"));
+    }
 }
 
 #[test]

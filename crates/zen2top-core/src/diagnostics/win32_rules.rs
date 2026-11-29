@@ -290,11 +290,8 @@ fn evaluate_scheduling(
             .filter(|(name, pid, pct)| {
                 *pid != 0
                     && !name.trim().is_empty()
-                    && !name.eq_ignore_ascii_case("System Idle Process")
-                    && !input
-                        .target_name
-                        .as_ref()
-                        .is_some_and(|target| target.eq_ignore_ascii_case(name))
+                    && !name.trim().eq_ignore_ascii_case("System Idle Process")
+                    && input.target_pid != Some(*pid)
                     && super::valid_pct(*pct)
             })
             .max_by(|a, b| a.2.total_cmp(&b.2));

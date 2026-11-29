@@ -343,6 +343,24 @@ pub fn serialize_baseline_json(snapshot: &BaselineSnapshot) -> Result<String> {
 /// partial payloads via `#[serde(default)]` and backfilling `core_pmc_slots` / `mux_groups`.
 pub fn deserialize_baseline_json(input: &str) -> Result<BaselineSnapshot> {
     let mut snapshot: BaselineSnapshot = serde_json::from_str(input)?;
+    if !snapshot.counters.present.is_empty() {
+        let payload: serde_json::Value = serde_json::from_str(input)?;
+        let fields = serde_json::to_value(&snapshot.counters)?;
+        for name in &snapshot.counters.present {
+            anyhow::ensure!(
+                fields
+                    .get(name)
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some()
+                    && payload
+                        .get("counters")
+                        .and_then(|c| c.get(name))
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some(),
+                "Baseline claims measured counter {name} without an explicit valid value"
+            );
+        }
+    }
     if !snapshot.enabled_packs.is_empty()
         && (snapshot.core_pmc_slots == 0 || snapshot.mux_groups == 0)
     {

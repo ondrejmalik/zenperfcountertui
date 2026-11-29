@@ -338,6 +338,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
     let include_profiler = abort_reason.is_none() && req.include_profiler;
     let profiler = include_profiler
         .then(|| build_profiler(&req.profiler_samples, resolver))
+        .transpose()?
         .filter(|p| !p.on_cpu_top.is_empty() || !p.off_cpu_top.is_empty());
     let profiler_status = req.include_profiler.then(|| {
         if profiler.is_some() {
@@ -418,6 +419,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             priority_class: win32.priority_class.clone(),
             has_lock_memory_privilege: target.has_lock_memory_privilege,
             target_present: target.pid.is_some() || target.name.is_some(),
+            target_pid: target.pid,
             target_name: target.name.clone(),
             target_ws_mib: req.allocator_obs.as_ref().map_or(0.0, |o| o.ws_mib),
             target_huge_mib: win32.target_huge_mib.unwrap_or_default(),
@@ -1088,6 +1090,16 @@ fn collect_pmu<B: PmuBackend>(
     };
     let totals = &core.total.counters;
     for (id, row) in &mut l3_rows {
+        for (key, value) in [
+            ("l3_access", row.l3_access),
+            ("l3_miss", row.l3_miss),
+            ("l3_lat", row.l3_lat),
+            ("l3_mtype", row.l3_mtype),
+        ] {
+            if row.has(key) {
+                checked_raw_count(value).with_context(|| format!("CCX {id} {key}"))?;
+            }
+        }
         let ghz = core
             .ccx_totals
             .iter()
@@ -1244,11 +1256,14 @@ fn collect_pmu<B: PmuBackend>(
     })
 }
 
-fn build_profiler(samples: &[RawProfilerSample], resolver: &dyn SymbolResolver) -> ProfilerSummary {
+fn build_profiler(
+    samples: &[RawProfilerSample],
+    resolver: &dyn SymbolResolver,
+) -> anyhow::Result<ProfilerSummary> {
     let mut on_cpu: BTreeMap<String, ProfilerFunctionEntry> = BTreeMap::new();
     let mut off_cpu: BTreeMap<String, OffCpuWaitEntry> = BTreeMap::new();
     let mut wakers: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
-    let mut total_weight = 0;
+    let mut total_weight = 0u64;
 
     for sample in samples {
         let symbol = resolver.resolve(&sample.module, sample.rva);
@@ -1257,11 +1272,13 @@ fn build_profiler(samples: &[RawProfilerSample], resolver: &dyn SymbolResolver) 
                 continue;
             }
             if let Some(waker) = sample.waker.as_ref().filter(|w| !w.is_empty()) {
-                *wakers
+                let total = wakers
                     .entry(symbol.key.clone())
                     .or_default()
                     .entry(waker.clone())
-                    .or_default() += blocked_ms;
+                    .or_default();
+                *total += blocked_ms;
+                anyhow::ensure!(total.is_finite(), "Profiler waker duration overflow");
             }
             let entry = off_cpu
                 .entry(symbol.key)
@@ -1271,8 +1288,18 @@ fn build_profiler(samples: &[RawProfilerSample], resolver: &dyn SymbolResolver) 
                     ..Default::default()
                 });
             entry.blocked_ms += blocked_ms;
-            entry.wakes += 1;
+            anyhow::ensure!(
+                entry.blocked_ms.is_finite(),
+                "Profiler blocked duration overflow"
+            );
+            entry.wakes = entry
+                .wakes
+                .checked_add(1)
+                .context("Profiler wake count overflow")?;
         } else {
+            if sample.weight == 0 {
+                continue;
+            }
             let entry = on_cpu
                 .entry(symbol.key)
                 .or_insert_with(|| ProfilerFunctionEntry {
@@ -1281,8 +1308,13 @@ fn build_profiler(samples: &[RawProfilerSample], resolver: &dyn SymbolResolver) 
                     tier: symbol.tier,
                     ..Default::default()
                 });
-            entry.samples += sample.weight;
-            total_weight += sample.weight;
+            total_weight = total_weight
+                .checked_add(sample.weight)
+                .context("Profiler sample weight overflow")?;
+            entry.samples = entry
+                .samples
+                .checked_add(sample.weight)
+                .context("Profiler function weight overflow")?;
         }
     }
 
@@ -1310,8 +1342,8 @@ fn build_profiler(samples: &[RawProfilerSample], resolver: &dyn SymbolResolver) 
         })
         .collect();
     off_cpu_top.sort_by(|a, b| b.blocked_ms.total_cmp(&a.blocked_ms));
-    ProfilerSummary {
+    Ok(ProfilerSummary {
         on_cpu_top,
         off_cpu_top,
-    }
+    })
 }

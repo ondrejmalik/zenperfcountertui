@@ -94,7 +94,14 @@ required check.
   can race the final label/receipt read because deletion is not an atomic
   receipt-conditioned operation. Filesystem alias validation is preflight rather
   than protection from concurrent external file mutation.
-- This branch remains uncommitted for review. No clean-revision
-  `pr-ready` PASS is claimed. After human review and authorized commit, generate
-  fresh evidence on the exact clean revision and run the hosted required checks.
-  Stage promotion remains a separate human decision.
+- The above results were obtained on the local integrated worktree. The
+  published PR must contain fresh clean-revision evidence and independent
+  verification of its actual head. Stage promotion remains a separate human
+  decision. The existing audit's historical missing peer receipt on #23 is not
+  retroactively repaired by verifying this remediation PR.
+- At publication preparation the Roadmap #12 gate was awaiting human review.
+  Direct maintainer-requested review of this remediation does not reopen the
+  claim queue, confer a ClaimBot receipt, or approve stage promotion. The
+  branch-protection API reported main not protected and the applicable rules
+  endpoint returned an empty array. Protected-path review policy therefore
+  requires maintainer enforcement; this PR does not modify repository settings.

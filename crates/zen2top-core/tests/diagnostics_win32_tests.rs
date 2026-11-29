@@ -578,3 +578,22 @@ fn noisy_neighbor_requires_cpu_count_for_per_core_equivalent() {
         .iter()
         .any(|f| f.rule_id == "win32.noisy_neighbor"));
 }
+
+#[test]
+fn noisy_neighbor_excludes_only_the_target_pid_not_its_executable_name() {
+    let mut input = base_win32_input();
+    input.target_name = Some("worker.exe".into());
+    input.target_pid = Some(4242);
+    input.noisy_neighbors = vec![
+        ("worker.exe".into(), 4242, 50.0),
+        ("worker.exe".into(), 999, 20.0),
+    ];
+    input.available_metrics.push("noisy_neighbors".into());
+    let report = DiagnosticEngine::evaluate(&input);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "win32.noisy_neighbor")
+        .unwrap();
+    assert!(finding.key_metric.contains("999"));
+}

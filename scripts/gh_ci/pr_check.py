@@ -17,8 +17,11 @@ if os.name == "nt":
 
 if __package__:
     from .diff_size import DiffSize, git, measure_diff
+    from ..bench_baab import EVIDENCE_FORMAT as BAAB_FORMAT, MAX_PAIRS, evaluate_baab
 else:
     from diff_size import DiffSize, git, measure_diff
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from bench_baab import EVIDENCE_FORMAT as BAAB_FORMAT, MAX_PAIRS, evaluate_baab
 FENCE = "`" * 3
 EVIDENCE_FORMAT = "pr-ready v3"
 
@@ -216,8 +219,8 @@ def validate_pr(ctx: PrContext) -> list[str]:
 
     # 5. Optional B A A B benchmark block validation (fail-closed when present)
     for baab_block in benchmarks:
-        if baab_block.get("format") != "baab v1":
-            errors.append(f"`baab` block format must be `baab v1`, got `{baab_block.get('format')}`.")
+        if baab_block.get("format") != BAAB_FORMAT:
+            errors.append(f"`baab` block format must be `{BAAB_FORMAT}`, got `{baab_block.get('format')}`.")
         if baab_block.get("dirty") != "false":
             errors.append("`baab` benchmark was captured on a dirty working tree.")
         b_head = baab_block.get("head_sha", "")
@@ -227,8 +230,8 @@ def validate_pr(ctx: PrContext) -> list[str]:
         if not re.fullmatch(r"[0-9a-f]{40}", b_base) or (ctx.base_sha and b_base != ctx.base_sha):
             errors.append("BAAB base_sha must match the actual full merge-base SHA.")
         pairs = baab_block.get("pairs", "")
-        if not pairs.isascii() or not pairs.isdecimal() or int(pairs) < 6:
-            errors.append("BAAB requires at least six valid pairs.")
+        if not pairs.isascii() or not pairs.isdecimal() or len(pairs) > 3 or not 6 <= int(pairs) <= MAX_PAIRS:
+            errors.append(f"BAAB requires at least six valid pairs and at most {MAX_PAIRS}.")
         if baab_block.get("verdict") not in {"within_noise", "negligible", "slower", "faster"}:
             errors.append("BAAB verdict is missing, invalid, or based on insufficient evidence.")
         if not baab_block.get("name") or not baab_block.get("env"):
@@ -238,18 +241,30 @@ def validate_pr(ctx: PrContext) -> list[str]:
             number = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
             match = re.fullmatch(rf"\[\s*({number})\s*,\s*({number})\s*\]", baab_block.get("ci95", ""))
             interval = [float(x) for x in match.groups()] if match else []
-            if (not unit or not math.isfinite(float(magnitude)) or
+            if (unit != baab_block.get("unit") or not math.isfinite(float(magnitude)) or
                     not isinstance(interval, list) or len(interval) != 2 or
                     any(type(x) not in (int, float) or not math.isfinite(x) for x in interval) or
                     interval[0] > interval[1]):
                 raise ValueError("invalid interval")
-            verdict = baab_block.get("verdict")
-            if ((verdict == "within_noise" and not interval[0] <= 0 <= interval[1]) or
-                    (verdict == "slower" and interval[0] < 0) or
-                    (verdict == "faster" and interval[1] > 0)):
-                errors.append("BAAB verdict contradicts the reported confidence interval.")
-        except (ValueError, TypeError, OverflowError):
-            errors.append("BAAB requires a finite difference with unit and an ordered finite confidence interval.")
+            blocks = json.loads(baab_block["blocks"])
+            if not isinstance(blocks, list) or not 12 <= len(blocks) <= MAX_PAIRS * 2:
+                raise ValueError("invalid benchmark blocks")
+            if any(not isinstance(b, list) or len(b) != 2 for b in blocks):
+                raise ValueError("invalid benchmark block shape")
+            if not baab_block.get("metric"):
+                raise ValueError("missing benchmark metric")
+            result = evaluate_baab(
+                blocks, metric=baab_block["metric"], unit=unit,
+                abs_floor=float(baab_block["abs_floor"]), rel_floor=float(baab_block["rel_floor"]),
+            )
+            if str(result.pairs) != pairs or result.diff != float(magnitude) or result.ci95 != interval:
+                errors.append("BAAB reported pairs, difference or interval contradicts the recorded blocks.")
+            if result.verdict != baab_block.get("verdict"):
+                errors.append("BAAB verdict contradicts recomputation from recorded blocks and policy thresholds.")
+            if result.verdict == "slower" and "perf-override-approved" not in ctx.labels:
+                errors.append("BAAB recomputed regression requires human `perf-override-approved` label.")
+        except (KeyError, ValueError, TypeError, OverflowError) as error:
+            errors.append(f"BAAB requires a finite difference, matching unit, ordered finite confidence interval, valid blocks and policy thresholds: {error}.")
         if baab_block.get("verdict") == "slower" and "perf-override-approved" not in ctx.labels:
             errors.append(
                 "`baab` benchmark verdict is `slower` without human `perf-override-approved` label."

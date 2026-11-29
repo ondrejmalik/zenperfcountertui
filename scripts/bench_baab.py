@@ -36,8 +36,12 @@ if os.name == "nt":
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parents[1]
-FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+FLOAT_RE = re.compile(r"[-+]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|nan|inf(?:inity)?)", re.IGNORECASE)
 FENCE = "`" * 3
+EVIDENCE_FORMAT = "baab v2"
+MAX_ABS_FLOOR_MS = 0.05
+MAX_REL_FLOOR = 0.02
+MAX_PAIRS = 100
 
 
 @dataclass
@@ -54,6 +58,33 @@ class AbResult:
     noise: float
     first_block_outside_range: bool
     verdict: str
+    abs_floor: float
+    rel_floor: float
+    blocks: list[tuple[str, float]]
+
+
+def finite(value: float, description: str) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"nonfinite or invalid {description}")
+    return value
+
+
+def observation(value: float) -> float:
+    value = finite(value, "benchmark observation")
+    if value < 0:
+        raise ValueError("benchmark costs must be nonnegative")
+    return value
+
+
+def validate_floors(unit: str, abs_floor: float | None, rel_floor: float) -> tuple[float, float]:
+    maximum_abs = MAX_ABS_FLOOR_MS if unit == "ms" else 0.0
+    if abs_floor is None:
+        abs_floor = maximum_abs
+    if not 0 <= finite(abs_floor, "absolute floor") <= maximum_abs:
+        raise ValueError(f"absolute floor must be between 0 and {maximum_abs} for unit {unit}")
+    if not 0 <= finite(rel_floor, "relative floor") <= MAX_REL_FLOOR:
+        raise ValueError(f"relative floor must be between 0 and {MAX_REL_FLOOR}")
+    return abs_floor, rel_floor
 
 
 def git_meta(base_ref: str = "origin/main") -> tuple[str, str, bool]:
@@ -103,15 +134,16 @@ def evaluate_baab(
     blocks: list[tuple[str, float]],
     metric: str = "latency",
     unit: str = "ms",
-    abs_floor: float = 0.05,
-    rel_floor: float = 0.02,
+    abs_floor: float | None = None,
+    rel_floor: float = MAX_REL_FLOOR,
 ) -> AbResult:
     """Evaluate a sequence of [('B', val), ('A', val), ('A', val), ('B', val), ...] blocks."""
     if not blocks or len(blocks) % 2 != 0:
         raise ValueError("blocks must contain a nonempty sequence of complete pairs")
-    if not all(math.isfinite(x) and x >= 0 for x in (abs_floor, rel_floor)):
-        raise ValueError("benchmark floors must be finite and nonnegative")
+    abs_floor, rel_floor = validate_floors(unit, abs_floor, rel_floor)
     pairs = len(blocks) // 2
+    if pairs > MAX_PAIRS:
+        raise ValueError(f"benchmark cannot exceed {MAX_PAIRS} pairs")
     a_vals: list[float] = []
     b_vals: list[float] = []
     pair_diffs: list[float] = []
@@ -122,31 +154,31 @@ def evaluate_baab(
         expected = ("B", "A") if p % 2 == 0 else ("A", "B")
         if (arm0, arm1) != expected:
             raise ValueError(f"Pair {p} must follow B A A B order, got {arm0}, {arm1}")
-        if not all(math.isfinite(value) for value in (v0, v1, v1 - v0)):
-            raise ValueError(f"Pair {p} contains a nonfinite observation or difference")
+        observation(v0)
+        observation(v1)
         a_v = v0 if arm0 == "A" else v1
         b_v = v0 if arm0 == "B" else v1
         a_vals.append(a_v)
         b_vals.append(b_v)
-        pair_diffs.append(b_v - a_v)
+        pair_diffs.append(finite(b_v - a_v, "paired difference"))
 
-    a_med = statistics.median(a_vals)
-    b_med = statistics.median(b_vals)
+    a_med = finite(statistics.median(a_vals), "baseline median")
+    b_med = finite(statistics.median(b_vals), "candidate median")
 
     walsh = sorted(
-        (pair_diffs[i] + pair_diffs[j]) / 2.0
+        finite(pair_diffs[i] + pair_diffs[j], "Walsh sum") / 2.0
         for i in range(pairs)
         for j in range(i, pairs)
     )
-    hl_diff = statistics.median(walsh)
-    diff_pct = (hl_diff / a_med * 100.0) if a_med != 0 else None
+    hl_diff = finite(statistics.median(walsh), "Hodges-Lehmann median")
+    diff_pct = finite(hl_diff / a_med * 100.0, "percentage difference") if a_med != 0 else None
 
     same_arm_dists = [
         abs(blocks[i + 1][1] - blocks[i][1])
         for i in range(1, len(blocks) - 1, 2)
         if blocks[i][0] == blocks[i + 1][0]
     ]
-    noise = statistics.median(same_arm_dists) if same_arm_dists else 0.0
+    noise = finite(statistics.median(same_arm_dists), "same-arm noise") if same_arm_dists else 0.0
 
     first_b = blocks[0][1] if blocks[0][0] == "B" else b_vals[0]
     later_b = b_vals[1:]
@@ -158,24 +190,32 @@ def evaluate_baab(
             metric=metric,
             unit=unit,
             pairs=pairs,
-            a_median=round(a_med, 4),
-            b_median=round(b_med, 4),
-            diff=round(hl_diff, 4),
-            diff_pct=round(diff_pct, 2) if diff_pct is not None else None,
+            a_median=a_med,
+            b_median=b_med,
+            diff=hl_diff,
+            diff_pct=diff_pct,
             ci95=None,
             confidence=None,
-            noise=round(noise, 4),
+            noise=noise,
             first_block_outside_range=first_outside,
             verdict="too_few_pairs",
+            abs_floor=abs_floor,
+            rel_floor=rel_floor,
+            blocks=blocks,
         )
 
     k, conf = wk
     m = len(walsh)
     ci_low, ci_high = walsh[k - 1], walsh[m - k]
 
+    # A fixed millisecond floor alone could hide a huge relative regression
+    # for a fast operation. Require both tolerances for millisecond costs;
+    # for other units, use only the dimensionless relative limit.
+    relative_tolerance = rel_floor * abs(a_med)
+    tolerance = min(abs_floor, relative_tolerance) if unit == "ms" else relative_tolerance
     if ci_low <= 0.0 <= ci_high:
         verdict = "within_noise"
-    elif abs(hl_diff) < max(abs_floor, rel_floor * abs(a_med)):
+    elif max(abs(ci_low), abs(ci_high)) < tolerance:
         verdict = "negligible"
     elif ci_low > 0.0:
         verdict = "slower"
@@ -186,15 +226,18 @@ def evaluate_baab(
         metric=metric,
         unit=unit,
         pairs=pairs,
-        a_median=round(a_med, 4),
-        b_median=round(b_med, 4),
-        diff=round(hl_diff, 4),
-        diff_pct=round(diff_pct, 2) if diff_pct is not None else None,
-        ci95=[round(ci_low, 4), round(ci_high, 4)],
+        a_median=a_med,
+        b_median=b_med,
+        diff=hl_diff,
+        diff_pct=diff_pct,
+        ci95=[ci_low, ci_high],
         confidence=conf,
-        noise=round(noise, 4),
+        noise=noise,
         first_block_outside_range=first_outside,
         verdict=verdict,
+        abs_floor=abs_floor,
+        rel_floor=rel_floor,
+        blocks=blocks,
     )
 
 
@@ -208,15 +251,13 @@ def measure_one_sample(cmd: str) -> float:
     if lines:
         last = lines[-1]
         if last.startswith("{"):
-            try:
-                data = json.loads(last)
-                if isinstance(data, dict) and "value" in data:
-                    return float(data["value"])
-            except ValueError:
-                pass
+            data = json.loads(last)
+            if not isinstance(data, dict) or "value" not in data:
+                raise ValueError("benchmark JSON output must contain a numeric value")
+            return observation(data["value"])
         if m := FLOAT_RE.fullmatch(last):
-            return float(m.group(0))
-    return wall_ms
+            return observation(float(m.group(0)))
+    return observation(wall_ms)
 
 
 def run_baab_schedule(
@@ -232,9 +273,9 @@ def run_baab_schedule(
         for arm in order:
             cmd = cmd_a if arm == "A" else cmd_b
             for _ in range(warmup_samples):
-                measure_one_sample(cmd)
-            samples = [measure_one_sample(cmd) for _ in range(samples_per_block)]
-            blocks.append((arm, statistics.median(samples)))
+                observation(measure_one_sample(cmd))
+            samples = [observation(measure_one_sample(cmd)) for _ in range(samples_per_block)]
+            blocks.append((arm, finite(statistics.median(samples), "block median")))
     return blocks
 
 
@@ -257,15 +298,20 @@ def format_markdown_report(
         f"| `{res.metric}` ({res.unit}) | {res.pairs} | `{res.a_median:.4f}` | `{res.b_median:.4f}` | `{res.diff:+.4f}` ({pct_str}) | `{ci_str}` | `{res.noise:.4f}` | **`{res.verdict}`**{reset_note} |",
         "",
         f"{FENCE}baab",
-        "format: baab v1",
+        f"format: {EVIDENCE_FORMAT}",
         f"name: {name}",
         f"base_sha: {base_sha}",
         f"head_sha: {head_sha}",
         f"dirty: {'true' if dirty else 'false'}",
         f"env: {env_string(profile)}",
         f"pairs: {res.pairs}",
-        f"diff: {res.diff:+.4f} {res.unit}",
-        f"ci95: {ci_str}",
+        f"metric: {res.metric}",
+        f"unit: {res.unit}",
+        f"abs_floor: {res.abs_floor!r}",
+        f"rel_floor: {res.rel_floor!r}",
+        f"blocks: {json.dumps(res.blocks, allow_nan=False, separators=(',', ':'))}",
+        f"diff: {res.diff!r} {res.unit}",
+        f"ci95: {json.dumps(res.ci95, allow_nan=False)}",
         f"verdict: {res.verdict}",
         FENCE,
     ]
@@ -298,7 +344,15 @@ def self_test() -> int:
     assert r_fast.verdict == "faster", f"Expected faster, got {r_fast.verdict}"
     assert r_fast.first_block_outside_range is True
 
-    print("bench_baab: self-test passed (drift cancellation, Wilcoxon CI, slower/faster verdicts, state-reset check).")
+    tiny_regression = [(arm, 0.001 if arm == "A" else 0.002) for arm, _ in reg_blocks]
+    assert evaluate_baab(tiny_regression).verdict == "slower"
+    try:
+        evaluate_baab(reg_blocks, rel_floor=1.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("relaxed threshold incorrectly accepted")
+    print("bench_baab: self-test passed (drift cancellation, Wilcoxon CI, slower/faster verdicts, state-reset check, threshold guard).")
     return 0
 
 
@@ -315,8 +369,8 @@ def main() -> int:
     parser.add_argument("--pairs", type=int, default=8)
     parser.add_argument("--samples-per-block", type=int, default=15)
     parser.add_argument("--warmup-samples", type=int, default=3)
-    parser.add_argument("--abs-floor", type=float, default=0.05)
-    parser.add_argument("--rel-floor", type=float, default=0.02)
+    parser.add_argument("--abs-floor", type=float, default=None, help="Tighten absolute tolerance (max 0.05 ms; zero for other units)")
+    parser.add_argument("--rel-floor", type=float, default=MAX_REL_FLOOR, help="Tighten relative tolerance (max 0.02)")
     parser.add_argument("--allow-slower", action="store_true", help="Set only when perf-override-approved is present")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -326,10 +380,12 @@ def main() -> int:
 
     if not args.cmd_a or not args.cmd_b:
         parser.error("--cmd-a and --cmd-b are required unless --self-test is used")
-    if args.pairs < 6 or args.samples_per_block < 1 or args.warmup_samples < 0:
+    if not 6 <= args.pairs <= MAX_PAIRS or args.samples_per_block < 1 or args.warmup_samples < 0:
         parser.error("Require at least six pairs, a positive block size, and nonnegative warmup")
-    if not all(math.isfinite(x) and x >= 0 for x in (args.abs_floor, args.rel_floor)):
-        parser.error("Benchmark floors must be finite and nonnegative")
+    try:
+        args.abs_floor, args.rel_floor = validate_floors(args.unit, args.abs_floor, args.rel_floor)
+    except ValueError as error:
+        parser.error(str(error))
 
     head_sha, base_sha, dirty = git_meta(args.base)
     blocks = run_baab_schedule(
@@ -357,7 +413,7 @@ def main() -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "format": "agent-baab-benchmark-report",
-            "version": 2,
+            "version": 3,
             "name": args.name,
             "base_sha": base_sha,
             "head_sha": head_sha,
@@ -370,10 +426,10 @@ def main() -> int:
                 "cpu_count": os.cpu_count(),
                 "env": env_string(args.profile),
             },
-            "blocks": [{"arm": arm, "value": round(val, 4)} for arm, val in blocks],
+            "blocks": [{"arm": arm, "value": val} for arm, val in blocks],
             "ab": asdict(res),
         }
-        args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        args.out.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     if dirty:
         print("Benchmark evidence invalid: dirty tree or revision changed during measurement.", file=sys.stderr)

@@ -207,6 +207,7 @@ pub struct DiagnosticInput {
     pub ecoqos_active: Option<bool>,
     pub has_lock_memory_privilege: bool,
     pub target_present: bool,
+    pub target_pid: Option<u32>,
     pub target_name: Option<String>,
     pub target_ws_mib: f64,
     pub target_huge_mib: f64,

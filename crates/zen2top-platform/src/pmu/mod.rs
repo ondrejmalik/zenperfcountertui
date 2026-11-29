@@ -129,20 +129,24 @@ impl<B: PmuBackend> PmuCoordinator<B> {
 
         self.last_resume_error = None;
         let was_running = self.backend.is_running();
-        if was_running {
-            self.backend.pause()?;
-            if self.backend.is_running() {
-                anyhow::bail!("Primary PMU backend is still running after pause.");
-            }
-        }
-
         self.burst_active = true;
         let mut guard = ResumeGuard {
             coordinator: self,
             should_resume: was_running,
         };
 
-        let burst = runner.run_burst(req);
+        // A backend may change state before returning an error or unwinding.
+        // Install the recovery guard before attempting the pause.
+        let burst = (|| {
+            if was_running {
+                guard.coordinator.backend.pause()?;
+                anyhow::ensure!(
+                    !guard.coordinator.backend.is_running(),
+                    "Primary PMU backend is still running after pause."
+                );
+            }
+            runner.run_burst(req)
+        })();
         let resume = guard.restore();
         match (burst, resume) {
             (Ok(result), Ok(())) => Ok(result),
@@ -151,8 +155,9 @@ impl<B: PmuBackend> PmuCoordinator<B> {
                 Err(error.context("Burst completed but primary PMU resume failed"))
             }
             (Err(burst), Err(resume)) => {
-                let message =
-                    format!("Burst failed: {burst:#}; primary PMU resume also failed: {resume:#}");
+                let message = format!(
+                    "Pause or burst failed: {burst:#}; primary PMU resume also failed: {resume:#}"
+                );
                 Err(burst.context(message))
             }
         }
@@ -167,7 +172,7 @@ struct ResumeGuard<'a, B: PmuBackend> {
 impl<B: PmuBackend> ResumeGuard<'_, B> {
     fn restore(&mut self) -> anyhow::Result<()> {
         self.coordinator.burst_active = false;
-        if !std::mem::take(&mut self.should_resume) {
+        if !std::mem::take(&mut self.should_resume) || self.coordinator.backend.is_running() {
             return Ok(());
         }
         let result = self.coordinator.backend.resume().and_then(|()| {

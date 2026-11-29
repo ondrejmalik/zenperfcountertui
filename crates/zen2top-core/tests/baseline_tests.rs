@@ -125,6 +125,22 @@ fn json_round_trip_and_partial_legacy_deserialization() {
 }
 
 #[test]
+fn claimed_presence_requires_explicit_counter_value() {
+    for name in ["inst", "l3_miss", "unknown_counter"] {
+        let input = serde_json::json!({
+            "sample_count": 1,
+            "elapsed_sec": 1,
+            "counters": {"present": [name, "aperf"], "cpu_ids": [0], "aperf": 100}
+        });
+        assert!(deserialize_baseline_json(&input.to_string()).is_err());
+    }
+    let measured_zero = r#"{"sample_count":1,"elapsed_sec":1,"counters":{"present":["inst","aperf"],"cpu_ids":[0],"inst":0,"aperf":100}}"#;
+    assert!(deserialize_baseline_json(measured_zero)
+        .unwrap()
+        .is_measured());
+}
+
+#[test]
 fn weighted_rates_derive_strictly_from_cumulative_totals() {
     // 10-sample window:
     // Sample 1: 1B inst, 1B aperf (IPC = 1.0), 10M DRAM misses (MPKI = 10.0)

@@ -216,4 +216,16 @@ fn impossible_l3_hit_ratio_is_not_certified_as_zero() {
     let l3 = parse_report_l3_csv("ccx,l3_access,l3_miss\n0,100,101", 4.0).unwrap();
     assert!(!l3.total.hit_valid);
     assert!(!l3.per_ccx[0].hit_valid);
+    let mixed = parse_report_l3_csv("ccx,l3_access,l3_miss\n0,100,101\n1,100,0", 4.0).unwrap();
+    assert!(!mixed.total.hit_valid);
+    assert!(!mixed.total.has("l3_miss"));
+    assert!(mixed.per_ccx[1].hit_valid);
+}
+
+#[test]
+fn impossible_branch_pair_stays_unavailable_across_cpus() {
+    let csv = "cpu,inst,aperf,mperf,branches,branch_miss\n0,1000,1000,1000,100,101\n1,1000,1000,1000,100,0";
+    let parsed = parse_report_core_csv(csv, &CsvSampleOptions::default()).unwrap();
+    assert!(!parsed.total.counters.has("branch_miss"));
+    assert!(parsed.per_cpu[1].counters.has("branch_miss"));
 }

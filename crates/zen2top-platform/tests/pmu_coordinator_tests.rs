@@ -22,6 +22,8 @@ enum CallEvent {
 struct MockPmuBackend {
     running: bool,
     fail_resume: bool,
+    fail_pause: bool,
+    panic_pause: bool,
     log: Arc<Mutex<Vec<CallEvent>>>,
 }
 
@@ -30,6 +32,8 @@ impl MockPmuBackend {
         Self {
             running: false,
             fail_resume: false,
+            fail_pause: false,
+            panic_pause: false,
             log,
         }
     }
@@ -51,6 +55,8 @@ impl PmuBackend for MockPmuBackend {
     fn pause(&mut self) -> anyhow::Result<()> {
         self.running = false;
         self.log.lock().expect("log lock").push(CallEvent::Pause);
+        assert!(!self.panic_pause, "simulated pause panic after stopping");
+        anyhow::ensure!(!self.fail_pause, "simulated pause failure after stopping");
         Ok(())
     }
 
@@ -272,6 +278,37 @@ fn failed_resume_during_unwind_is_observable() {
         Some("simulated resume failure")
     );
     assert!(!coordinator.is_burst_active());
+}
+
+#[test]
+fn partial_pause_failure_recovers_without_running_burst() {
+    for panic_pause in [false, true] {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = MockPmuBackend::new(Arc::clone(&log));
+        backend.fail_pause = !panic_pause;
+        backend.panic_pause = panic_pause;
+        let mut coordinator = PmuCoordinator::new(backend);
+        coordinator.start().unwrap();
+        let mut runner = MockBurstRunner::new(BurstBehavior::Succeed, Arc::clone(&log));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            coordinator.run_coordinated_burst(&mut runner, &sample_burst_request())
+        }));
+        if panic_pause {
+            assert!(result.is_err());
+        } else {
+            assert!(result
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("pause failure"));
+        }
+        assert!(coordinator.backend().is_running());
+        assert!(!coordinator.is_burst_active());
+        assert_eq!(
+            *log.lock().unwrap(),
+            [CallEvent::Start, CallEvent::Pause, CallEvent::Resume]
+        );
+    }
 }
 
 #[test]

@@ -628,6 +628,15 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
             bail!("unknown logical CPU {}", row.cpu_id);
         };
         row.ccx_id = ccx_id;
+        // A contradictory observed pair cannot become usable when added to a
+        // different CPU or sample with a compensating count. Keep its raw
+        // values for inspection but exclude both from usable counter coverage.
+        if row.counters.has_all(&["branches", "branch_miss"])
+            && row.counters.branch_miss > row.counters.branches
+        {
+            row.counters.present.remove("branches");
+            row.counters.present.remove("branch_miss");
+        }
         (row.ipc, row.actual_cpi, row.eff_ghz, row.c0_pct, row.valid) =
             derive_core_metrics(&row.counters, opts.base_mhz, opts.interval_sec);
         per_cpu.push(row);
@@ -717,6 +726,10 @@ pub fn parse_report_l3_csv(csv: &str, eff_ghz: f64) -> Result<ParsedL3Csv> {
         }
         if !seen.insert(row.ccx_id) {
             bail!("duplicate CCX {}", row.ccx_id);
+        }
+        if row.has("l3_access") && row.has("l3_miss") && row.l3_miss > row.l3_access {
+            row.present.remove("l3_access");
+            row.present.remove("l3_miss");
         }
         finalize_l3_row(&mut row, eff_ghz);
         if per_ccx.is_empty() {
