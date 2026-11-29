@@ -141,6 +141,49 @@ fn claimed_presence_requires_explicit_counter_value() {
 }
 
 #[test]
+fn baseline_plan_metadata_matches_canonical_effective_plan() {
+    let legacy = serde_json::json!({
+        "enabled_packs": ["DcDemand", "L1L2Dc", "Branches", "ItlbFull"]
+    });
+    let baseline = deserialize_baseline_json(&legacy.to_string()).unwrap();
+    assert_eq!((baseline.core_pmc_slots, baseline.mux_groups), (10, 2));
+    assert!(!baseline.is_measured());
+
+    for (field, invalid) in [
+        ("core_pmc_slots", 9),
+        ("core_pmc_slots", 0),
+        ("mux_groups", 1),
+        ("mux_groups", 0),
+    ] {
+        let mut payload = legacy.clone();
+        payload[field] = serde_json::json!(invalid);
+        assert!(
+            deserialize_baseline_json(&payload.to_string()).is_err(),
+            "{field}={invalid}"
+        );
+    }
+    let mut partial = legacy.clone();
+    partial["mux_groups"] = serde_json::json!(2);
+    assert_eq!(
+        deserialize_baseline_json(&partial.to_string()).unwrap(),
+        baseline
+    );
+    let mut effective = legacy.clone();
+    effective["enabled_packs"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("ExactRetiring"));
+    effective["core_pmc_slots"] = serde_json::json!(10);
+    effective["mux_groups"] = serde_json::json!(2);
+    assert!(deserialize_baseline_json(&effective.to_string()).is_ok());
+    assert!(deserialize_baseline_json(r#"{"mux_groups":1,"core_pmc_slots":6}"#).is_err());
+
+    let mut invalid = baseline;
+    invalid.mux_groups = 1;
+    assert!(serialize_baseline_json(&invalid).is_err());
+}
+
+#[test]
 fn weighted_rates_derive_strictly_from_cumulative_totals() {
     // 10-sample window:
     // Sample 1: 1B inst, 1B aperf (IPC = 1.0), 10M DRAM misses (MPKI = 10.0)
@@ -227,7 +270,12 @@ fn mux_warnings_and_clean_zero_mux_status() {
     };
     let c_mux2 = BaselineSnapshot {
         name: "mux2".to_string(),
-        enabled_packs: vec![MetricPack::DcDemand],
+        enabled_packs: vec![
+            MetricPack::DcDemand,
+            MetricPack::DcHwpf,
+            MetricPack::Branches,
+            MetricPack::L1L2Dc,
+        ],
         core_pmc_slots: 8,
         mux_groups: 2,
         counters: sample_counters(),
@@ -254,6 +302,69 @@ fn mux_warnings_and_clean_zero_mux_status() {
     assert!(diff_clean.mux_diff_reason.is_none());
     assert!(!diff_clean.small_delta_mux_warning);
     assert!(diff_clean.small_delta_reason.is_none());
+}
+
+#[test]
+fn small_delta_warning_uses_only_defined_comparable_metrics() {
+    let baseline = BaselineSnapshot {
+        enabled_packs: vec![
+            MetricPack::DcDemand,
+            MetricPack::DcHwpf,
+            MetricPack::Branches,
+            MetricPack::L1L2Dc,
+        ],
+        core_pmc_slots: 8,
+        mux_groups: 2,
+        elapsed_sec: 1.0,
+        sample_count: 1,
+        counters: RawCumulativeCounters {
+            cpu_ids: [0].into_iter().collect(),
+            present: ["inst", "aperf", "branch_miss"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            inst: 1_000,
+            aperf: 1_000,
+            branch_miss: 100,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut current = baseline.clone();
+    current.counters.aperf = 2_000;
+    current.counters.branch_miss = 101;
+    let diff = compare_baselines(&baseline, &current);
+    assert!(diff.small_delta_mux_warning);
+    let reason = diff.small_delta_reason.unwrap();
+    assert!(reason.contains("Branch Miss MPKI (+1.00%)"));
+    assert!(!reason.contains("IPC"));
+    assert!(!reason.contains("Branch Miss %"));
+
+    for count in [97, 103, 104] {
+        current.counters.branch_miss = count;
+        assert!(!compare_baselines(&baseline, &current).small_delta_mux_warning);
+    }
+    current.counters.branch_miss = 99;
+    assert!(compare_baselines(&baseline, &current).small_delta_mux_warning);
+    current.counters.present.remove("branch_miss");
+    assert!(!compare_baselines(&baseline, &current).small_delta_mux_warning);
+    current.counters.present.insert("branch_miss".into());
+
+    let mut zero_baseline = baseline.clone();
+    zero_baseline.counters.branch_miss = 0;
+    assert!(!compare_baselines(&zero_baseline, &current).small_delta_mux_warning);
+    current.counters.cpu_ids = [1].into_iter().collect();
+    assert!(!compare_baselines(&baseline, &current).small_delta_mux_warning);
+    current.counters.cpu_ids = [0].into_iter().collect();
+    current.mux_groups = 1;
+    let invalid = compare_baselines(&baseline, &current);
+    assert!(invalid.deltas.is_empty());
+    assert!(!invalid.mux_diff_warning && !invalid.small_delta_mux_warning);
+
+    current.enabled_packs = vec![MetricPack::Branches];
+    current.core_pmc_slots = 2;
+    let mismatch = compare_baselines(&baseline, &current);
+    assert!(mismatch.mux_diff_warning && !mismatch.small_delta_mux_warning);
 }
 
 #[test]

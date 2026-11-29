@@ -353,6 +353,28 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
     let win32 = &req.win32_etw;
     let os_window_aligned = os_window_matches(req, interval_sec, window_ms, elapsed_sec)
         && (req.no_pmu || summary.measurement_elapsed_sec == elapsed_sec);
+    let timestamp_utc = req.timestamp_utc.clone();
+    let baseline_diff = (abort_reason.is_none()
+        && !req.no_pmu
+        && summary.measurement_elapsed_sec > 0.0)
+        .then_some(req.baseline.as_ref())
+        .flatten()
+        .and_then(|base| {
+            let current = BaselineSnapshot {
+                name: "current".into(),
+                timestamp_utc: timestamp_utc.clone(),
+                elapsed_sec: summary.measurement_elapsed_sec,
+                sample_count,
+                target_name: target.name.clone(),
+                affinity_mask: target.affinity_mask,
+                enabled_packs: plan.effective_packs.clone(),
+                core_pmc_slots: plan.core_slots,
+                mux_groups: plan.mux_groups,
+                counters: summary.raw_cumulative_counters.clone(),
+                ..Default::default()
+            };
+            (base.is_measured() && current.is_measured()).then(|| compare_baselines(base, &current))
+        });
     let advisor = if let Some(m) = abort_reason {
         DiagnosticReport {
             evidence_gate_reason: m.into(),
@@ -364,13 +386,6 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         let counters = &summary.raw_cumulative_counters;
         let r = counters.derived_rates(&plan.effective_packs);
         let image_mib = win32.va_map.image_2m_mib + win32.va_map.image_4k_mib;
-        let comparable_baseline = req.baseline.as_ref().filter(|b| {
-            !req.no_pmu
-                && b.is_measured()
-                && b.affinity_mask == req.affinity_mask
-                && b.counters.cpu_ids == counters.cpu_ids
-                && b.counters.has("aperf") == counters.has("aperf")
-        });
         let mut d = DiagnosticInput {
             avg_c0_pct: summary.avg_c0_pct,
             inst_per_sec: summary.inst_per_sec,
@@ -425,11 +440,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             },
             frametime_spikes: win32.present_etw.spike_correlations.len() as u64,
             noisy_neighbors: win32.noisy_neighbors.clone(),
-            baseline_mux_groups: comparable_baseline.map(|b| b.mux_groups),
-            baseline_ipc: comparable_baseline.and_then(|b| {
-                let rates = b.counters.derived_rates(&b.enabled_packs);
-                rates.has("ipc").then_some(rates.ipc)
-            }),
+            baseline_diff: baseline_diff.clone(),
             top_on_cpu_fn: profiler
                 .as_ref()
                 .and_then(|p| p.on_cpu_top.first())
@@ -525,28 +536,6 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         d.available_metrics.dedup();
         DiagnosticEngine::evaluate(&d)
     };
-    let timestamp_utc = req.timestamp_utc.clone();
-    let baseline_diff = (abort_reason.is_none()
-        && !req.no_pmu
-        && summary.measurement_elapsed_sec > 0.0)
-        .then_some(req.baseline.as_ref())
-        .flatten()
-        .and_then(|base| {
-            let current = BaselineSnapshot {
-                name: "current".into(),
-                timestamp_utc: timestamp_utc.clone(),
-                elapsed_sec: summary.measurement_elapsed_sec,
-                sample_count,
-                target_name: target.name.clone(),
-                affinity_mask: target.affinity_mask,
-                enabled_packs: plan.effective_packs.clone(),
-                core_pmc_slots: plan.core_slots,
-                mux_groups: plan.mux_groups,
-                counters: summary.raw_cumulative_counters.clone(),
-                ..Default::default()
-            };
-            (base.is_measured() && current.is_measured()).then(|| compare_baselines(base, &current))
-        });
     let baseline_status = req.baseline.as_ref().map(|_| {
         if baseline_diff
             .as_ref()
