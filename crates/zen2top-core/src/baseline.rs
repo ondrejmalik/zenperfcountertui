@@ -315,6 +315,28 @@ pub struct BaselineSnapshot {
 }
 
 impl BaselineSnapshot {
+    /// Validate explicit plan metadata; zero fields in an in-memory legacy snapshot
+    /// are unspecified. An empty pack list cannot establish a PMU plan.
+    fn validated_plan(&self) -> Result<Option<(u8, u8)>> {
+        if self.enabled_packs.is_empty() {
+            anyhow::ensure!(
+                self.core_pmc_slots == 0 && self.mux_groups == 0,
+                "Baseline has plan metadata without enabled packs"
+            );
+            return Ok(None);
+        }
+        let plan = pack_core_pmcs(&self.enabled_packs)?;
+        anyhow::ensure!(
+            self.core_pmc_slots == 0 || self.core_pmc_slots == plan.core_slots,
+            "Baseline core_pmc_slots does not match enabled packs"
+        );
+        anyhow::ensure!(
+            self.mux_groups == 0 || self.mux_groups == plan.mux_groups,
+            "Baseline mux_groups does not match enabled packs"
+        );
+        Ok(Some((plan.core_slots, plan.mux_groups)))
+    }
+
     pub fn is_measured(&self) -> bool {
         self.sample_count > 0
             && !self.counters.cpu_ids.is_empty()
@@ -343,15 +365,20 @@ impl BaselineSnapshot {
 
 /// Serializes a `BaselineSnapshot` to pretty-printed JSON.
 pub fn serialize_baseline_json(snapshot: &BaselineSnapshot) -> Result<String> {
-    Ok(serde_json::to_string_pretty(snapshot)?)
+    let mut snapshot = snapshot.clone();
+    if let Some((slots, groups)) = snapshot.validated_plan()? {
+        snapshot.core_pmc_slots = slots;
+        snapshot.mux_groups = groups;
+    }
+    Ok(serde_json::to_string_pretty(&snapshot)?)
 }
 
 /// Deserializes a `BaselineSnapshot` from JSON, preserving backwards compatibility for
 /// partial payloads via `#[serde(default)]` and backfilling `core_pmc_slots` / `mux_groups`.
 pub fn deserialize_baseline_json(input: &str) -> Result<BaselineSnapshot> {
     let mut snapshot: BaselineSnapshot = serde_json::from_str(input)?;
+    let payload: serde_json::Value = serde_json::from_str(input)?;
     if !snapshot.counters.present.is_empty() {
-        let payload: serde_json::Value = serde_json::from_str(input)?;
         let fields = serde_json::to_value(&snapshot.counters)?;
         for name in &snapshot.counters.present {
             anyhow::ensure!(
@@ -368,17 +395,17 @@ pub fn deserialize_baseline_json(input: &str) -> Result<BaselineSnapshot> {
             );
         }
     }
-    if !snapshot.enabled_packs.is_empty()
-        && (snapshot.core_pmc_slots == 0 || snapshot.mux_groups == 0)
-    {
-        if let Ok(plan) = pack_core_pmcs(&snapshot.enabled_packs) {
-            if snapshot.core_pmc_slots == 0 {
-                snapshot.core_pmc_slots = plan.core_slots;
-            }
-            if snapshot.mux_groups == 0 {
-                snapshot.mux_groups = plan.mux_groups;
-            }
-        }
+    if let Some((slots, groups)) = snapshot.validated_plan()? {
+        anyhow::ensure!(
+            payload.get("core_pmc_slots").is_none() || snapshot.core_pmc_slots == slots,
+            "Baseline core_pmc_slots does not match enabled packs"
+        );
+        anyhow::ensure!(
+            payload.get("mux_groups").is_none() || snapshot.mux_groups == groups,
+            "Baseline mux_groups does not match enabled packs"
+        );
+        snapshot.core_pmc_slots = slots;
+        snapshot.mux_groups = groups;
     }
     Ok(snapshot)
 }
@@ -435,8 +462,13 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         .filter(|pack| current.enabled_packs.contains(pack))
         .collect();
     let same_cycle_source = baseline.counters.has("aperf") == current.counters.has("aperf");
-    let comparable =
-        baseline.is_measured() && current.is_measured() && baseline.same_cpu_scope(current);
+    let baseline_plan = baseline.validated_plan();
+    let current_plan = current.validated_plan();
+    let comparable = baseline.is_measured()
+        && current.is_measured()
+        && baseline.same_cpu_scope(current)
+        && baseline_plan.is_ok()
+        && current_plan.is_ok();
 
     let mut deltas = Vec::with_capacity(24);
     let mut skipped_metrics = Vec::new();
@@ -569,34 +601,39 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         }
     }
 
-    let mux_diff_warning = baseline.mux_groups != current.mux_groups;
-    let mux_diff_reason = mux_diff_warning.then(|| {
-        format!(
-            "MUX DIFF: baseline used {} mux group(s) vs current {} mux group(s)",
-            baseline.mux_groups, current.mux_groups
-        )
-    });
-
-    let ipc_delta_pct = deltas
-        .iter()
-        .find(|delta| delta.key == "ipc")
-        .and_then(|delta| delta.delta_pct);
-    let small_delta_mux_warning = !mux_diff_warning
-        && current.mux_groups >= 2
-        && ipc_delta_pct.is_some_and(|delta| delta.abs() < 3.0);
-    let small_delta_reason = small_delta_mux_warning.then(|| {
-        format!(
-            "IPC delta ({:+.2}%) is under 3.0% noise floor under {}-mux scheduling",
-            ipc_delta_pct.unwrap_or_default(),
-            current.mux_groups
-        )
-    });
+    let mut mux_diff_reason = None;
+    let mut small_delta_reason = None;
+    if comparable {
+        if let (Ok(Some((_, bg))), Ok(Some((_, cg)))) = (baseline_plan, current_plan) {
+            if bg != cg {
+                mux_diff_reason = Some(format!(
+                    "MUX DIFF: baseline used {bg} mux group(s) vs current {cg} mux group(s)"
+                ));
+            } else if cg >= 2 {
+                let affected: Vec<_> = deltas
+                    .iter()
+                    .filter_map(|delta| {
+                        delta
+                            .delta_pct
+                            .filter(|pct| pct.abs() < 3.0)
+                            .map(|pct| format!("{} ({pct:+.2}%)", delta.label))
+                    })
+                    .collect();
+                if !affected.is_empty() {
+                    small_delta_reason = Some(format!(
+                        "Deltas below 3.0% noise floor with {cg} mux groups: {}",
+                        affected.join(", ")
+                    ));
+                }
+            }
+        }
+    }
 
     BaselineDiff {
         baseline_name: baseline.name.clone(),
-        mux_diff_warning,
+        mux_diff_warning: mux_diff_reason.is_some(),
         mux_diff_reason,
-        small_delta_mux_warning,
+        small_delta_mux_warning: small_delta_reason.is_some(),
         small_delta_reason,
         deltas,
         skipped_metrics,

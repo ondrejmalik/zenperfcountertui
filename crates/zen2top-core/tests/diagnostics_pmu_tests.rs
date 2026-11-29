@@ -507,6 +507,88 @@ fn measurement_hygiene_detects_mux_diff_and_sub_3pct_mux_noise() {
 }
 
 #[test]
+fn measurement_hygiene_uses_canonical_comparison_over_legacy_ipc() {
+    use zen2top_core::baseline::{compare_baselines, BaselineSnapshot, RawCumulativeCounters};
+
+    let packs = [
+        MetricPack::DcDemand,
+        MetricPack::DcHwpf,
+        MetricPack::Branches,
+        MetricPack::L1L2Dc,
+    ];
+    let baseline = BaselineSnapshot {
+        enabled_packs: packs.to_vec(),
+        core_pmc_slots: 8,
+        mux_groups: 2,
+        sample_count: 10,
+        elapsed_sec: 10.0,
+        counters: RawCumulativeCounters {
+            cpu_ids: [0].into_iter().collect(),
+            present: ["inst", "aperf", "branch_miss"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            inst: 1000,
+            aperf: 1000,
+            branch_miss: 100,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut current = baseline.clone();
+    current.counters.aperf = 2000;
+    current.counters.branch_miss = 101;
+    let mut input = base_pmu_input(&packs);
+    input.baseline_mux_groups = Some(1); // stale legacy metadata must not override the comparison
+    input.baseline_ipc = Some(1.5);
+    input.baseline_diff = Some(compare_baselines(&baseline, &current));
+    let report = DiagnosticEngine::evaluate(&input);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "pmu.hygiene_small_delta_mux")
+        .unwrap();
+    assert_eq!(
+        finding.key_metric,
+        input
+            .baseline_diff
+            .as_ref()
+            .unwrap()
+            .small_delta_reason
+            .as_ref()
+            .unwrap()
+            .as_str()
+    );
+    assert!(finding.key_metric.contains("Branch Miss MPKI (+1.00%)"));
+    assert!(!report
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "pmu.hygiene_mux_mismatch"));
+
+    current.counters.present.remove("branch_miss");
+    input.baseline_diff = Some(compare_baselines(&baseline, &current));
+    assert!(!DiagnosticEngine::evaluate(&input)
+        .findings
+        .iter()
+        .any(|f| f.rule_id.starts_with("pmu.hygiene_")));
+
+    current.enabled_packs = vec![MetricPack::Branches];
+    current.core_pmc_slots = 2;
+    current.mux_groups = 1;
+    input.mux_groups = 1;
+    input.baseline_diff = Some(compare_baselines(&baseline, &current));
+    let report = DiagnosticEngine::evaluate(&input);
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "pmu.hygiene_mux_mismatch"));
+    assert!(!report
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "pmu.hygiene_small_delta_mux"));
+}
+
+#[test]
 fn micro_arch_cross_ccx_and_serialized_locks_are_pack_gated() {
     let mut input = base_pmu_input(&[MetricPack::CrossCcxLocks]);
     input.dc_cross_ccx_mpki = 6.0;

@@ -220,6 +220,69 @@ fn capture(
 }
 
 #[test]
+fn headless_advisor_and_baseline_share_non_ipc_mux_warning() {
+    let packs = vec![
+        MetricPack::DcDemand,
+        MetricPack::DcHwpf,
+        MetricPack::Branches,
+        MetricPack::L1L2Dc,
+    ];
+    let baseline = BaselineSnapshot {
+        elapsed_sec: 10.0,
+        sample_count: 10,
+        enabled_packs: packs.clone(),
+        core_pmc_slots: 8,
+        mux_groups: 2,
+        counters: RawCumulativeCounters {
+            cpu_ids: [0].into_iter().collect(),
+            present: ["inst", "aperf", "branch_miss"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            inst: 40_000_000_000,
+            aperf: 40_000_000_000,
+            branch_miss: 1_000_000_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut req = CaptureRequest {
+        duration_sec: 10,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        packs: Some(packs),
+        baseline: Some(baseline),
+        ..Default::default()
+    };
+    let csv = "cpu,inst,aperf,mperf,branches,branch_miss\n0,4000000000,2000000000,1900000000,500000000,101000000\n";
+    let samples = || (1..=10).map(|i| sample(i * 1000, 1, Some(csv), None));
+    let report = capture(&req, samples());
+    assert!(report.advisor.evidence_gate_passed);
+    let diff = report.baseline_diff.unwrap();
+    assert!(diff.small_delta_mux_warning);
+    let reason = diff.small_delta_reason.unwrap();
+    assert!(reason.contains("Branch Miss MPKI (+1.00%)"));
+    assert!(!reason.contains("IPC"));
+    let finding = report
+        .advisor
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "pmu.hygiene_small_delta_mux")
+        .unwrap();
+    assert_eq!(finding.key_metric, reason);
+
+    req.baseline.as_mut().unwrap().mux_groups = 1;
+    let report = capture(&req, samples());
+    let diff = report.baseline_diff.unwrap();
+    assert!(diff.deltas.is_empty());
+    assert!(!diff.mux_diff_warning && !diff.small_delta_mux_warning);
+    assert!(!report
+        .advisor
+        .findings
+        .iter()
+        .any(|f| f.rule_id.starts_with("pmu.hygiene_")));
+}
+
+#[test]
 fn capture_rejects_unidentified_or_incomplete_cpu_scope_and_overlapping_samples() {
     let req = CaptureRequest {
         duration_sec: 10,
