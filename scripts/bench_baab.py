@@ -8,6 +8,7 @@ Usage:
     # Compare baseline command A vs candidate command B (8 pairs = 16 blocks in B A A B order):
     python scripts/bench_baab.py \
         --name "csv_parse_1000" \
+        --mode stdout --unit ns \
         --profile release \
         --cmd-a "./.local/bench-target-a/release/bench_probe" \
         --cmd-b "./.local/bench-target-b/release/bench_probe" \
@@ -36,9 +37,8 @@ if os.name == "nt":
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parents[1]
-FLOAT_RE = re.compile(r"[-+]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|nan|inf(?:inity)?)", re.IGNORECASE)
 FENCE = "`" * 3
-EVIDENCE_FORMAT = "baab v2"
+EVIDENCE_FORMAT = "baab v3"
 MAX_ABS_FLOOR_MS = 0.05
 MAX_REL_FLOOR = 0.02
 MAX_PAIRS = 100
@@ -47,6 +47,7 @@ MAX_PAIRS = 100
 @dataclass
 class AbResult:
     metric: str
+    mode: str
     unit: str
     pairs: int
     a_median: float
@@ -74,6 +75,34 @@ def observation(value: float) -> float:
     if value < 0:
         raise ValueError("benchmark costs must be nonnegative")
     return value
+
+
+def validate_measurement(mode: str, unit: str) -> None:
+    if mode not in ("stdout", "wall"):
+        raise ValueError("measurement mode must be stdout or wall")
+    if not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9/_.-]*", unit):
+        raise ValueError("measurement unit must be an explicit unit token")
+    if mode == "wall" and unit != "ms":
+        raise ValueError("wall measurement requires unit ms")
+
+
+def evidence_blocks(res: AbResult) -> list[dict]:
+    return [{"arm": arm, "value": value, "mode": res.mode, "unit": res.unit}
+            for arm, value in res.blocks]
+
+
+def decode_blocks(blocks: list[dict], mode: str, unit: str) -> list[tuple[str, float]]:
+    validate_measurement(mode, unit)
+    if not isinstance(blocks, list) or not 12 <= len(blocks) <= MAX_PAIRS * 2:
+        raise ValueError("invalid benchmark blocks")
+    result = []
+    for block in blocks:
+        if not isinstance(block, dict) or set(block) != {"arm", "value", "mode", "unit"}:
+            raise ValueError("invalid benchmark block shape")
+        if block["mode"] != mode or block["unit"] != unit:
+            raise ValueError("benchmark block measurement mode or unit mismatch")
+        result.append((block["arm"], observation(block["value"])))
+    return result
 
 
 def validate_floors(unit: str, abs_floor: float | None, rel_floor: float) -> tuple[float, float]:
@@ -136,10 +165,13 @@ def evaluate_baab(
     unit: str = "ms",
     abs_floor: float | None = None,
     rel_floor: float = MAX_REL_FLOOR,
+    *,
+    mode: str,
 ) -> AbResult:
     """Evaluate a sequence of [('B', val), ('A', val), ('A', val), ('B', val), ...] blocks."""
     if not blocks or len(blocks) % 2 != 0:
         raise ValueError("blocks must contain a nonempty sequence of complete pairs")
+    validate_measurement(mode, unit)
     abs_floor, rel_floor = validate_floors(unit, abs_floor, rel_floor)
     pairs = len(blocks) // 2
     if pairs > MAX_PAIRS:
@@ -188,6 +220,7 @@ def evaluate_baab(
     if wk is None:
         return AbResult(
             metric=metric,
+            mode=mode,
             unit=unit,
             pairs=pairs,
             a_median=a_med,
@@ -213,10 +246,11 @@ def evaluate_baab(
     # for other units, use only the dimensionless relative limit.
     relative_tolerance = rel_floor * abs(a_med)
     tolerance = min(abs_floor, relative_tolerance) if unit == "ms" else relative_tolerance
-    if ci_low <= 0.0 <= ci_high:
-        verdict = "within_noise"
-    elif max(abs(ci_low), abs(ci_high)) < tolerance:
+    interval_extent = max(abs(ci_low), abs(ci_high))
+    if interval_extent == 0.0 or interval_extent < tolerance:
         verdict = "negligible"
+    elif ci_low <= 0.0 <= ci_high:
+        verdict = "inconclusive"
     elif ci_low > 0.0:
         verdict = "slower"
     else:
@@ -224,6 +258,7 @@ def evaluate_baab(
 
     return AbResult(
         metric=metric,
+        mode=mode,
         unit=unit,
         pairs=pairs,
         a_median=a_med,
@@ -241,23 +276,37 @@ def evaluate_baab(
     )
 
 
-def measure_one_sample(cmd: str) -> float:
-    """Run cmd once; if stdout ends with a number or JSON {'value': X}, use it; else use wall time in ms."""
+def strict_json(text: str):
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate measurement field: {key}")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError(f"invalid JSON constant: {value}")
+
+    return json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+
+
+def measure_one_sample(cmd: str, *, mode: str, unit: str) -> float:
+    """Measure only the selected source; stdout requires a final JSON value and unit."""
+    validate_measurement(mode, unit)
     args = shlex.split(cmd, posix=(sys.platform != "win32"))
-    t0 = time.perf_counter()
+    if mode == "wall":
+        t0 = time.perf_counter()
+        subprocess.run(args, capture_output=True, check=True)
+        return observation((time.perf_counter() - t0) * 1000.0)
     res = subprocess.run(args, capture_output=True, text=True, check=True)
-    wall_ms = (time.perf_counter() - t0) * 1000.0
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-    if lines:
-        last = lines[-1]
-        if last.startswith("{"):
-            data = json.loads(last)
-            if not isinstance(data, dict) or "value" not in data:
-                raise ValueError("benchmark JSON output must contain a numeric value")
-            return observation(data["value"])
-        if m := FLOAT_RE.fullmatch(last):
-            return observation(float(m.group(0)))
-    return observation(wall_ms)
+    if not lines:
+        raise ValueError("missing benchmark stdout measurement")
+    data = strict_json(lines[-1])
+    if not isinstance(data, dict) or "value" not in data or data.get("unit") != unit:
+        raise ValueError("benchmark stdout requires a numeric value and matching unit")
+    return observation(data["value"])
 
 
 def run_baab_schedule(
@@ -266,15 +315,20 @@ def run_baab_schedule(
     pairs: int = 8,
     samples_per_block: int = 15,
     warmup_samples: int = 3,
+    *,
+    mode: str,
+    unit: str,
 ) -> list[tuple[str, float]]:
+    validate_measurement(mode, unit)
     blocks: list[tuple[str, float]] = []
     for p in range(pairs):
         order = ("B", "A") if p % 2 == 0 else ("A", "B")
         for arm in order:
             cmd = cmd_a if arm == "A" else cmd_b
             for _ in range(warmup_samples):
-                observation(measure_one_sample(cmd))
-            samples = [observation(measure_one_sample(cmd)) for _ in range(samples_per_block)]
+                observation(measure_one_sample(cmd, mode=mode, unit=unit))
+            samples = [observation(measure_one_sample(cmd, mode=mode, unit=unit))
+                       for _ in range(samples_per_block)]
             blocks.append((arm, finite(statistics.median(samples), "block median")))
     return blocks
 
@@ -306,10 +360,11 @@ def format_markdown_report(
         f"env: {env_string(profile)}",
         f"pairs: {res.pairs}",
         f"metric: {res.metric}",
+        f"mode: {res.mode}",
         f"unit: {res.unit}",
         f"abs_floor: {res.abs_floor!r}",
         f"rel_floor: {res.rel_floor!r}",
-        f"blocks: {json.dumps(res.blocks, allow_nan=False, separators=(',', ':'))}",
+        f"blocks: {json.dumps(evidence_blocks(res), allow_nan=False, separators=(',', ':'))}",
         f"diff: {res.diff!r} {res.unit}",
         f"ci95: {json.dumps(res.ci95, allow_nan=False)}",
         f"verdict: {res.verdict}",
@@ -325,29 +380,29 @@ def self_test() -> int:
         for idx, arm in enumerate(order):
             t = 2 * p + idx
             drift_blocks.append((arm, 10.0 + 0.1 * t))
-    r_drift = evaluate_baab(drift_blocks)
+    r_drift = evaluate_baab(drift_blocks, mode="wall")
     assert abs(r_drift.diff) < 1e-9, f"Expected drift cancellation diff=0, got {r_drift.diff}"
-    assert r_drift.verdict == "within_noise", f"Expected within_noise, got {r_drift.verdict}"
+    assert r_drift.verdict == "inconclusive", f"Expected inconclusive, got {r_drift.verdict}"
 
     reg_blocks: list[tuple[str, float]] = []
     for p in range(8):
         order = ("B", "A") if p % 2 == 0 else ("A", "B")
         for arm in order:
             reg_blocks.append((arm, 10.0 if arm == "A" else 11.5))
-    r_reg = evaluate_baab(reg_blocks)
+    r_reg = evaluate_baab(reg_blocks, mode="wall")
     assert r_reg.verdict == "slower", f"Expected slower, got {r_reg.verdict}"
     assert math.isclose(r_reg.diff, 1.5, abs_tol=1e-6)
 
     fast_blocks = [(arm, 10.0 if arm == "A" else 8.8) for arm, _ in reg_blocks]
     fast_blocks[0] = ("B", 7.2)
-    r_fast = evaluate_baab(fast_blocks)
+    r_fast = evaluate_baab(fast_blocks, mode="wall")
     assert r_fast.verdict == "faster", f"Expected faster, got {r_fast.verdict}"
     assert r_fast.first_block_outside_range is True
 
     tiny_regression = [(arm, 0.001 if arm == "A" else 0.002) for arm, _ in reg_blocks]
-    assert evaluate_baab(tiny_regression).verdict == "slower"
+    assert evaluate_baab(tiny_regression, mode="wall").verdict == "slower"
     try:
-        evaluate_baab(reg_blocks, rel_floor=1.0)
+        evaluate_baab(reg_blocks, rel_floor=1.0, mode="wall")
     except ValueError:
         pass
     else:
@@ -361,7 +416,8 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="Run built-in statistical verification")
     parser.add_argument("--name", default="hot_path")
     parser.add_argument("--metric", default="latency")
-    parser.add_argument("--unit", default="ms")
+    parser.add_argument("--mode", choices=("stdout", "wall"), help="Shared measurement source for both arms")
+    parser.add_argument("--unit", help="Shared unit; wall requires ms; stdout JSON must declare this unit")
     parser.add_argument("--profile", default="release", help="Build profile used for both arms (e.g. release)")
     parser.add_argument("--base", default="origin/main", help="Git ref for baseline arm A")
     parser.add_argument("--cmd-a", help="Baseline A command")
@@ -383,24 +439,32 @@ def main() -> int:
     if not 6 <= args.pairs <= MAX_PAIRS or args.samples_per_block < 1 or args.warmup_samples < 0:
         parser.error("Require at least six pairs, a positive block size, and nonnegative warmup")
     try:
+        validate_measurement(args.mode, args.unit)
         args.abs_floor, args.rel_floor = validate_floors(args.unit, args.abs_floor, args.rel_floor)
     except ValueError as error:
         parser.error(str(error))
 
     head_sha, base_sha, dirty = git_meta(args.base)
-    blocks = run_baab_schedule(
-        args.cmd_a,
-        args.cmd_b,
-        pairs=args.pairs,
-        samples_per_block=args.samples_per_block,
-        warmup_samples=args.warmup_samples,
-    )
+    try:
+        blocks = run_baab_schedule(
+            args.cmd_a,
+            args.cmd_b,
+            pairs=args.pairs,
+            samples_per_block=args.samples_per_block,
+            warmup_samples=args.warmup_samples,
+            mode=args.mode,
+            unit=args.unit,
+        )
+    except (ValueError, OverflowError, subprocess.SubprocessError, OSError) as error:
+        print(f"Benchmark measurement failed: {error}", file=sys.stderr)
+        return 1
     res = evaluate_baab(
         blocks,
         metric=args.metric,
         unit=args.unit,
         abs_floor=args.abs_floor,
         rel_floor=args.rel_floor,
+        mode=args.mode,
     )
     final_head, final_base, final_dirty = git_meta(args.base)
     dirty = dirty or final_dirty or final_head != head_sha or final_base != base_sha
@@ -413,12 +477,14 @@ def main() -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "format": "agent-baab-benchmark-report",
-            "version": 3,
+            "version": 4,
             "name": args.name,
             "base_sha": base_sha,
             "head_sha": head_sha,
             "dirty": dirty,
             "profile": args.profile,
+            "mode": res.mode,
+            "unit": res.unit,
             "created": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "hardware": {
                 "os": platform.system().lower(),
@@ -426,13 +492,16 @@ def main() -> int:
                 "cpu_count": os.cpu_count(),
                 "env": env_string(args.profile),
             },
-            "blocks": [{"arm": arm, "value": val} for arm, val in blocks],
+            "blocks": evidence_blocks(res),
             "ab": asdict(res),
         }
         args.out.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     if dirty:
         print("Benchmark evidence invalid: dirty tree or revision changed during measurement.", file=sys.stderr)
+        return 1
+    if res.verdict == "inconclusive":
+        print("Benchmark inconclusive: collect additional representative evidence; no performance pass.", file=sys.stderr)
         return 1
     if res.verdict == "slower" and not args.allow_slower:
         print(
