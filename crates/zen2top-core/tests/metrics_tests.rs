@@ -322,6 +322,88 @@ CCX 1,1000,500,1000,100
 }
 
 #[test]
+fn ccx_summary_uses_local_clocks_instead_of_parser_global_frequency() {
+    let core = parse_report_core_csv(
+        "cpu,inst,aperf,mperf\n0,8000000000,4000000000,3800000000\n6,2000000000,2000000000,3800000000\n",
+        &CsvSampleOptions::default(),
+    )
+    .unwrap();
+    let l3_csv = "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,1000,100,500,100\n1,1000,500,500,100\n";
+    for global_ghz in [4.0, 0.0, f64::NAN] {
+        let mut l3 = parse_report_l3_csv(l3_csv, global_ghz).unwrap();
+        for row in &l3.per_ccx {
+            assert_eq!(row.lat_cyc, 80.0);
+            assert_eq!(row.lat_ns_valid, global_ghz == 4.0);
+            if row.lat_ns_valid {
+                approx(row.lat_ns, 20.0);
+            }
+        }
+        l3.per_ccx.reverse();
+        let out = summarize_ccx(&core, &l3);
+        assert_eq!(out.len(), 2);
+        let expected = [(0, 4.0, 90.0, 20.0), (1, 2.0, 50.0, 40.0)];
+        for (row, (id, ghz, hit, ns)) in out.iter().zip(expected) {
+            assert_eq!(row.ccx_id, id);
+            approx(row.eff_ghz.unwrap(), ghz);
+            approx(row.l3_hit_pct.unwrap(), hit);
+            assert_eq!(row.l3_lat_cyc, Some(80.0));
+            approx(row.l3_lat_ns.unwrap(), ns);
+        }
+    }
+}
+
+#[test]
+fn ccx_summary_requires_valid_local_latency_and_clock() {
+    let core = parse_report_core_csv(
+        "cpu,inst,aperf,mperf\n0,8000000000,4000000000,3800000000\n",
+        &CsvSampleOptions::default(),
+    )
+    .unwrap();
+    let l3 = parse_report_l3_csv(
+        "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,1000,100,500,100\n",
+        4.0,
+    )
+    .unwrap();
+    for (valid, ghz) in [
+        (false, 4.0),
+        (true, 0.0),
+        (true, -1.0),
+        (true, f64::NAN),
+        (true, f64::INFINITY),
+    ] {
+        let mut invalid_core = core.clone();
+        invalid_core.ccx_totals[0].valid.eff_ghz = valid;
+        invalid_core.ccx_totals[0].eff_ghz = ghz;
+        let row = summarize_ccx(&invalid_core, &l3)[0];
+        approx(row.l3_hit_pct.unwrap(), 90.0);
+        assert_eq!(row.l3_lat_cyc, Some(80.0));
+        assert_eq!(row.l3_lat_ns, None);
+    }
+    for (valid, cycles) in [
+        (false, 80.0),
+        (true, -1.0),
+        (true, f64::NAN),
+        (true, f64::INFINITY),
+        (true, 0.0),
+    ] {
+        let mut invalid_l3 = l3.clone();
+        invalid_l3.per_ccx[0].lat_cyc_valid = valid;
+        invalid_l3.per_ccx[0].lat_cyc = cycles;
+        let row = summarize_ccx(&core, &invalid_l3)[0];
+        approx(row.l3_hit_pct.unwrap(), 90.0);
+        approx(row.eff_ghz.unwrap(), 4.0);
+        assert_eq!(row.l3_lat_ns, (valid && cycles == 0.0).then_some(0.0));
+        if !valid {
+            assert_eq!(row.l3_lat_cyc, None);
+        }
+    }
+    let row = summarize_ccx(&core, &ParsedL3Csv::default())[0];
+    assert_eq!(row.l3_hit_pct, None);
+    assert_eq!(row.l3_lat_cyc, None);
+    assert_eq!(row.l3_lat_ns, None);
+}
+
+#[test]
 fn selected_but_unmeasured_retiring_is_not_exact() {
     let counters = CoreCounters {
         inst: 1000.0,

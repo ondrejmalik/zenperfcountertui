@@ -576,15 +576,19 @@ pub fn summarize_ccx(core: &ParsedCoreCsv, l3: &ParsedL3Csv) -> Vec<CcxSummary> 
             let ccx_id = a.ccx_id?;
             let l3_row = l3.per_ccx.iter().find(|r| r.ccx_id == ccx_id);
             let c = &a.counters;
+            let eff_ghz = a.valid.eff_ghz.then_some(a.eff_ghz);
+            let l3_lat_cyc = l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc);
             Some(CcxSummary {
                 ccx_id,
                 cpu_count: a.cpu_count,
                 ipc: a.valid.ipc.then_some(a.ipc),
-                eff_ghz: a.valid.eff_ghz.then_some(a.eff_ghz),
+                eff_ghz,
                 c0_pct: a.valid.c0_pct.then_some(a.c0_pct),
                 l3_hit_pct: l3_row.filter(|r| r.hit_valid).map(|r| r.l3_hit_pct),
-                l3_lat_cyc: l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
-                l3_lat_ns: l3_row.filter(|r| r.lat_ns_valid).map(|r| r.lat_ns),
+                l3_lat_cyc,
+                l3_lat_ns: l3_lat_cyc
+                    .zip(eff_ghz)
+                    .and_then(|(cycles, ghz)| checked_ratio(cycles, ghz)),
                 dram_mpki: observed_count(c, CounterId::Inst, c.inst)
                     .zip(observed_count(c, CounterId::DcDemDram, c.dc_dem_dram))
                     .and_then(|(inst, events)| checked_ratio(events * 1000.0, inst)),
