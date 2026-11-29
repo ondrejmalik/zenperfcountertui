@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
 from scripts import batch_integrate  # noqa: E402
 
 BASE = "1" * 40
+HEAD = "2" * 40
 
 
 class BatchIntegrationTests(unittest.TestCase):
@@ -56,8 +57,22 @@ class BatchIntegrationTests(unittest.TestCase):
     def test_successful_full_batch(self):
         self.assertEqual(self.check_subset((1, 2), {(1, 2)}, (1, 2)), [(1, 2)])
 
+    def test_integrates_the_checked_commit_not_a_mutable_ref(self):
+        pr = {"number": 1, "headRefOid": HEAD}
+        calls = []
+
+        def git(cmd, check=True):
+            calls.append(cmd)
+            stdout = HEAD + "\n" if cmd == ["git", "rev-parse", "refs/batch/pr-1"] else ""
+            return SimpleNamespace(stdout=stdout, stderr="", returncode=0)
+
+        with patch.object(batch_integrate, "run", side_effect=git):
+            self.assertEqual(batch_integrate.test_subset([pr], BASE), (True, "ok"))
+        self.assertEqual(calls[0], ["git", "checkout", "-B", "agent-batch-integration", BASE])
+        self.assertIn(["git", "merge", "--no-ff", "--no-edit", HEAD], calls)
+
     def test_main_status_reports_combined_failure(self):
-        prs = [{"number": 1}, {"number": 2}]
+        prs = [{"number": 1, "headRefOid": HEAD}, {"number": 2, "headRefOid": "3" * 40}]
         for combined_passes in (False, True):
             with self.subTest(combined_passes=combined_passes):
                 def oracle(candidate, base_sha):
@@ -81,6 +96,7 @@ class BatchIntegrationTests(unittest.TestCase):
                 self.assertIn(f"on {BASE}", out.getvalue())
                 expected = "[1, 2]" if combined_passes else "[1]"
                 self.assertIn(f"verified passing subset = {expected}", out.getvalue())
+                self.assertIn(f"PR #1: {HEAD}", out.getvalue())
 
 
 if __name__ == "__main__":

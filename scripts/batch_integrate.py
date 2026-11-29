@@ -121,7 +121,7 @@ def test_subset(prs: list[dict], base_sha: str) -> tuple[bool, str]:
         actual_head = run(["git", "rev-parse", f"refs/batch/pr-{num}"]).stdout.strip()
         if actual_head != pr["headRefOid"]:
             return False, f"PR #{num} changed after selection."
-        merge = run(["git", "merge", "--no-ff", "--no-edit", f"refs/batch/pr-{num}"], check=False)
+        merge = run(["git", "merge", "--no-ff", "--no-edit", actual_head], check=False)
         if merge.returncode != 0:
             run(["git", "merge", "--abort"], check=False)
             return False, f"Merge conflict integrating PR #{num}:\n{merge.stderr}"
@@ -175,6 +175,8 @@ def main() -> int:
     print(f"batch_integrate: testing batch {[p['number'] for p in candidates]} on {base_sha}...")
     passing = isolate_passing_subset(candidates, base_sha)
     print(f"batch_integrate: verified passing subset = {[p['number'] for p in passing]}")
+    for pr in passing:
+        print(f"  PR #{pr['number']}: {pr['headRefOid']}")
 
     return 0 if len(passing) == len(candidates) else 1
 
