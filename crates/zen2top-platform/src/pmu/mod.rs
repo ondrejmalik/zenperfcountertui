@@ -105,9 +105,14 @@ impl<B: PmuBackend> PmuCoordinator<B> {
         guard.finish(result)
     }
 
-    /// Stops the underlying PMU backend.
+    /// Stops the underlying PMU backend and checks the observable stop postcondition.
     pub fn stop(&mut self) -> anyhow::Result<()> {
-        self.backend.stop()
+        self.backend.stop()?;
+        anyhow::ensure!(
+            !self.backend.is_running(),
+            "Primary PMU backend is still running after stop."
+        );
+        Ok(())
     }
 
     /// Polls the next sample from the underlying PMU backend.
