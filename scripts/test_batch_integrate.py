@@ -13,20 +13,23 @@ if str(ROOT) not in sys.path:
 
 from scripts import batch_integrate  # noqa: E402
 
+BASE = "1" * 40
+
 
 class BatchIntegrationTests(unittest.TestCase):
     def check_subset(self, numbers, passing_sets, expected):
         candidates = [{"number": n} for n in numbers]
         calls = []
 
-        def oracle(prs):
+        def oracle(prs, base_sha):
+            self.assertEqual(base_sha, BASE)
             key = tuple(pr["number"] for pr in prs)
             calls.append(key)
             return key in passing_sets, "synthetic integration failure"
 
         with patch.object(batch_integrate, "test_subset", side_effect=oracle):
             with redirect_stdout(StringIO()):
-                result = batch_integrate.isolate_passing_subset(candidates)
+                result = batch_integrate.isolate_passing_subset(candidates, BASE)
         actual = tuple(pr["number"] for pr in result)
         self.assertEqual(actual, expected)
         if actual:
@@ -57,18 +60,25 @@ class BatchIntegrationTests(unittest.TestCase):
         prs = [{"number": 1}, {"number": 2}]
         for combined_passes in (False, True):
             with self.subTest(combined_passes=combined_passes):
-                def oracle(candidate):
+                def oracle(candidate, base_sha):
+                    self.assertEqual(base_sha, BASE)
                     return len(candidate) == 1 or combined_passes, "combined CI failure"
+
+                def git(cmd):
+                    if cmd == ["git", "rev-parse", "--verify", "origin/main^{commit}"]:
+                        return SimpleNamespace(stdout=BASE + "\n")
+                    return SimpleNamespace(stdout="")
                 out = StringIO()
                 with (
                     patch("sys.argv", ["batch_integrate.py", "--goal-label", "goal:test", "--dry-run"]),
-                    patch.object(batch_integrate, "run", return_value=SimpleNamespace(stdout="")),
+                    patch.object(batch_integrate, "run", side_effect=git),
                     patch.object(batch_integrate, "fetch_eligible_prs", return_value=prs),
                     patch.object(batch_integrate, "test_subset", side_effect=oracle),
                     redirect_stdout(out),
                 ):
                     status = batch_integrate.main()
                 self.assertEqual(status, 0 if combined_passes else 1)
+                self.assertIn(f"on {BASE}", out.getvalue())
                 expected = "[1, 2]" if combined_passes else "[1]"
                 self.assertIn(f"verified passing subset = {expected}", out.getvalue())
 
