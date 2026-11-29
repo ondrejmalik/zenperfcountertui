@@ -22,7 +22,7 @@
 
 ## 3. Ready Implementation Queue
 
-| Issue | Priority | Touch Scope | Depends On | Est. Prod LOC | Status |
+| Issue | Priority | Touch Scope | Depends On | Verification Oracle | Status |
 | --- | --- | --- | --- | --- | --- |
 | *(none)* | | | | | |
 

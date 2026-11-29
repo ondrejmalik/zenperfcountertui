@@ -60,6 +60,7 @@ pub struct ObservedModule {
 #[serde(default)]
 pub struct AllocatorObservation {
     pub modules: Vec<ObservedModule>,
+    /// Verified PE allocation imports; a loaded CRT module alone does not establish these.
     pub has_crt_malloc: bool,
     pub has_heap_alloc: bool,
     pub has_virtual_alloc: bool,
@@ -186,7 +187,12 @@ fn detect_kind(o: &AllocatorObservation) -> Hit {
         (true, _, _, _) => (da, None, "PE IAT VirtualAlloc + Private RW profile", None),
         (_, true, _, c) => (sc, None, "PE IAT CRT / HeapAlloc", c),
         (_, _, true, _) => (da, None, "Private RW reservation profile", None),
-        (_, _, _, Some(m)) => (sc, None, "Loaded CRT module", Some(m)),
+        (_, _, _, Some(m)) => (
+            uf,
+            None,
+            "Loaded CRT module without verified allocation imports",
+            Some(m),
+        ),
         _ => (uf, None, "Layer 1 fallback (no CRT/allocator signal)", None),
     }
 }
@@ -196,16 +202,28 @@ pub fn classify_layer1(obs: &AllocatorObservation) -> AllocatorReport {
     use {AllocatorKind::*, RminjectMode::*, RminjectState::*};
     let (kind, detected_label, detection_method, matched_module) = detect_kind(obs);
     let label = detected_label.unwrap_or_else(|| kind.generic_label().into());
-    let available_ram_pct = obs.avail_phys_pct.clamp(0.0, 100.0);
+    let ram_observed = obs.total_ram_gib.is_finite()
+        && obs.total_ram_gib > 0.0
+        && (0.0..=100.0).contains(&obs.avail_phys_pct);
+    let available_ram_pct = if ram_observed {
+        obs.avail_phys_pct
+    } else {
+        0.0
+    };
     let has_lock_memory_privilege = obs.has_lock_memory_privilege;
-    let max_safe_gib = (obs.total_ram_gib.max(0.0) * available_ram_pct * 0.0045)
-        .floor()
-        .max(1.0) as u32;
+    let max_safe_gib = if ram_observed {
+        (obs.total_ram_gib * (available_ram_pct * 0.0045)).floor() as u32
+    } else {
+        0
+    };
     let w1 = "SeLockMemoryPrivilege missing (--large locked out)";
     let w2 = format!("Available RAM < 20% ({available_ram_pct:.1}% free; --large locked out)");
     let warnings: Vec<_> = [
         (!has_lock_memory_privilege).then(|| w1.into()),
-        (available_ram_pct < 20.0).then_some(w2),
+        (ram_observed && available_ram_pct < 20.0).then_some(w2),
+        (!ram_observed).then(|| "RAM availability unverified (--large locked out)".into()),
+        (ram_observed && available_ram_pct >= 20.0 && max_safe_gib == 0)
+            .then(|| "Safe RAM budget below 1 GiB (--large locked out)".into()),
     ]
     .into_iter()
     .flatten()
@@ -219,13 +237,26 @@ pub fn classify_layer1(obs: &AllocatorObservation) -> AllocatorReport {
         (false, Mimalloc) => (AlreadyMimalloc, false, m_mim),
         (false, ManagedJitRuntime) => (GcVirtualAlloc, false, m_gc),
         (false, StandardCrtHeapAlloc) => (Eligible, true, String::new()),
+        (false, UnknownFallback) => (
+            CustomAllocator,
+            false,
+            "Skipped: no verified CRT/HeapAlloc imports.".into(),
+        ),
         (false, _) => (CustomAllocator, false, m_cus),
     };
-    let estimated_gib =
-        ((obs.peak_ws_mib.max(obs.ws_mib).max(512.0) * 1.25) / 1024.0).ceil() as u32;
-    let can_huge = can_relaunch && has_lock_memory_privilege && available_ram_pct >= 20.0;
+    let observed_ws = [obs.peak_ws_mib, obs.ws_mib]
+        .into_iter()
+        .filter(|ws| ws.is_finite() && *ws > 0.0)
+        .fold(0.0_f64, f64::max);
+    let estimated_gib = ((observed_ws * 1.25) / 1024.0).ceil() as u32;
+    let can_huge = can_relaunch
+        && has_lock_memory_privilege
+        && ram_observed
+        && available_ram_pct >= 20.0
+        && max_safe_gib > 0
+        && estimated_gib > 0;
     let recommended_huge_gib = if can_huge {
-        estimated_gib.clamp(1, max_safe_gib)
+        estimated_gib.min(max_safe_gib)
     } else {
         0
     };

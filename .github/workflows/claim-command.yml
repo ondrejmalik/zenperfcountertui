@@ -12,11 +12,13 @@ permissions:
 jobs:
   claim:
     if: >-
-      startsWith(github.event.comment.body, '/claim') ||
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      (startsWith(github.event.comment.body, '/claim') ||
       startsWith(github.event.comment.body, '/unclaim') ||
+      startsWith(github.event.comment.body, '/expire-claim') ||
       startsWith(github.event.comment.body, '🤖 Agent: /expire-claim') ||
       startsWith(github.event.comment.body, '🤖 Agent: /claim') ||
-      startsWith(github.event.comment.body, '🤖 Agent: /unclaim')
+      startsWith(github.event.comment.body, '🤖 Agent: /unclaim'))
     concurrency:
       group: agent-queue-claims
       cancel-in-progress: false

@@ -6,10 +6,8 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
-import tomllib
 
 if os.name == "nt":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -18,71 +16,45 @@ if os.name == "nt":
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def discover_rust_edges_toml(root: Path = ROOT) -> list[tuple[str, str]]:
-    """Pure-Python fallback using workspace Cargo.toml files when cargo is unavailable."""
-    ws_toml = root / "Cargo.toml"
-    if not ws_toml.exists():
-        return []
-    ws_data = tomllib.loads(ws_toml.read_text(encoding="utf-8"))
-    members = ws_data.get("workspace", {}).get("members", [])
-    manifests: dict[str, dict] = {}
-    for rel in members:
-        manifest = root / rel / "Cargo.toml"
-        if manifest.exists():
-            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-            name = data.get("package", {}).get("name")
-            if name:
-                manifests[name] = data
-
-    ws_names = set(manifests.keys())
+def discover_rust_graph(root: Path = ROOT) -> tuple[set[str], list[tuple[str, str]]]:
+    """Use Cargo's actual workspace graph, including target-specific/build dependencies."""
+    res = subprocess.run(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+         "--manifest-path", str(root / "Cargo.toml")],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    meta = json.loads(res.stdout)
+    members = set(meta["workspace_members"])
+    ws_pkgs = [p for p in meta["packages"] if p["id"] in members]
+    ws_names = {p["name"] for p in ws_pkgs}
+    if not members or len(ws_names) != len(members):
+        raise ValueError("Incomplete Cargo workspace metadata")
     edges: set[tuple[str, str]] = set()
-    for src, data in manifests.items():
-        for section in ("dependencies", "build-dependencies"):
-            deps = data.get(section, {})
-            if not isinstance(deps, dict):
+    for pkg in ws_pkgs:
+        src = pkg["name"]
+        for dep in pkg["dependencies"]:
+            if dep["kind"] == "dev":
                 continue
-            for dep_key, dep_val in deps.items():
-                dst = dep_val.get("package", dep_key) if isinstance(dep_val, dict) else dep_key
-                if dst in ws_names and dst != src:
-                    edges.add((src, dst))
-    return sorted(edges)
+            dst = dep["name"]
+            if dst in ws_names and dst != src:
+                edges.add((src, dst))
+    return ws_names, sorted(edges)
 
 
-def discover_rust_edges(root: Path = ROOT) -> list[tuple[str, str]]:
-    if not (root / "Cargo.toml").exists():
-        return []
-    if shutil.which("cargo"):
-        res = subprocess.run(
-            ["cargo", "metadata", "--no-deps", "--format-version", "1"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if res.returncode == 0:
-            meta = json.loads(res.stdout)
-            members = set(meta.get("workspace_members", []))
-            ws_pkgs = [p for p in meta.get("packages", []) if p.get("id") in members]
-            ws_names = {p["name"] for p in ws_pkgs}
-            edges: set[tuple[str, str]] = set()
-            for pkg in ws_pkgs:
-                src = pkg["name"]
-                for dep in pkg.get("dependencies", []):
-                    if dep.get("kind") == "dev":
-                        continue
-                    dst = dep.get("name")
-                    if dst in ws_names and dst != src:
-                        edges.add((src, dst))
-            return sorted(edges)
-    return discover_rust_edges_toml(root)
-
-
-def validate_graph(config: dict, edges: list[tuple[str, str]]) -> list[str]:
+def validate_graph(config: dict, edges: list[tuple[str, str]], members: set[str] | None = None) -> list[str]:
     pkg_layer: dict[str, str] = config.get("packages", {})
     rules: dict[str, list[str]] = config.get("rules", {})
     exceptions = {tuple(x) for x in config.get("allowed_exceptions", [])}
     errors: list[str] = []
+
+    for package in sorted(members or set()):
+        if package not in pkg_layer or pkg_layer[package] not in rules:
+            errors.append(f"unclassified package '{package}' missing valid layer in scripts/layers.json")
 
     for src, dst in edges:
         if src == dst or (src, dst) in exceptions:
@@ -131,14 +103,18 @@ def main() -> int:
         return 1
 
     if not args.config.exists():
-        print("check_layers: negative_control passed (no scripts/layers.json present yet).")
-        return 0
+        print("check_layers: required layer configuration is missing.", file=sys.stderr)
+        return 1
 
-    config = json.loads(args.config.read_text(encoding="utf-8"))
-    declared = [tuple(e) for e in config.get("declared_edges", [])]
-    discovered = discover_rust_edges(ROOT)
-    edges = sorted(set(declared) | set(discovered))
-    errors = validate_graph(config, edges)
+    try:
+        config = json.loads(args.config.read_text(encoding="utf-8"))
+        declared = [tuple(e) for e in config.get("declared_edges", [])]
+        members, discovered = discover_rust_graph(ROOT)
+        edges = sorted(set(declared) | set(discovered))
+        errors = validate_graph(config, edges, members)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        print(f"check_layers: cannot verify workspace graph: {exc}", file=sys.stderr)
+        return 1
     for err in errors:
         print(f"check_layers: {err}", file=sys.stderr)
     print(f"check_layers: {len(errors)} violation(s) across {len(edges)} edge(s); negative control passed.")

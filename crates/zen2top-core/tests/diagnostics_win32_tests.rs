@@ -1,9 +1,31 @@
 use zen2top_core::diagnostics::{DiagnosticEngine, DiagnosticInput, EstGain, Severity};
 use zen2top_core::packs::{MetricPack, PresetId};
 
+fn set_cpu_activity(input: &mut DiagnosticInput, activity: &[f64]) {
+    use zen2top_core::diagnostics::DiagnosticCpu;
+    // Explicit synthetic topology: consecutive pairs on each half of this fixture.
+    input.cpu_topology = activity
+        .iter()
+        .enumerate()
+        .map(|(id, c0)| DiagnosticCpu {
+            logical_cpu: id as u32,
+            physical_core: (id / 2) as u32,
+            ccx: u32::from(id >= activity.len().div_ceil(2)),
+            c0_pct: *c0,
+            dpc_pct: None,
+            irq_pct: None,
+        })
+        .collect();
+    input.config.logical_cpus = activity.len();
+    if !input.has_metric("cpu_topology") {
+        input.available_metrics.push("cpu_topology".into());
+    }
+}
+
 fn base_win32_input() -> DiagnosticInput {
     DiagnosticInput {
         enabled_packs: PresetId::Balanced.packs().to_vec(),
+        available_metrics: ["avg_c0_pct"].into_iter().map(str::to_owned).collect(),
         no_pmu: true,
         sample_count: 12,
         avg_c0_pct: 55.0,
@@ -53,7 +75,7 @@ fn assert_all_win32_gains_qualitative(input: &DiagnosticInput) {
 fn gpu_bound_fires_only_when_gpu_saturated_and_cpu_below_75() {
     let mut gpu_bound = base_win32_input();
     gpu_bound.gpu_3d_pct = Some(97.0);
-    gpu_bound.core_c0_pct = vec![74.9, 30.0, 20.0];
+    set_cpu_activity(&mut gpu_bound, &[74.9, 30.0, 20.0]);
     let r = DiagnosticEngine::evaluate(&gpu_bound);
     assert!(r.gpu_bound);
     assert_eq!(r.verdict_id, "gpu_bound");
@@ -62,7 +84,7 @@ fn gpu_bound_fires_only_when_gpu_saturated_and_cpu_below_75() {
 
     let mut cpu_hot = base_win32_input();
     cpu_hot.gpu_3d_pct = Some(99.0);
-    cpu_hot.core_c0_pct = vec![75.0, 40.0];
+    set_cpu_activity(&mut cpu_hot, &[75.0, 40.0]);
     let r_hot = DiagnosticEngine::evaluate(&cpu_hot);
     assert!(!r_hot.gpu_bound);
     assert_ne!(r_hot.verdict_id, "gpu_bound");
@@ -70,19 +92,26 @@ fn gpu_bound_fires_only_when_gpu_saturated_and_cpu_below_75() {
         .findings
         .iter()
         .any(|f| f.rule_id == "win32.gpu_bound"));
-    assert!(r_hot
+    assert!(!r_hot
         .verified_healthy
         .iter()
-        .any(|h| h.rule_id == "win32.gpu_bound" && h.label == "GPU/CPU Balanced"));
+        .any(|h| h.rule_id == "win32.gpu_bound"));
 }
 
 #[test]
 fn dpc_irq_collision_requires_same_hot_core_intersection() {
     // Disjoint cores: CPU0 is hot (80% C0, 1% DPC), CPU1 has high DPC (20% C0, 12% DPC).
     let mut disjoint = base_win32_input();
-    disjoint.core_c0_pct = vec![80.0, 20.0];
-    disjoint.core_dpc_pct = vec![1.0, 10.0];
-    disjoint.core_irq_pct = vec![0.0, 2.0];
+    set_cpu_activity(&mut disjoint, &[80.0, 20.0]);
+    for ((cpu, dpc), irq) in disjoint
+        .cpu_topology
+        .iter_mut()
+        .zip([1.0, 10.0])
+        .zip([0.0, 2.0])
+    {
+        cpu.dpc_pct = Some(dpc);
+        cpu.irq_pct = Some(irq);
+    }
     let r_disjoint = DiagnosticEngine::evaluate(&disjoint);
     assert!(!r_disjoint
         .findings
@@ -95,9 +124,16 @@ fn dpc_irq_collision_requires_same_hot_core_intersection() {
 
     // Intersection on CPU1: C0 >= 60% AND DPC+IRQ >= 5%.
     let mut same_core = base_win32_input();
-    same_core.core_c0_pct = vec![40.0, 60.0];
-    same_core.core_dpc_pct = vec![10.0, 3.5];
-    same_core.core_irq_pct = vec![2.0, 1.5];
+    set_cpu_activity(&mut same_core, &[40.0, 60.0]);
+    for ((cpu, dpc), irq) in same_core
+        .cpu_topology
+        .iter_mut()
+        .zip([10.0, 3.5])
+        .zip([2.0, 1.5])
+    {
+        cpu.dpc_pct = Some(dpc);
+        cpu.irq_pct = Some(irq);
+    }
     let r_hit = DiagnosticEngine::evaluate(&same_core);
     let f = r_hit
         .findings
@@ -118,22 +154,40 @@ fn all_remaining_win32_etw_rules_trigger_and_use_qualitative_gains() {
         ("System Idle Process".into(), 0, 80.0),
         ("indexer.exe".into(), 4242, 4.5), // 4.5% * 12 = 54% of 1 core
     ];
+    input.available_metrics.push("noisy_neighbors".into());
+    input.available_metrics.push("logical_cpus".into());
     input.priority_class = "BELOW_NORMAL".into();
+    input.available_metrics.push("priority_class".into());
     input.ecoqos_active = Some(true);
     input.avail_phys_pct = 4.2;
+    input.available_metrics.push("avail_phys_pct".into());
     input.commit_pct = 91.0;
+    input.available_metrics.push("commit_pct".into());
     input.hard_page_faults_per_sec = 25.0;
+    input
+        .available_metrics
+        .push("hard_page_faults_per_sec".into());
     input.target_huge_mib = 512.0;
+    input.available_metrics.push("target_huge_mib".into());
     input.ctx_sw_per_sec = 62_000.0;
+    input.available_metrics.push("ctx_sw_per_sec".into());
     input.sync_wait_pct = 48.0;
-    input.top_wait_reason = "WrPushLock".into();
+    input.available_metrics.push("sync_wait_pct".into());
+    input.top_wait_reason = "WrPageIn".into();
+    input.available_metrics.push("top_wait_reason".into());
     input.composed_flip_pct = Some(88.0);
     input.l2_itlb_mpki = 0.55;
+    input.available_metrics.push("l2_itlb_mpki".into());
     input.image_large_2m_pct = 82.0;
+    input.available_metrics.push("image_large_2m_pct".into());
     input.jit_exec_4k_mib = 14.0;
+    input.available_metrics.push("jit_exec_4k_mib".into());
     input.disk_read_mb_s = 95.0;
+    input.available_metrics.push("disk_read_mb_s".into());
     input.disk_read_iops = 1400.0;
+    input.available_metrics.push("disk_read_iops".into());
     input.frametime_spikes = 12;
+    input.available_metrics.push("frametime_spikes".into());
 
     let report = DiagnosticEngine::evaluate(&input);
     for expected_id in [
@@ -156,10 +210,9 @@ fn all_remaining_win32_etw_rules_trigger_and_use_qualitative_gains() {
         .iter()
         .find(|f| f.rule_id == "win32.frametime_spike_correlator")
         .unwrap();
-    assert!(spike.why.contains("hard page faults"));
-    assert!(spike.why.contains("disk read I/O"));
-    assert!(spike.why.contains("scheduler/lock contention"));
-    assert!(spike.why.contains("DWM composed flip"));
+    assert_eq!(spike.severity, Severity::Info);
+    assert!(spike.why.contains("no aligned event buckets"));
+    assert!(!spike.why.contains("disk read I/O"));
 
     let pf = report
         .findings
@@ -176,13 +229,21 @@ fn tab7_profiler_note_enriches_matching_findings_and_verified_healthy_populates(
     triggered.no_pmu = false;
     triggered.enabled_packs = vec![MetricPack::ItlbFull];
     triggered.gpu_3d_pct = Some(98.0);
-    triggered.core_c0_pct = vec![50.0, 40.0];
+    set_cpu_activity(&mut triggered, &[50.0, 40.0]);
     triggered.ctx_sw_per_sec = 75_000.0;
+    triggered.available_metrics.push("ctx_sw_per_sec".into());
     triggered.sync_wait_pct = 55.0;
+    triggered.available_metrics.push("sync_wait_pct".into());
     triggered.l2_itlb_mpki = 0.60;
+    triggered.available_metrics.push("l2_itlb_mpki".into());
     triggered.image_large_2m_pct = 85.0;
+    triggered
+        .available_metrics
+        .push("image_large_2m_pct".into());
     triggered.jit_exec_4k_mib = 16.0;
+    triggered.available_metrics.push("jit_exec_4k_mib".into());
     triggered.frametime_spikes = 7;
+    triggered.available_metrics.push("frametime_spikes".into());
     triggered.top_on_cpu_fn = Some("jit_runtime.dll!compile_hot_trace (31.4% self)".into());
     triggered.top_off_cpu_wait =
         Some("RtlEnterCriticalSection (52% blocked, woken by Worker)".into());
@@ -195,7 +256,7 @@ fn tab7_profiler_note_enriches_matching_findings_and_verified_healthy_populates(
         .unwrap();
     assert_eq!(
         lock.profiler_note.as_deref(),
-        Some("RtlEnterCriticalSection (52% blocked, woken by Worker)")
+        Some("Window-wide profiler context (not causal attribution): RtlEnterCriticalSection (52% blocked, woken by Worker)")
     );
     let jit = r
         .findings
@@ -204,7 +265,7 @@ fn tab7_profiler_note_enriches_matching_findings_and_verified_healthy_populates(
         .unwrap();
     assert_eq!(
         jit.profiler_note.as_deref(),
-        Some("jit_runtime.dll!compile_hot_trace (31.4% self)")
+        Some("Window-wide profiler context (not causal attribution): jit_runtime.dll!compile_hot_trace (31.4% self)")
     );
     let spike = r
         .findings
@@ -213,7 +274,7 @@ fn tab7_profiler_note_enriches_matching_findings_and_verified_healthy_populates(
         .unwrap();
     assert_eq!(
         spike.profiler_note.as_deref(),
-        Some("RtlEnterCriticalSection (52% blocked, woken by Worker)")
+        Some("Window-wide profiler context (not causal attribution): RtlEnterCriticalSection (52% blocked, woken by Worker)")
     );
     let gpu = r
         .findings
@@ -225,20 +286,52 @@ fn tab7_profiler_note_enriches_matching_findings_and_verified_healthy_populates(
     // Healthy Win32 snapshot populates Verified Healthy strip with observed summaries.
     let mut healthy_input = base_win32_input();
     healthy_input.gpu_3d_pct = Some(52.0);
-    healthy_input.core_c0_pct = vec![65.0, 45.0];
-    healthy_input.core_dpc_pct = vec![1.2, 0.4];
-    healthy_input.core_irq_pct = vec![0.3, 0.1];
+    set_cpu_activity(&mut healthy_input, &[65.0, 45.0]);
+    for ((cpu, dpc), irq) in healthy_input
+        .cpu_topology
+        .iter_mut()
+        .zip([1.2, 0.4])
+        .zip([0.3, 0.1])
+    {
+        cpu.dpc_pct = Some(dpc);
+        cpu.irq_pct = Some(irq);
+    }
     healthy_input.priority_class = "NORMAL".into();
+    healthy_input
+        .available_metrics
+        .push("priority_class".into());
     healthy_input.ecoqos_active = Some(false);
     healthy_input.avail_phys_pct = 42.0;
+    healthy_input
+        .available_metrics
+        .push("avail_phys_pct".into());
     healthy_input.hard_page_faults_per_sec = 0.0;
+    healthy_input
+        .available_metrics
+        .push("hard_page_faults_per_sec".into());
     healthy_input.ctx_sw_per_sec = 12_000.0;
+    healthy_input
+        .available_metrics
+        .push("ctx_sw_per_sec".into());
     healthy_input.sync_wait_pct = 8.0;
+    healthy_input.available_metrics.push("sync_wait_pct".into());
     healthy_input.composed_flip_pct = Some(0.0);
     healthy_input.disk_read_mb_s = 1.5;
+    healthy_input
+        .available_metrics
+        .push("disk_read_mb_s".into());
     healthy_input.disk_read_iops = 20.0;
+    healthy_input
+        .available_metrics
+        .push("disk_read_iops".into());
     healthy_input.frametime_spikes = 0;
+    healthy_input
+        .available_metrics
+        .push("frametime_spikes".into());
 
+    healthy_input
+        .available_metrics
+        .push("noisy_neighbors".into()); // observed empty list
     let clean = DiagnosticEngine::evaluate(&healthy_input);
     assert_eq!(clean.verdict_id, "win32_only_clear");
     assert!(clean.findings.is_empty());
@@ -268,9 +361,13 @@ fn edge_cases_pack_gating_zero_ram_defaults_and_uncorrelated_spikes() {
     let mut base = base_win32_input();
     base.enabled_packs = vec![MetricPack::DcDemand];
     base.l2_itlb_mpki = 1.2;
+    base.available_metrics.push("l2_itlb_mpki".into());
     base.image_large_2m_pct = 90.0;
+    base.available_metrics.push("image_large_2m_pct".into());
     base.jit_exec_4k_mib = 32.0;
+    base.available_metrics.push("jit_exec_4k_mib".into());
     base.frametime_spikes = 6;
+    base.available_metrics.push("frametime_spikes".into());
     base.top_on_cpu_fn = Some("app.exe!render_pass (24% self)".into());
     let r = DiagnosticEngine::evaluate(&base);
     assert!(!r
@@ -289,15 +386,20 @@ fn edge_cases_pack_gating_zero_ram_defaults_and_uncorrelated_spikes() {
     assert_eq!(spike.severity, Severity::Info);
     assert_eq!(
         spike.profiler_note.as_deref(),
-        Some("app.exe!render_pass (24% self)")
+        Some(
+            "Window-wide profiler context (not causal attribution): app.exe!render_pass (24% self)"
+        )
     );
 
     // Heavy disk I/O triggers even without secondary symptoms; DPC+IRQ >= 8% escalates to Hi.
     let mut hi_case = base_win32_input();
     hi_case.disk_read_mb_s = 160.0;
-    hi_case.core_c0_pct = vec![70.0];
-    hi_case.core_dpc_pct = vec![6.0];
-    hi_case.core_irq_pct = vec![2.5];
+    hi_case.available_metrics.push("disk_read_mb_s".into());
+    set_cpu_activity(&mut hi_case, &[70.0]);
+    for ((cpu, dpc), irq) in hi_case.cpu_topology.iter_mut().zip([6.0]).zip([2.5]) {
+        cpu.dpc_pct = Some(dpc);
+        cpu.irq_pct = Some(irq);
+    }
     let r_hi = DiagnosticEngine::evaluate(&hi_case);
     assert_eq!(
         r_hi.findings
@@ -307,7 +409,7 @@ fn edge_cases_pack_gating_zero_ram_defaults_and_uncorrelated_spikes() {
             .severity,
         Severity::Hi
     );
-    assert!(r_hi
+    assert!(!r_hi
         .findings
         .iter()
         .any(|f| f.rule_id == "win32.disk_io_stall"));
@@ -318,8 +420,13 @@ fn no_pmu_active_win32_findings_never_emit_clear_verdict() {
     // High-severity Win32 finding under --no-pmu selects matching Win32 bottleneck verdict.
     let mut hi_mem = base_win32_input();
     hi_mem.hard_page_faults_per_sec = 25.0;
+    hi_mem
+        .available_metrics
+        .push("hard_page_faults_per_sec".into());
     hi_mem.avail_phys_pct = 4.2;
+    hi_mem.available_metrics.push("avail_phys_pct".into());
     hi_mem.commit_pct = 91.0;
+    hi_mem.available_metrics.push("commit_pct".into());
     let r_mem = DiagnosticEngine::evaluate(&hi_mem);
     assert!(r_mem.ready && r_mem.evidence_gate_passed);
     assert_ne!(r_mem.verdict_id, "win32_only_clear");
@@ -344,9 +451,11 @@ fn no_pmu_active_win32_findings_never_emit_clear_verdict() {
     // Highest severity/impact finding determines the verdict when multiple Win32 rules fire.
     let mut multi = base_win32_input();
     multi.composed_flip_pct = Some(90.0);
-    multi.core_c0_pct = vec![70.0];
-    multi.core_dpc_pct = vec![7.0];
-    multi.core_irq_pct = vec![2.5];
+    set_cpu_activity(&mut multi, &[70.0]);
+    for ((cpu, dpc), irq) in multi.cpu_topology.iter_mut().zip([7.0]).zip([2.5]) {
+        cpu.dpc_pct = Some(dpc);
+        cpu.irq_pct = Some(irq);
+    }
     let r_multi = DiagnosticEngine::evaluate(&multi);
     assert_eq!(r_multi.verdict_id, "win32_dpc_irq_collision");
     assert!(r_multi.proof.contains("CPU0") && r_multi.proof.contains("9.5%"));
@@ -354,14 +463,16 @@ fn no_pmu_active_win32_findings_never_emit_clear_verdict() {
     // Info-only findings (e.g. uncorrelated frametime spikes) still allow win32_only_clear.
     let mut info_only = base_win32_input();
     info_only.frametime_spikes = 6;
+    info_only.available_metrics.push("frametime_spikes".into());
     let r_info = DiagnosticEngine::evaluate(&info_only);
     assert_eq!(r_info.verdict_id, "win32_only_clear");
 
     // GPU-bound continues to take precedence over other Win32 findings under --no-pmu.
     let mut gpu_and_qos = base_win32_input();
     gpu_and_qos.gpu_3d_pct = Some(98.0);
-    gpu_and_qos.core_c0_pct = vec![65.0, 20.0];
+    set_cpu_activity(&mut gpu_and_qos, &[65.0, 20.0]);
     gpu_and_qos.priority_class = "BELOW_NORMAL".into();
+    gpu_and_qos.available_metrics.push("priority_class".into());
     let r_gpu = DiagnosticEngine::evaluate(&gpu_and_qos);
     assert_eq!(r_gpu.verdict_id, "gpu_bound");
 }
@@ -373,8 +484,16 @@ fn hard_page_faults_pop_guard_ignores_target_fields_when_ram_pcts_unpopulated() 
     target_only.target_ws_mib = 2048.0;
     target_only.soft_page_faults_per_sec = 4500.0;
     target_only.avail_phys_pct = 0.0;
+    target_only.available_metrics.push("avail_phys_pct".into());
     target_only.commit_pct = 0.0;
+    target_only.available_metrics.push("commit_pct".into());
     target_only.hard_page_faults_per_sec = 0.0;
+    target_only
+        .available_metrics
+        .push("hard_page_faults_per_sec".into());
+    target_only
+        .available_metrics
+        .retain(|m| m != "avail_phys_pct" && m != "commit_pct" && m != "hard_page_faults_per_sec");
     let r_clean = DiagnosticEngine::evaluate(&target_only);
     assert!(!r_clean
         .findings
@@ -389,6 +508,10 @@ fn hard_page_faults_pop_guard_ignores_target_fields_when_ram_pcts_unpopulated() 
     // Genuine 0.0% free physical RAM with populated commit_pct > 0.0 must still fire Hi.
     let mut real_exhaustion = target_only;
     real_exhaustion.commit_pct = 98.5;
+    real_exhaustion
+        .available_metrics
+        .push("avail_phys_pct".into());
+    real_exhaustion.available_metrics.push("commit_pct".into());
     let r_real = DiagnosticEngine::evaluate(&real_exhaustion);
     let pf = r_real
         .findings
@@ -397,4 +520,61 @@ fn hard_page_faults_pop_guard_ignores_target_fields_when_ram_pcts_unpopulated() 
         .expect("populated commit_pct with 0% avail RAM should fire");
     assert_eq!(pf.severity, Severity::Hi);
     assert_eq!(r_real.verdict_id, "win32_hard_page_faults");
+}
+#[test]
+fn missing_interrupts_or_qos_do_not_certify_health() {
+    let mut input = base_win32_input();
+    set_cpu_activity(&mut input, &[0.0, 90.0]);
+    input.cpu_topology[0].dpc_pct = Some(0.0);
+    input.cpu_topology[0].irq_pct = Some(0.0);
+    input.priority_class = "NORMAL".into();
+    input.available_metrics.push("priority_class".into());
+    let report = DiagnosticEngine::evaluate(&input);
+    for id in [
+        "win32.dpc_irq_collision",
+        "win32.priority_ecoqos",
+        "win32.noisy_neighbor",
+    ] {
+        assert!(
+            !report.verified_healthy.iter().any(|h| h.rule_id == id),
+            "{id}"
+        );
+    }
+    input.cpu_topology[1].dpc_pct = Some(0.0);
+    input.cpu_topology[1].irq_pct = Some(0.0);
+    input.ecoqos_active = Some(false);
+    input.available_metrics.push("noisy_neighbors".into());
+    let report = DiagnosticEngine::evaluate(&input);
+    for id in [
+        "win32.dpc_irq_collision",
+        "win32.priority_ecoqos",
+        "win32.noisy_neighbor",
+    ] {
+        assert!(
+            report.verified_healthy.iter().any(|h| h.rule_id == id),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn noisy_neighbor_requires_cpu_count_for_per_core_equivalent() {
+    let mut input = base_win32_input();
+    input.noisy_neighbors = vec![("indexer.exe".into(), 42, 4.5)];
+    input.available_metrics.push("noisy_neighbors".into());
+    let unknown = DiagnosticEngine::evaluate(&input);
+    assert!(!unknown
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.noisy_neighbor"));
+    assert!(!unknown
+        .verified_healthy
+        .iter()
+        .any(|h| h.rule_id == "win32.noisy_neighbor"));
+    input.available_metrics.push("logical_cpus".into());
+    let known = DiagnosticEngine::evaluate(&input);
+    assert!(known
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.noisy_neighbor"));
 }

@@ -78,10 +78,10 @@ body:
     validations:
       required: true
 
-  - type: input
-    id: size_estimate
+  - type: textarea
+    id: implementation_scope
     attributes:
-      label: Estimated net production Rust LOC
-      description: Most slices target 150–450 production LOC across one to three production files.
+      label: Implementation Scope
+      description: State the coherent responsibility, affected contracts, and why the task can be reviewed and verified independently.
     validations:
       required: true

@@ -8,10 +8,6 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-SOFT_CAP = 600
-HARD_CAP = 900
-LARGE = "size/large"
-WAIVER = "size/architect-waiver"
 PRODUCTION_PATH = re.compile(r"crates/[^/]+/src/.+\.rs\Z")
 NON_PRODUCTION = re.compile(r"(?:^|/)(?:tests?|fixtures?|snapshots?)/|(?:^|/)(?:test_\w+|\w+_tests?)\.rs\Z")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -42,14 +38,6 @@ def git(*args: str) -> str:
 
 def is_production(path: str) -> bool:
     return bool(PRODUCTION_PATH.fullmatch(path) and not NON_PRODUCTION.search(path))
-
-
-def size_tier(production: int) -> str:
-    if production <= SOFT_CAP:
-        return "standard"
-    if production <= HARD_CAP:
-        return "justification-required"
-    return "architect-waiver-required"
 
 
 def moved_line_count(removed: list[str | None], added: list[str | None], window: int = 3) -> int:

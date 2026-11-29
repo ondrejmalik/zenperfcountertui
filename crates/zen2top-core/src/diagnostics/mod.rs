@@ -122,11 +122,33 @@ pub struct TierCpiSummary {
     pub l2_itlb: f64,
 }
 
+/// Identified logical CPU and its measured activity in the diagnostic window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticCpu {
+    pub logical_cpu: u32,
+    pub physical_core: u32,
+    pub ccx: u32,
+    pub c0_pct: f64,
+    pub dpc_pct: Option<f64>,
+    pub irq_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticCcxLatency {
+    pub ccx: u32,
+    pub latency_ns: f64,
+}
+
 /// Complete rolling-window snapshot consumed by `DiagnosticEngine`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct DiagnosticInput {
     pub config: Zen2Config,
+    /// Names of measured fields (including measured zeros); omitted fields are unavailable.
+    /// "cpu_topology" means the topology covers the complete relevant CPU set.
+    pub available_metrics: Vec<String>,
+    pub cpu_topology: Vec<DiagnosticCpu>,
+    pub ccx_latency: Vec<DiagnosticCcxLatency>,
     pub enabled_packs: Vec<MetricPack>,
     pub no_pmu: bool,
     pub mux_groups: u8,
@@ -211,13 +233,111 @@ impl DiagnosticInput {
     pub fn has_pack(&self, pack: MetricPack) -> bool {
         !self.no_pmu && self.enabled_packs.contains(&pack)
     }
-    pub fn hottest_cpu_c0(&self) -> f64 {
-        self.core_c0_pct
-            .iter()
-            .copied()
-            .fold(None::<f64>, |a, v| Some(a.map_or(v, |m| m.max(v))))
-            .unwrap_or(self.avg_c0_pct)
+    pub fn has_metric(&self, name: &str) -> bool {
+        if !self.available_metrics.iter().any(|metric| metric == name) {
+            return false;
+        }
+        let value = match name {
+            "avg_c0_pct" => self.avg_c0_pct,
+            "inst_per_sec" => self.inst_per_sec,
+            "ipc" => self.ipc,
+            "actual_cpi" => self.actual_cpi,
+            "modeled_cpi" => self.modeled_cpi,
+            "ooo_hidden_cpi" => self.ooo_hidden_cpi,
+            "retiring_pct" => self.retiring_pct,
+            "eff_ghz" => self.eff_ghz,
+            "dram_mpki" => self.dram_mpki,
+            "dem_dram_mpki" => self.dem_dram_mpki,
+            "hwpf_dram_mpki" => self.hwpf_dram_mpki,
+            "l2_pf_dram_mpki" => self.l2_pf_dram_mpki,
+            "l3_hit_mpki" => self.l3_hit_mpki,
+            "l3_miss_mpki" => self.l3_miss_mpki,
+            "l3_hit_pct" => self.l3_hit_pct,
+            "l3_lat_ns" => self.l3_lat_ns,
+            "l3_lat_cyc" => self.l3_lat_cyc,
+            "l2_ic_miss_mpki" => self.l2_ic_miss_mpki,
+            "l2_ic_excl_mpki" => self.l2_ic_excl_mpki,
+            "l1_ic_miss_mpki" => self.l1_ic_miss_mpki,
+            "l2_dc_excl_mpki" => self.l2_dc_excl_mpki,
+            "branch_miss_mpki" => self.branch_miss_mpki,
+            "branch_miss_pct" => self.branch_miss_pct,
+            "l2_itlb_mpki" => self.l2_itlb_mpki,
+            "l1_itlb_miss_pct" => self.l1_itlb_miss_pct,
+            "l2_dtlb_mpki" => self.l2_dtlb_mpki,
+            "dc_cross_ccx_mpki" => self.dc_cross_ccx_mpki,
+            "locks_serial_mpki" => self.locks_serial_mpki,
+            "opcache_hit_pct" => self.opcache_hit_pct,
+            "legacy_decode_pct" => self.legacy_decode_pct,
+            "stlf_interlock_mpki" => self.stlf_interlock_mpki,
+            "misal_access_mpki" => self.misal_access_mpki,
+            "ret_uops_per_inst" => self.ret_uops_per_inst,
+            "dis_mops_per_inst" => self.dis_mops_per_inst,
+            "hard_page_faults_per_sec" => self.hard_page_faults_per_sec,
+            "soft_page_faults_per_sec" => self.soft_page_faults_per_sec,
+            "cpu_usr_pct" => self.cpu_usr_pct,
+            "cpu_sys_pct" => self.cpu_sys_pct,
+            "avail_phys_pct" => self.avail_phys_pct,
+            "commit_pct" => self.commit_pct,
+            "ctx_sw_per_sec" => self.ctx_sw_per_sec,
+            "sync_wait_pct" => self.sync_wait_pct,
+            "target_ws_mib" => self.target_ws_mib,
+            "target_huge_mib" => self.target_huge_mib,
+            "requested_huge_mib" => self.requested_huge_mib,
+            "jit_exec_4k_mib" => self.jit_exec_4k_mib,
+            "image_large_2m_pct" => self.image_large_2m_pct,
+            "disk_read_mb_s" => self.disk_read_mb_s,
+            "disk_read_iops" => self.disk_read_iops,
+            "tier_cpi.dram" => self.tier_cpi.dram,
+            "tier_cpi.l3_hit" => self.tier_cpi.l3_hit,
+            "tier_cpi.l2_dc" => self.tier_cpi.l2_dc,
+            "tier_cpi.l2_ic" => self.tier_cpi.l2_ic,
+            "tier_cpi.branch" => self.tier_cpi.branch,
+            "tier_cpi.l2_dtlb" => self.tier_cpi.l2_dtlb,
+            "tier_cpi.l2_itlb" => self.tier_cpi.l2_itlb,
+            "cpu_topology"
+            | "noisy_neighbors"
+            | "priority_class"
+            | "ifeo_enabled"
+            | "cand_4k_dlls"
+            | "mimalloc_os_arenas"
+            | "has_lock_memory_privilege"
+            | "frametime_spikes"
+            | "top_wait_reason"
+            | "logical_cpus"
+            | "silent_ifeo_fail_dlls"
+            | "target_present" => return true,
+            _ => return false,
+        };
+        value.is_finite() && value >= 0.0 && (!name.ends_with("_pct") || value <= 100.0)
     }
+
+    pub fn has_metrics(&self, names: &[&str]) -> bool {
+        names.iter().all(|name| self.has_metric(name))
+    }
+
+    pub fn complete_topology(&self) -> bool {
+        if !self.has_metric("cpu_topology") || self.cpu_topology.is_empty() {
+            return false;
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        self.cpu_topology
+            .iter()
+            .all(|cpu| ids.insert(cpu.logical_cpu) && valid_pct(cpu.c0_pct))
+    }
+
+    pub fn hottest_cpu_c0(&self) -> Option<f64> {
+        if !self.complete_topology() {
+            return None;
+        }
+        self.cpu_topology
+            .iter()
+            .map(|cpu| cpu.c0_pct)
+            .reduce(f64::max)
+    }
+}
+
+pub(super) fn valid_pct(value: f64) -> bool {
+    value.is_finite() && (0.0..=100.0).contains(&value)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -258,6 +378,16 @@ pub fn estimate_amdahl_gain(
     kind: StallKind,
     assumption: &str,
 ) -> EstGain {
+    if !actual_cpi.is_finite()
+        || !modeled_cpi.is_finite()
+        || !tier_cpi.is_finite()
+        || !reduction_frac.is_finite()
+    {
+        return EstGain::Qualitative {
+            label: "Gain unavailable".into(),
+            detail: "Invalid CPI evidence or reduction fraction.".into(),
+        };
+    }
     if actual_cpi <= 0.001 || tier_cpi <= 0.0001 || reduction_frac <= 0.0 {
         return EstGain::Numeric {
             low_pct: 0.0,
@@ -267,7 +397,7 @@ pub fn estimate_amdahl_gain(
         };
     }
     let vis_ratio = (actual_cpi / modeled_cpi.max(0.001)).clamp(0.25, 1.0);
-    let delta_raw = tier_cpi * reduction_frac;
+    let delta_raw = tier_cpi * reduction_frac.min(1.0);
     let delta_low = match kind {
         StallKind::Flush => delta_raw * vis_ratio.min(0.90),
         StallKind::Mlp => delta_raw * (vis_ratio * 0.80).min(0.75),
@@ -304,7 +434,7 @@ impl DiagnosticEngine {
         rules: &[RuleEvaluator],
     ) -> DiagnosticReport {
         let inactive_rules = compute_inactive_rules(input);
-        let min_samples = input.config.advisor.min_samples;
+        let min_samples = input.config.advisor.min_samples.max(10);
         if input.sample_count < min_samples {
             let reason = format!(
                 "Collecting baseline evidence ({}/{min_samples} samples)...",
@@ -324,23 +454,14 @@ impl DiagnosticEngine {
             };
         }
         let (min_c0, min_inst) = (
-            input.config.advisor.min_avg_c0_pct,
-            input.config.advisor.min_inst_per_sec,
+            input.config.advisor.min_avg_c0_pct.max(10.0),
+            input.config.advisor.min_inst_per_sec.max(1.5e9),
         );
-        if input.avg_c0_pct < min_c0 && (input.no_pmu || input.inst_per_sec < min_inst) {
-            let note = if input.no_pmu {
-                String::new()
-            } else {
-                format!(
-                    ", Inst {:.2} B/s < {:.2} B/s",
-                    input.inst_per_sec / 1e9,
-                    min_inst / 1e9
-                )
-            };
-            let reason = format!(
-                "Low workload activity (avg C0 {:.1}% < {min_c0:.1}%{note}).",
-                input.avg_c0_pct
-            );
+        let active_c0 = input.has_metric("avg_c0_pct") && input.avg_c0_pct >= min_c0;
+        let active_instructions =
+            !input.no_pmu && input.has_metric("inst_per_sec") && input.inst_per_sec >= min_inst;
+        if !active_c0 && !active_instructions {
+            let reason = format!("No measured active load (requires C0 >= {min_c0:.1}% or instruction rate >= {min_inst:.0}/s).");
             return DiagnosticReport {
                 evidence_gate_reason: reason.clone(),
                 verdict_id: "insufficient_data".into(),
@@ -357,31 +478,43 @@ impl DiagnosticEngine {
         for rule in rules {
             rule(input, &mut findings, &mut verified_healthy, &mut signals);
         }
-        let gpu_bound = signals.gpu_bound
-            || input
-                .gpu_3d_pct
-                .is_some_and(|g| g >= 97.0 && input.hottest_cpu_c0() < 75.0);
-        let (verdict_id, verdict_label, winning_stall_line, mut proof) =
-            resolve_verdict(input, &findings, &signals, gpu_bound);
-        if proof.trim().is_empty() {
-            proof = format!(
-                "IPC {:.2} | Actual CPI {:.2} | Avg C0 {:.1}%",
-                input.ipc, input.actual_cpi, input.avg_c0_pct
-            );
-        }
+        let gpu_bound = findings.iter().any(|f| f.rule_id == "win32.gpu_bound");
+        let (verdict_id, verdict_label, winning_stall_line, proof) =
+            resolve_verdict(input, &findings, &verified_healthy, &signals, gpu_bound);
         if !matches!(
             verdict_id.as_str(),
-            "win32_only_clear" | "insufficient_data"
-        ) && !findings
-            .iter()
-            .any(|f| matches!(f.severity, Severity::Hi | Severity::Md))
-        {
-            findings.push(build_primary_anchor(
-                input,
-                &verdict_id,
-                &verdict_label,
-                &proof,
-            ));
+            "win32_only_clear" | "insufficient_data" | "no_bottleneck_identified"
+        ) {
+            let matching = findings
+                .iter()
+                .position(|f| {
+                    finding_verdict(f) == Some(verdict_id.as_str())
+                        && f.why == proof
+                        && matches!(f.severity, Severity::Hi | Severity::Md)
+                })
+                .or_else(|| {
+                    findings.iter().position(|f| {
+                        f.is_primary_anchor
+                            && signals.preferred_verdict_id.as_deref() == Some(verdict_id.as_str())
+                    })
+                });
+            for f in &mut findings {
+                f.is_primary_anchor = false;
+            }
+            if let Some(index) = matching {
+                findings[index].is_primary_anchor = true;
+            } else {
+                findings.push(build_primary_anchor(
+                    input,
+                    &verdict_id,
+                    &verdict_label,
+                    &proof,
+                ));
+            }
+        } else {
+            for f in &mut findings {
+                f.is_primary_anchor = false;
+            }
         }
         findings.sort_by(|a, b| {
             b.is_primary_anchor
@@ -449,175 +582,345 @@ fn win32_verdict_id(rule_id: &str) -> &'static str {
     }
 }
 
-fn verdict_meta(verdict_id: &str) -> (&'static str, ActionScope, &'static str, u8, &'static str) {
+struct VerdictMeta {
+    label: &'static str,
+    scope: ActionScope,
+    category: &'static str,
+    jump_tab: u8,
+    action: &'static str,
+}
+
+fn verdict_meta(verdict_id: &str) -> VerdictMeta {
     match verdict_id {
-        "gpu_bound" => ("GPU-Bound (CPU Headroom Available)", ActionScope::OsTui, "GPU Saturation", 1, "Lower render resolution/upscaling or shader quality; CPU tuning will not lift average FPS while GPU 3D >= 97%."),
-        "memory_latency_bound" => ("Memory Latency Bound", ActionScope::HwCode, "Memory Latency", 2, "Improve spatial locality, pack hot structs to 64B lines, or tighten DDR4 timings/FCLK."),
-        "memory_bandwidth_queueing" => ("Memory Bandwidth / Queueing", ActionScope::HwBios, "Memory Bandwidth", 2, "Tighten DDR4 timings/FCLK or shrink streaming footprints to relieve memory controller queueing."),
-        "l3_capacity_or_cross_ccx" => ("L3 Capacity / Cross-CCX", ActionScope::CodeOs, "L3 / Cross-CCX", 2, "Pin communicating threads to a single Zen 2 CCX or shrink hot working sets toward 512 KiB L2."),
-        "micro_arch_contention" => ("Micro-Arch / Contention Bound", ActionScope::CodeBuild, "Micro-Arch", 1, "Reduce false sharing, serialized locks, STLF mismatches, or 64B cache-line splits."),
-        "frontend_code_bound" => ("Frontend Code Bound", ActionScope::CodeBuild, "Frontend Code", 2, "Apply PGO/llvm-bolt hot-cold splitting to fit hot loops inside 32 KiB L1i and 4K Op-Cache."),
-        "branch_mispredict_bound" => ("Branch Mispredict Bound", ActionScope::CodeBuild, "Branch Prediction", 1, "Replace unpredictable branches with branchless CMOV/SIMD or apply PGO."),
-        "tlb_translation_bound" => ("TLB Translation Bound", ActionScope::CodeOs, "TLB Translation", 3, "Back hot PE DLLs and heap arenas with 2 MiB large pages (Tab 3 / Tab 4)."),
-        "smt_contention_bound" => ("SMT Contention Bound", ActionScope::OsTui, "SMT Contention", 6, "Clear hot thread affinity off occupied SMT sibling pairs onto idle physical cores."),
-        "data_dependency_ilp_bound" => ("Data-Dependency / ILP-Bound", ActionScope::CodeBuild, "Core Execution / ILP", 7, "Break serial dependency chains: unroll accumulators, use contiguous arrays, enable PGO/LTO/AVX2. OS tweaks will not fix serial dependency latency."),
-        "core_execution_bound" => ("Core Execution Bound", ActionScope::CodeBuild, "Core Execution", 7, "Inspect hot loops in Tab 7 for AVX2 vectorization, instruction mix, and PGO opportunities."),
-        "win32_dpc_irq_collision" => ("Win32 DPC/IRQ Collision (No-PMU)", ActionScope::OsTui, "Interrupts & DPC", 6, "Move driver MSI-X affinity off hot workload cores or pin workload away from CPU0."),
-        "win32_noisy_neighbor" => ("Win32 Background CPU Contention (No-PMU)", ActionScope::OsTui, "Background Contention", 6, "Pause or lower priority of competing background processes."),
-        "win32_priority_ecoqos" => ("Win32 Priority / EcoQoS Throttling (No-PMU)", ActionScope::OsTui, "Scheduling & QoS", 6, "Disable Efficiency Mode (EcoQoS) and restore Normal or Above Normal priority."),
-        "win32_hard_page_faults" => ("Win32 Memory Pressure / Hard Page Faults (No-PMU)", ActionScope::OsHw, "Memory Pressure", 4, "Close memory-heavy apps or add physical RAM to stop disk paging."),
-        "win32_ctx_sw_lock_storm" => ("Win32 Scheduler / Lock Contention (No-PMU)", ActionScope::CodeOs, "Scheduler & Locks", 6, "Reduce oversubscribed worker threads or shard contended locks."),
-        "win32_composed_flip" => ("Win32 DWM Composed Flip Overhead (No-PMU)", ActionScope::OsTui, "Display Presentation", 6, "Switch to Flip Model / Independent Flip and disable hooking overlays."),
-        "win32_jit_4k_itlb_residual" => ("Win32 4K JIT iTLB Residual (No-PMU)", ActionScope::CodeOs, "JIT / iTLB", 3, "Enable large-page JIT code-cache support in the runtime."),
-        "win32_disk_io_stall" => ("Win32 Storage I/O Stall (No-PMU)", ActionScope::OsHw, "Storage I/O", 4, "Move assets/pagefile to fast NVMe SSD and warm caches."),
-        "win32_frametime_spikes" => ("Win32 Frametime Spike Contention (No-PMU)", ActionScope::OsTui, "Frame Pacing", 6, "Resolve correlated OS/storage/display spikes and re-verify 1% lows."),
-        "win32_os_bottleneck" => ("Win32 OS Bottleneck (No-PMU)", ActionScope::OsTui, "Win32 OS", 5, "Inspect top Win32 OS bottleneck findings."),
-        "win32_only_clear" => ("Win32 OS Diagnostics Clear (No-PMU)", ActionScope::OsTui, "Win32 OS", 5, "No Win32 OS bottleneck detected."),
-        _ => ("Insufficient Data", ActionScope::OsTui, "Evidence Gate", 5, "Wait for >= 10 active samples."),
+        "clock_throttling" => VerdictMeta { label: "Low effective CPU frequency", scope: ActionScope::OsHw, category: "Clock / Power", jump_tab: 1, action: "Check measured clock behavior, temperature and power limits." },
+        "gpu_bound" => VerdictMeta { label: "GPU-Bound (CPU Headroom Available)", scope: ActionScope::OsTui, category: "GPU Saturation", jump_tab: 1, action: "Lower render resolution/upscaling or shader quality; Re-measure CPU and GPU frame timings after reducing GPU load." },
+        "memory_latency_bound" => VerdictMeta { label: "Memory Latency Bound", scope: ActionScope::HwCode, category: "Memory Latency", jump_tab: 2, action: "Improve spatial locality, pack hot structs to 64B lines, or tighten DDR4 timings/FCLK." },
+        "memory_bandwidth_queueing" => VerdictMeta { label: "Memory Bandwidth / Queueing", scope: ActionScope::HwBios, category: "Memory Bandwidth", jump_tab: 2, action: "Tighten DDR4 timings/FCLK or shrink streaming footprints to relieve memory controller queueing." },
+        "l3_capacity_or_cross_ccx" => VerdictMeta { label: "L3 Capacity / Cross-CCX", scope: ActionScope::CodeOs, category: "L3 / Cross-CCX", jump_tab: 2, action: "Inspect cache misses and workload placement; test changes to locality." },
+        "micro_arch_contention" => VerdictMeta { label: "Micro-Arch / Contention Bound", scope: ActionScope::CodeBuild, category: "Micro-Arch", jump_tab: 1, action: "Reduce false sharing, serialized locks, STLF mismatches, or 64B cache-line splits." },
+        "frontend_code_bound" => VerdictMeta { label: "Frontend Code Bound", scope: ActionScope::CodeBuild, category: "Frontend Code", jump_tab: 2, action: "Apply PGO/llvm-bolt hot-cold splitting to fit hot loops inside 32 KiB L1i and 4K Op-Cache." },
+        "branch_mispredict_bound" => VerdictMeta { label: "Branch Mispredict Bound", scope: ActionScope::CodeBuild, category: "Branch Prediction", jump_tab: 1, action: "Replace unpredictable branches with branchless CMOV/SIMD or apply PGO." },
+        "tlb_translation_bound" => VerdictMeta { label: "TLB Translation Bound", scope: ActionScope::CodeOs, category: "TLB Translation", jump_tab: 3, action: "Back hot PE DLLs and heap arenas with 2 MiB large pages (Tab 3 / Tab 4)." },
+        "smt_contention_bound" => VerdictMeta { label: "SMT Contention Bound", scope: ActionScope::OsTui, category: "SMT Contention", jump_tab: 6, action: "Clear hot thread affinity off occupied SMT sibling pairs onto idle physical cores." },
+        "data_dependency_ilp_bound" => VerdictMeta { label: "Data-Dependency / ILP-Bound", scope: ActionScope::CodeBuild, category: "Core Execution / ILP", jump_tab: 7, action: "Break serial dependency chains: unroll accumulators, use contiguous arrays, enable PGO/LTO/AVX2. OS tweaks will not fix serial dependency latency." },
+        "core_execution_bound" => VerdictMeta { label: "Core Execution Bound", scope: ActionScope::CodeBuild, category: "Core Execution", jump_tab: 7, action: "Inspect hot loops in Tab 7 for AVX2 vectorization, instruction mix, and PGO opportunities." },
+        "win32_dpc_irq_collision" => VerdictMeta { label: "Win32 DPC/IRQ Collision", scope: ActionScope::OsTui, category: "Interrupts & DPC", jump_tab: 6, action: "Move driver MSI-X affinity off hot workload cores or pin workload away from CPU0." },
+        "win32_noisy_neighbor" => VerdictMeta { label: "Win32 Background CPU Contention", scope: ActionScope::OsTui, category: "Background Contention", jump_tab: 6, action: "Pause or lower priority of competing background processes." },
+        "win32_priority_ecoqos" => VerdictMeta { label: "Win32 Priority / EcoQoS Throttling", scope: ActionScope::OsTui, category: "Scheduling & QoS", jump_tab: 6, action: "Disable Efficiency Mode (EcoQoS) and restore Normal or Above Normal priority." },
+        "win32_hard_page_faults" => VerdictMeta { label: "Win32 Memory Pressure / Hard Page Faults", scope: ActionScope::OsHw, category: "Memory Pressure", jump_tab: 4, action: "Close memory-heavy apps or add physical RAM to stop disk paging." },
+        "win32_ctx_sw_lock_storm" => VerdictMeta { label: "Win32 Scheduler / Lock Contention", scope: ActionScope::CodeOs, category: "Scheduler & Locks", jump_tab: 6, action: "Reduce oversubscribed worker threads or shard contended locks." },
+        "win32_composed_flip" => VerdictMeta { label: "Win32 DWM Composed Flip Overhead", scope: ActionScope::OsTui, category: "Display Presentation", jump_tab: 6, action: "Switch to Flip Model / Independent Flip and disable hooking overlays." },
+        "win32_jit_4k_itlb_residual" => VerdictMeta { label: "Win32 4K JIT iTLB Residual", scope: ActionScope::CodeOs, category: "JIT / iTLB", jump_tab: 3, action: "Enable large-page JIT code-cache support in the runtime." },
+        "win32_disk_io_stall" => VerdictMeta { label: "Win32 Storage I/O Activity", scope: ActionScope::OsHw, category: "Storage I/O", jump_tab: 4, action: "Move assets/pagefile to fast NVMe SSD and warm caches." },
+        "win32_frametime_spikes" => VerdictMeta { label: "Win32 Frametime Spikes", scope: ActionScope::OsTui, category: "Frame Pacing", jump_tab: 6, action: "Inspect timestamp-aligned events before attributing spikes." },
+        "win32_os_bottleneck" => VerdictMeta { label: "Win32 OS Bottleneck", scope: ActionScope::OsTui, category: "Win32 OS", jump_tab: 5, action: "Inspect top Win32 OS bottleneck findings." },
+        "win32_only_clear" => VerdictMeta { label: "Win32 OS Diagnostics Clear", scope: ActionScope::OsTui, category: "Win32 OS", jump_tab: 5, action: "No Win32 OS bottleneck detected." },
+        _ => VerdictMeta { label: "Insufficient Data", scope: ActionScope::OsTui, category: "Evidence Gate", jump_tab: 5, action: "Wait for >= 10 active samples." },
     }
+}
+
+fn finding_verdict(finding: &Finding) -> Option<&'static str> {
+    Some(match finding.rule_id.as_str() {
+        "pmu.dram_queueing_inflation" => "memory_bandwidth_queueing",
+        "pmu.demand_dram_pointer_chase" => "memory_latency_bound",
+        "pmu.branch_mispredict_bound" => "branch_mispredict_bound",
+        "pmu.icache_capacity_pressure" | "uarch.opcache_thrashing" => "frontend_code_bound",
+        "pmu.cross_ccx_spread" => "l3_capacity_or_cross_ccx",
+        "pmu.large_page_failure_root_cause"
+        | "pmu.pe_itlb_4k_modules"
+        | "pmu.mimalloc_spillover"
+        | "pmu.crt_heap_dtlb" => "tlb_translation_bound",
+        "pmu.smt_hot_contention" => "smt_contention_bound",
+        "pmu.clock_throttling" => "clock_throttling",
+        "uarch.cross_ccx_cache_bouncing"
+        | "uarch.serialized_lock_contention"
+        | "uarch.stlf_interlocks"
+        | "uarch.cache_line_splits" => "micro_arch_contention",
+        id if id.starts_with("win32.") => win32_verdict_id(id),
+        _ => return None,
+    })
 }
 
 fn resolve_verdict(
     input: &DiagnosticInput,
     findings: &[Finding],
+    healthy: &[HealthyCheck],
     signals: &RuleSignals,
     gpu_bound: bool,
 ) -> (String, String, String, String) {
-    if let Some(id) = &signals.preferred_verdict_id {
-        let label = signals
-            .preferred_verdict_label
-            .clone()
-            .unwrap_or_else(|| verdict_meta(id).0.into());
-        let stall = signals
-            .preferred_winning_stall
-            .clone()
-            .unwrap_or_else(|| label.clone());
-        let proof = signals.preferred_proof.clone().unwrap_or_else(|| {
-            format!(
-                "IPC {:.2} | Actual CPI {:.2} | Avg C0 {:.1}%",
-                input.ipc, input.actual_cpi, input.avg_c0_pct
-            )
-        });
-        return (id.clone(), label, stall, proof);
-    }
     if gpu_bound {
-        let (gpu, hot) = (input.gpu_3d_pct.unwrap_or(97.0), input.hottest_cpu_c0());
-        return (
-            "gpu_bound".into(),
-            verdict_meta("gpu_bound").0.into(),
-            format!("GPU 3D {gpu:.1}% | Hottest CPU {hot:.0}% C0"),
-            format!(
-                "GPU 3D {gpu:.1}% (>=97%) with hottest CPU {hot:.0}% C0 (<75%) | IPC {:.2}",
-                input.ipc
-            ),
-        );
-    }
-    if input.no_pmu {
-        if let Some(top) = findings
-            .iter()
-            .filter(|f| matches!(f.severity, Severity::Hi | Severity::Md))
-            .min_by(|a, b| {
-                b.is_primary_anchor
-                    .cmp(&a.is_primary_anchor)
-                    .then_with(|| a.severity.cmp(&b.severity))
-                    .then_with(|| b.impact.total_cmp(&a.impact))
-            })
-        {
-            let id = win32_verdict_id(&top.rule_id);
-            let label = if id == "win32_os_bottleneck" && !top.category.trim().is_empty() {
-                format!("Win32 OS Bottleneck: {} (No-PMU)", top.category.trim())
-            } else {
-                verdict_meta(id).0.into()
-            };
-            let stall = if !top.key_metric.trim().is_empty() {
-                format!("{} ({})", top.title, top.key_metric)
-            } else if !top.title.trim().is_empty() {
-                top.title.clone()
-            } else {
-                label.clone()
-            };
-            let reason = if !top.why.trim().is_empty() {
-                top.why.trim().trim_end_matches('.')
-            } else if !top.title.trim().is_empty() {
-                top.title.trim()
-            } else {
-                label.as_str()
-            };
-            let proof = format!(
-                "{reason} | Avg C0 {:.1}% | Sys {:.1}% (No-PMU)",
-                input.avg_c0_pct, input.cpu_sys_pct
+        if let Some(finding) = findings.iter().find(|f| f.rule_id == "win32.gpu_bound") {
+            return (
+                "gpu_bound".into(),
+                verdict_meta("gpu_bound").label.into(),
+                finding.key_metric.clone(),
+                finding.why.clone(),
             );
-            return (id.into(), label, stall, proof);
         }
-        return (
-            "win32_only_clear".into(),
-            verdict_meta("win32_only_clear").0.into(),
-            "No Win32 OS bottleneck detected".into(),
-            format!(
-                "Win32 OS diagnostics active (No-PMU) | Avg C0 {:.1}% | Sys {:.1}%",
-                input.avg_c0_pct, input.cpu_sys_pct
-            ),
-        );
     }
-    let t = &input.tier_cpi;
-    let dominant = [
-        ("memory_latency_bound", t.dram, 0.35, "DRAM latency stalls"),
-        (
-            "l3_capacity_or_cross_ccx",
-            t.l3_hit,
-            0.25,
-            "L3 capacity / cross-CCX stalls",
-        ),
-        (
-            "tlb_translation_bound",
-            t.l2_dtlb + t.l2_itlb,
-            0.20,
-            "L2 TLB page-walk stalls",
-        ),
-        (
-            "branch_mispredict_bound",
-            t.branch,
-            0.20,
-            "Branch misprediction flushes",
-        ),
-        (
-            "frontend_code_bound",
-            t.l2_ic,
-            0.20,
-            "Frontend I-Cache fetch stalls",
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, val, thresh, _)| *val >= *thresh)
-    .max_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((id, cpi, _, desc)) = dominant {
+    if let (Some(id), Some(proof)) = (&signals.preferred_verdict_id, &signals.preferred_proof) {
+        if !proof.trim().is_empty() {
+            let label = signals
+                .preferred_verdict_label
+                .clone()
+                .unwrap_or_else(|| verdict_meta(id).label.into());
+            let stall = signals
+                .preferred_winning_stall
+                .clone()
+                .unwrap_or_else(|| label.clone());
+            return (id.clone(), label, stall, proof.clone());
+        }
+    }
+    if !input.no_pmu {
+        let t = &input.tier_cpi;
+        let dominant = [
+            (
+                "memory_latency_bound",
+                "tier_cpi.dram",
+                MetricPack::DcDemand,
+                t.dram,
+                0.35,
+                "Modeled DRAM latency",
+            ),
+            (
+                "l3_capacity_or_cross_ccx",
+                "tier_cpi.l3_hit",
+                MetricPack::DcDemand,
+                t.l3_hit,
+                0.25,
+                "Modeled L3 latency",
+            ),
+            (
+                "tlb_translation_bound",
+                "tier_cpi.l2_dtlb",
+                MetricPack::DtlbFull,
+                t.l2_dtlb,
+                0.20,
+                "Modeled dTLB stalls",
+            ),
+            (
+                "tlb_translation_bound",
+                "tier_cpi.l2_itlb",
+                MetricPack::ItlbFull,
+                t.l2_itlb,
+                0.20,
+                "Modeled iTLB stalls",
+            ),
+            (
+                "branch_mispredict_bound",
+                "tier_cpi.branch",
+                MetricPack::Branches,
+                t.branch,
+                0.20,
+                "Modeled branch stalls",
+            ),
+            (
+                "frontend_code_bound",
+                "tier_cpi.l2_ic",
+                MetricPack::L1L2Ic,
+                t.l2_ic,
+                0.20,
+                "Modeled instruction-cache stalls",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, name, pack, value, threshold, _)| {
+            input.has_pack(*pack) && input.has_metric(name) && value >= threshold
+        })
+        .max_by(|a, b| a.3.total_cmp(&b.3));
+        if let Some((id, _, _, cpi, _, description)) = dominant {
+            let matching = findings
+                .iter()
+                .filter(|f| {
+                    matches!(f.severity, Severity::Hi | Severity::Md)
+                        && (finding_verdict(f) == Some(id)
+                            || (id == "memory_latency_bound"
+                                && finding_verdict(f) == Some("memory_bandwidth_queueing")))
+                })
+                .min_by(|a, b| {
+                    let rank =
+                        |f: &Finding| usize::from(f.rule_id == "pmu.dram_queueing_inflation");
+                    rank(b)
+                        .cmp(&rank(a))
+                        .then_with(|| a.severity.cmp(&b.severity))
+                        .then_with(|| b.impact.total_cmp(&a.impact))
+                });
+            if let Some(finding) = matching {
+                let selected = finding_verdict(finding).expect("matching");
+                return (
+                    selected.into(),
+                    verdict_meta(selected).label.into(),
+                    finding.key_metric.clone(),
+                    finding.why.clone(),
+                );
+            }
+            let proof =
+                format!("{description}: {cpi:.2} CPI (modeled, not direct stall attribution)");
+            return (
+                id.into(),
+                verdict_meta(id).label.into(),
+                proof.clone(),
+                proof,
+            );
+        }
+        if ilp_exclusion(input, findings, healthy) {
+            let approx = if input.retiring_exact { "" } else { "~" };
+            let proof = format!("IPC {:.2} (< 1.10), Retiring {approx}{:.1}% (< 22.0%), and measured competing stall indicators below thresholds suggest a core execution/ILP ceiling; dependency chains are not directly observed.", input.ipc, input.retiring_pct);
+            return (
+                "data_dependency_ilp_bound".into(),
+                verdict_meta("data_dependency_ilp_bound").label.into(),
+                "Low IPC and Retiring with no measured dominant stall".into(),
+                proof,
+            );
+        }
+    }
+    let top = findings
+        .iter()
+        .filter(|f| {
+            matches!(f.severity, Severity::Hi | Severity::Md) && finding_verdict(f).is_some()
+        })
+        .min_by(|a, b| {
+            a.severity
+                .cmp(&b.severity)
+                .then_with(|| b.impact.total_cmp(&a.impact))
+        });
+    if let Some(top) = top {
+        let id = finding_verdict(top).expect("filtered");
         return (
             id.into(),
-            verdict_meta(id).0.into(),
-            format!("{desc} ({cpi:.2} CPI)"),
-            format!(
-                "{desc}: {cpi:.2} modeled CPI | Actual CPI {:.2} | IPC {:.2}",
-                input.actual_cpi, input.ipc
-            ),
+            verdict_meta(id).label.into(),
+            top.key_metric.clone(),
+            top.why.clone(),
         );
     }
-    if input.ipc < 1.1
+    let (id, label) = if input.no_pmu {
+        ("win32_only_clear", "No Win32 bottleneck identified")
+    } else {
+        ("no_bottleneck_identified", "No bottleneck identified")
+    };
+    (id.into(), label.into(), "No supported dominant bottleneck".into(),
+        "Available evidence does not establish a dominant bottleneck; unavailable metrics are not healthy observations.".into())
+}
+
+fn ilp_exclusion(input: &DiagnosticInput, findings: &[Finding], healthy: &[HealthyCheck]) -> bool {
+    use MetricPack::*;
+    let required_packs = [
+        DcDemand,
+        DcHwpf,
+        L2Hwpf,
+        L1L2Dc,
+        L1L2Ic,
+        Branches,
+        ItlbFull,
+        DtlbFull,
+        CrossCcxLocks,
+        OpCacheDecode,
+        StlfSplits,
+    ];
+    let required_metrics = [
+        "ipc",
+        "actual_cpi",
+        "modeled_cpi",
+        "retiring_pct",
+        "eff_ghz",
+        "l3_miss_mpki",
+        "dram_mpki",
+        "dem_dram_mpki",
+        "hwpf_dram_mpki",
+        "l2_pf_dram_mpki",
+        "l3_hit_pct",
+        "l3_lat_ns",
+        "l2_dc_excl_mpki",
+        "l2_ic_miss_mpki",
+        "l1_ic_miss_mpki",
+        "branch_miss_mpki",
+        "branch_miss_pct",
+        "l2_itlb_mpki",
+        "l1_itlb_miss_pct",
+        "l2_dtlb_mpki",
+        "dc_cross_ccx_mpki",
+        "locks_serial_mpki",
+        "opcache_hit_pct",
+        "legacy_decode_pct",
+        "stlf_interlock_mpki",
+        "misal_access_mpki",
+        "tier_cpi.dram",
+        "tier_cpi.l3_hit",
+        "tier_cpi.l2_dc",
+        "tier_cpi.l2_ic",
+        "tier_cpi.branch",
+        "tier_cpi.l2_dtlb",
+        "tier_cpi.l2_itlb",
+        "hard_page_faults_per_sec",
+        "avail_phys_pct",
+        "ctx_sw_per_sec",
+        "sync_wait_pct",
+        "cpu_sys_pct",
+        "noisy_neighbors",
+        "priority_class",
+    ];
+    required_packs.into_iter().all(|pack| input.has_pack(pack))
+        && input.has_metrics(&required_metrics)
+        && input.complete_topology()
+        && input
+            .cpu_topology
+            .iter()
+            .all(|cpu| match (cpu.dpc_pct, cpu.irq_pct) {
+                (Some(dpc), Some(irq)) => {
+                    valid_pct(dpc)
+                        && valid_pct(irq)
+                        && dpc + irq <= 100.0
+                        && (cpu.c0_pct < 60.0 || dpc + irq < 5.0)
+                }
+                _ => false,
+            })
+        && [
+            "win32.gpu_bound",
+            "win32.noisy_neighbor",
+            "win32.priority_ecoqos",
+            "win32.hard_page_faults",
+            "win32.ctx_sw_lock_storm",
+        ]
+        .iter()
+        .all(|id| healthy.iter().any(|check| check.rule_id == *id))
+        && input.gpu_3d_pct.is_some_and(valid_pct)
+        && input.ecoqos_active.is_some()
+        && !input.priority_class.trim().is_empty()
+        && input.ipc > 0.0
+        && input.ipc < 1.1
+        && input.actual_cpi >= 0.25
+        && (input.actual_cpi * input.ipc - 1.0).abs() <= 0.05
+        && input.retiring_pct > 0.0
         && input.retiring_pct < 22.0
-        && findings.is_empty()
+        && input.modeled_cpi > 0.0
         && input.modeled_cpi < 0.85
-    {
-        let rp = if input.retiring_exact { "" } else { "~" };
-        return ("data_dependency_ilp_bound".into(), verdict_meta("data_dependency_ilp_bound").0.into(), format!("Low IPC ({:.2}) & Retiring ({rp}{:.1}%) with no dominant stall", input.ipc, input.retiring_pct), format!("IPC {:.2} (< 1.10) and Retiring {rp}{:.1}% (< 22.0%) with low modeled stall CPI ({:.2}) prove serial ILP/execution-port ceiling.", input.ipc, input.retiring_pct, input.modeled_cpi));
-    }
-    (
-        "core_execution_bound".into(),
-        verdict_meta("core_execution_bound").0.into(),
-        format!("Core execution throughput (IPC {:.2})", input.ipc),
-        format!(
-            "IPC {:.2} | Actual CPI {:.2} | Retiring {:.1}% | Avg C0 {:.1}%",
-            input.ipc, input.actual_cpi, input.retiring_pct, input.avg_c0_pct
-        ),
-    )
+        && input.eff_ghz > 0.0
+        && input.eff_ghz >= input.config.base_mhz / 1000.0 * 0.98
+        && input.cpu_sys_pct < 10.0
+        && input.l3_miss_mpki < 3.0
+        && input.tier_cpi.l2_dtlb + input.tier_cpi.l2_itlb < 0.20
+        && input.tier_cpi.l2_dc < 0.20
+        && input.dram_mpki < 3.0
+        && input.l3_hit_pct >= 80.0
+        && input.l3_lat_ns < 65.0
+        && input.l2_dc_excl_mpki < 5.0
+        && input.l2_ic_miss_mpki < 2.5
+        && input.l1_ic_miss_mpki < 15.0
+        && input.branch_miss_mpki < 5.0
+        && input.branch_miss_pct < 3.5
+        && input.l2_itlb_mpki < 0.35
+        && input.l1_itlb_miss_pct < 1.5
+        && input.l2_dtlb_mpki < 0.50
+        && input.dc_cross_ccx_mpki < 0.5
+        && input.locks_serial_mpki < 0.5
+        && input.legacy_decode_pct < 30.0
+        && input.opcache_hit_pct > 70.0
+        && (input.legacy_decode_pct + input.opcache_hit_pct - 100.0).abs() < 0.1
+        && input.stlf_interlock_mpki < 3.0
+        && input.misal_access_mpki < 10.0
+        && findings
+            .iter()
+            .all(|f| f.rule_id.starts_with("pmu.hygiene_"))
 }
 
 fn build_primary_anchor(
@@ -626,25 +929,25 @@ fn build_primary_anchor(
     verdict_label: &str,
     proof: &str,
 ) -> Finding {
-    let (_, scope, category, jump_tab, action) = verdict_meta(verdict_id);
+    let meta = verdict_meta(verdict_id);
     let is_ilp = verdict_id == "data_dependency_ilp_bound";
     Finding {
         rule_id: if is_ilp { "exclusion.data_dependency_ilp".into() } else { format!("anchor.{verdict_id}") },
-        category: category.into(),
+        category: meta.category.into(),
         is_primary_anchor: true,
         severity: Severity::Md,
-        scope,
+        scope: meta.scope,
         confidence: Confidence::Med,
-        impact: if is_ilp { (1.1 - input.ipc).max(0.1) * 100.0 } else { input.actual_cpi.max(0.1) * 25.0 },
-        title: if is_ilp { "Serial Data-Dependency Chains Limiting ILP".into() } else { format!("Primary Bottleneck: {verdict_label}") },
-        key_metric: if is_ilp { format!("IPC {:.2} | Ret {:.1}%", input.ipc, input.retiring_pct) } else { format!("IPC {:.2} | CPI {:.2}", input.ipc, input.actual_cpi) },
+        impact: if is_ilp { (1.1 - input.ipc).max(0.1) * 100.0 } else { 0.0 },
+        title: if is_ilp { "Possible Core Execution / ILP Ceiling".into() } else { format!("Primary Bottleneck: {verdict_label}") },
+        key_metric: proof.into(),
         est_gain: EstGain::Qualitative { label: if is_ilp { "Code ILP" } else { "Regime" }.into(), detail: proof.into() },
         why: proof.into(),
-        action: action.into(),
-        cascade: if is_ilp { "OS tweaks do not reduce serial dependency latency; focus on compiler PGO/LTO and dataflow." } else { "Enable additional PMU packs or inspect Tab 7 stack samples for deeper root-cause attribution." }.into(),
-        jump_tab,
-        observed_metrics: vec![("IPC".into(), format!("{:.2}", input.ipc)), ("Actual CPI".into(), format!("{:.2}", input.actual_cpi))],
-        profiler_note: input.top_on_cpu_fn.clone(),
+        action: meta.action.into(),
+        cascade: if is_ilp { "Inspect hot code to determine whether serial dependencies or execution-port throughput limit IPC." } else { "Enable additional PMU packs or inspect Tab 7 stack samples for deeper root-cause attribution." }.into(),
+        jump_tab: meta.jump_tab,
+        observed_metrics: vec![("Evidence".into(), proof.into())],
+        profiler_note: None,
     }
 }
 
@@ -680,7 +983,9 @@ fn attach_profiler_notes(input: &DiagnosticInput, findings: &mut [Finding]) {
             _ => None,
         };
         if let Some(text) = note {
-            f.profiler_note = Some(text.to_string());
+            f.profiler_note = Some(format!(
+                "Window-wide profiler context (not causal attribution): {text}"
+            ));
         }
     }
 }

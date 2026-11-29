@@ -141,24 +141,75 @@ pub trait SymbolResolver: Send + Sync {
 
 #[derive(Debug, Default, Clone)]
 pub struct TieredSymbolResolver {
-    modules: HashMap<String, ModuleSymbols>,
-    sidecar: HashMap<String, Vec<SidecarSymbolEntry>>,
+    modules: HashMap<String, RegisteredModule>,
+    sidecar: HashMap<String, RangeIndex<SidecarSymbolEntry>>,
 }
 
-fn sort_ranges<T: Span>(v: &mut Vec<T>) {
-    v.retain(|x| x.span().1 > x.span().0);
-    v.sort_by_key(|x| x.span().0);
+#[derive(Debug, Clone)]
+struct RegisteredModule {
+    name: String,
+    base_addr: u64,
+    size_bytes: u64,
+    pdb_loaded: bool,
+    pdb_symbols: RangeIndex<SymbolRange>,
+    exports: RangeIndex<ExportSymbol>,
+    pdata: RangeIndex<RuntimeFunction>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RangeIndex<T> {
+    entries: Vec<T>,
+    // The largest exclusive end at or before each index. This bounds the
+    // backwards search when nested ranges overlap and keeps disjoint lookups cheap.
+    max_end: Vec<u32>,
+}
+
+impl<T: Span> RangeIndex<T> {
+    fn new(mut entries: Vec<T>) -> Self {
+        entries.retain(|x| x.span().1 > x.span().0);
+        entries.sort_by_key(|x| x.span().0);
+        let mut end = 0;
+        let max_end = entries
+            .iter()
+            .map(|entry| {
+                end = end.max(entry.span().1);
+                end
+            })
+            .collect();
+        Self { entries, max_end }
+    }
+
+    fn find(&self, rva: u32) -> Option<&T> {
+        let i = self.entries.partition_point(|x| x.span().0 <= rva);
+        for index in (0..i).rev() {
+            if self.max_end[index] <= rva {
+                break;
+            }
+            if rva < self.entries[index].span().1 {
+                return Some(&self.entries[index]);
+            }
+        }
+        None
+    }
 }
 
 impl TieredSymbolResolver {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn register_module(&mut self, mut m: ModuleSymbols) {
-        sort_ranges(&mut m.pdb_symbols);
-        sort_ranges(&mut m.exports);
-        sort_ranges(&mut m.pdata);
-        self.modules.insert(module_key(&m.name), m);
+    pub fn register_module(&mut self, m: ModuleSymbols) {
+        self.modules.insert(
+            module_key(&m.name),
+            RegisteredModule {
+                name: m.name,
+                base_addr: m.base_addr,
+                size_bytes: m.size_bytes,
+                pdb_loaded: m.pdb_loaded,
+                pdb_symbols: RangeIndex::new(m.pdb_symbols),
+                exports: RangeIndex::new(m.exports),
+                pdata: RangeIndex::new(m.pdata),
+            },
+        );
     }
     pub fn unload_module(&mut self, name: &str) {
         self.modules.remove(&module_key(name));
@@ -170,22 +221,17 @@ impl TieredSymbolResolver {
             self.sidecar
                 .entry(module_key(&e.module))
                 .or_default()
+                .entries
                 .push(e);
         }
-        self.sidecar.values_mut().for_each(sort_ranges);
+        for index in self.sidecar.values_mut() {
+            *index = RangeIndex::new(std::mem::take(&mut index.entries));
+        }
         Ok(n)
     }
     pub fn clear_sidecar(&mut self) {
         self.sidecar.clear();
     }
-}
-
-fn find<T: Span>(s: &[T], rva: u32) -> Option<&T> {
-    let i = s.partition_point(|x| x.span().0 <= rva);
-    let f = s.get(i.checked_sub(1)?)?.span().0;
-    let rev = s[..i].iter().rev();
-    rev.take_while(|x| x.span().0 == f || x.span().1 > rva)
-        .find(|x| x.span().0 <= rva && rva < x.span().1)
 }
 
 struct ResolvedRange {
@@ -201,8 +247,8 @@ struct ResolvedRange {
 fn resolve_range(
     module_name: &str,
     rva: u32,
-    module_symbols: Option<&ModuleSymbols>,
-    sidecar: &[SidecarSymbolEntry],
+    module_symbols: Option<&RegisteredModule>,
+    sidecar: Option<&RangeIndex<SidecarSymbolEntry>>,
 ) -> ResolvedRange {
     use SymbolTier::*;
     let named_range = |tier, start, end, name: String, signature, file_line| ResolvedRange {
@@ -215,9 +261,13 @@ fn resolve_range(
         file_line,
     };
     let pdb_module = module_symbols.filter(|m| m.pdb_loaded);
-    if let Some(h) = pdb_module.and_then(|m| find(&m.pdb_symbols, rva)) {
-        let line = h.line.unwrap_or(1) + (rva - h.rva_start) / 32;
-        let file_line = h.file.as_deref().map(|f| format!("{f}:{line}"));
+    if let Some(h) = pdb_module.and_then(|m| m.pdb_symbols.find(rva)) {
+        let file_line = h
+            .file
+            .as_deref()
+            .zip(h.line)
+            .filter(|(file, line)| !file.is_empty() && *line > 0)
+            .map(|(file, line)| format!("{file}:{line}"));
         let signature = h.signature.clone().unwrap_or_else(|| h.name.clone());
         return named_range(
             Pdb,
@@ -228,7 +278,7 @@ fn resolve_range(
             file_line,
         );
     }
-    if let Some(h) = module_symbols.and_then(|m| find(&m.exports, rva)) {
+    if let Some(h) = module_symbols.and_then(|m| m.exports.find(rva)) {
         let ord = h.ordinal.map_or(String::new(), |o| format!(" (ord #{o})"));
         let signature = format!("{module_name}!{}{ord}", h.name);
         return named_range(
@@ -240,7 +290,7 @@ fn resolve_range(
             None,
         );
     }
-    if let Some(h) = find(sidecar, rva) {
+    if let Some(h) = sidecar.and_then(|s| s.find(rva)) {
         let def = format!("{module_name}!{}", h.name);
         let signature = h.signature.clone().unwrap_or(def);
         return named_range(
@@ -252,7 +302,7 @@ fn resolve_range(
             None,
         );
     }
-    if let Some(h) = module_symbols.and_then(|m| find(&m.pdata, rva)) {
+    if let Some(h) = module_symbols.and_then(|m| m.pdata.find(rva)) {
         let (a, b) = (h.begin_address, h.end_address);
         let (tag, full) = (format!("fn_0x{a:X}"), format!("{module_name}!fn_0x{a:X}"));
         let signature = format!("{full} [0x{a:X}..0x{b:X})");
@@ -287,9 +337,9 @@ impl SymbolResolver for TieredSymbolResolver {
         let (module_name, b) =
             module_symbols.map_or((trimmed_module, 0), |m| (m.name.as_str(), m.base_addr));
         let va = if b > 0 { b + u64::from(rva) } else { 0 };
-        let sidecar = self.sidecar.get(&module_key).map_or(&[][..], Vec::as_slice);
+        let sidecar = self.sidecar.get(&module_key);
         let range = resolve_range(module_name, rva, module_symbols, sidecar);
-        let key = format!("{module_key}!{}", range.display_name);
+        let key = format!("{module_key}!0x{:X}", range.start);
         ResolvedSymbol {
             module: module_name.into(),
             base_addr: b,

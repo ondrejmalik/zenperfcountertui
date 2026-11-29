@@ -14,7 +14,30 @@ pub fn find_target(_target: &str) -> anyhow::Result<Option<(String, u32)>> {
 }
 
 #[cfg(windows)]
-pub use windows::find_target;
+pub use windows::{attach_target, find_target, wait_for_target_exit, TargetProcess};
+
+#[cfg(not(windows))]
+pub struct TargetProcess {
+    pub name: String,
+    pub pid: u32,
+}
+
+#[cfg(not(windows))]
+impl TargetProcess {
+    pub fn wait_for_exit(&self, _duration: std::time::Duration) -> anyhow::Result<bool> {
+        anyhow::bail!("Process monitoring requires Windows.")
+    }
+}
+
+#[cfg(not(windows))]
+pub fn attach_target(_target: &str) -> anyhow::Result<Option<TargetProcess>> {
+    anyhow::bail!("Process lookup requires Windows.")
+}
+
+#[cfg(not(windows))]
+pub fn wait_for_target_exit(_pid: u32, _duration: std::time::Duration) -> anyhow::Result<bool> {
+    anyhow::bail!("Process monitoring requires Windows.")
+}
 
 /// Checks whether two output paths name the same file without creating either.
 pub fn outputs_alias(first: &Path, second: &Path) -> anyhow::Result<bool> {
@@ -111,6 +134,11 @@ mod windows {
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_ID_INFO_CLASS: i32 = 18;
     const CSTR_EQUAL: i32 = 2;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
 
     // SAFETY: These kernel32 declarations match the Windows ABI and SDK layouts below.
     #[link(name = "kernel32")]
@@ -118,6 +146,14 @@ mod windows {
         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> RawHandle;
         fn Process32FirstW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
         fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+        fn QueryFullProcessImageNameW(
+            process: RawHandle,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
         fn GetFileInformationByHandleEx(
             file: RawHandle,
             info_class: i32,
@@ -164,15 +200,120 @@ mod windows {
         }
     }
 
-    /// Finds a running Windows process without converting its name through a console code page.
-    pub fn find_target(target: &str) -> anyhow::Result<Option<(String, u32)>> {
+    /// Identity and a live handle to the same process, retained for the capture window.
+    pub struct TargetProcess {
+        pub name: String,
+        pub pid: u32,
+        process: OwnedHandle,
+    }
+
+    impl TargetProcess {
+        pub fn wait_for_exit(&self, duration: std::time::Duration) -> anyhow::Result<bool> {
+            wait_for_exit(&self.process, duration)
+        }
+    }
+
+    /// Acquires the handle and verifies the executable identity on that handle.
+    pub fn attach_target(target: &str) -> anyhow::Result<Option<TargetProcess>> {
         use anyhow::Context;
 
         lookup_process(target).with_context(|| format!("look up Windows process {target}"))
     }
 
-    fn lookup_process(target: &str) -> io::Result<Option<(String, u32)>> {
-        let target_pid = target.parse::<u32>().ok();
+    /// Finds a process name and PID. For capture, use attach_target to retain its identity.
+    pub fn find_target(target: &str) -> anyhow::Result<Option<(String, u32)>> {
+        Ok(attach_target(target)?.map(|process| (process.name, process.pid)))
+    }
+
+    pub fn wait_for_target_exit(pid: u32, duration: std::time::Duration) -> anyhow::Result<bool> {
+        match open_target(pid)? {
+            Some(process) => process.wait_for_exit(duration),
+            None => Ok(true),
+        }
+    }
+
+    fn open_target(pid: u32) -> io::Result<Option<TargetProcess>> {
+        // SAFETY: These rights permit observation and waiting, without modifying the process.
+        let raw = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: OpenProcess returned an owned non-null handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if exited(&process)? {
+            return Ok(None);
+        }
+        let mut image = vec![0u16; 32768];
+        let mut length = image.len() as u32;
+        // SAFETY: The handle is live; length describes the writable UTF-16 buffer.
+        if unsafe {
+            QueryFullProcessImageNameW(process.as_raw_handle(), 0, image.as_mut_ptr(), &mut length)
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            return if exited(&process)? {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let full_name = &image[..length as usize];
+        let name = full_name
+            .rsplit(|&unit| unit == b'\\' as u16 || unit == b'/' as u16)
+            .next()
+            .unwrap_or(full_name);
+        if exited(&process)? {
+            return Ok(None);
+        }
+        Ok(Some(TargetProcess {
+            name: String::from_utf16_lossy(name),
+            pid,
+            process,
+        }))
+    }
+
+    fn exited(process: &OwnedHandle) -> io::Result<bool> {
+        // SAFETY: The live process handle has SYNCHRONIZE access.
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    fn wait_for_exit(process: &OwnedHandle, duration: std::time::Duration) -> anyhow::Result<bool> {
+        use anyhow::Context;
+        let started = std::time::Instant::now();
+        loop {
+            let remaining = duration.saturating_sub(started.elapsed());
+            let milliseconds = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+            // SAFETY: The process handle is live and has SYNCHRONIZE access.
+            match unsafe { WaitForSingleObject(process.as_raw_handle(), milliseconds) } {
+                WAIT_OBJECT_0 => return Ok(true),
+                WAIT_TIMEOUT
+                    if remaining <= std::time::Duration::from_millis(u64::from(milliseconds)) =>
+                {
+                    return Ok(false)
+                }
+                WAIT_TIMEOUT => {
+                    if started.elapsed() >= duration {
+                        return Ok(false);
+                    }
+                }
+                _ => return Err(io::Error::last_os_error()).context("wait for target exit"),
+            }
+        }
+    }
+
+    fn lookup_process(target: &str) -> io::Result<Option<TargetProcess>> {
+        if let Ok(pid) = target.parse::<u32>() {
+            return open_target(pid);
+        }
         let target_name: Vec<_> = target.encode_utf16().collect();
         // SAFETY: TH32CS_SNAPPROCESS requests a read-only process snapshot and ignores the PID.
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -191,12 +332,15 @@ mod windows {
                 .position(|&unit| unit == 0)
                 .unwrap_or(entry.exe_file.len());
             let name = &entry.exe_file[..end];
-            let matches = match target_pid {
-                Some(pid) => pid == entry.pid,
-                None => eq_windows_name(name, &target_name)?,
-            };
-            if matches {
-                return Ok(Some((String::from_utf16_lossy(name), entry.pid)));
+            if eq_windows_name(name, &target_name)? {
+                // Snapshot entries can outlive the process or PID. Verify the name
+                // against the handle we will actually wait on before accepting it.
+                if let Some(process) = open_target(entry.pid)? {
+                    let opened_name: Vec<_> = process.name.encode_utf16().collect();
+                    if eq_windows_name(&opened_name, &target_name)? {
+                        return Ok(Some(process));
+                    }
+                }
             }
             // SAFETY: The live snapshot and initialized entry are reused for the next result.
             found = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };

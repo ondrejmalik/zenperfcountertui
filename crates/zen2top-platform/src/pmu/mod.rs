@@ -60,6 +60,7 @@ pub trait BurstRunner {
 pub struct PmuCoordinator<B: PmuBackend> {
     backend: B,
     burst_active: bool,
+    last_resume_error: Option<String>,
 }
 
 impl<B: PmuBackend> PmuCoordinator<B> {
@@ -68,6 +69,7 @@ impl<B: PmuBackend> PmuCoordinator<B> {
         Self {
             backend,
             burst_active: false,
+            last_resume_error: None,
         }
     }
 
@@ -107,6 +109,11 @@ impl<B: PmuBackend> PmuCoordinator<B> {
         self.burst_active
     }
 
+    /// Most recent failed resume, including one attempted during panic unwind.
+    pub fn last_resume_error(&self) -> Option<&str> {
+        self.last_resume_error.as_deref()
+    }
+
     /// Executes a diagnostic burst while ensuring the primary PMU backend is paused.
     ///
     /// An internal RAII `Drop` guard clears `burst_active` and resumes the primary
@@ -120,18 +127,35 @@ impl<B: PmuBackend> PmuCoordinator<B> {
             anyhow::bail!("Re-entrant diagnostic burst rejected: another burst is already active.");
         }
 
+        self.last_resume_error = None;
         let was_running = self.backend.is_running();
         if was_running {
             self.backend.pause()?;
+            if self.backend.is_running() {
+                anyhow::bail!("Primary PMU backend is still running after pause.");
+            }
         }
 
         self.burst_active = true;
-        let _guard = ResumeGuard {
+        let mut guard = ResumeGuard {
             coordinator: self,
             should_resume: was_running,
         };
 
-        runner.run_burst(req)
+        let burst = runner.run_burst(req);
+        let resume = guard.restore();
+        match (burst, resume) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => {
+                Err(error.context("Burst completed but primary PMU resume failed"))
+            }
+            (Err(burst), Err(resume)) => {
+                let message =
+                    format!("Burst failed: {burst:#}; primary PMU resume also failed: {resume:#}");
+                Err(burst.context(message))
+            }
+        }
     }
 }
 
@@ -140,11 +164,30 @@ struct ResumeGuard<'a, B: PmuBackend> {
     should_resume: bool,
 }
 
+impl<B: PmuBackend> ResumeGuard<'_, B> {
+    fn restore(&mut self) -> anyhow::Result<()> {
+        self.coordinator.burst_active = false;
+        if !std::mem::take(&mut self.should_resume) {
+            return Ok(());
+        }
+        let result = self.coordinator.backend.resume().and_then(|()| {
+            anyhow::ensure!(
+                self.coordinator.backend.is_running(),
+                "Primary PMU backend is not running after resume."
+            );
+            Ok(())
+        });
+        if let Err(error) = &result {
+            self.coordinator.last_resume_error = Some(format!("{error:#}"));
+        }
+        result
+    }
+}
+
 impl<B: PmuBackend> Drop for ResumeGuard<'_, B> {
     fn drop(&mut self) {
-        self.coordinator.burst_active = false;
-        if self.should_resume {
-            let _ = self.coordinator.backend.resume();
-        }
+        // On unwind, preserve the error on the coordinator for the caller to inspect.
+        // Normal completion handles the result explicitly before dropping the guard.
+        let _ = self.restore();
     }
 }

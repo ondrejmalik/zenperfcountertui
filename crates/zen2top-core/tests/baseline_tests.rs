@@ -6,6 +6,44 @@ use zen2top_core::packs::MetricPack;
 
 fn sample_counters() -> RawCumulativeCounters {
     RawCumulativeCounters {
+        cpu_ids: [0, 1].into_iter().collect(),
+        present: [
+            "inst",
+            "aperf",
+            "mperf",
+            "cycles",
+            "ret_uops",
+            "l3_access",
+            "l3_miss",
+            "l3_lat",
+            "l3_mtype",
+            "dc_dem_l3",
+            "dc_dem_dram",
+            "dc_hwpf_l3",
+            "dc_hwpf_dram",
+            "l1_dc_miss",
+            "l2_dc_miss",
+            "l1_ic_miss",
+            "l2_ic_miss",
+            "l2_pf_l3",
+            "l2_pf_dram",
+            "branches",
+            "branch_miss",
+            "l1_itlb_hit",
+            "l1_itlb_miss_l2_hit",
+            "l2_itlb_miss",
+            "l1_dtlb_miss_l2_hit",
+            "l2_dtlb_miss",
+            "dc_cross_ccx",
+            "locks_serial",
+            "dec_uops",
+            "oc_uops",
+            "stlf_interlock",
+            "misal_access",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
         inst: 10_000_000_000,
         aperf: 5_000_000_000,
         mperf: 4_000_000_000,
@@ -82,6 +120,8 @@ fn json_round_trip_and_partial_legacy_deserialization() {
     assert_eq!(partial.counters.base_mhz, DEFAULT_BASE_MHZ);
     assert_eq!(partial.counters.dc_dem_dram, 4_000_000);
     assert_eq!(partial.counters.l3_access, 0);
+    assert!(!partial.counters.has("l3_access"));
+    assert!(!partial.is_measured());
 }
 
 #[test]
@@ -91,6 +131,10 @@ fn weighted_rates_derive_strictly_from_cumulative_totals() {
     // Samples 2..=10 (9 samples): each 1B inst, 0.25B aperf (IPC = 4.0), 1M DRAM misses (MPKI = 1.0)
     // Total: 10B inst, 3.25B aperf, 19M DRAM misses.
     let cumulative = RawCumulativeCounters {
+        present: ["inst", "aperf", "dc_dem_dram"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         inst: 10_000_000_000,
         aperf: 3_250_000_000,
         dc_dem_dram: 19_000_000,
@@ -121,6 +165,8 @@ fn pack_intersection_filtering_skips_mismatched_packs() {
         core_pmc_slots: 4,
         mux_groups: 1,
         counters: sample_counters(),
+        sample_count: 10,
+        elapsed_sec: 10.0,
         ..BaselineSnapshot::default()
     };
     let current = BaselineSnapshot {
@@ -129,6 +175,8 @@ fn pack_intersection_filtering_skips_mismatched_packs() {
         core_pmc_slots: 4,
         mux_groups: 1,
         counters: sample_counters(),
+        sample_count: 10,
+        elapsed_sec: 10.0,
         ..BaselineSnapshot::default()
     };
 
@@ -157,6 +205,8 @@ fn mux_warnings_and_clean_zero_mux_status() {
         core_pmc_slots: 2,
         mux_groups: 1,
         counters: sample_counters(),
+        sample_count: 10,
+        elapsed_sec: 10.0,
         ..BaselineSnapshot::default()
     };
     let c_mux2 = BaselineSnapshot {
@@ -165,6 +215,8 @@ fn mux_warnings_and_clean_zero_mux_status() {
         core_pmc_slots: 8,
         mux_groups: 2,
         counters: sample_counters(),
+        sample_count: 10,
+        elapsed_sec: 10.0,
         ..BaselineSnapshot::default()
     };
     let diff_mismatch = compare_baselines(&b_mux1, &c_mux2);
@@ -186,4 +238,63 @@ fn mux_warnings_and_clean_zero_mux_status() {
     assert!(diff_clean.mux_diff_reason.is_none());
     assert!(!diff_clean.small_delta_mux_warning);
     assert!(diff_clean.small_delta_reason.is_none());
+}
+
+#[test]
+fn composite_comparison_uses_common_constituents_and_zero_baseline_is_undefined() {
+    let mut baseline = BaselineSnapshot {
+        enabled_packs: vec![MetricPack::DcDemand],
+        counters: sample_counters(),
+        sample_count: 10,
+        elapsed_sec: 10.0,
+        ..Default::default()
+    };
+    baseline.counters.dc_dem_l3 = 0;
+    let mut current = baseline.clone();
+    current.enabled_packs.push(MetricPack::DcHwpf);
+    current.counters.dc_dem_l3 = 100_000;
+    let diff = compare_baselines(&baseline, &current);
+    let dram = diff.deltas.iter().find(|d| d.key == "dram_mpki").unwrap();
+    assert_eq!(dram.delta_pct, Some(0.0));
+    let l3 = diff.deltas.iter().find(|d| d.key == "l3_hit_mpki").unwrap();
+    assert_eq!(l3.delta_pct, None);
+    assert!(l3.absolute_delta > 0.0);
+    assert!(compare_baselines(&baseline, &BaselineSnapshot::default())
+        .deltas
+        .is_empty());
+}
+
+#[test]
+fn baseline_requires_identical_observed_cpu_scope_and_rejects_missing_identity() {
+    let baseline = BaselineSnapshot {
+        sample_count: 10,
+        elapsed_sec: 10.0,
+        affinity_mask: Some(0b11),
+        enabled_packs: vec![MetricPack::DcDemand],
+        counters: sample_counters(),
+        ..Default::default()
+    };
+    let mut current = baseline.clone();
+    assert!(baseline.same_cpu_scope(&current));
+    assert!(!compare_baselines(&baseline, &current).deltas.is_empty());
+    current.counters.cpu_ids = [0].into_iter().collect();
+    assert!(!baseline.same_cpu_scope(&current));
+    assert!(compare_baselines(&baseline, &current).deltas.is_empty());
+    current.counters.cpu_ids.clear();
+    assert!(!current.is_measured());
+    assert!(compare_baselines(&current, &current).deltas.is_empty());
+    current.counters.cpu_ids = [3].into_iter().collect();
+    assert!(!current.is_measured());
+}
+
+#[test]
+fn impossible_percentage_counters_are_unavailable() {
+    let mut counts = sample_counters();
+    counts.l3_access = 100;
+    counts.l3_miss = 101;
+    counts.branches = 100;
+    counts.branch_miss = 101;
+    let rates = counts.derived_rates(&[MetricPack::Branches]);
+    assert!(!rates.has("l3_hit_pct"));
+    assert_eq!(rates.branch_miss_pct, None);
 }

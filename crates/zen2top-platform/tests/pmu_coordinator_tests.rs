@@ -21,6 +21,7 @@ enum CallEvent {
 
 struct MockPmuBackend {
     running: bool,
+    fail_resume: bool,
     log: Arc<Mutex<Vec<CallEvent>>>,
 }
 
@@ -28,6 +29,7 @@ impl MockPmuBackend {
     fn new(log: Arc<Mutex<Vec<CallEvent>>>) -> Self {
         Self {
             running: false,
+            fail_resume: false,
             log,
         }
     }
@@ -53,8 +55,11 @@ impl PmuBackend for MockPmuBackend {
     }
 
     fn resume(&mut self) -> anyhow::Result<()> {
-        self.running = true;
         self.log.lock().expect("log lock").push(CallEvent::Resume);
+        if self.fail_resume {
+            anyhow::bail!("simulated resume failure");
+        }
+        self.running = true;
         Ok(())
     }
 
@@ -214,6 +219,59 @@ fn coordinated_burst_resumes_after_panic_unwind() {
             CallEvent::Resume,
         ]
     );
+}
+
+#[test]
+fn failed_resume_is_reported_even_if_burst_succeeded_or_also_failed() {
+    for behavior in [BurstBehavior::Succeed, BurstBehavior::Fail] {
+        let burst_failed = matches!(behavior, BurstBehavior::Fail);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = MockPmuBackend::new(Arc::clone(&log));
+        backend.fail_resume = true;
+        let mut coordinator = PmuCoordinator::new(backend);
+        coordinator.start().unwrap();
+        let mut runner = MockBurstRunner::new(behavior, Arc::clone(&log));
+        let error = coordinator
+            .run_coordinated_burst(&mut runner, &sample_burst_request())
+            .expect_err("resume failure must never be reported as burst success");
+        let message = format!("{error:#}");
+        assert!(message.contains("simulated resume failure"));
+        assert_eq!(message.contains("simulated burst failure"), burst_failed);
+        assert_eq!(
+            coordinator.last_resume_error(),
+            Some("simulated resume failure")
+        );
+        assert!(!coordinator.backend().is_running());
+        assert!(!coordinator.is_burst_active());
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                CallEvent::Start,
+                CallEvent::Pause,
+                CallEvent::Burst,
+                CallEvent::Resume
+            ]
+        );
+    }
+}
+
+#[test]
+fn failed_resume_during_unwind_is_observable() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut backend = MockPmuBackend::new(Arc::clone(&log));
+    backend.fail_resume = true;
+    let mut coordinator = PmuCoordinator::new(backend);
+    coordinator.start().unwrap();
+    let mut runner = MockBurstRunner::new(BurstBehavior::Panic, log);
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = coordinator.run_coordinated_burst(&mut runner, &sample_burst_request());
+    }))
+    .is_err());
+    assert_eq!(
+        coordinator.last_resume_error(),
+        Some("simulated resume failure")
+    );
+    assert!(!coordinator.is_burst_active());
 }
 
 #[test]

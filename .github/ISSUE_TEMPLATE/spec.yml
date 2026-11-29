@@ -33,10 +33,10 @@ body:
   - type: textarea
     id: decomposition
     attributes:
-      label: Child Issue Decomposition (Usually 150–450 Production Rust LOC Each)
-      description: Break the implementation into small, independently verifiable child tasks.
+      label: Child Issue Decomposition
+      description: Break implementation into coherent, independently verifiable responsibilities with explicit dependencies.
       value: |
-        1. Child task 1 (layer, est. LOC):
-        2. Child task 2 (layer, est. LOC):
+        1. Child task 1 (layer, contract, verification):
+        2. Child task 2 (layer, contract, verification):
     validations:
       required: true

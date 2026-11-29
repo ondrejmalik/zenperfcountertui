@@ -4,10 +4,14 @@ use zen2top_platform::allocator::{AllocatorObservation, ObservedModule};
 use zen2top_platform::core::baseline::{
     serialize_baseline_json, BaselineSnapshot, RawCumulativeCounters,
 };
+use zen2top_platform::core::config::parse_config;
+use zen2top_platform::core::csv_parser::CcxTopology;
+use zen2top_platform::core::diagnostics::DiagnosticCpu;
 use zen2top_platform::core::packs::MetricPack;
 use zen2top_platform::core::HeadlessExitCode;
 use zen2top_platform::headless::{
-    run_headless_capture, run_no_pmu_capture, CaptureRequest, RawProfilerSample,
+    run_headless_capture, run_no_pmu_capture, run_no_pmu_capture_with_symbols, CaptureRequest,
+    RawProfilerSample,
 };
 use zen2top_platform::pmu::contention::{classify_occupant, PmcContentionReport, PmcOccupantKind};
 use zen2top_platform::pmu::{PmuBackend, PmuCoordinator, PmuSample};
@@ -135,10 +139,17 @@ ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=
 
     let baseline = BaselineSnapshot {
         name: "before".to_string(),
+        elapsed_sec: 10.0,
+        sample_count: 10,
         enabled_packs: vec![MetricPack::DcDemand],
         core_pmc_slots: 2,
         mux_groups: 1,
         counters: RawCumulativeCounters {
+            cpu_ids: [0, 6].into_iter().collect(),
+            present: ["inst", "aperf", "mperf", "dc_dem_dram"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             inst: 40_000_000_000,
             aperf: 25_000_000_000,
             mperf: 24_000_000_000,
@@ -153,6 +164,7 @@ ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=
         preset: "mem-ccx-lab".to_string(),
         no_pmu: false,
         duration_sec: 10,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0), (6, 1)])),
         include_profiler: true,
         baseline: Some(baseline),
         profiler_samples: vec![RawProfilerSample {
@@ -179,6 +191,432 @@ ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=
     assert!(report.baseline_diff.is_some());
     let profiler = report.profiler.expect("profiler summary populated");
     assert_eq!(profiler.on_cpu_top[0].name, "app.exe!fn_0x1000");
+}
+
+const FIXED: &str = "cpu,inst,aperf,mperf\n0,4000000000,2000000000,1900000000\n";
+const ALL_LEGACY: &str =
+    "cpu,inst,aperf,mperf,dec_uops,oc_uops\n0,4000000000,2000000000,1900000000,5000000000,0\n";
+
+fn sample(t: u64, interval: u64, core: Option<&str>, l3: Option<&str>) -> PmuSample {
+    PmuSample {
+        timestamp_ms: t,
+        interval_sec: interval,
+        raw_csv_core: core.map(str::to_owned),
+        raw_csv_l3: l3.map(str::to_owned),
+    }
+}
+
+fn capture(
+    req: &CaptureRequest,
+    samples: impl IntoIterator<Item = PmuSample>,
+) -> zen2top_platform::headless::HeadlessCaptureReport {
+    let mut coordinator = PmuCoordinator::new(QueuePmuBackend {
+        running: false,
+        samples: samples.into_iter().collect(),
+    });
+    let (_, report) = run_headless_capture(req, Some(&mut coordinator), None, None).unwrap();
+    assert!(!coordinator.backend().is_running());
+    report
+}
+
+#[test]
+fn capture_rejects_unidentified_or_incomplete_cpu_scope_and_overlapping_samples() {
+    let req = CaptureRequest {
+        duration_sec: 10,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        ..Default::default()
+    };
+    for (request, samples, expected_error) in [
+        (
+            CaptureRequest {
+                topology: None,
+                ..req.clone()
+            },
+            vec![sample(1000, 1, Some(FIXED), None)],
+            "explicit CPU topology",
+        ),
+        (
+            CaptureRequest {
+                topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0), (2, 0)])),
+                ..req.clone()
+            },
+            vec![sample(1000, 1, Some(FIXED), None)],
+            "coverage",
+        ),
+        (
+            req.clone(),
+            vec![sample(2000, 2, Some(FIXED), None)],
+            "interval differs",
+        ),
+        (
+            req.clone(),
+            vec![
+                sample(1000, 1, Some(FIXED), None),
+                sample(1500, 1, Some(FIXED), None),
+            ],
+            "overlap",
+        ),
+        (
+            req.clone(),
+            vec![
+                sample(
+                    1000,
+                    1,
+                    Some("cpu,inst,aperf,mperf\n0,4503599627370496,1,1\n"),
+                    None,
+                ),
+                sample(
+                    2000,
+                    1,
+                    Some("cpu,inst,aperf,mperf\n0,4503599627370496,1,1\n"),
+                    None,
+                ),
+            ],
+            "inst",
+        ),
+    ] {
+        let mut coordinator = PmuCoordinator::new(QueuePmuBackend {
+            running: false,
+            samples: samples.into_iter().collect(),
+        });
+        let error = run_headless_capture(&request, Some(&mut coordinator), None, None).unwrap_err();
+        assert!(format!("{error:#}").contains(expected_error), "{error:#}");
+        assert!(!coordinator.backend().is_running());
+    }
+}
+
+#[test]
+fn partial_affinity_cannot_normalize_whole_ccx_uncore_counters() {
+    let req = CaptureRequest {
+        duration_sec: 1,
+        affinity_mask: Some(1),
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0), (2, 0)])),
+        ..Default::default()
+    };
+    let l3 = "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,1000,200,3000,200\n";
+    let report = capture(&req, [sample(1000, 1, Some(FIXED), Some(l3))]);
+    assert_eq!(
+        report.summary.raw_cumulative_counters.cpu_ids,
+        [0].into_iter().collect()
+    );
+    assert!(!report
+        .summary
+        .raw_cumulative_counters
+        .present
+        .contains("l3_access"));
+    assert_eq!(report.summary.ccx_summary[0].l3_lat_ns, None);
+}
+
+#[test]
+fn no_pmu_requires_timestamped_os_evidence_and_complete_topology() {
+    let mut req = CaptureRequest {
+        no_pmu: true,
+        duration_sec: 10,
+        win32_sample_count: 10,
+        avg_c0_override_pct: Some(30.0),
+        ..Default::default()
+    };
+    assert!(run_no_pmu_capture(&req).is_err());
+    req.win32_window_ms = Some((0, 10000));
+    req.win32_etw.available_metrics.push("cpu_topology".into());
+    req.win32_etw.logical_cpus = Some(4);
+    req.win32_etw.gpu_3d_pct = Some(99.0);
+    req.win32_etw.cpu_topology.push(DiagnosticCpu {
+        logical_cpu: 0,
+        physical_core: 0,
+        ccx: 0,
+        c0_pct: 30.0,
+        dpc_pct: Some(0.0),
+        irq_pct: Some(0.0),
+    });
+    let (_, report) = run_no_pmu_capture(&req).unwrap();
+    assert!(report.meta.evidence_gate_passed);
+    assert!(!report
+        .advisor
+        .findings
+        .iter()
+        .any(|finding| finding.rule_id == "win32.gpu_bound"));
+}
+
+#[test]
+fn duration_bounds_capture_and_empty_samples_do_not_count_as_evidence() {
+    let req = CaptureRequest {
+        duration_sec: 3,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        ..Default::default()
+    };
+    let report = capture(
+        &req,
+        [
+            sample(1000, 1, Some(FIXED), None),
+            sample(2000, 1, None, None),
+            sample(3000, 1, Some(FIXED), None),
+            sample(4000, 1, Some(FIXED), None),
+        ],
+    );
+    assert_eq!(report.meta.elapsed_sec, 3.0);
+    assert_eq!(report.meta.sample_count, 2);
+    assert_eq!(report.summary.measurement_elapsed_sec, 2.0);
+    assert_eq!(report.summary.inst_per_sec, 4e9);
+    assert_eq!(report.summary.raw_cumulative_counters.inst, 8_000_000_000);
+    assert!(!report.meta.evidence_gate_passed);
+    let report = capture(&req, (1..=20).map(|i| sample(i * 1000, 1, None, None)));
+    assert_eq!(report.meta.elapsed_sec, 3.0);
+    assert_eq!(report.meta.sample_count, 0);
+    assert!(report.summary.available_metrics.is_empty());
+    assert!(report.summary.raw_cumulative_counters.present.is_empty());
+    let report = capture(
+        &CaptureRequest {
+            interval_sec: Some(2),
+            ..req.clone()
+        },
+        [
+            sample(2000, 2, Some(FIXED), None),
+            sample(4000, 2, Some(FIXED), None),
+        ],
+    );
+    assert_eq!(report.meta.elapsed_sec, 2.0);
+    assert_eq!(report.meta.sample_count, 1);
+    assert_eq!(report.summary.inst_per_sec, 2e9);
+}
+
+#[test]
+fn counters_and_l3_availability_are_intersections_of_aligned_windows() {
+    let req = CaptureRequest {
+        duration_sec: 3,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        packs: Some(vec![MetricPack::OpCacheDecode]),
+        ..Default::default()
+    };
+    let l3 = "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,1000,200,3000,200\n";
+    let report = capture(
+        &req,
+        [
+            sample(1000, 1, Some(ALL_LEGACY), Some(l3)),
+            sample(3000, 1, Some(FIXED), None),
+        ],
+    );
+    assert_eq!(report.meta.sample_count, 2);
+    assert_eq!(report.summary.raw_cumulative_counters.inst, 8_000_000_000);
+    assert!(!report
+        .summary
+        .raw_cumulative_counters
+        .present
+        .contains("oc_uops"));
+    assert!(!report
+        .summary
+        .raw_cumulative_counters
+        .present
+        .contains("l3_lat"));
+    assert!(!report
+        .summary
+        .available_metrics
+        .contains(&"l3_lat_ns".to_owned()));
+    assert_eq!(report.summary.ccx_summary[0].l3_lat_ns, None);
+    assert!(!report.summary.cpi_stack.dram_latency_live);
+}
+
+#[test]
+fn no_pmu_uses_config_defaults_and_does_not_create_false_baseline_or_healthy_checks() {
+    let req = CaptureRequest {
+        no_pmu: true,
+        duration_sec: 10,
+        win32_sample_count: 10,
+        win32_window_ms: Some((0, 10000)),
+        avg_c0_override_pct: Some(30.0),
+        config: parse_config("default_preset='tlb-only'").unwrap(),
+        baseline: Some(BaselineSnapshot {
+            elapsed_sec: 10.0,
+            sample_count: 10,
+            counters: RawCumulativeCounters {
+                cpu_ids: [0].into_iter().collect(),
+                present: ["inst", "aperf"].into_iter().map(str::to_owned).collect(),
+                inst: 1000,
+                aperf: 1000,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        include_profiler: true,
+        ..Default::default()
+    };
+    let (_, report) = run_no_pmu_capture(&req).unwrap();
+    assert_eq!(report.meta.preset, "tlb-only");
+    assert!(report.meta.evidence_gate_passed);
+    assert!(report.baseline_diff.is_none());
+    assert_eq!(
+        report.meta.baseline_status.as_deref(),
+        Some("unavailable_no_pmu")
+    );
+    assert!(report.summary.raw_cumulative_counters.present.is_empty());
+    assert!(report.advisor.verified_healthy.is_empty());
+    assert!(report.profiler.is_none());
+    assert_eq!(
+        report.meta.profiler_status.as_deref(),
+        Some("unavailable_no_samples")
+    );
+}
+
+#[test]
+fn zero_opcache_is_measured_and_reaches_advisor() {
+    let req = CaptureRequest {
+        duration_sec: 10,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        packs: Some(vec![MetricPack::OpCacheDecode]),
+        ..Default::default()
+    };
+    let report = capture(
+        &req,
+        (1..=10).map(|i| sample(i * 1000, 1, Some(ALL_LEGACY), None)),
+    );
+    assert!(report.meta.evidence_gate_passed);
+    assert!(report
+        .summary
+        .raw_cumulative_counters
+        .present
+        .contains("oc_uops"));
+    assert!(report
+        .advisor
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "uarch.opcache_thrashing"));
+    let report = capture(
+        &req,
+        (1..=10).map(|i| sample(i * 1000, 1, Some(FIXED), None)),
+    );
+    assert!(!report
+        .advisor
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "uarch.opcache_thrashing"));
+    assert!(!report
+        .advisor
+        .verified_healthy
+        .iter()
+        .any(|f| f.rule_id == "uarch.opcache_thrashing"));
+}
+
+#[test]
+fn cpu_identity_not_input_order_controls_dpc_and_smt_diagnostics() {
+    let mut req = CaptureRequest {
+        duration_sec: 10,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+        ])),
+        smt_pairs: vec![(0, 2), (1, 3)],
+        ..Default::default()
+    };
+    req.config.logical_cpus = 4;
+    req.win32_sample_count = 10;
+    req.win32_window_ms = Some((0, 10000));
+    req.win32_etw.available_metrics = vec!["cpu_topology".into()];
+    req.win32_etw.cpu_topology = vec![
+        DiagnosticCpu {
+            logical_cpu: 3,
+            physical_core: 1,
+            ccx: 0,
+            c0_pct: 0.0,
+            dpc_pct: Some(9.0),
+            irq_pct: Some(0.0),
+        },
+        DiagnosticCpu {
+            logical_cpu: 1,
+            physical_core: 1,
+            ccx: 0,
+            c0_pct: 30.0,
+            dpc_pct: Some(0.0),
+            irq_pct: Some(0.0),
+        },
+        DiagnosticCpu {
+            logical_cpu: 0,
+            physical_core: 0,
+            ccx: 0,
+            c0_pct: 90.0,
+            dpc_pct: Some(6.0),
+            irq_pct: Some(1.0),
+        },
+        DiagnosticCpu {
+            logical_cpu: 2,
+            physical_core: 0,
+            ccx: 0,
+            c0_pct: 0.0,
+            dpc_pct: Some(0.0),
+            irq_pct: Some(0.0),
+        },
+    ];
+    let csv = "cpu,inst,aperf,mperf\n1,2000000000,1000000000,1140000000\n0,4000000000,3000000000,3420000000\n3,0,0,0\n2,0,0,0\n";
+    let report = capture(&req, (1..=10).map(|i| sample(i * 1000, 1, Some(csv), None)));
+    assert!(report
+        .advisor
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.dpc_irq_collision"));
+    assert!(!report
+        .advisor
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "pmu.smt_hot_contention"));
+    // The same OS observation cannot be reused for a different-duration PMU window.
+    req.win32_window_ms = Some((1000, 11000));
+    let report = capture(&req, (1..=10).map(|i| sample(i * 1000, 1, Some(csv), None)));
+    assert!(!report
+        .advisor
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.dpc_irq_collision"));
+    assert!(!report
+        .advisor
+        .verified_healthy
+        .iter()
+        .any(|f| f.rule_id == "win32.dpc_irq_collision"));
+}
+
+#[test]
+fn profiler_waker_is_selected_by_total_blocked_time_and_sidecar_is_used_without_pmu() {
+    let mut symbols = TieredSymbolResolver::new();
+    symbols
+        .load_sidecar_json(r#"[{"module":"x.dll","rva_start":1,"rva_end":8,"name":"wait"}]"#)
+        .unwrap();
+    let req = CaptureRequest {
+        no_pmu: true,
+        include_profiler: true,
+        profiler_samples: vec![
+            RawProfilerSample {
+                module: "x.dll".into(),
+                rva: 1,
+                blocked_ms: Some(1.0),
+                waker: Some("first".into()),
+                ..Default::default()
+            },
+            RawProfilerSample {
+                module: "x.dll".into(),
+                rva: 2,
+                blocked_ms: Some(100.0),
+                waker: Some("dominant".into()),
+                ..Default::default()
+            },
+            RawProfilerSample {
+                module: "x.dll".into(),
+                rva: 3,
+                blocked_ms: Some(100.0),
+                waker: Some("dominant".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (_, report) = run_no_pmu_capture_with_symbols(&req, Some(&symbols)).unwrap();
+    let profiler = report.profiler.unwrap();
+    assert_eq!(profiler.off_cpu_top.len(), 1);
+    assert_eq!(profiler.off_cpu_top[0].name, "wait");
+    assert_eq!(profiler.off_cpu_top[0].blocked_ms, 201.0);
+    assert_eq!(
+        profiler.off_cpu_top[0].top_waker.as_deref(),
+        Some("dominant")
+    );
 }
 
 #[test]

@@ -9,7 +9,10 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{LatencyConfig, Zen2Config};
-use crate::csv_parser::{CcxL3Row, CoreCounters, CoreCsvRow, ParsedCoreCsv, ParsedL3Csv};
+use crate::csv_parser::{
+    checked_ratio, checked_raw_count, CcxL3Row, CoreCounters, CoreCsvRow, ParsedCoreCsv,
+    ParsedL3Csv,
+};
 use crate::diagnostics::TierCpiSummary;
 use crate::packs::MetricPack;
 
@@ -20,22 +23,16 @@ pub const SMT_ACTIVE_C0_PCT: f64 = 15.0;
 /// A logical CPU below this C0% counts as idle.
 pub const SMT_IDLE_C0_PCT: f64 = 2.0;
 
-fn safe_div(num: f64, den: f64) -> f64 {
-    if den > 0.0 && num.is_finite() && den.is_finite() {
-        let out = num / den;
-        if out.is_finite() {
-            return out;
-        }
-    }
-    0.0
+fn observed_count(c: &CoreCounters, key: &str, value: f64) -> Option<f64> {
+    (c.has(key) && checked_raw_count(value).is_ok()).then_some(value)
 }
 
-/// Cycles used for CPI/IPC: `aperf` (reclaims a Core PMC slot), falling back to `cycles`.
-pub fn effective_cycles(c: &CoreCounters) -> f64 {
-    if c.aperf > 0.0 {
-        c.aperf
+/// Cycles used for CPI/IPC. A measured zero or invalid APERF is not an absent counter.
+pub fn effective_cycles(c: &CoreCounters) -> Option<f64> {
+    if c.has("aperf") {
+        observed_count(c, "aperf", c.aperf)
     } else {
-        c.cycles
+        observed_count(c, "cycles", c.cycles)
     }
 }
 
@@ -46,16 +43,29 @@ pub struct Throughput {
     pub cyc_per_sec: f64,
     pub ipc: f64,
     pub actual_cpi: f64,
+    pub inst_per_sec_valid: bool,
+    pub cyc_per_sec_valid: bool,
+    pub ipc_valid: bool,
+    pub actual_cpi_valid: bool,
 }
 
 /// Derives `Inst/s`, `Cyc/s`, IPC and Actual CPI from one sample window of `interval_sec`.
 pub fn compute_throughput(c: &CoreCounters, interval_sec: f64) -> Throughput {
     let cyc = effective_cycles(c);
+    let inst = observed_count(c, "inst", c.inst);
+    let ips = inst.and_then(|v| checked_ratio(v, interval_sec));
+    let cps = cyc.and_then(|v| checked_ratio(v, interval_sec));
+    let ipc = inst.zip(cyc).and_then(|(i, c)| checked_ratio(i, c));
+    let cpi = inst.zip(cyc).and_then(|(i, c)| checked_ratio(c, i));
     Throughput {
-        inst_per_sec: safe_div(c.inst, interval_sec),
-        cyc_per_sec: safe_div(cyc, interval_sec),
-        ipc: safe_div(c.inst, cyc),
-        actual_cpi: safe_div(cyc, c.inst),
+        inst_per_sec: ips.unwrap_or_default(),
+        cyc_per_sec: cps.unwrap_or_default(),
+        ipc: ipc.unwrap_or_default(),
+        actual_cpi: cpi.unwrap_or_default(),
+        inst_per_sec_valid: ips.is_some(),
+        cyc_per_sec_valid: cps.is_some(),
+        ipc_valid: ipc.is_some(),
+        actual_cpi_valid: cpi.is_some(),
     }
 }
 
@@ -64,20 +74,30 @@ pub fn compute_throughput(c: &CoreCounters, interval_sec: f64) -> Throughput {
 pub struct Retiring {
     pub pct: f64,
     pub exact: bool,
+    pub valid: bool,
 }
 
 /// Exact `ret_uops / (6 * cycles)` when `ExactRetiring` (`0x4300C1`) is active, otherwise
 /// `IPC * uops_per_inst / 6` (zero extra PMCs). Both are clamped to `0..=100`.
 pub fn compute_retiring(c: &CoreCounters, uops_per_inst: f64, exact_active: bool) -> Retiring {
     let cyc = effective_cycles(c);
-    let ratio = if exact_active {
-        safe_div(c.ret_uops, ZEN2_RETIRE_WIDTH * cyc)
+    let exact = exact_active && c.has("ret_uops");
+    let ratio = if exact {
+        observed_count(c, "ret_uops", c.ret_uops)
+            .zip(cyc)
+            .and_then(|(ops, cycles)| checked_ratio(ops, ZEN2_RETIRE_WIDTH * cycles))
+    } else if uops_per_inst.is_finite() && uops_per_inst > 0.0 {
+        observed_count(c, "inst", c.inst)
+            .zip(cyc)
+            .and_then(|(inst, cycles)| checked_ratio(inst, cycles))
+            .and_then(|ipc| checked_ratio(ipc * uops_per_inst, ZEN2_RETIRE_WIDTH))
     } else {
-        safe_div(c.inst, cyc) * uops_per_inst / ZEN2_RETIRE_WIDTH
+        None
     };
     Retiring {
-        pct: (ratio * 100.0).clamp(0.0, 100.0),
-        exact: exact_active,
+        pct: ratio.unwrap_or_default().clamp(0.0, 1.0) * 100.0,
+        exact: exact && ratio.is_some(),
+        valid: ratio.is_some(),
     }
 }
 
@@ -87,14 +107,33 @@ pub struct TierStall {
     pub mpki: f64,
     pub latency_cyc: f64,
     pub cpi: f64,
+    pub valid: bool,
 }
 
-fn tier(events: f64, inst: f64, latency_cyc: f64) -> TierStall {
-    let mpki = safe_div(events.max(0.0) * 1000.0, inst);
+fn tier(c: &CoreCounters, required: &[(&str, f64)], events: f64, latency_cyc: f64) -> TierStall {
+    if !latency_cyc.is_finite()
+        || latency_cyc <= 0.0
+        || !required
+            .iter()
+            .all(|(key, value)| observed_count(c, key, *value).is_some())
+    {
+        return TierStall::default();
+    }
+    let Some(inst) = observed_count(c, "inst", c.inst) else {
+        return TierStall::default();
+    };
+    let Some(mpki) = checked_ratio(events.max(0.0) * 1000.0, inst) else {
+        return TierStall::default();
+    };
+    let cpi = mpki / 1000.0 * latency_cyc;
+    if !cpi.is_finite() {
+        return TierStall::default();
+    }
     TierStall {
         mpki,
         latency_cyc,
-        cpi: mpki / 1000.0 * latency_cyc,
+        cpi,
+        valid: true,
     }
 }
 
@@ -118,6 +157,9 @@ pub struct CpiStack {
     pub hidden_ooo_mlp: f64,
     /// `true` when the DRAM tier used the live measured `l3_lat` instead of the config fallback.
     pub dram_latency_live: bool,
+    /// All modeled constituent tiers were observed.
+    pub modeled_complete: bool,
+    pub actual_cpi_valid: bool,
 }
 
 impl From<&CpiStack> for TierCpiSummary {
@@ -142,19 +184,74 @@ pub fn compute_cpi_stack(
     lat: &LatencyConfig,
     live_dram_lat_cyc: Option<f64>,
 ) -> CpiStack {
+    compute_selected_cpi_stack(c, lat, live_dram_lat_cyc, |_| true)
+}
+
+fn compute_selected_cpi_stack(
+    c: &CoreCounters,
+    lat: &LatencyConfig,
+    live_dram_lat_cyc: Option<f64>,
+    active: impl Fn(MetricPack) -> bool,
+) -> CpiStack {
+    use MetricPack::*;
     let live = live_dram_lat_cyc.filter(|l| l.is_finite() && *l > 0.0);
-    let inst = c.inst;
-    let branch = tier(c.branch_miss, inst, lat.branch_mispredict);
-    let l2_ic = tier(c.l1_ic_miss - c.l2_ic_miss, inst, lat.l2_hit);
-    let l2_itlb = tier(c.l2_itlb_miss, inst, lat.l2_itlb_walk);
-    let l2_dc = tier(c.l1_dc_miss - c.l2_dc_miss, inst, lat.l2_hit);
-    let l3_hit = tier(c.dc_dem_l3, inst, lat.l3_hit);
-    let dram = tier(c.dc_dem_dram, inst, live.unwrap_or(lat.dram_fallback));
-    let l2_dtlb = tier(c.l2_dtlb_miss, inst, lat.l2_dtlb_walk);
+    let selected_tier = |pack, required: &[(&str, f64)], events, latency| {
+        if active(pack) {
+            tier(c, required, events, latency)
+        } else {
+            TierStall::default()
+        }
+    };
+    let branch = selected_tier(
+        Branches,
+        &[("branch_miss", c.branch_miss)],
+        c.branch_miss,
+        lat.branch_mispredict,
+    );
+    let l2_ic = selected_tier(
+        L1L2Ic,
+        &[("l1_ic_miss", c.l1_ic_miss), ("l2_ic_miss", c.l2_ic_miss)],
+        c.l1_ic_miss - c.l2_ic_miss,
+        lat.l2_hit,
+    );
+    let l2_itlb = selected_tier(
+        ItlbFull,
+        &[("l2_itlb_miss", c.l2_itlb_miss)],
+        c.l2_itlb_miss,
+        lat.l2_itlb_walk,
+    );
+    let l2_dc = selected_tier(
+        L1L2Dc,
+        &[("l1_dc_miss", c.l1_dc_miss), ("l2_dc_miss", c.l2_dc_miss)],
+        c.l1_dc_miss - c.l2_dc_miss,
+        lat.l2_hit,
+    );
+    let l3_hit = selected_tier(
+        DcDemand,
+        &[("dc_dem_l3", c.dc_dem_l3)],
+        c.dc_dem_l3,
+        lat.l3_hit,
+    );
+    let dram = selected_tier(
+        DcDemand,
+        &[("dc_dem_dram", c.dc_dem_dram)],
+        c.dc_dem_dram,
+        live.unwrap_or(lat.dram_fallback),
+    );
+    let l2_dtlb = selected_tier(
+        DtlbFull,
+        &[("l2_dtlb_miss", c.l2_dtlb_miss)],
+        c.l2_dtlb_miss,
+        lat.l2_dtlb_walk,
+    );
+    let all_tiers = [branch, l2_ic, l2_itlb, l2_dc, l3_hit, dram, l2_dtlb];
     let flush_cpi = branch.cpi + l2_ic.cpi + l2_itlb.cpi;
     let mlp_cpi = l2_dc.cpi + l3_hit.cpi + dram.cpi + l2_dtlb.cpi;
     let modeled_cpi = flush_cpi + mlp_cpi;
-    let actual_cpi = compute_throughput(c, 1.0).actual_cpi;
+    let modeled_complete = all_tiers.iter().all(|tier| tier.valid) && modeled_cpi.is_finite();
+    let finite_or_zero = |value: f64| if value.is_finite() { value } else { 0.0 };
+    let throughput = compute_throughput(c, 1.0);
+    let actual_cpi = throughput.actual_cpi;
     CpiStack {
         actual_cpi,
         branch,
@@ -164,15 +261,17 @@ pub fn compute_cpi_stack(
         l3_hit,
         dram,
         l2_dtlb,
-        flush_cpi,
-        mlp_cpi,
-        modeled_cpi,
-        hidden_ooo_mlp: if actual_cpi > 0.0 {
+        flush_cpi: finite_or_zero(flush_cpi),
+        mlp_cpi: finite_or_zero(mlp_cpi),
+        modeled_cpi: finite_or_zero(modeled_cpi),
+        hidden_ooo_mlp: if throughput.actual_cpi_valid && modeled_complete {
             (modeled_cpi - actual_cpi).max(0.0)
         } else {
             0.0
         },
-        dram_latency_live: live.is_some(),
+        dram_latency_live: dram.valid && live.is_some(),
+        modeled_complete,
+        actual_cpi_valid: throughput.actual_cpi_valid,
     }
 }
 
@@ -196,7 +295,12 @@ pub fn compute_core_metrics(
     CoreMetrics {
         throughput: compute_throughput(c, interval_sec),
         retiring: compute_retiring(c, cfg.retiring.uops_per_inst, exact),
-        cpi_stack: compute_cpi_stack(c, &cfg.latencies, l3.map(|r| r.lat_cyc)),
+        cpi_stack: compute_selected_cpi_stack(
+            c,
+            &cfg.latencies,
+            l3.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
+            |pack| packs.contains(&pack),
+        ),
     }
 }
 
@@ -204,7 +308,7 @@ pub fn compute_core_metrics(
 #[derive(Debug, Clone, PartialEq)]
 pub struct RingBuffer {
     cap: usize,
-    data: VecDeque<f64>,
+    data: VecDeque<Option<f64>>,
 }
 
 impl RingBuffer {
@@ -217,12 +321,16 @@ impl RingBuffer {
         }
     }
 
-    /// Appends a sample (non-finite values are stored as `0.0` so plots never see NaN/Inf).
+    /// Appends a sample; invalid observations are gaps, not zero measurements.
     pub fn push(&mut self, v: f64) {
+        self.push_observation(v.is_finite().then_some(v));
+    }
+
+    pub fn push_observation(&mut self, v: Option<f64>) {
         if self.data.len() == self.cap {
             self.data.pop_front();
         }
-        self.data.push_back(if v.is_finite() { v } else { 0.0 });
+        self.data.push_back(v.filter(|v| v.is_finite()));
     }
 
     pub fn len(&self) -> usize {
@@ -238,15 +346,15 @@ impl RingBuffer {
     }
 
     pub fn latest(&self) -> Option<f64> {
-        self.data.back().copied()
+        self.data.back().copied().flatten()
     }
 
     /// Iterates oldest to newest.
-    pub fn iter(&self) -> impl Iterator<Item = f64> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = Option<f64>> + '_ {
         self.data.iter().copied()
     }
 
-    pub fn to_vec(&self) -> Vec<f64> {
+    pub fn to_vec(&self) -> Vec<Option<f64>> {
         self.iter().collect()
     }
 
@@ -277,11 +385,25 @@ impl MetricHistory {
     }
 
     pub fn push(&mut self, m: &CoreMetrics) {
-        self.ipc.push(m.throughput.ipc);
-        self.inst_per_sec.push(m.throughput.inst_per_sec);
-        self.retiring_pct.push(m.retiring.pct);
-        self.actual_cpi.push(m.cpi_stack.actual_cpi);
-        self.modeled_cpi.push(m.cpi_stack.modeled_cpi);
+        self.ipc
+            .push_observation(m.throughput.ipc_valid.then_some(m.throughput.ipc));
+        self.inst_per_sec.push_observation(
+            m.throughput
+                .inst_per_sec_valid
+                .then_some(m.throughput.inst_per_sec),
+        );
+        self.retiring_pct
+            .push_observation(m.retiring.valid.then_some(m.retiring.pct));
+        self.actual_cpi.push_observation(
+            m.cpi_stack
+                .actual_cpi_valid
+                .then_some(m.cpi_stack.actual_cpi),
+        );
+        self.modeled_cpi.push_observation(
+            m.cpi_stack
+                .modeled_complete
+                .then_some(m.cpi_stack.modeled_cpi),
+        );
     }
 }
 
@@ -294,11 +416,15 @@ pub enum SmtPairState {
     SingleThread,
     /// Both siblings `< 2%` C0.
     BothIdle,
+    /// At least one sibling was not observed.
+    Unavailable,
 }
 
 /// Classifies a sibling pair from their C0% values.
 pub fn classify_smt_pair(c0_a: f64, c0_b: f64) -> SmtPairState {
-    if c0_a >= SMT_ACTIVE_C0_PCT && c0_b >= SMT_ACTIVE_C0_PCT {
+    if !(0.0..=100.0).contains(&c0_a) || !(0.0..=100.0).contains(&c0_b) {
+        SmtPairState::Unavailable
+    } else if c0_a >= SMT_ACTIVE_C0_PCT && c0_b >= SMT_ACTIVE_C0_PCT {
         SmtPairState::BothActive
     } else if c0_a < SMT_IDLE_C0_PCT && c0_b < SMT_IDLE_C0_PCT {
         SmtPairState::BothIdle
@@ -313,36 +439,57 @@ pub struct SmtPair {
     pub core_index: usize,
     pub cpu_a: usize,
     pub cpu_b: usize,
-    pub c0_a: f64,
-    pub c0_b: f64,
-    pub ipc_a: f64,
-    pub ipc_b: f64,
+    pub c0_a: Option<f64>,
+    pub c0_b: Option<f64>,
+    pub ipc_a: Option<f64>,
+    pub ipc_b: Option<f64>,
     pub state: SmtPairState,
 }
 
 impl SmtPair {
     pub fn idle_a(&self) -> bool {
-        self.c0_a < SMT_IDLE_C0_PCT
+        self.c0_a.is_some_and(|v| v < SMT_IDLE_C0_PCT)
     }
 
     pub fn idle_b(&self) -> bool {
-        self.c0_b < SMT_IDLE_C0_PCT
+        self.c0_b.is_some_and(|v| v < SMT_IDLE_C0_PCT)
     }
 }
 
 /// Joins discovered sibling `pairs` (logical CPU ids) with parsed per-CPU rows; CPUs without a
-/// row (e.g. excluded by the affinity mask) are treated as idle with zero IPC.
+/// row (e.g. excluded by the affinity mask) remain unavailable.
 pub fn aggregate_smt_pairs(rows: &[CoreCsvRow], pairs: &[(usize, usize)]) -> Vec<SmtPair> {
     let find = |cpu: usize| {
-        rows.iter()
-            .find(|r| r.cpu_id == cpu)
-            .map_or((0.0, 0.0), |r| (r.c0_pct, r.ipc))
+        let mut matches = rows.iter().filter(|r| r.cpu_id == cpu);
+        let row = matches.next()?;
+        matches.next().is_none().then_some(row)
+    };
+    let mut uses = std::collections::BTreeMap::new();
+    for &(a, b) in pairs {
+        *uses.entry(a).or_insert(0usize) += 1;
+        *uses.entry(b).or_insert(0usize) += 1;
+    }
+    let read = |row: Option<&CoreCsvRow>| {
+        row.map_or((None, None), |r| {
+            (
+                (r.valid.c0_pct && (0.0..=100.0).contains(&r.c0_pct)).then_some(r.c0_pct),
+                (r.valid.ipc && r.ipc.is_finite() && r.ipc >= 0.0).then_some(r.ipc),
+            )
+        })
     };
     pairs
         .iter()
         .enumerate()
         .map(|(core_index, &(cpu_a, cpu_b))| {
-            let ((c0_a, ipc_a), (c0_b, ipc_b)) = (find(cpu_a), find(cpu_b));
+            let (a, b) = (find(cpu_a), find(cpu_b));
+            let pair_valid = uses.get(&cpu_a) == Some(&1)
+                && uses.get(&cpu_b) == Some(&1)
+                && a.zip(b).is_none_or(|(a, b)| a.ccx_id == b.ccx_id);
+            let ((c0_a, ipc_a), (c0_b, ipc_b)) = if pair_valid {
+                (read(a), read(b))
+            } else {
+                ((None, None), (None, None))
+            };
             SmtPair {
                 core_index,
                 cpu_a,
@@ -351,7 +498,9 @@ pub fn aggregate_smt_pairs(rows: &[CoreCsvRow], pairs: &[(usize, usize)]) -> Vec
                 c0_b,
                 ipc_a,
                 ipc_b,
-                state: classify_smt_pair(c0_a, c0_b),
+                state: c0_a
+                    .zip(c0_b)
+                    .map_or(SmtPairState::Unavailable, |(a, b)| classify_smt_pair(a, b)),
             }
         })
         .collect()
@@ -362,38 +511,37 @@ pub fn aggregate_smt_pairs(rows: &[CoreCsvRow], pairs: &[(usize, usize)]) -> Vec
 pub struct CcxSummary {
     pub ccx_id: usize,
     pub cpu_count: usize,
-    pub ipc: f64,
-    pub eff_ghz: f64,
-    pub c0_pct: f64,
-    pub l3_hit_pct: f64,
-    pub l3_lat_cyc: f64,
-    pub l3_lat_ns: f64,
-    /// Demand + HWPF DRAM fills per kilo-instruction (inactive packs contribute zero).
-    pub dram_mpki: f64,
+    pub ipc: Option<f64>,
+    pub eff_ghz: Option<f64>,
+    pub c0_pct: Option<f64>,
+    pub l3_hit_pct: Option<f64>,
+    pub l3_lat_cyc: Option<f64>,
+    pub l3_lat_ns: Option<f64>,
+    /// Measured demand DRAM fills per kilo-instruction (not a changing composite).
+    pub dram_mpki: Option<f64>,
 }
 
-/// Joins per-CCX core aggregates with per-CCX L3 rows (matched by `ccx_id`; missing L3 -> zeros).
+/// Joins per-CCX core aggregates with available L3 observations by CCX identity.
 pub fn summarize_ccx(core: &ParsedCoreCsv, l3: &ParsedL3Csv) -> Vec<CcxSummary> {
     core.ccx_totals
         .iter()
-        .map(|a| {
-            let ccx_id = a.ccx_id.unwrap_or(0);
+        .filter_map(|a| {
+            let ccx_id = a.ccx_id?;
             let l3_row = l3.per_ccx.iter().find(|r| r.ccx_id == ccx_id);
             let c = &a.counters;
-            CcxSummary {
+            Some(CcxSummary {
                 ccx_id,
                 cpu_count: a.cpu_count,
-                ipc: a.ipc,
-                eff_ghz: a.eff_ghz,
-                c0_pct: a.c0_pct,
-                l3_hit_pct: l3_row.map_or(0.0, |r| r.l3_hit_pct),
-                l3_lat_cyc: l3_row.map_or(0.0, |r| r.lat_cyc),
-                l3_lat_ns: l3_row.map_or(0.0, |r| r.lat_ns),
-                dram_mpki: safe_div(
-                    (c.dc_dem_dram + c.dc_hwpf_dram + c.l2_pf_dram).max(0.0) * 1000.0,
-                    c.inst,
-                ),
-            }
+                ipc: a.valid.ipc.then_some(a.ipc),
+                eff_ghz: a.valid.eff_ghz.then_some(a.eff_ghz),
+                c0_pct: a.valid.c0_pct.then_some(a.c0_pct),
+                l3_hit_pct: l3_row.filter(|r| r.hit_valid).map(|r| r.l3_hit_pct),
+                l3_lat_cyc: l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
+                l3_lat_ns: l3_row.filter(|r| r.lat_ns_valid).map(|r| r.lat_ns),
+                dram_mpki: observed_count(c, "inst", c.inst)
+                    .zip(observed_count(c, "dc_dem_dram", c.dc_dem_dram))
+                    .and_then(|(inst, events)| checked_ratio(events * 1000.0, inst)),
+            })
         })
         .collect()
 }

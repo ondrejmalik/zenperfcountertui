@@ -57,24 +57,14 @@ class AbResult:
 
 
 def git_meta(base_ref: str = "origin/main") -> tuple[str, str, bool]:
-    """Return (head_sha, base_sha, is_dirty); fall back cleanly outside git repos."""
-    try:
-        head = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True
-        ).stdout.strip()
-        dirty = bool(
-            subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=True)
-            .stdout.strip()
-        )
-        base = "unknown"
-        for ref in (base_ref, "main", "master", "HEAD"):
-            mb = subprocess.run(["git", "merge-base", ref, "HEAD"], cwd=ROOT, capture_output=True, text=True)
-            if mb.returncode == 0:
-                base = mb.stdout.strip()
-                break
-        return head, base, dirty
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return "unknown", "unknown", True
+    """Bind evidence to the requested base and actual head; never substitute another ref."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    head = git("rev-parse", "HEAD")
+    base = git("rev-parse", "--verify", f"{base_ref}^{{commit}}")
+    return head, git("merge-base", base, head), bool(git("status", "--porcelain"))
 
 
 def env_string(profile: str) -> str:
@@ -117,8 +107,10 @@ def evaluate_baab(
     rel_floor: float = 0.02,
 ) -> AbResult:
     """Evaluate a sequence of [('B', val), ('A', val), ('A', val), ('B', val), ...] blocks."""
-    if len(blocks) % 2 != 0:
-        raise ValueError("blocks length must be even (2 * pairs)")
+    if not blocks or len(blocks) % 2 != 0:
+        raise ValueError("blocks must contain a nonempty sequence of complete pairs")
+    if not all(math.isfinite(x) and x >= 0 for x in (abs_floor, rel_floor)):
+        raise ValueError("benchmark floors must be finite and nonnegative")
     pairs = len(blocks) // 2
     a_vals: list[float] = []
     b_vals: list[float] = []
@@ -127,8 +119,11 @@ def evaluate_baab(
     for p in range(pairs):
         arm0, v0 = blocks[2 * p]
         arm1, v1 = blocks[2 * p + 1]
-        if {arm0, arm1} != {"A", "B"}:
-            raise ValueError(f"Pair {p} must contain one 'A' and one 'B' block, got {arm0}, {arm1}")
+        expected = ("B", "A") if p % 2 == 0 else ("A", "B")
+        if (arm0, arm1) != expected:
+            raise ValueError(f"Pair {p} must follow B A A B order, got {arm0}, {arm1}")
+        if not all(math.isfinite(value) for value in (v0, v1, v1 - v0)):
+            raise ValueError(f"Pair {p} contains a nonfinite observation or difference")
         a_v = v0 if arm0 == "A" else v1
         b_v = v0 if arm0 == "B" else v1
         a_vals.append(a_v)
@@ -331,6 +326,10 @@ def main() -> int:
 
     if not args.cmd_a or not args.cmd_b:
         parser.error("--cmd-a and --cmd-b are required unless --self-test is used")
+    if args.pairs < 6 or args.samples_per_block < 1 or args.warmup_samples < 0:
+        parser.error("Require at least six pairs, a positive block size, and nonnegative warmup")
+    if not all(math.isfinite(x) and x >= 0 for x in (args.abs_floor, args.rel_floor)):
+        parser.error("Benchmark floors must be finite and nonnegative")
 
     head_sha, base_sha, dirty = git_meta(args.base)
     blocks = run_baab_schedule(
@@ -347,6 +346,8 @@ def main() -> int:
         abs_floor=args.abs_floor,
         rel_floor=args.rel_floor,
     )
+    final_head, final_base, final_dirty = git_meta(args.base)
+    dirty = dirty or final_dirty or final_head != head_sha or final_base != base_sha
     md = format_markdown_report(
         args.name, res, head_sha=head_sha, base_sha=base_sha, dirty=dirty, profile=args.profile
     )
@@ -374,6 +375,9 @@ def main() -> int:
         }
         args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
+    if dirty:
+        print("Benchmark evidence invalid: dirty tree or revision changed during measurement.", file=sys.stderr)
+        return 1
     if res.verdict == "slower" and not args.allow_slower:
         print(
             "\n::error::B A A B benchmark detected a statistically significant regression (verdict: slower). "

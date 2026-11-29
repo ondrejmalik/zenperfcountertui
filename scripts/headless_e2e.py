@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 if os.name == "nt":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -64,7 +65,7 @@ def verify_unicode_target(headless: list[str], scratch: Path, env: dict[str, str
     ) as process:
         try:
             for selector in (executable.name, str(process.pid)):
-                rc, out, err = run_and_capture(headless + ["--target", selector])
+                rc, out, err = run_and_capture(headless + ["--target", selector, "--duration", "1"])
                 if rc != 0:
                     raise SystemExit(f"headless_e2e: Unicode target {selector} returned {rc}: {err}")
                 target = json.loads(out)["target"]
@@ -122,6 +123,7 @@ def main() -> int:
         return 1
 
     # 2. Verify --headless --no-pmu --json-report - emits schema_version 1 JSON and exits 0.
+    started = time.monotonic()
     rc2, out2, err2 = run_and_capture(
         [str(binary), "--headless", "--no-pmu", "--preset", "balanced", "--duration", "1", "--json-report", "-"]
     )
@@ -133,9 +135,13 @@ def main() -> int:
     if meta.get("schema_version") != 1 or meta.get("no_pmu") is not True:
         print(f"headless_e2e: invalid headless report meta: {meta}", file=sys.stderr)
         return 1
+    if time.monotonic() - started < 0.9 or meta["elapsed_sec"] < 0.9:
+        raise SystemExit(f"headless_e2e: system-wide capture did not wait: {meta}")
+    if meta["sample_count"] != 0 or report["summary"]["measurement_elapsed_sec"] != 0:
+        raise SystemExit("headless_e2e: unmeasured wall time was counted as telemetry")
 
     headless = [str(binary), "--headless", "--no-pmu"]
-    for arguments in (["--interval", "3"], ["--preset", "bogus"], ["--packs", "branches,"]):
+    for arguments in (["--interval", "3"], ["--preset", "bogus"], ["--packs", "branches,"], ["--duration", "0"]):
         rc, _, err = run_and_capture(headless + arguments)
         if rc != 1 or arguments[0] not in err:
             raise SystemExit(f"headless_e2e: invalid arguments {arguments} returned {rc}: {err}")
@@ -145,15 +151,47 @@ def main() -> int:
         if rc != 2 or json.loads(out)["meta"]["evidence_gate_reason"] != "target_unavailable":
             raise SystemExit(f"headless_e2e: missing target returned {rc}: {err}")
 
-        rc, out, err = run_and_capture(headless + ["--target", str(os.getpid())])
+        started = time.monotonic()
+        rc, out, err = run_and_capture(headless + ["--target", str(os.getpid()), "--duration", "1"])
         if rc != 0 or json.loads(out)["target"]["pid"] != os.getpid():
             raise SystemExit(f"headless_e2e: attach by PID returned {rc}: {err}")
+        if time.monotonic() - started < 0.9 or json.loads(out)["meta"]["elapsed_sec"] < 0.9:
+            raise SystemExit("headless_e2e: attached capture did not wait")
 
     with tempfile.TemporaryDirectory(prefix="zen2top-e2e-") as temp_dir:
         env, scratch = make_scratch_env(base_dir=Path(temp_dir))
         verify_output_aliases(headless, scratch, env)
         if os.name == "nt":
             verify_unicode_target(headless, scratch, env)
+        config = scratch / "config.toml"
+        config.write_text('default_preset = "tlb-only"\n', encoding="utf-8")
+        for args, expected in (
+            ([], "tlb-only"),
+            (["--preset", "full"], "full"),
+            (["--packs", "branches"], "custom"),
+        ):
+            rc, out, err = run_and_capture(headless + ["--duration", "1", "--config", str(config), *args])
+            if rc != 0 or json.loads(out)["meta"]["preset"] != expected:
+                raise SystemExit(f"headless_e2e: preset precedence returned {rc}: {err or out}")
+        baseline = scratch / "saved.json"
+        rc, _, err = run_and_capture(headless + ["--save-baseline", str(baseline)])
+        if rc != 1 or baseline.exists() or "without measured PMU counters" not in err:
+            raise SystemExit(f"headless_e2e: unmeasured baseline was not rejected: {rc}: {err}")
+        baseline.write_text(json.dumps({
+            "name": "measured fixture", "sample_count": 10, "elapsed_sec": 10,
+            "enabled_packs": ["DcDemand"], "core_pmc_slots": 2, "mux_groups": 1,
+            "counters": {"present": ["inst", "aperf"], "inst": 100, "aperf": 50},
+        }), encoding="utf-8")
+        rc, out, err = run_and_capture(headless + ["--duration", "1", "--baseline", str(baseline)])
+        if rc != 0 or json.loads(out).get("baseline_diff") is not None:
+            raise SystemExit(f"headless_e2e: no-PMU capture fabricated baseline comparison: {err or out}")
+        for flag, source in (("--config", config), ("--baseline", baseline)):
+            original = source.read_bytes()
+            alias = source.with_suffix(".alias")
+            os.link(source, alias)
+            rc, _, err = run_and_capture(headless + [flag, str(source), "--json-report", str(alias)])
+            if rc != 1 or "aliases input" not in err or source.read_bytes() != original:
+                raise SystemExit(f"headless_e2e: output overwrote {flag} input: {rc}: {err}")
 
     rc, _, err = run_and_capture(headless + ["--baseline", "missing.json"])
     if rc != 1 or "missing.json" not in err:
@@ -162,37 +200,36 @@ def main() -> int:
     child = [sys.executable, "--duration", "2", "--", "-c"]
     command = headless + [
         "--preset", "tlb-only", "--interval", "2", "--json-report", "reports/capture.json",
-        "--save-baseline", "reports/saved.json", "--include-profiler", "--launch",
+        "--include-profiler", "--warmup", "1", "--launch",
         *child, "import pathlib, sys, time; pathlib.Path('child.txt').write_text(sys.argv[1]); time.sleep(60)",
         "trailing argument with spaces",
     ]
+    started = time.monotonic()
     with isolated_run(command, prefix="ZEN2TOP") as (sup, scratch):
         out, err = sup.proc.communicate(timeout=15)
         if sup.proc.returncode != 0 or out:
             raise SystemExit(f"headless_e2e: file capture returned {sup.proc.returncode}: {err}")
         report = json.loads((scratch / "reports/capture.json").read_text(encoding="utf-8"))
-        if not {"meta", "target", "summary", "win32_etw", "advisor", "profiler"} <= report.keys():
+        if not {"meta", "target", "summary", "win32_etw", "advisor"} <= report.keys():
             raise SystemExit(f"headless_e2e: incomplete JSON v1 report: {report.keys()}")
         if report["meta"]["interval_sec"] != 2 or report["meta"]["sample_count"] != 0:
             raise SystemExit(f"headless_e2e: unexpected capture metadata: {report['meta']}")
+        if time.monotonic() - started < 2.9 or not 1.9 <= report["meta"]["elapsed_sec"] < 3.0:
+            raise SystemExit(f"headless_e2e: launch warmup and capture duration not separated: {report['meta']}")
         if not report["target"]["pid"] or report["target"]["exited_early"]:
             raise SystemExit(f"headless_e2e: unexpected launched target: {report['target']}")
         if (scratch / "child.txt").read_text() != "trailing argument with spaces":
             raise SystemExit("headless_e2e: child did not receive its trailing argument")
-        baseline_path = scratch / "reports/saved.json"
-        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-        if baseline["counters"] != report["summary"]["raw_cumulative_counters"]:
-            raise SystemExit("headless_e2e: saved baseline did not preserve raw counters")
-
-        rc, out, err = run_and_capture(headless + ["--preset", "full", "--baseline", str(baseline_path)])
-        if rc != 0 or not json.loads(out).get("baseline_diff", {}).get("mux_diff_warning"):
-            raise SystemExit(f"headless_e2e: baseline comparison returned {rc}: {err or out}")
+        if report["meta"]["profiler_status"] != "unavailable_no_samples" or "profiler" in report:
+            raise SystemExit("headless_e2e: unavailable profiling must be reported explicitly")
+        if report["summary"]["raw_cumulative_counters"]["present"]:
+            raise SystemExit("headless_e2e: no-PMU report claimed measured counters")
 
     rc, out, err = run_and_capture(headless + ["--launch", *child, "raise SystemExit(0)"])
     if rc != 2 or not json.loads(out)["target"]["exited_early"]:
         raise SystemExit(f"headless_e2e: early child exit returned {rc}: {err}")
 
-    print("headless_e2e: PASS (presets, JSON v1, invalid args, target lifecycle, Unicode lookup on Windows, output aliases, baseline save and diff).")
+    print("headless_e2e: PASS (presets and precedence, JSON v1, invalid args, target lifecycle, Unicode lookup on Windows, output aliases, unavailable baseline and profiler evidence).")
     return 0
 
 

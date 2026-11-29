@@ -2,10 +2,11 @@
 """Unit tests and negative controls for PR, layer, overlap, and ratchet governance scripts."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,11 +19,15 @@ if str(ROOT) not in sys.path:
 
 from scripts.check_layers import negative_control as layers_negative_control  # noqa: E402
 from scripts.gh_ci import claim_command, diff_size  # noqa: E402
-from scripts.gh_ci.diff_size import DiffSize, size_tier  # noqa: E402
+from scripts.gh_ci.diff_size import DiffSize  # noqa: E402
 from scripts.gh_ci.overlap_note import extract_modified_functions  # noqa: E402
 from scripts.gh_ci.pr_check import FENCE, PrContext, validate_pr  # noqa: E402
 from scripts.gh_ci.pr_labels import parse_checked_kinds  # noqa: E402
 from scripts.ratchet_gate import count_unsafe_in_source, negative_control as ratchet_negative_control  # noqa: E402
+from scripts.pr_ready import needs_flake_reruns  # noqa: E402
+from scripts import pr_ready  # noqa: E402
+from scripts.batch_integrate import required_checks_pass, touches_protected  # noqa: E402
+from scripts import bench_baab, check_layers  # noqa: E402
 
 HEAD = "1234567890abcdef1234567890abcdef12345678"
 
@@ -31,7 +36,6 @@ def make_valid_body(
     commit: str = HEAD,
     dirty: str = "false",
     net_loc: int = 240,
-    size_just: str = "N/A (600 production Rust LOC or below)",
     other_loc: int = 18,
     not_tested: str = "Live AMDuProf hardware counters were not run on this runner.",
     extra: str = "",
@@ -44,11 +48,8 @@ Implements deterministic Zen 2 pack bin-packing validation. Fixes #42.
 - Goal ID: G-01 (goal:v0.1-foundation)
 - Anti-Goals checked: AG-01..AG-10
 
-## Diff budget and anti-golfing check
-- [x] No compression macros were introduced to meet a line target.
-
-## Size justification
-{size_just}
+## Review scope
+The pack definition and its invariant tests share one observable behavior.
 
 ## Tested
 Ran `python scripts/pr_ready.py` (48 passed, 0 failed, 0 skipped).
@@ -58,7 +59,7 @@ Ran `python scripts/pr_ready.py` (48 passed, 0 failed, 0 skipped).
 
 ## Self-check
 {FENCE}pr-ready
-format: pr-ready v2
+format: pr-ready v3
 commit: {commit}
 base: abcdef1234567890abcdef1234567890abcdef12
 dirty: {dirty}
@@ -67,7 +68,6 @@ files_changed: 3
 net_prod_loc: {net_loc}
 non_prod_loc: {other_loc}
 moved_loc: 0
-size_tier: {size_tier(net_loc)}
 lockfile: PASS
 hygiene: PASS
 layers: PASS
@@ -129,40 +129,64 @@ class PrCheckTests(unittest.TestCase):
         errs = validate_pr(ctx)
         self.assertTrue(any("Not tested" in e for e in errs))
 
-    def test_production_thresholds_and_large_test_diff(self) -> None:
-        rationale = "The externally visible entry point and its validation must ship together."
-        cases = (
-            (600, "N/A", set(), None),
-            (601, "N/A", set(), "600 soft cap"),
-            (601, rationale, set(), None),
-            (900, rationale, set(), None),
-            (901, rationale, set(), "900 hard cap"),
-            (901, rationale, {"size/architect-waiver"}, None),
-        )
-        for loc, why, labels, error in cases:
-            with self.subTest(loc=loc, labels=labels, why=why):
-                ctx = PrContext(
-                    make_valid_body(net_loc=loc, size_just=why, other_loc=4000),
-                    HEAD, [], labels, DiffSize(loc, 4000, 0, (), ()),
-                )
-                errors = validate_pr(ctx)
-                if error:
-                    self.assertTrue(any(error in finding for finding in errors), errors)
-                else:
-                    self.assertEqual(errors, [])
+    def test_large_coherent_diff_needs_no_waiver(self) -> None:
+        for loc in (600, 901, 8000):
+            with self.subTest(loc=loc):
+                ctx = PrContext(make_valid_body(net_loc=loc, other_loc=4000),
+                                HEAD, [], set(), DiffSize(loc, 4000, 0, (), ()))
+                self.assertEqual(validate_pr(ctx), [])
 
     def test_partial_delivery_link(self) -> None:
         body = make_valid_body().replace("Fixes #42", "Part of #42")
         self.assertEqual(validate_pr(PrContext(body, HEAD, [], set(), DiffSize(240, 18, 0, (), ()))), [])
 
-    def test_legacy_evidence_uses_live_production_size(self) -> None:
-        body = make_valid_body().replace("pr-ready v2", "pr-ready v1").replace("net_prod_loc: 240", "net_loc: 490")
-        standard = PrContext(body, HEAD, [], set(), DiffSize(320, 3000, 0, (), ()))
-        self.assertTrue(any("pr-ready v2" in e for e in validate_pr(standard)))
-        standard.allow_legacy_evidence = True
-        self.assertEqual(validate_pr(standard), [])
-        standard.diff = DiffSize(950, 0, 0, (), ())
-        self.assertTrue(any("900 hard cap" in e for e in validate_pr(standard)))
+    def test_legacy_evidence_cannot_downgrade_policy(self) -> None:
+        for version in ("v1", "v2"):
+            with self.subTest(version=version):
+                body = make_valid_body().replace("pr-ready v3", f"pr-ready {version}")
+                ctx = PrContext(body, HEAD, ["src/lib.rs"], set(), DiffSize(240, 18, 0, (), ()))
+                self.assertTrue(any("Current policy requires pr-ready v3" in e for e in validate_pr(ctx)))
+                ctx.body = body.replace("flake_3x: PASS", "flake_3x: FAIL").replace("## Review scope", "## Other")
+                errors = validate_pr(ctx)
+                self.assertTrue(any("Review scope" in e for e in errors))
+                self.assertTrue(any("reruns" in e for e in errors))
+
+    def test_duplicate_and_malformed_evidence_is_rejected(self) -> None:
+        body = make_valid_body()
+        block = FENCE + "pr-ready" + body.split(FENCE + "pr-ready", 1)[1].split(FENCE, 1)[0] + FENCE
+        variants = (
+            body + "\n" + block,
+            body + "\n" + "\n".join("  " + line for line in block.splitlines()),
+            body + "\n" + block.replace(FENCE, "~~~"),
+            body + "\n" + block.replace(FENCE, FENCE + "`"),
+            body.replace("dirty: false", "dirty: true\ndirty: false"),
+            body.replace("dirty: false", "malformed\ndirty: false"),
+            body + "\n## Self-check\n" + block,
+            body + "\n" + FENCE + "pr-ready\n",
+        )
+        for value in variants:
+            with self.subTest(value=value[-90:]):
+                self.assertTrue(validate_pr(PrContext(value, HEAD, [], set(), DiffSize(240, 18, 0, (), ()))))
+
+    def test_wrong_base_other_loc_and_abbreviated_sha(self) -> None:
+        ctx = PrContext(make_valid_body(commit=HEAD[:8], other_loc=999),
+                        HEAD, [], set(), DiffSize(240, 18, 0, (), ()),
+                        base_sha="f" * 40)
+        errors = validate_pr(ctx)
+        self.assertTrue(any("head SHA" in e for e in errors))
+        self.assertTrue(any("merge-base SHA" in e for e in errors))
+        self.assertTrue(any("non_prod_loc" in e for e in errors))
+
+    def test_flake_status_for_production_changes(self) -> None:
+        self.assertTrue(needs_flake_reruns(("crates/core/src/lib.rs",)))
+        self.assertTrue(needs_flake_reruns(("tests/data/sample.csv",)))
+        self.assertTrue(needs_flake_reruns(("Cargo.toml",)))
+        self.assertFalse(needs_flake_reruns(("README.md",)))
+        body = make_valid_body().replace("flake_3x: PASS", "flake_3x: NOT_APPLICABLE")
+        ctx = PrContext(body, HEAD, ["crates/core/src/lib.rs"], set(), DiffSize(240, 18, 0, (), ()))
+        self.assertTrue(any("three test reruns" in e for e in validate_pr(ctx)))
+        ctx.changed_files = ["README.md"]
+        self.assertEqual(validate_pr(ctx), [])
 
     def test_production_count_is_checked_against_commit_diff(self) -> None:
         ctx = PrContext(make_valid_body(), HEAD, [], set(), DiffSize(241, 18, 0, (), ()))
@@ -174,7 +198,7 @@ class PrCheckTests(unittest.TestCase):
         self.assertTrue(any("HANDOFF.md" in e for e in validate_pr(ctx)))
 
     def test_rejects_slower_baab_without_override_label(self) -> None:
-        baab = f"\n{FENCE}baab\nformat: baab v1\nhead_sha: {HEAD}\ndirty: false\nverdict: slower\n{FENCE}\n"
+        baab = f"\n{FENCE}baab\nformat: baab v1\nname: parser\nenv: windows-amd64\nhead_sha: {HEAD}\nbase_sha: {'a' * 40}\npairs: 6\ndirty: false\ndiff: +1.0 ms\nci95: [+0.5, +1.5]\nverdict: slower\n{FENCE}\n"
         ctx = PrContext(
             body=make_valid_body(extra=baab),
             head_sha=HEAD,
@@ -183,9 +207,104 @@ class PrCheckTests(unittest.TestCase):
             diff=DiffSize(240, 18, 0, (), ()),
         )
         self.assertTrue(any("perf-override-approved" in e for e in validate_pr(ctx)))
+        ctx.labels.add("perf-override-approved")
+        self.assertEqual(validate_pr(ctx), [])
+        for invalid in ("unknown", "too_few_pairs", ""):
+            ctx.body = make_valid_body(extra=baab.replace("verdict: slower", f"verdict: {invalid}"))
+            self.assertTrue(any("BAAB verdict" in e for e in validate_pr(ctx)))
+        ctx.body = make_valid_body(extra=baab.replace("pairs: 6", "pairs: 5"))
+        self.assertTrue(any("six valid pairs" in e for e in validate_pr(ctx)))
+        ctx.body = make_valid_body(extra=baab + baab.replace("verdict: slower", "verdict: bogus"))
+        self.assertTrue(any("BAAB verdict" in e for e in validate_pr(ctx)))
+        ctx.body = make_valid_body(extra=baab.replace("ci95: [+0.5, +1.5]", "ci95: [-1.5, -0.5]"))
+        self.assertTrue(any("contradicts" in e for e in validate_pr(ctx)))
+        ctx.body = make_valid_body(extra=baab.replace("diff: +1.0 ms", "diff: NaN ms"))
+        self.assertTrue(any("finite difference" in e for e in validate_pr(ctx)))
 
 
 class GovernanceHelpersTests(unittest.TestCase):
+    def test_exact_head_policy_pathspec_requires_branch_update(self) -> None:
+        # Execute the actual workflow's pathspec guard against divergent commits.
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        command = next(line.strip() for line in workflow.splitlines()
+                       if line.strip().startswith("git diff --quiet $mergeBase $env:BASE_SHA -- "))
+        paths = shlex.split(command)[6:]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            def git(*args: str, check: bool = True):
+                return subprocess.run(["git", *args], cwd=root, capture_output=True,
+                                      text=True, check=check)
+            git("init", "-q")
+            git("config", "user.name", "Gate Test")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "commit.gpgsign", "false")
+            git("commit", "-qm", "common ancestor", "--allow-empty")
+            ancestor = git("rev-parse", "HEAD").stdout.strip()
+            for relative in ("crates/core/src/lib.rs", "scripts/ci.py"):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("changed\n", encoding="utf-8")
+                git("add", relative)
+                git("commit", "-qm", relative)
+                self.assertEqual(git("diff", "--quiet", ancestor, "HEAD", "--", *paths,
+                                     check=False).returncode, 0 if relative.endswith("lib.rs") else 1)
+            # A branch incorporating the current policy can test a protected
+            # change, but human review is separately required.
+            self.assertEqual(git("diff", "--quiet", "HEAD", "HEAD", "--", *paths,
+                                 check=False).returncode, 0)
+
+    def test_baab_rejects_invalid_observations_and_revision_mutation(self) -> None:
+        with self.assertRaises(ValueError):
+            bench_baab.evaluate_baab([("B", float("nan")), ("A", 1.0)])
+        with self.assertRaises(ValueError):
+            bench_baab.evaluate_baab([("A", 1.0), ("B", 1.0)])
+        blocks = [(arm, 1.0) for i in range(6)
+                  for arm in (("B", "A") if i % 2 == 0 else ("A", "B"))]
+        with patch.object(bench_baab, "git_meta", side_effect=[(HEAD, "a" * 40, False),
+                                                               ("f" * 40, "a" * 40, False)]), \
+             patch.object(bench_baab, "run_baab_schedule", return_value=blocks), \
+             patch.object(sys, "argv", ["bench_baab.py", "--cmd-a", "a", "--cmd-b", "b"]), \
+             redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+            self.assertEqual(bench_baab.main(), 1)
+            self.assertIn("dirty: true", output.getvalue())
+
+    def test_batch_requires_completed_named_checks(self) -> None:
+        verify = {"__typename": "CheckRun", "workflowName": "checks", "name": "verify",
+                  "status": "COMPLETED", "conclusion": "SUCCESS"}
+        pr_check = dict(verify, workflowName="pr-check", name="pr-check")
+        self.assertTrue(required_checks_pass([verify, pr_check]))
+        self.assertFalse(required_checks_pass([verify]))
+        self.assertFalse(required_checks_pass([verify, dict(pr_check, conclusion="SKIPPED")]))
+        self.assertFalse(required_checks_pass([verify, dict(pr_check, status="IN_PROGRESS")]))
+        self.assertFalse(required_checks_pass([dict(verify, workflowName="unrelated"), pr_check]))
+
+    def test_layers_fail_without_workspace_metadata_or_classification(self) -> None:
+        config = {"rules": {"core": ["core"]}, "packages": {"known": "core"}}
+        self.assertTrue(check_layers.validate_graph(config, [], {"known", "unclassified"}))
+        with patch.object(check_layers.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["cargo"])), \
+             patch.object(sys, "argv", ["check_layers.py"]), redirect_stderr(StringIO()):
+            self.assertEqual(check_layers.main(), 1)
+
+    def test_oracles_require_human_review(self) -> None:
+        paths = ["scripts/check_warnings.py", "scripts/headless_e2e.py",
+                 "scripts/bench_baab.py", "scripts/test_pr_check.py",
+                 "tests/data/ratchet-baseline.json", ".github/workflows/ci.yml"]
+        self.assertEqual(touches_protected(paths + ["crates/core/src/lib.rs"]), paths)
+
+    def test_pr_ready_fails_if_checks_mutate_revision(self) -> None:
+        for dirty_after, head_after in ((True, HEAD), (False, "f" * 40)):
+            with self.subTest(dirty=dirty_after, head=head_after), \
+                 patch.object(pr_ready, "resolve_base", return_value="a" * 40), \
+                 patch.object(pr_ready, "git", side_effect=[HEAD, "a" * 40, head_after]), \
+                 patch.object(pr_ready, "is_working_tree_dirty", side_effect=[False, dirty_after]), \
+                 patch.object(pr_ready, "measure_diff", return_value=DiffSize(0, 0, 0, ("README.md",), ())), \
+                 patch.object(pr_ready, "run_step", return_value=("PASS", 0.0, "ok")), \
+                 patch.object(sys, "argv", ["pr_ready.py"]), \
+                 redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+                self.assertEqual(pr_ready.main(), 1)
+                self.assertIn("dirty: true", output.getvalue())
+                self.assertIn("overall: FAIL", output.getvalue())
+
     def test_layers_and_ratchet_negative_controls_pass(self) -> None:
         self.assertTrue(layers_negative_control())
         self.assertTrue(ratchet_negative_control())
@@ -322,14 +441,54 @@ class ClaimQueueTests(unittest.TestCase):
             os.environ["BODY"] = "/claim-review second-token"
             self.assertEqual(claim_command.main(), 0)
         self.assertEqual(len(labels), 2)
-        self.assertIn("Claim granted for `first-token`", comments[0]["body"])
-        self.assertIn("Claim denied for `second-token`", comments[1]["body"])
+        self.assertIn("Claim pending for `first-token`", comments[0]["body"])
+        self.assertIn("Claim granted for `first-token`", comments[1]["body"])
+        self.assertIn("Claim denied for `second-token`", comments[2]["body"])
 
     def test_touch_scope_detects_path_and_directory_collisions(self) -> None:
         scope = claim_command.touch_scope("### Touch Scope\n- `crates/core/src/`\n\n### Depends On\n- `other.rs`")
         self.assertEqual(scope, {"crates/core/src/"})
         self.assertTrue(claim_command.overlaps(scope, {"crates/core/src/lib.rs"}))
         self.assertFalse(claim_command.overlaps(scope, {"crates/core/src2/lib.rs"}))
+
+    def test_claim_recovers_when_grant_receipt_fails(self) -> None:
+        labels = [{"name": "needs-review"}]
+        comments = []
+        fail_grant = True
+
+        def fake_api(repo, endpoint):
+            return {"state": "open", "labels": labels, "pull_request": {}} if endpoint == "issues/123" else {"draft": False}
+
+        def fake_pages(repo, endpoint):
+            if endpoint.startswith("issues?"):
+                return [{"body": "**Stage Gate:** `active`\n## 1. Verify\n| #123 | #8 |"}]
+            return comments
+
+        def fake_gh(*args):
+            nonlocal fail_grant
+            if args[-1] == "labels[]=review-in-progress":
+                labels.append({"name": "review-in-progress"})
+            elif args[-1].startswith("body="):
+                if "Claim granted" in args[-1] and fail_grant:
+                    fail_grant = False
+                    raise RuntimeError("grant receipt write failed")
+                comments.append({"user": {"login": "github-actions[bot]"}, "body": args[-1][5:]})
+            return ""
+
+        env = dict(REPO="owner/repo", ISSUE="123", AUTHOR="shared", ASSOCIATION="OWNER", MODE="active")
+        with patch.dict(os.environ, env), patch.object(claim_command, "api", side_effect=fake_api), \
+             patch.object(claim_command, "pages", side_effect=fake_pages), \
+             patch.object(claim_command, "gh", side_effect=fake_gh):
+            os.environ["BODY"] = "/claim-review first-token"
+            with self.assertRaisesRegex(RuntimeError, "receipt write failed"):
+                claim_command.main()
+            os.environ["BODY"] = "/claim-review other-token"
+            self.assertEqual(claim_command.main(), 0)
+            self.assertIn("Claim denied", comments[-1]["body"])
+            os.environ["BODY"] = "/claim-review first-token"
+            self.assertEqual(claim_command.main(), 0)
+            self.assertIn("Claim granted for `first-token`", comments[-1]["body"])
+        self.assertEqual(len(labels), 2)
 
 if __name__ == "__main__":
     unittest.main()

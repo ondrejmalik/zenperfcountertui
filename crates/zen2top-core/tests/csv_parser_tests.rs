@@ -18,8 +18,6 @@ Core 0,100,4000000000,3800000000,6000000000,7200000000
 Core 1,200,2000000000,1900000000,2000000000,2400000000
 Core 6,50,3800000000,3800000000,7600000000,8000000000
 
-# partial row below must be ignored
-Core 7,10,20
 ";
     let opts = CsvSampleOptions {
         affinity_mask: None,
@@ -98,22 +96,18 @@ cpu,aperf,mperf,cycles,inst
 ";
     let opts = CsvSampleOptions {
         affinity_mask: None,
-        base_mhz: 0.0,
-        interval_sec: 0.0,
+        base_mhz: 3800.0,
+        interval_sec: 1.0,
         topology: CcxTopology::from_cpu_ccx_pairs(&[(0, 0)]),
     };
     let parsed = parse_report_core_csv(csv, &opts).expect("valid zero csv");
     let r = &parsed.per_cpu[0];
-    assert!(r.ipc == 0.0 && r.ipc.is_finite());
-    assert!(r.actual_cpi == 0.0 && r.actual_cpi.is_finite());
-    assert!(r.eff_ghz == 0.0 && r.eff_ghz.is_finite());
-    assert!(r.c0_pct == 0.0 && r.c0_pct.is_finite());
+    assert!(!r.valid.ipc && !r.valid.actual_cpi && !r.valid.eff_ghz);
+    assert!(r.valid.c0_pct && r.c0_pct == 0.0);
 
     let l3_csv = "ccx,l3_access,l3_miss,l3_lat,l3_mtype\nCCX 0,0,0,0,0\n";
     let l3 = parse_report_l3_csv(l3_csv, 0.0).expect("valid zero l3 csv");
-    assert_eq!(l3.total.l3_hit_pct, 0.0);
-    assert_eq!(l3.total.lat_cyc, 0.0);
-    assert_eq!(l3.total.lat_ns, 0.0);
+    assert!(!l3.total.hit_valid && !l3.total.lat_cyc_valid && !l3.total.lat_ns_valid);
 }
 
 #[test]
@@ -122,7 +116,6 @@ fn parses_dual_ccx_l3_csv_and_computes_hit_and_latency() {
 ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=(0xFF0F000000400090),l3/l3_mtype=(0xFF0F000000401F9A)
 CCX 0,1000,100,500,100
 CCX 1,3000,300,1500,300
-partial_row_only_two_cols,123
 ";
     let parsed = parse_report_l3_csv(csv, 4.0).expect("valid l3 csv");
     assert_eq!(parsed.per_ccx.len(), 2);
@@ -141,4 +134,86 @@ fn empty_csv_returns_error() {
     let opts = CsvSampleOptions::default();
     assert!(parse_report_core_csv("  \n# only comments\n", &opts).is_err());
     assert!(parse_report_l3_csv("", 4.0).is_err());
+}
+
+#[test]
+fn malformed_or_ambiguous_counter_input_is_rejected() {
+    let opts = CsvSampleOptions::default();
+    for csv in [
+        "garbage\n42",
+        "cpu,aperf,mperf,inst\n0,1,2",
+        "cpu,aperf,mperf,inst\nfoo 1,1,2,3",
+        "cpu,aperf,mperf,inst\n0,1,2,NaN",
+        "cpu,aperf,mperf,inst\n0,1,2,-1",
+        "cpu,aperf,mperf,inst\n0,1,2,3\n0,4,5,6",
+        "cpu,aperf,mperf,inst,irperf\n0,1,2,3,3",
+    ] {
+        assert!(parse_report_core_csv(csv, &opts).is_err(), "{csv}");
+    }
+    assert!(parse_report_l3_csv("ccx,l3_access,l3_miss\n0,10", 4.0).is_err());
+    let core = parse_report_core_csv("cpu,aperf,mperf,inst,ret_uops\n0,1,2,3,0", &opts).unwrap();
+    assert!(core.total.counters.has("ret_uops"));
+    assert!(!core.total.counters.has("branch_miss"));
+}
+
+#[test]
+fn explicit_event_identity_and_namespace_must_match() {
+    let options = CsvSampleOptions::default();
+    for header in [
+        "cpu,inst,aperf,mperf,core/branch_miss=(0xDEADBEEF)",
+        "cpu,inst,aperf,mperf,core/branch_miss=(0x4300C2)",
+        "cpu,l3/inst,aperf,mperf,branch_miss",
+        "cpu,inst=(bogus),aperf,mperf,branch_miss",
+        "cpu,inst,aperf,mperf,core/branch_miss=(0x4300C3",
+        "cpu=(cpu),inst,aperf,mperf,branch_miss",
+    ] {
+        assert!(
+            parse_report_core_csv(&format!("{header}\n0,100,100,100,1"), &options).is_err(),
+            "{header}"
+        );
+    }
+    let valid = parse_report_core_csv(
+        "cpu,core/inst=(irperf),aperf,mperf,core/custom_alias=(0x4300C3)\n0,100,100,100,1",
+        &options,
+    )
+    .unwrap();
+    assert_eq!(valid.total.counters.branch_miss, 1.0);
+    assert!(parse_report_l3_csv("ccx,core/l3_access,l3_miss\n0,100,1", 4.0).is_err());
+    assert!(parse_report_l3_csv("ccx,l3/l3_access=(0xBAD),l3_miss\n0,100,1", 4.0).is_err());
+}
+
+#[test]
+fn raw_counts_are_exact_integers_including_decimal_and_scientific_syntax() {
+    let options = CsvSampleOptions::default();
+    for count in [
+        "0.4",
+        "9007199254740993",
+        "1e30",
+        "1000000000000000.01",
+        "1e-1",
+    ] {
+        let csv = format!("cpu,inst,aperf,mperf\n0,{count},1,1");
+        assert!(parse_report_core_csv(&csv, &options).is_err(), "{count}");
+    }
+    let valid =
+        parse_report_core_csv("cpu,inst,aperf,mperf\n0,1.25e3,100.00,0e-4", &options).unwrap();
+    assert_eq!(valid.total.counters.inst, 1250.0);
+    assert_eq!(valid.total.counters.aperf, 100.0);
+    assert_eq!(valid.total.counters.mperf, 0.0);
+    assert!(parse_report_core_csv(
+        "cpu,inst,aperf,mperf\n0,4503599627370496,1,1\n1,4503599627370496,1,1",
+        &options
+    )
+    .is_err());
+    assert!(parse_report_l3_csv("ccx,l3_access\n0,0.5", 4.0).is_err());
+    assert!(zen2top_core::csv_parser::checked_raw_count(1.5).is_err());
+    assert!(zen2top_core::csv_parser::checked_raw_count(f64::INFINITY).is_err());
+    assert_eq!(zen2top_core::csv_parser::checked_raw_count(0.0).unwrap(), 0);
+}
+
+#[test]
+fn impossible_l3_hit_ratio_is_not_certified_as_zero() {
+    let l3 = parse_report_l3_csv("ccx,l3_access,l3_miss\n0,100,101", 4.0).unwrap();
+    assert!(!l3.total.hit_valid);
+    assert!(!l3.per_ccx[0].hit_valid);
 }

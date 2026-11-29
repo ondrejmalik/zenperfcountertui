@@ -9,7 +9,6 @@ import argparse
 import os
 from pathlib import Path
 import platform
-import re
 import subprocess
 import sys
 import time
@@ -19,9 +18,9 @@ if os.name == "nt":
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 if __package__:
-    from .gh_ci.diff_size import HARD_CAP, SOFT_CAP, measure_diff, size_tier
+    from .gh_ci.diff_size import measure_diff
 else:
-    from gh_ci.diff_size import HARD_CAP, SOFT_CAP, measure_diff, size_tier
+    from gh_ci.diff_size import measure_diff
 
 ROOT = Path(__file__).resolve().parents[1]
 FENCE = "`" * 3
@@ -31,7 +30,10 @@ LOCK_PAIRS = {
     "uv.lock": ("pyproject.toml",),
     "poetry.lock": ("pyproject.toml",),
 }
-TEST_PATH = re.compile(r"(^|/)tests?/|/test_\w+\.(?:py|rs|cs)$|\w+_tests?\.(?:py|rs|cs)$")
+def needs_flake_reruns(files: tuple[str, ...]) -> bool:
+    # Only documentation-only changes are exempt. Fixtures and build inputs
+    # can affect tests even when their extensions are not executable.
+    return any(not path.lower().endswith(".md") for path in files)
 
 
 def git(*args: str) -> str:
@@ -47,18 +49,7 @@ def git(*args: str) -> str:
 
 
 def resolve_base(preferred: str) -> str:
-    for candidate in (preferred, "origin/main", "main", "master", "HEAD"):
-        if not candidate:
-            continue
-        res = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0:
-            return candidate
-    return "HEAD"
+    return git("rev-parse", "--verify", f"{preferred}^{{commit}}").strip()
 
 
 def env_fingerprint() -> str:
@@ -100,7 +91,6 @@ def main() -> int:
     dirty = is_working_tree_dirty()
     diff = measure_diff(base_sha, head_sha)
     files = diff.files
-    tier = size_tier(diff.production)
     lock_err = check_lockfiles(files)
 
     steps: list[tuple[str, str, list[str] | None]] = [
@@ -113,8 +103,8 @@ def main() -> int:
         ("ratchet", "Quality ratchet", [sys.executable, "scripts/ci.py", "ratchet"]),
     ]
 
-    changed_tests = [f for f in files if TEST_PATH.search(f)]
-    if changed_tests:
+    repeat_tests = needs_flake_reruns(files)
+    if repeat_tests:
         for run_idx in range(1, 4):
             steps.append((f"flake_{run_idx}", f"Flake check ({run_idx}/3)", [sys.executable, "scripts/ci.py", "test"]))
 
@@ -143,21 +133,20 @@ def main() -> int:
             print(f"\n--- FAILED: {name} ---\n{tail}", file=sys.stderr)
             break
 
-    flake_status = (
-        "PASS"
-        if not changed_tests
-        else ("PASS" if all(verdicts.get(f"flake_{i}") == "PASS" for i in (1, 2, 3)) else "FAIL")
-    )
+    flake_results = [verdicts.get(f"flake_{i}", "NOT_RUN") for i in (1, 2, 3)]
+    if not repeat_tests:
+        flake_status = "NOT_APPLICABLE"
+    elif "FAIL" in flake_results:
+        flake_status = "FAIL"
+    elif all(result == "PASS" for result in flake_results):
+        flake_status = "PASS"
+    else:
+        flake_status = "NOT_RUN"
 
-    size_note = ""
-    if tier == "justification-required":
-        size_note = f" (SOFT CAP >{SOFT_CAP}: concrete `## Size justification` required)"
-    elif tier == "architect-waiver-required":
-        size_note = f" (HARD CAP >{HARD_CAP}: `size/architect-waiver` and size justification required)"
-
+    dirty = dirty or is_working_tree_dirty() or git("rev-parse", "HEAD").strip() != head_sha
     print("### Self-check (`scripts/pr_ready.py`)")
     print(f"- **Changed files:** {len(files)}")
-    print(f"- **Net production Rust LOC:** {diff.production} ({diff.moved} moved lines excluded){size_note}")
+    print(f"- **Net production Rust LOC (informational):** {diff.production} ({diff.moved} moved lines excluded)")
     print(f"- **Other changed LOC (informational):** {diff.other}")
     for warning in diff.warnings:
         print(f"- **Anti-golfing review:** {warning}")
@@ -167,7 +156,7 @@ def main() -> int:
         print(r)
 
     print(f"\n{FENCE}pr-ready")
-    print("format: pr-ready v2")
+    print("format: pr-ready v3")
     print(f"commit: {head_sha}{' (dirty)' if dirty else ''}")
     print(f"base: {base_sha}")
     print(f"dirty: {'true' if dirty else 'false'}")
@@ -176,16 +165,15 @@ def main() -> int:
     print(f"net_prod_loc: {diff.production}")
     print(f"non_prod_loc: {diff.other}")
     print(f"moved_loc: {diff.moved}")
-    print(f"size_tier: {tier}")
-    print(f"lockfile: {verdicts.get('lockfile', 'SKIP')}")
-    print(f"hygiene: {verdicts.get('hygiene', 'SKIP')}")
-    print(f"layers: {verdicts.get('layers', 'SKIP')}")
-    print(f"lint: {verdicts.get('lint', 'SKIP')}")
-    print(f"tests: {verdicts.get('tests', 'SKIP')}")
-    print(f"headless: {verdicts.get('headless', 'SKIP')}")
-    print(f"ratchet: {verdicts.get('ratchet', 'SKIP')}")
+    print(f"lockfile: {verdicts.get('lockfile', 'NOT_RUN')}")
+    print(f"hygiene: {verdicts.get('hygiene', 'NOT_RUN')}")
+    print(f"layers: {verdicts.get('layers', 'NOT_RUN')}")
+    print(f"lint: {verdicts.get('lint', 'NOT_RUN')}")
+    print(f"tests: {verdicts.get('tests', 'NOT_RUN')}")
+    print(f"headless: {verdicts.get('headless', 'NOT_RUN')}")
+    print(f"ratchet: {verdicts.get('ratchet', 'NOT_RUN')}")
     print(f"flake_3x: {flake_status}")
-    print(f"overall: {'PASS' if not failed else 'FAIL'}")
+    print(f"overall: {'PASS' if not failed and not dirty else 'FAIL'}")
     print(FENCE)
 
     if dirty:
