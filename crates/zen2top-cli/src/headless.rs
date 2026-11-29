@@ -15,7 +15,7 @@ use zen2top_platform::{
         HeadlessExitCode,
     },
     headless::run_no_pmu_capture_with_symbols,
-    headless_host::{attach_target, outputs_alias},
+    headless_host::{attach_target, outputs_alias, resolve_launch_path},
     pmu::contention::PmcContentionReport,
     symbols::{SymbolResolver, TieredSymbolResolver},
     CaptureRequest,
@@ -30,6 +30,18 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         .filter(|path| path.as_os_str() != "-");
     let baseline_path = cli.save_baseline.as_deref();
     validate_outputs(report_path, baseline_path)?;
+    let launch_path = if report_path.is_some() || baseline_path.is_some() {
+        cli.launch
+            .as_deref()
+            .map(|path| {
+                resolve_launch_path(path)
+                    .with_context(|| format!("resolve launch executable {}", path.display()))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    validate_launch_outputs(launch_path.as_deref(), report_path, baseline_path)?;
     for output in [report_path, baseline_path].into_iter().flatten() {
         for input in [
             cli.config.as_deref(),
@@ -111,6 +123,8 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                 req.no_pmu,
                 "Live PMU collection requires --no-pmu in this milestone."
             );
+            // Preserve argv[0] and Command's original lookup: a bare name with a
+            // non-.exe extension can resolve differently if passed as an explicit path.
             let child = Command::new(exe)
                 .args(&cli.launch_args)
                 .stdin(Stdio::null())
@@ -153,6 +167,8 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     if let Some(child) = &mut child {
         child.stop()?;
     }
+    // A launched process may have created an alias during its capture.
+    validate_launch_outputs(launch_path.as_deref(), report_path, baseline_path)?;
     write_capture(
         &req,
         report_path,
@@ -161,6 +177,29 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         resolver.as_ref().map(|r| r as &dyn SymbolResolver),
         elapsed_sec,
     )
+}
+
+fn validate_launch_outputs(
+    launch_path: Option<&Path>,
+    report_path: Option<&Path>,
+    baseline_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    if let Some(executable) = launch_path {
+        for (flag, output) in [
+            ("--json-report", report_path),
+            ("--save-baseline", baseline_path),
+        ] {
+            if let Some(output) = output {
+                anyhow::ensure!(
+                    !outputs_alias(output, executable)?,
+                    "{flag} {} aliases launch executable {}",
+                    output.display(),
+                    executable.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_outputs(
