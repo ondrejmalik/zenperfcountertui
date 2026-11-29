@@ -179,14 +179,28 @@ fn detect_kind(o: &AllocatorObservation) -> Hit {
     }
     let crt = find_module(&o.modules, "ucrtbase.dll,ucrtbased.dll,msvcrt.dll", "msvcr");
     let hc = o.has_crt_malloc || o.has_heap_alloc;
-    let rw = o.private_rw_large_reservations >= 2;
-    let big = rw && o.private_rw_reserved_mib >= 128.0;
-    let va = o.has_virtual_alloc && (!hc || (!o.has_crt_malloc && big));
+    let profile = o.private_rw_large_reservations >= 2
+        && o.private_rw_reserved_mib.is_finite()
+        && o.private_rw_reserved_mib >= 64.0;
+    let big = profile && o.private_rw_reserved_mib >= 128.0;
+    let va = o.has_virtual_alloc && profile && (!hc || (!o.has_crt_malloc && big));
     let (da, sc, uf) = (DirectVirtualAlloc, StandardCrtHeapAlloc, UnknownFallback);
-    match (va, hc, rw && o.private_rw_reserved_mib >= 64.0, crt) {
+    match (va, hc, profile, crt) {
         (true, _, _, _) => (da, None, "PE IAT VirtualAlloc + Private RW profile", None),
+        (_, true, _, c) if o.has_virtual_alloc && !o.has_crt_malloc => (
+            uf,
+            None,
+            "Mixed PE IAT HeapAlloc and VirtualAlloc; allocator unverified",
+            c,
+        ),
         (_, true, _, c) => (sc, None, "PE IAT CRT / HeapAlloc", c),
         (_, _, true, _) => (da, None, "Private RW reservation profile", None),
+        (_, _, _, _) if o.has_virtual_alloc => (
+            uf,
+            None,
+            "PE IAT VirtualAlloc without verified Private RW profile",
+            None,
+        ),
         (_, _, _, Some(m)) => (
             uf,
             None,
@@ -237,10 +251,20 @@ pub fn classify_layer1(obs: &AllocatorObservation) -> AllocatorReport {
         (false, Mimalloc) => (AlreadyMimalloc, false, m_mim),
         (false, ManagedJitRuntime) => (GcVirtualAlloc, false, m_gc),
         (false, StandardCrtHeapAlloc) => (Eligible, true, String::new()),
+        (false, DirectVirtualAlloc) => (
+            CustomAllocator,
+            false,
+            format!("Skipped: {detection_method}; relaunch eligibility unverified."),
+        ),
+        // Keep the historical JSON v1 noneligible bucket for unknown allocators.
         (false, UnknownFallback) => (
             CustomAllocator,
             false,
-            "Skipped: no verified CRT/HeapAlloc imports.".into(),
+            if obs.has_virtual_alloc {
+                format!("Skipped: {detection_method}.")
+            } else {
+                "Skipped: no verified CRT/HeapAlloc imports.".into()
+            },
         ),
         (false, _) => (CustomAllocator, false, m_cus),
     };
