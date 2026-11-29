@@ -53,7 +53,9 @@ def run_and_capture(cmd: list[str], timeout_s: float = 15.0) -> tuple[int, str, 
 
 
 def verify_unicode_target(headless: list[str], scratch: Path, env: dict[str, str]) -> None:
-    executable = scratch / "zen2top-é-測試.exe"
+    # The process-name selector is global to the host, so concurrent harnesses
+    # must use distinct executable basenames as well as scratch directories.
+    executable = scratch / f"{scratch.name}-é-測試.exe"
     shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32/ping.exe", executable)
     with subprocess.Popen(
         [str(executable), "-n", "60", "127.0.0.1"],
