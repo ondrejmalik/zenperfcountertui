@@ -76,6 +76,21 @@ fn assert_refused(mut state: EvictionPromptState, expected: EvictionDecision) {
     assert!(executor.0.is_empty());
 }
 
+fn assert_sessions_execute(occupants: Vec<PmcOccupant>) {
+    let mut state = prompt(true, occupants.clone());
+    state.set_confirm(true);
+    assert_eq!(
+        state.evictable_occupants(),
+        occupants.iter().collect::<Vec<_>>()
+    );
+    let mut executor = RecordingExecutor::default();
+    assert_eq!(
+        apply_confirmed_eviction(&state, false, &mut executor).unwrap(),
+        EvictionDecision::ConfirmedEvict
+    );
+    assert_eq!(executor.0, occupants);
+}
+
 #[test]
 fn malformed_and_unknown_occupants_are_refused_even_with_forged_flags() {
     for occupant in [
@@ -99,6 +114,68 @@ fn malformed_and_unknown_occupants_are_refused_even_with_forged_flags() {
             EvictionDecision::RefusedUnsafeOccupant,
         );
     }
+}
+
+#[test]
+fn etw_session_name_limit_counts_utf16_code_units() {
+    let ascii_limit = "S".repeat(1024);
+    assert_sessions_execute(vec![session(Some(&ascii_limit))]);
+
+    let ascii_over_limit = "S".repeat(1025);
+    assert_refused(
+        prompt(true, vec![forged(session(Some(&ascii_over_limit)))]),
+        EvictionDecision::RefusedUnsafeOccupant,
+    );
+
+    let supplementary_limit = "😀".repeat(512);
+    assert_eq!(supplementary_limit.encode_utf16().count(), 1024);
+    assert_sessions_execute(vec![session(Some(&supplementary_limit))]);
+
+    let supplementary_over_limit = format!("{supplementary_limit}S");
+    assert_eq!(supplementary_over_limit.encode_utf16().count(), 1025);
+    assert_refused(
+        prompt(true, vec![forged(session(Some(&supplementary_over_limit)))]),
+        EvictionDecision::RefusedUnsafeOccupant,
+    );
+}
+
+#[test]
+fn unicode_case_insensitive_session_duplicates_are_refused() {
+    let upper = session(Some("Trace-É"));
+    let lower = session(Some("Trace-é"));
+    assert!(upper.evictable && lower.evictable);
+    assert_refused(
+        prompt(true, vec![upper, lower]),
+        EvictionDecision::RefusedUnsafeOccupant,
+    );
+}
+
+#[test]
+fn distinct_ascii_session_names_remain_valid() {
+    assert_sessions_execute(vec![session(Some("SHS-alpha")), session(Some("SHS-beta"))]);
+}
+
+#[test]
+fn a_single_unicode_session_name_remains_valid() {
+    assert_sessions_execute(vec![session(Some("Trace-É"))]);
+}
+
+#[cfg(windows)]
+#[test]
+fn distinct_unicode_session_names_remain_valid_under_windows_comparison() {
+    assert_sessions_execute(vec![session(Some("Trace-É")), session(Some("Trace-Ω"))]);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn distinct_unicode_session_names_fail_closed_without_windows_comparison() {
+    assert_refused(
+        prompt(
+            true,
+            vec![session(Some("Trace-É")), session(Some("Trace-Ω"))],
+        ),
+        EvictionDecision::RefusedUnsafeOccupant,
+    );
 }
 
 #[test]

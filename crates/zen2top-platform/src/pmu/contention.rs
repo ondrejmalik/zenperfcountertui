@@ -4,6 +4,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::HeadlessExitCode;
 
+const MAX_ETW_SESSION_NAME_UTF16_UNITS: usize = 1024;
+
+#[cfg(windows)]
+const CSTR_EQUAL: i32 = 2;
+#[cfg(windows)]
+const CSTR_LESS_THAN: i32 = 1;
+#[cfg(windows)]
+const CSTR_GREATER_THAN: i32 = 3;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CompareStringOrdinal(
+        first: *const u16,
+        first_len: i32,
+        second: *const u16,
+        second_len: i32,
+        ignore_case: i32,
+    ) -> i32;
+}
+
 /// Classification of an entity currently holding PMC hardware counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PmcOccupantKind {
@@ -69,6 +90,52 @@ fn valid_identity(value: &str) -> bool {
     !value.trim().is_empty() && !value.contains('\0')
 }
 
+fn valid_session_identity(value: &str) -> bool {
+    valid_identity(value)
+        && value
+            .encode_utf16()
+            .take(MAX_ETW_SESSION_NAME_UTF16_UNITS + 1)
+            .count()
+            <= MAX_ETW_SESSION_NAME_UTF16_UNITS
+}
+
+#[cfg(windows)]
+/// Uses Windows ordinal case-insensitive comparison; `None` means comparison failed.
+fn windows_session_names_equal_ignore_case(first: &str, second: &str) -> Option<bool> {
+    if first.is_empty() || second.is_empty() {
+        return Some(first.is_empty() && second.is_empty());
+    }
+
+    let first: Vec<_> = first.encode_utf16().collect();
+    let second: Vec<_> = second.encode_utf16().collect();
+    let first_len = i32::try_from(first.len()).ok()?;
+    let second_len = i32::try_from(second.len()).ok()?;
+    // SAFETY: Both slices contain the stated number of readable UTF-16 code units.
+    let result =
+        unsafe { CompareStringOrdinal(first.as_ptr(), first_len, second.as_ptr(), second_len, 1) };
+    match result {
+        0 => None,
+        CSTR_EQUAL => Some(true),
+        CSTR_LESS_THAN | CSTR_GREATER_THAN => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+/// ASCII comparisons are exact; non-ASCII equivalence is unknown without Windows.
+fn windows_session_names_equal_ignore_case(first: &str, second: &str) -> Option<bool> {
+    if first.is_ascii() && second.is_ascii() {
+        Some(first.eq_ignore_ascii_case(second))
+    } else {
+        // The pure seam cannot establish Windows Unicode case equivalence off Windows.
+        None
+    }
+}
+
+fn session_names_same_or_ambiguous(first: &str, second: &str) -> bool {
+    windows_session_names_equal_ignore_case(first, second) != Some(false)
+}
+
 fn executable_basename(value: &str) -> Option<&str> {
     let basename = value.rsplit(['\\', '/']).next()?;
     (valid_identity(value)
@@ -103,7 +170,11 @@ fn identity_refusal(occupant: &PmcOccupant) -> Option<&'static str> {
             None
         }
         PmcOccupantKind::EtwPmcSession => {
-            if !occupant.session_name.as_deref().is_some_and(valid_identity) {
+            if !occupant
+                .session_name
+                .as_deref()
+                .is_some_and(valid_session_identity)
+            {
                 return Some("Refused: missing or invalid ETW session identity.");
             }
             None
@@ -205,7 +276,7 @@ impl EvictionPromptState {
                                     .session_name
                                     .as_deref()
                                     .zip(other.session_name.as_deref())
-                                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                                    .is_some_and(|(a, b)| session_names_same_or_ambiguous(a, b))
                         }
                         PmcOccupantKind::UnknownProtectedHolder => false,
                     }
