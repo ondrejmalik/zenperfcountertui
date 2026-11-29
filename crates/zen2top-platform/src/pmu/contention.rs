@@ -65,6 +65,52 @@ fn occupant_is_critical_os_process(occupant: &PmcOccupant) -> bool {
             || occupant.path.as_deref().is_some_and(is_critical_os_process))
 }
 
+fn valid_identity(value: &str) -> bool {
+    !value.trim().is_empty() && !value.contains('\0')
+}
+
+fn executable_basename(value: &str) -> Option<&str> {
+    let basename = value.rsplit(['\\', '/']).next()?;
+    (valid_identity(value)
+        && valid_identity(basename)
+        && !basename.ends_with(['.', ' '])
+        && !basename.contains(['<', '>', ':', '"', '|', '?', '*'])
+        && !basename.chars().any(char::is_control))
+    .then_some(basename)
+}
+
+/// Validate the identity itself, not the caller's advisory evictable flag.
+fn identity_refusal(occupant: &PmcOccupant) -> Option<&'static str> {
+    match occupant.kind {
+        PmcOccupantKind::UnknownProtectedHolder => {
+            Some("Refused: unknown or protected PMC holder cannot be safely evicted.")
+        }
+        PmcOccupantKind::CompetingProcess => {
+            if occupant_is_critical_os_process(occupant) {
+                return Some("Refused: critical OS process cannot be evicted.");
+            }
+            let name = executable_basename(&occupant.name);
+            if !occupant.pid.is_some_and(|pid| pid != 0)
+                || name.is_none()
+                || occupant.path.as_deref().is_some_and(|path| {
+                    !executable_basename(path)
+                        .zip(name)
+                        .is_some_and(|(basename, name)| basename.eq_ignore_ascii_case(name))
+                })
+            {
+                return Some("Refused: missing or inconsistent process identity.");
+            }
+            None
+        }
+        PmcOccupantKind::EtwPmcSession => {
+            if !occupant.session_name.as_deref().is_some_and(valid_identity) {
+                return Some("Refused: missing or invalid ETW session identity.");
+            }
+            None
+        }
+    }
+}
+
 /// Builds a [`PmcOccupant`] with safety classification applied.
 pub fn classify_occupant(
     kind: PmcOccupantKind,
@@ -73,37 +119,18 @@ pub fn classify_occupant(
     path: Option<String>,
     session_name: Option<String>,
 ) -> PmcOccupant {
-    let (evictable, refusal_reason) = match kind {
-        PmcOccupantKind::CompetingProcess => {
-            let is_critical =
-                is_critical_os_process(name) || path.as_deref().is_some_and(is_critical_os_process);
-            if is_critical {
-                (
-                    false,
-                    Some(format!(
-                        "Refused: '{name}' is a critical OS process and cannot be evicted."
-                    )),
-                )
-            } else {
-                (true, None)
-            }
-        }
-        PmcOccupantKind::UnknownProtectedHolder => (
-            false,
-            Some("Refused: unknown or protected PMC holder cannot be safely evicted.".to_string()),
-        ),
-        PmcOccupantKind::EtwPmcSession => (true, None),
-    };
-
-    PmcOccupant {
+    let mut occupant = PmcOccupant {
         kind,
         name: name.to_string(),
         pid,
         path,
         session_name,
-        evictable,
-        refusal_reason,
-    }
+        evictable: false,
+        refusal_reason: None,
+    };
+    occupant.refusal_reason = identity_refusal(&occupant).map(str::to_owned);
+    occupant.evictable = occupant.refusal_reason.is_none();
+    occupant
 }
 
 /// Outcome of resolving a PMC eviction prompt or headless contention check.
@@ -113,6 +140,7 @@ pub enum EvictionDecision {
     ConfirmedEvict,
     Declined,
     RefusedCriticalProcess,
+    RefusedUnsafeOccupant,
     HeadlessExitContention,
 }
 
@@ -120,6 +148,8 @@ pub enum EvictionDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvictionPromptState {
     report: PmcContentionReport,
+    // Persisted or externally supplied reports cannot authorize eviction.
+    #[serde(skip_deserializing)]
     selected_confirm: bool,
 }
 
@@ -157,12 +187,37 @@ impl EvictionPromptState {
         self.selected_confirm = confirm;
     }
 
-    /// Returns all occupants that are eligible for eviction (never includes critical OS processes).
+    fn occupant_is_eligible(&self, occupant: &PmcOccupant) -> bool {
+        self.report.detected
+            && occupant.evictable
+            && occupant.refusal_reason.is_none()
+            && identity_refusal(occupant).is_none()
+            && !self.report.occupants.iter().any(|other| {
+                !std::ptr::eq(occupant, other)
+                    && match occupant.kind {
+                        PmcOccupantKind::CompetingProcess => {
+                            other.kind != PmcOccupantKind::EtwPmcSession
+                                && occupant.pid == other.pid
+                        }
+                        PmcOccupantKind::EtwPmcSession => {
+                            other.kind != PmcOccupantKind::CompetingProcess
+                                && occupant
+                                    .session_name
+                                    .as_deref()
+                                    .zip(other.session_name.as_deref())
+                                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                        }
+                        PmcOccupantKind::UnknownProtectedHolder => false,
+                    }
+            })
+    }
+
+    /// Returns all uniquely identified occupants that are eligible for eviction.
     pub fn evictable_occupants(&self) -> Vec<&PmcOccupant> {
         self.report
             .occupants
             .iter()
-            .filter(|occ| occ.evictable && !occupant_is_critical_os_process(occ))
+            .filter(|occ| self.occupant_is_eligible(occ))
             .collect()
     }
 
@@ -171,15 +226,15 @@ impl EvictionPromptState {
         self.report
             .occupants
             .iter()
-            .filter(|occ| !occ.evictable || occupant_is_critical_os_process(occ))
+            .filter(|occ| !self.occupant_is_eligible(occ))
             .collect()
     }
 
     /// Resolves an interactive eviction prompt.
     ///
     /// Returns [`EvictionDecision::Declined`] unless `selected_confirm` is `true`.
-    /// Even when confirmed, refuses if any critical OS process is present or if no
-    /// evictable target exists.
+    /// Even when confirmed, refuses undetected contention, any critical OS process,
+    /// or reports without an eligible target.
     pub fn resolve_interactive(&self) -> EvictionDecision {
         if !self.selected_confirm {
             return EvictionDecision::Declined;
@@ -191,8 +246,16 @@ impl EvictionPromptState {
             .iter()
             .any(occupant_is_critical_os_process);
 
-        if has_critical || self.evictable_occupants().is_empty() {
+        if has_critical {
             return EvictionDecision::RefusedCriticalProcess;
+        }
+        if !self
+            .report
+            .occupants
+            .iter()
+            .any(|occ| self.occupant_is_eligible(occ))
+        {
+            return EvictionDecision::RefusedUnsafeOccupant;
         }
 
         EvictionDecision::ConfirmedEvict
@@ -224,8 +287,11 @@ pub fn apply_confirmed_eviction<E: EvictionExecutor>(
         return Ok(decision);
     }
 
-    for occupant in state.evictable_occupants() {
-        executor.evict_occupant(occupant)?;
+    for occupant in &state.report.occupants {
+        // Do not trust the report's flag or the prompt decision at this boundary.
+        if state.occupant_is_eligible(occupant) {
+            executor.evict_occupant(occupant)?;
+        }
     }
 
     Ok(EvictionDecision::ConfirmedEvict)
