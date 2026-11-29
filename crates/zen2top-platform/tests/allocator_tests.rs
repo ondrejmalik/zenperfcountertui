@@ -256,7 +256,10 @@ fn virtualalloc_import_without_valid_profile_is_not_allocator_evidence() {
         );
         assert!(!report.rminject_eligibility.can_relaunch);
         assert_eq!(report.rminject_eligibility.recommended_huge_gib, 0);
-        assert!(report.rminject_eligibility.reason.contains("without verified"));
+        assert!(report
+            .rminject_eligibility
+            .reason
+            .contains("without verified"));
     }
 }
 
