@@ -231,3 +231,110 @@ fn large_page_recommendation_requires_observed_ram_budget_and_working_set() {
     });
     assert_eq!(report.rminject_eligibility.recommended_huge_gib, 0);
 }
+
+#[test]
+fn virtualalloc_import_without_valid_profile_is_not_allocator_evidence() {
+    for (count, mib) in [
+        (0, 0.0),
+        (1, 128.0),
+        (2, 63.0),
+        (2, f64::NAN),
+        (2, f64::INFINITY),
+        (2, -128.0),
+    ] {
+        let observation = AllocatorObservation {
+            has_virtual_alloc: true,
+            private_rw_large_reservations: count,
+            private_rw_reserved_mib: mib,
+            ..Default::default()
+        };
+        let report = classify_layer1(&observation);
+        assert_eq!(report.kind, AllocatorKind::UnknownFallback);
+        assert_eq!(
+            report.detection_method,
+            "PE IAT VirtualAlloc without verified Private RW profile"
+        );
+        assert!(!report.rminject_eligibility.can_relaunch);
+        assert_eq!(report.rminject_eligibility.recommended_huge_gib, 0);
+        assert!(report
+            .rminject_eligibility
+            .reason
+            .contains("without verified"));
+    }
+}
+
+#[test]
+fn allocator_evidence_preserves_profile_and_import_distinctions() {
+    let profile = AllocatorObservation {
+        private_rw_large_reservations: 2,
+        private_rw_reserved_mib: 64.0,
+        ..Default::default()
+    };
+    for (has_virtual_alloc, expected_method) in [
+        (false, "Private RW reservation profile"),
+        (true, "PE IAT VirtualAlloc + Private RW profile"),
+    ] {
+        let report = classify_layer1(&AllocatorObservation {
+            has_virtual_alloc,
+            ..profile.clone()
+        });
+        assert_eq!(report.kind, AllocatorKind::DirectVirtualAlloc);
+        assert_eq!(report.detection_method, expected_method);
+        assert!(!report.rminject_eligibility.can_relaunch);
+    }
+
+    for mib in [0.0, 64.0, 127.0, 128.0, f64::INFINITY] {
+        let mixed = AllocatorObservation {
+            has_virtual_alloc: true,
+            has_heap_alloc: true,
+            private_rw_large_reservations: 2,
+            private_rw_reserved_mib: mib,
+            ..Default::default()
+        };
+        let report = classify_layer1(&mixed);
+        let (kind, method) = if mib == 128.0 {
+            (
+                AllocatorKind::DirectVirtualAlloc,
+                "PE IAT VirtualAlloc + Private RW profile",
+            )
+        } else {
+            (
+                AllocatorKind::UnknownFallback,
+                "Mixed PE IAT HeapAlloc and VirtualAlloc; allocator unverified",
+            )
+        };
+        assert_eq!(report.kind, kind);
+        assert_eq!(report.detection_method, method);
+        assert!(!report.rminject_eligibility.can_relaunch);
+        assert_eq!(report.rminject_eligibility.recommended_huge_gib, 0);
+
+        assert_eq!(
+            report.rminject_eligibility.state,
+            RminjectState::CustomAllocator
+        );
+        if kind == AllocatorKind::DirectVirtualAlloc {
+            assert_eq!(
+                report.rminject_eligibility.reason,
+                "Skipped: PE IAT VirtualAlloc + Private RW profile; relaunch eligibility unverified."
+            );
+        }
+
+        // Verified malloc retains precedence even with VirtualAlloc imports.
+        let report = classify_layer1(&AllocatorObservation {
+            has_crt_malloc: true,
+            ..mixed.clone()
+        });
+        assert_eq!(report.kind, AllocatorKind::StandardCrtHeapAlloc);
+        assert_eq!(report.detection_method, "PE IAT CRT / HeapAlloc");
+        assert!(report.rminject_eligibility.can_relaunch);
+
+        // HeapAlloc-only remains a verified standard import, regardless of profile.
+        let report = classify_layer1(&AllocatorObservation {
+            has_virtual_alloc: false,
+            ..mixed
+        });
+        assert_eq!(report.kind, AllocatorKind::StandardCrtHeapAlloc);
+        assert_eq!(report.detection_method, "PE IAT CRT / HeapAlloc");
+        assert!(report.rminject_eligibility.can_relaunch);
+    }
+}
