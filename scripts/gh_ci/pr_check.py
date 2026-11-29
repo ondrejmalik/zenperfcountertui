@@ -17,11 +17,11 @@ if os.name == "nt":
 
 if __package__:
     from .diff_size import DiffSize, git, measure_diff
-    from ..bench_baab import EVIDENCE_FORMAT as BAAB_FORMAT, MAX_PAIRS, evaluate_baab
+    from ..bench_baab import EVIDENCE_FORMAT as BAAB_FORMAT, MAX_PAIRS, decode_blocks, evaluate_baab, strict_json
 else:
     from diff_size import DiffSize, git, measure_diff
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from bench_baab import EVIDENCE_FORMAT as BAAB_FORMAT, MAX_PAIRS, evaluate_baab
+    from bench_baab import EVIDENCE_FORMAT as BAAB_FORMAT, MAX_PAIRS, decode_blocks, evaluate_baab, strict_json
 FENCE = "`" * 3
 EVIDENCE_FORMAT = "pr-ready v3"
 
@@ -221,6 +221,7 @@ def validate_pr(ctx: PrContext) -> list[str]:
     for baab_block in benchmarks:
         if baab_block.get("format") != BAAB_FORMAT:
             errors.append(f"`baab` block format must be `{BAAB_FORMAT}`, got `{baab_block.get('format')}`.")
+            continue
         if baab_block.get("dirty") != "false":
             errors.append("`baab` benchmark was captured on a dirty working tree.")
         b_head = baab_block.get("head_sha", "")
@@ -232,7 +233,7 @@ def validate_pr(ctx: PrContext) -> list[str]:
         pairs = baab_block.get("pairs", "")
         if not pairs.isascii() or not pairs.isdecimal() or len(pairs) > 3 or not 6 <= int(pairs) <= MAX_PAIRS:
             errors.append(f"BAAB requires at least six valid pairs and at most {MAX_PAIRS}.")
-        if baab_block.get("verdict") not in {"within_noise", "negligible", "slower", "faster"}:
+        if baab_block.get("verdict") not in {"inconclusive", "negligible", "slower", "faster"}:
             errors.append("BAAB verdict is missing, invalid, or based on insufficient evidence.")
         if not baab_block.get("name") or not baab_block.get("env"):
             errors.append("BAAB requires a benchmark name and execution environment.")
@@ -246,15 +247,12 @@ def validate_pr(ctx: PrContext) -> list[str]:
                     any(type(x) not in (int, float) or not math.isfinite(x) for x in interval) or
                     interval[0] > interval[1]):
                 raise ValueError("invalid interval")
-            blocks = json.loads(baab_block["blocks"])
-            if not isinstance(blocks, list) or not 12 <= len(blocks) <= MAX_PAIRS * 2:
-                raise ValueError("invalid benchmark blocks")
-            if any(not isinstance(b, list) or len(b) != 2 for b in blocks):
-                raise ValueError("invalid benchmark block shape")
+            mode = baab_block["mode"]
+            blocks = decode_blocks(strict_json(baab_block["blocks"]), mode, unit)
             if not baab_block.get("metric"):
                 raise ValueError("missing benchmark metric")
             result = evaluate_baab(
-                blocks, metric=baab_block["metric"], unit=unit,
+                blocks, metric=baab_block["metric"], mode=mode, unit=unit,
                 abs_floor=float(baab_block["abs_floor"]), rel_floor=float(baab_block["rel_floor"]),
             )
             if str(result.pairs) != pairs or result.diff != float(magnitude) or result.ci95 != interval:
@@ -263,8 +261,10 @@ def validate_pr(ctx: PrContext) -> list[str]:
                 errors.append("BAAB verdict contradicts recomputation from recorded blocks and policy thresholds.")
             if result.verdict == "slower" and "perf-override-approved" not in ctx.labels:
                 errors.append("BAAB recomputed regression requires human `perf-override-approved` label.")
+            if result.verdict == "inconclusive":
+                errors.append("BAAB inconclusive: additional representative evidence required; not a performance pass.")
         except (KeyError, ValueError, TypeError, OverflowError) as error:
-            errors.append(f"BAAB requires a finite difference, matching unit, ordered finite confidence interval, valid blocks and policy thresholds: {error}.")
+            errors.append(f"BAAB requires a finite difference, matching measurement mode and unit, ordered finite confidence interval, valid blocks and policy thresholds: {error}.")
         if baab_block.get("verdict") == "slower" and "perf-override-approved" not in ctx.labels:
             errors.append(
                 "`baab` benchmark verdict is `slower` without human `perf-override-approved` label."

@@ -62,8 +62,18 @@ foreach ($arm in @(@{sha=$base;dir='07d86e6'},@{sha=$head;dir=$head.Substring(0,
 }
 Copy-Item -LiteralPath 'docs/benchmarks/foundation-paired-probe.rs' -Destination (Join-Path $scratch 'probe.rs')
 if ((Get-FileHash (Join-Path $scratch 'probe.rs')).Hash -ne 'B3F88AA634C7858FA0F99A5A889BF19062FB73EC65CA042CD2530CC53ACC0002') { throw 'Workload changed' }
-# Copy original runner; update only the full head SHA and B directory literal.
+# Copy original runner; update the full head SHA and B directory literal.
 $runner = (Get-Content 'docs/benchmarks/foundation-paired-runner.py' -Raw).Replace('1d878bab654066beb44bf0d6e4d04cdbdcaa0752',$head).Replace('"B": "1d878bab"',('"B": "' + $head.Substring(0,8) + '"'))
+# For the historical v2 protocol, use the evaluator at the final PR28 head.
+# Keep it separate from both source archives; do not overwrite their scripts.
+$evalDir = Join-Path $scratch 'historical-evaluator'
+New-Item -ItemType Directory -Path $evalDir | Out-Null
+$evalTar = Join-Path $scratch 'historical-evaluator.tar'
+git archive --format=tar -o $evalTar 8720a7e27c2a1cde41ef08784404c7c30464c77c scripts/bench_baab.py
+if ($LASTEXITCODE) { throw 'Historical evaluator archive failed' }
+tar -xf $evalTar -C $evalDir
+if ($LASTEXITCODE) { throw 'Historical evaluator extraction failed' }
+$runner = $runner.Replace('sys.path.insert(0, str(root / versions["B"] / "scripts"))','sys.path.insert(0, str(root / "historical-evaluator" / "scripts"))')
 [IO.File]::WriteAllText((Join-Path $scratch 'run_final_pairs.py'),$runner,[Text.UTF8Encoding]::new($false))
 Remove-Item Env:RUSTFLAGS,Env:CARGO_ENCODED_RUSTFLAGS,Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
 rustc -Vv
@@ -86,7 +96,17 @@ python -B run_final_pairs.py | Tee-Object -FilePath paired-results.txt
 exit $LASTEXITCODE
 ```
 
-Runner requires candidate source HEAD and cleanliness before and after timing; exact merge-base; byte-identical probe in both archives; imports candidate archive's `scripts/bench_baab.py`; pins parent affinity to 0x4 when available (otherwise first allowed logical CPU, record actual mask), inherited by child processes. Nine alternating pairs begin B,A then A,B. Each block is one process invocation producing five in-process batch measurements; no extra process-level warmups. Each name's iteration counts and checksums must match across all blocks. Evaluation uses unit ns, abs_floor=0, rel_floor=0.02, candidate's `evaluate_baab` and `format_markdown_report`, and emits exit 1 if any slower. Never lower the evidence bar or use an override to declare performance green. Preserve raw pairs, all blocks, confidence intervals and first-block-outside-range flags. Source SHA and clean state need reconfirmation before publishing evidence. If the evaluator or its format changes, inspect compatibility before running; do not silently alter policy.
+Runner requires candidate source HEAD and cleanliness before and after timing; exact merge-base; byte-identical probe in both archives; pins parent affinity to 0x4 when available (otherwise first allowed logical CPU, record actual mask), inherited by child processes. Nine alternating pairs begin B,A then A,B. Each block is one process invocation producing five in-process batch measurements; no extra process-level warmups. Each name's iteration counts and checksums must match across all blocks. Historical evaluation uses unit ns, abs_floor=0, rel_floor=0.02 and the pinned v2 evaluator, and emits exit 1 if any slower. Never lower the evidence bar or use an override to declare performance green. Preserve raw pairs, all blocks, confidence intervals and first-block-outside-range flags. Source SHA and clean state need reconfirmation before publishing evidence. For exact reproduction of an earlier historical run use its original archived runner and evaluator, not a different historical revision.
+
+## Current measurement evidence (v3)
+
+The original five-workload probe, archived runner, raw pairs and v2 verdicts are historical evidence; do not modify them. In particular, the final PR28 metrics result (A 50.892 ns, B 94.098 ns, paired difference +44.026 ns, CI [+37.187,+53.175] ns) remains slower. See the [stage audit supplement](https://github.com/ondrejmalik/zenperfcountertui/issues/27#issuecomment-7262898387) for its current once-per-completed-report call-site context and limitations. That is not an exemption from a future representative comparison.
+
+The generic runner now requires a common explicit `--mode stdout --unit ns` (or another declared cost unit) or `--mode wall --unit ms` for both arms. Stdout mode requires a final nonblank JSON object containing numeric `value` and matching `unit` for every warmup and measured sample; missing, malformed, ambiguous or mismatched output fails, never falls back to wall time. Wall mode ignores stdout and measures elapsed process time in milliseconds.
+
+Current fenced evidence is `baab v3` (generic JSON report version 4); each block carries its arm, numeric value, mode and unit, and the gate validates consistency and recomputes the result. The paired estimator, raw block medians and tolerance caps are unchanged (0.05 ms absolute cap and 2% relative cap, both required for ms; other units use the relative cap). An interval entirely within the existing practical tolerance, or exactly zero, is negligible. An interval crossing or touching zero without that bound is inconclusive, not equivalence; it fails the automatic gate. Collect additional representative evidence or obtain an explicit reviewed disposition, never treat an inconclusive result or an existing slowdown override as a pass. Preserve inconclusive raw evidence separately when a follow-up is performed. Directional faster/slower results retain their original meaning.
+
+The archived v2 runner imports its historical evaluator and asserts the v2 format. The reproduction procedure above pins that evaluator separately; this is a historical-protocol comparison only, not current PR acceptance evidence. V2 blocks cannot satisfy the v3 gate, and old verdicts are not recomputed under new semantics or silently relabeled. A new five-workload comparison for current acceptance must preserve the probe and raw observations, explicitly validate the per-workload ns measurements and checksums, and use a separately reviewed v3 adapter; do not merely rename a v2 fence or claim that the archived runner produces v3. The workload/build provenance and coverage follow-up is #46.
 
 ## Candidate-only diagnostic iteration
 
