@@ -70,12 +70,22 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None, cwd: Path = ROOT)
 
 def stage_hygiene(env: dict[str, str]) -> None:
     run_cmd([sys.executable, "scripts/check_hygiene.py"], env=env)
-    scripts_dir = ROOT / "scripts"
-    if any(scripts_dir.glob("test_*.py")):
-        run_cmd(
-            [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", "-v"],
-            env=env,
-        )
+    required = ("test_pr_check", "test_claim_recovery", "test_ratchet_gate")
+    for module in required:
+        if not (ROOT / "scripts" / f"{module}.py").is_file():
+            raise SystemExit(f"Required governance regression suite is missing: {module}")
+    # A missing/empty required suite is not a successful execution. Discover
+    # additional regression modules normally; do not impose a test-count floor.
+    runner = f"""
+import unittest
+loader = unittest.TestLoader()
+for module in {required!r}:
+    if not loader.discover('scripts', pattern=module + '.py').countTestCases():
+        raise SystemExit('Empty required regression suite: ' + module)
+suite = loader.discover('scripts', pattern='test_*.py')
+raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+"""
+    run_cmd([sys.executable, "-c", runner], env=env)
 
 
 def stage_layers(env: dict[str, str], base: str | None) -> None:
@@ -84,6 +94,8 @@ def stage_layers(env: dict[str, str], base: str | None) -> None:
         if base:
             cmd += ["--base", base]
         run_cmd(cmd, env=env)
+    else:
+        raise SystemExit("Required architectural layer checker is missing.")
 
 
 def stage_lint(env: dict[str, str], stacks: list[str]) -> None:
@@ -118,7 +130,7 @@ def stage_headless(env: dict[str, str]) -> None:
     if harness.exists():
         run_cmd([sys.executable, str(harness)], env=env)
     else:
-        print("headless: no scripts/headless_e2e.py configured; skipping.")
+        raise SystemExit("Required headless integration harness is missing.")
 
 
 def stage_ratchet(env: dict[str, str]) -> None:
@@ -126,7 +138,7 @@ def stage_ratchet(env: dict[str, str]) -> None:
     if ratchet.exists():
         run_cmd([sys.executable, str(ratchet)], env=env)
     else:
-        print("ratchet: no scripts/ratchet_gate.py configured; skipping.")
+        raise SystemExit("Required safety check is missing.")
 
 
 def stage_bench(env: dict[str, str]) -> None:
@@ -134,7 +146,7 @@ def stage_bench(env: dict[str, str]) -> None:
     if bench_script.exists():
         run_cmd([sys.executable, str(bench_script), "--self-test"], env=env)
     else:
-        print("bench: no scripts/bench_baab.py configured; skipping.")
+        raise SystemExit("Required benchmark harness is missing.")
 
 
 def main() -> int:
@@ -147,6 +159,8 @@ def main() -> int:
     args = parser.parse_args()
 
     stacks = detect_stacks()
+    if "rust" not in stacks:
+        raise SystemExit("Required Rust workspace manifest is missing.")
     env, scratch = scratch_env()
     try:
         if args.stage in ("hygiene", "all"):

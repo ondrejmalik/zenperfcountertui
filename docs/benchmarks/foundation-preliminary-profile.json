@@ -1,0 +1,122 @@
+{
+  "kind": "candidate-only diagnostic, not BAAB evidence",
+  "candidate_directory": "C:\\Users\\Administrator\\.t3\\projects\\zen2top-bench-preliminary-integrated-01",
+  "affinity": 4,
+  "allocations": {
+    "core_csv_12x27": [
+      5000,
+      12.0,
+      9.0,
+      11888.0,
+      12.0,
+      243300000000000
+    ],
+    "l3_csv_2x4": [
+      100000,
+      5.0,
+      1.0,
+      840.0,
+      5.0,
+      22000000000
+    ],
+    "metrics_full": [
+      400000,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      12643735200000
+    ],
+    "symbol_pdb": [
+      300000,
+      7.0,
+      2.0,
+      113.0,
+      7.0,
+      79852771328
+    ],
+    "symbol_pdata": [
+      300000,
+      6.0,
+      5.0,
+      216.0,
+      6.0,
+      1013126400000
+    ]
+  },
+  "component_observations": {
+    "throughput": [
+      400000,
+      17.303,
+      811000000000
+    ],
+    "retiring": [
+      400000,
+      11.686,
+      11666666800000
+    ],
+    "cpi_stack": [
+      400000,
+      59.624,
+      166068400000
+    ],
+    "counter_clone": [
+      400000,
+      5.523,
+      19464000000000000
+    ],
+    "counter_add": [
+      400000,
+      15.309,
+      38928000000000000
+    ],
+    "metrics_full": [
+      400000,
+      88.468,
+      12643735200000
+    ]
+  },
+  "full_workload_observations": {
+    "core_csv_12x27": [
+      5000,
+      14816.3,
+      243300000000000
+    ],
+    "l3_csv_2x4": [
+      100000,
+      936.336,
+      22000000000
+    ],
+    "metrics_full": [
+      400000,
+      88.018,
+      12643735200000
+    ],
+    "symbol_pdb": [
+      300000,
+      686.136,
+      79852771328
+    ],
+    "symbol_pdata": [
+      300000,
+      944.079,
+      1013126400000
+    ]
+  },
+  "historical_baseline_reference": "C:\\Users\\Administrator\\.t3\\projects\\zen2top-bench-07d86e6-1d878bab\\profile-results.json",
+  "auxiliary_only": {
+    "aux_quoted_scientific_core": [
+      5000,
+      7093.5,
+      240000000000000
+    ],
+    "aux_quoted_scientific_l3": [
+      100000,
+      1293.654,
+      22000000000
+    ]
+  },
+  "dirty_source_head": "1d878bab654066beb44bf0d6e4d04cdbdcaa0752",
+  "dirty_source_manifest_sha256": "18a67a09e0b05f6f0a36e437321072effc5bcce67ef34553df46ccb9a6eb9574",
+  "dirty_source_manifest": "C:\\Users\\Administrator\\.t3\\projects\\zen2top-bench-preliminary-integrated-01\\dirty-source-manifest.json"
+}

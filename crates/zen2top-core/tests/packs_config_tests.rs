@@ -50,6 +50,12 @@ fn exhaustive_all_4095_subsets_satisfy_bin_packing_invariants() {
             let sum_pack_slots: u8 = bin.packs.iter().map(|p| p.slots()).sum();
             assert_eq!(bin.used, sum_pack_slots);
             assert_eq!(bin.events.len(), bin.used as usize);
+            if bin_idx + 1 < plan.bins.len() {
+                assert_eq!(
+                    bin.used, CORE_PMC_SLOTS_PER_GROUP,
+                    "non-final bin must fill the hardware group"
+                );
+            }
 
             // Verify zero coupled pack is split across bins and every event belongs to a pack in this bin.
             for &pack in &bin.packs {
@@ -97,9 +103,25 @@ fn exhaustive_all_4095_subsets_satisfy_bin_packing_invariants() {
             retiring_selected || plan.auto_padded_retiring
         );
 
-        for &pack in &plan.effective_packs {
-            assert!(plan.has(pack));
-        }
+        let expected_effective: Vec<_> = MetricPack::ALL
+            .into_iter()
+            .filter(|pack| {
+                selected.contains(pack)
+                    || (*pack == MetricPack::ExactRetiring && auto_pad_count > 0)
+            })
+            .collect();
+        assert_eq!(plan.effective_packs, expected_effective);
+        assert_eq!(seen_packs, expected_effective.into_iter().collect());
+        let expected_events: Vec<_> = plan
+            .bins
+            .iter()
+            .flat_map(|bin| {
+                bin.packs
+                    .iter()
+                    .flat_map(|pack| pack.events().iter().copied())
+            })
+            .collect();
+        assert_eq!(plan.core_events, expected_events);
     }
 }
 
@@ -195,6 +217,7 @@ fn pack_hex_codes_and_base_events_match_zen2_spec() {
     assert_eq!(MetricPack::ExactRetiring.hex_codes(), &["0x4300C1"]);
 
     for pack in MetricPack::ALL {
+        assert_eq!(MetricPack::parse_name(pack.id_str()), Some(pack));
         assert_eq!(pack.events().len(), pack.slots() as usize);
         assert_eq!(pack.hex_codes().len(), pack.slots() as usize);
         for (event, hex) in pack.events().iter().zip(pack.hex_codes().iter()) {
@@ -255,9 +278,91 @@ sample_rate_khz = 4
     assert!((partial_cfg.latencies.l3_hit - 39.0).abs() < f64::EPSILON);
     assert_eq!(partial_cfg.profiler.sample_rate_khz, 4);
     assert_eq!(partial_cfg.profiler.max_nodes, 20_000);
-    assert_eq!(partial_cfg.default_packs, PresetId::Balanced.packs());
+    assert_eq!(partial_cfg.default_packs, PresetId::TlbOnly.packs());
 
     let serialized = to_toml_string(&partial_cfg).expect("TOML serialization should succeed");
     let round_tripped = parse_config(&serialized).expect("round-trip TOML should parse");
     assert_eq!(partial_cfg, round_tripped);
+}
+
+#[test]
+fn configuration_selection_precedence_and_canonical_labels() {
+    let preset = parse_config("default_preset = 'TLB'").unwrap();
+    assert_eq!(preset.default_preset, "tlb-only");
+    assert_eq!(
+        preset.resolve_default_packs(None, None).unwrap(),
+        PresetId::TlbOnly.packs()
+    );
+
+    let custom = parse_config(
+        "default_preset = 'balanced'\ndefault_packs = ['Branches', 'DcDemand', 'Branches']",
+    )
+    .unwrap();
+    assert_eq!(custom.default_preset, "custom");
+    assert_eq!(
+        custom.default_packs,
+        vec![MetricPack::DcDemand, MetricPack::Branches]
+    );
+    assert_eq!(
+        parse_config(&to_toml_string(&custom).unwrap()).unwrap(),
+        custom
+    );
+    assert_eq!(
+        custom.resolve_default_packs(Some("all"), None).unwrap(),
+        MetricPack::ALL
+    );
+    assert_eq!(
+        custom
+            .resolve_default_packs(Some("full"), Some(&[MetricPack::ExactRetiring]))
+            .unwrap(),
+        vec![MetricPack::ExactRetiring]
+    );
+    assert!(custom.resolve_default_packs(None, Some(&[])).is_err());
+    assert!(custom.resolve_default_packs(Some("unknown"), None).is_err());
+
+    let packs_only =
+        parse_config("default_packs = ['ExactRetiring', 'DtlbFull', 'ItlbFull']").unwrap();
+    assert_eq!(packs_only.default_preset, "tlb-only");
+    assert_eq!(packs_only.default_packs, PresetId::TlbOnly.packs());
+}
+
+#[test]
+fn invalid_configuration_values_are_rejected_with_field_context() {
+    for (toml, field) in [
+        ("base_mhz = 0", "base_mhz"),
+        ("base_mhz = nan", "base_mhz"),
+        ("logical_cpus = 0", "logical_cpus"),
+        ("cpu_model = ' '", "cpu_model"),
+        ("[latencies]\ndram_fallback = -1", "latencies.dram_fallback"),
+        ("[latencies]\nl3_hit = inf", "latencies.l3_hit"),
+        ("[advisor]\nmin_samples = 9", "advisor.min_samples"),
+        ("[advisor]\nmin_avg_c0_pct = 101", "advisor.min_avg_c0_pct"),
+        (
+            "[advisor]\nmin_inst_per_sec = nan",
+            "advisor.min_inst_per_sec",
+        ),
+        ("[retiring]\nuops_per_inst = 0", "retiring.uops_per_inst"),
+        (
+            "[profiler]\nsample_rate_khz = 0",
+            "profiler.sample_rate_khz",
+        ),
+        ("[profiler]\nmax_nodes = 0", "profiler.max_nodes"),
+        (
+            "[profiler]\ndefault_burst_duration_sec = 11",
+            "profiler.default_burst_duration_sec",
+        ),
+        ("module_min_mib = -1", "module_min_mib"),
+        ("default_preset = 'typo'", "default_preset"),
+        ("default_preset = 'custom'", "default_preset"),
+        ("default_packs = []", "default_packs"),
+    ] {
+        let error = parse_config(toml).expect_err(toml);
+        assert!(error.to_string().contains(field), "{toml}: {error}");
+    }
+    let invalid = Zen2Config {
+        default_preset: "full".into(),
+        ..Default::default()
+    };
+    assert!(invalid.validate().is_err());
+    assert!(to_toml_string(&invalid).is_err());
 }

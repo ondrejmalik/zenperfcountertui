@@ -48,7 +48,6 @@ jobs:
 
   verify-lint:
     name: verify (format and clippy on Windows)
-    if: github.event_name != 'merge_group'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -80,21 +79,65 @@ jobs:
         shell: pwsh
         run: |
           python scripts/ci.py test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/ci.py headless
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  verify-head:
+    name: verify (exact PR head)
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - name: Execute local evidence gates independently on exact head
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $actualHead = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actualHead -ne $env:EXPECTED_HEAD) { exit 1 }
+          $mergeBase = git merge-base $env:BASE_SHA $env:EXPECTED_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Branches must incorporate the current base's validation policy.
+          # Intentional changes on an updated branch remain testable, but
+          # require the protected-path maintainer review.
+          git diff --quiet $mergeBase $env:BASE_SHA -- .github scripts tests/data/ratchet-baseline.json rust-toolchain.toml .cargo Cargo.toml ':(glob)crates/*/Cargo.toml' AGENTS.md CONTRIBUTING.md
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Validation base has changed. Update the branch before generating evidence."
+            exit 1
+          }
+          python scripts/pr_ready.py --base $env:BASE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci.py bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   verify:
-    needs: [verify-hygiene, verify-lint, verify-test]
+    needs: [verify-hygiene, verify-lint, verify-test, verify-head]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every part of verify passed or was intentionally skipped on merge_group
+      - name: Every required verification job passed
         env:
           HYGIENE: ${{ needs.verify-hygiene.result }}
           LINT: ${{ needs.verify-lint.result }}
           TEST: ${{ needs.verify-test.result }}
+          HEAD_RESULT: ${{ needs.verify-head.result }}
+          EVENT: ${{ github.event_name }}
         run: |
           echo "hygiene: $HYGIENE, lint: $LINT, test: $TEST"
-          for result in "$HYGIENE" "$LINT" "$TEST"; do
-            [ "$result" = success ] || [ "$result" = skipped ] || exit 1
-          done
+          [ "$HYGIENE" = success ] && [ "$TEST" = success ] && [ "$LINT" = success ] || exit 1
+          if [ "$EVENT" = pull_request ]; then
+            [ "$HEAD_RESULT" = success ] || exit 1
+          else
+            [ "$HEAD_RESULT" = skipped ] || exit 1
+          fi

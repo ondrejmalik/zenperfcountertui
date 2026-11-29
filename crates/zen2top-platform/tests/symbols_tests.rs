@@ -70,7 +70,7 @@ fn symbol_resolver_enforces_four_tier_precedence() {
     let t1 = resolver.resolve("client.dll", 0x1040);
     assert_eq!(t1.tier, SymbolTier::Pdb);
     assert_eq!(t1.name, "pdb_hot_fn");
-    assert_eq!(t1.file_line.as_deref(), Some("src/hot.cpp:44"));
+    assert_eq!(t1.file_line.as_deref(), Some("src/hot.cpp:42"));
 
     let t2 = resolver.resolve("CLIENT.DLL", 0x2080);
     assert_eq!(t2.tier, SymbolTier::PeExport);
@@ -164,4 +164,45 @@ fn sidecar_zen2sym_json_parser_supports_hex_decimal_and_unload() {
     resolver.unload_module("app.exe");
     // Unloaded module loses its base/pdata, though sidecar name remains indexed if queried directly.
     assert_eq!(resolver.resolve_va(0x7FF6_0000_1050).tier, SymbolTier::Raw);
+}
+
+#[test]
+fn symbol_lookup_preserves_enclosing_ranges_and_distinguishes_same_names() {
+    let mut resolver = TieredSymbolResolver::new();
+    let range = |start, end, name: &str| SymbolRange {
+        rva_start: start,
+        rva_end: end,
+        name: name.into(),
+        ..Default::default()
+    };
+    resolver.register_module(ModuleSymbols {
+        name: "x.dll".into(),
+        pdb_loaded: true,
+        pdb_symbols: vec![
+            SymbolRange {
+                file: Some("x.cpp".into()),
+                line: Some(42),
+                ..range(0x100, 0x300, "outer")
+            },
+            range(0x130, 0x138, "middle"),
+            range(0x140, 0x150, "inner"),
+            SymbolRange {
+                file: Some("x.cpp".into()),
+                ..range(0x400, 0x500, "dup")
+            },
+            range(0x600, 0x700, "dup"),
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        resolver.resolve("x.dll", 0x120).file_line.as_deref(),
+        Some("x.cpp:42")
+    );
+    assert_eq!(resolver.resolve("x.dll", 0x145).name, "inner");
+    assert_eq!(resolver.resolve("x.dll", 0x160).name, "outer");
+    assert_eq!(resolver.resolve("x.dll", 0x300).tier, SymbolTier::Raw);
+    let first = resolver.resolve("x.dll", 0x420);
+    assert_eq!(first.file_line, None);
+    assert_eq!(first.key, resolver.resolve("X.DLL", 0x490).key);
+    assert_ne!(first.key, resolver.resolve("x.dll", 0x620).key);
 }

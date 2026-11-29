@@ -33,18 +33,15 @@ PROTECTED_GLOBS = (
     "AGENTS.md",
     "docs/ARCHITECT_PROMPT.md",
     "docs/ARCHITECTURE_RULES.md",
-    "scripts/pr_ready.py",
+    "CONTRIBUTING.md",
+    "docs/ROADMAP_TEMPLATE.md",
     ".github/*",
     ".github/**",
     "Jenkinsfile",
     "rust-toolchain.toml",
-    "scripts/ci.py",
-    "scripts/gh_ci/*",
-    "scripts/check_hygiene.py",
-    "scripts/check_layers.py",
-    "scripts/layers.json",
-    "scripts/ratchet_gate.py",
-    "scripts/batch_integrate.py",
+    "scripts/*",
+    "tests/data/ratchet-baseline.json",
+    ".cargo/*",
     "Cargo.toml",
     "crates/*/Cargo.toml",
     "pyproject.toml",
@@ -73,6 +70,25 @@ def touches_protected(files: list[str]) -> list[str]:
     return hits
 
 
+def required_checks_pass(checks: list[dict]) -> bool:
+    required = {("checks", "verify"), ("pr-check", "pr-check")}
+    successful = set()
+    for check in checks:
+        if check.get("__typename") != "CheckRun":
+            if check.get("state") != "SUCCESS":
+                return False
+            continue
+        identity = (check.get("workflowName"), check.get("name"))
+        if check.get("status") != "COMPLETED":
+            return False
+        conclusion = check.get("conclusion")
+        if conclusion == "SUCCESS":
+            successful.add(identity)
+        elif identity in required or conclusion not in {"SKIPPED", "NEUTRAL"}:
+            return False
+    return required <= successful
+
+
 def fetch_eligible_prs(goal_label: str) -> list[dict]:
     raw = run([
         "gh", "pr", "list", "--state", "open",
@@ -91,7 +107,7 @@ def fetch_eligible_prs(goal_label: str) -> list[dict]:
             print(f"Skipping PR #{pr['number']}: touches protected/Tier-2 path(s); requires human review.")
             continue
         checks = pr.get("statusCheckRollup", [])
-        if not checks or any(c.get("conclusion") not in ("SUCCESS", "SKIPPED", "NEUTRAL") for c in checks):
+        if not required_checks_pass(checks):
             continue
         eligible.append(pr)
     return sorted(eligible, key=lambda p: p["number"])

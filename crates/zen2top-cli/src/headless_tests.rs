@@ -21,7 +21,7 @@ fn contention_writes_json_before_returning_exit_three() {
     };
     let mut output = Vec::new();
 
-    let code = write_capture(&request, None, None, &mut output).unwrap();
+    let code = write_capture(&request, None, None, &mut output, None, 0.0).unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
 
     assert_eq!(code.as_i32(), 3);

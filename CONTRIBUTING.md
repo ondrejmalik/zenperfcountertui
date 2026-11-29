@@ -12,19 +12,15 @@ python scripts/pr_ready.py --base origin/main
 
 Use Rust from `rust-toolchain.toml`, Python 3.10 or newer, and Windows for native lint, tests, and headless checks. Claim queue items through GitHub CLI or a connected GitHub tool with write access. One fresh contributor session can work on an item without a shared runtime. Use a separate checkout when reviewing or fixing another branch.
 
-## Scope and size
+## Scope and maintainability
 
-Architect issues describe one observable outcome, exact Touch Scope, merged dependencies, an independent test oracle, and out-of-scope work. Most implementation issues should target 150–450 production Rust LOC across one to three files. A smaller fix fits as written. Split clean, testable slices when work grows.
+Architect issues describe one coherent observable outcome, exact Touch Scope, merged dependencies, an independent test oracle, and out-of-scope work. Split only where architectural responsibilities and independently verifiable behavior justify it. No mandatory implementation size or test-count target applies.
 
-The size gate measures added plus removed production Rust lines from merge base to PR head, with matching moved blocks excluded. It counts `crates/*/src/**/*.rs`, excluding test, fixture, and snapshot directories and conventional test filenames. Inline `#[cfg(test)]` code is included under the path-based rule. Other changed text lines, including integration tests, docs, and the lockfile, are informational for sizing. Review all changed files, regardless of how they count.
+Diff statistics and lexical warnings help reviewers locate areas for inspection; they never require a waiver or determine acceptance. Review all files, including tests, and their downstream consumers. Prefer named domain fields and ordinary functions to positional metadata, unnecessary macros, or artificial file boundaries. Test observable behavior, invalid inputs and integration failures. An independent reviewer may reject a green PR when its implementation or tests violate the engineering objective.
 
-| Net production Rust LOC | Size gate |
-| --- | --- |
-| 0–600 | Standard |
-| 601–900 | Concrete split rationale in `## Size justification` and informational `size/large` label |
-| Over 900 | Split rationale and an Architect-issued `size/architect-waiver` |
+Local `pr-ready` records exact head and merge base and actual execution status. Hosted checks independently execute verification against the exact PR head and merge integration; neither pasted PASS values nor a test count establish correctness. Required hardware-dependent checks remain explicitly pending until exercised.
 
-Review warnings identify new Rust macros and compressed statements for inspection. Legitimate macros still need to be readable and justified by the code. Keep boundary, failure, and regression tests whenever the change calls for them.
+The current evidence format is `pr-ready v3`. After this governance migration, update any older branch whose merge base predates changes to the validation policy, then regenerate the evidence on the new clean head. Legacy evidence does not satisfy the current gate. Intentional changes to validation scripts, workflows, safety baselines or other protected inputs can be tested on an updated branch, but require maintainer review; a green result from a changed oracle is not an independent approval of that oracle.
 
 ## Review and integration
 

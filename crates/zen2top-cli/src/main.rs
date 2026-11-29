@@ -41,8 +41,8 @@ struct Cli {
     #[arg(long, conflicts_with = "headless")]
     unlock_pmc: bool,
     /// Zen 2 PMU preset slug.
-    #[arg(long, default_value = "balanced", value_parser = parse_preset)]
-    preset: String,
+    #[arg(long, value_parser = parse_preset)]
+    preset: Option<String>,
     /// Comma-separated metric packs overriding the preset.
     #[arg(long, value_parser = parse_packs)]
     packs: Option<PackSelection>,
@@ -62,7 +62,7 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
     /// Capture duration in seconds.
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
     duration: u64,
     /// Seconds to wait for a launched child before capture.
     #[arg(long, requires = "launch")]

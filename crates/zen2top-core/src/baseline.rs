@@ -1,5 +1,7 @@
+use crate::csv_parser::checked_ratio;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::packs::{pack_core_pmcs, MetricPack};
 
@@ -13,6 +15,12 @@ pub const DEFAULT_BASE_MHZ: f64 = 3800.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RawCumulativeCounters {
+    /// Counters actually observed throughout this measurement window. Legacy payloads without
+    /// provenance deliberately leave this empty: a serialized zero cannot prove observation.
+    pub present: BTreeSet<String>,
+    /// Exact logical CPUs included in every constituent core sample.
+    /// Older snapshots without identity provenance are not comparable.
+    pub cpu_ids: BTreeSet<usize>,
     pub inst: u64,
     pub aperf: u64,
     pub mperf: u64,
@@ -51,6 +59,8 @@ pub struct RawCumulativeCounters {
 impl Default for RawCumulativeCounters {
     fn default() -> Self {
         Self {
+            present: BTreeSet::new(),
+            cpu_ids: BTreeSet::new(),
             inst: 0,
             aperf: 0,
             mperf: 0,
@@ -91,6 +101,7 @@ impl Default for RawCumulativeCounters {
 /// Rates derived strictly from cumulative raw counter totals.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DerivedBaselineRates {
+    pub available: BTreeSet<String>,
     pub ipc: f64,
     pub actual_cpi: f64,
     pub eff_ghz: f64,
@@ -117,139 +128,171 @@ pub struct DerivedBaselineRates {
     pub retiring_pct: Option<f64>,
 }
 
-fn mpki(events: u64, inst: u64) -> f64 {
-    if inst == 0 {
-        0.0
-    } else {
-        (events as f64 * 1000.0) / inst as f64
+impl DerivedBaselineRates {
+    pub fn has(&self, name: &str) -> bool {
+        self.available.contains(name)
+    }
+
+    // A composite is available only when all of its selected constituents are observed.
+    fn dram_mpki_for_packs(&self, packs: &[MetricPack]) -> Option<f64> {
+        if !packs.contains(&MetricPack::DcDemand) {
+            return None;
+        }
+        let mut total = self.dem_dram_mpki?;
+        if packs.contains(&MetricPack::DcHwpf) {
+            total += self.hwpf_dram_mpki?;
+        }
+        if packs.contains(&MetricPack::L2Hwpf) {
+            total += self.l2_pf_dram_mpki?;
+        }
+        Some(total)
     }
 }
 
 impl RawCumulativeCounters {
-    /// Computes all Free Base and pack-gated rates strictly from cumulative raw totals.
+    pub fn has(&self, name: &str) -> bool {
+        self.present.contains(name)
+    }
+
+    pub fn has_all(&self, names: &[&str]) -> bool {
+        names.iter().all(|name| self.has(name))
+    }
+
+    pub fn effective_cycles(&self) -> Option<u64> {
+        if self.has("aperf") {
+            Some(self.aperf)
+        } else if self.has("cycles") {
+            Some(self.cycles)
+        } else {
+            None
+        }
+    }
+
+    fn ratio(&self, required: &[&str], numerator: f64, denominator: f64) -> Option<f64> {
+        self.has_all(required)
+            .then(|| checked_ratio(numerator, denominator))
+            .flatten()
+    }
+
+    fn mpki(&self, required: &[&str], events: u64) -> Option<f64> {
+        self.has("inst")
+            .then(|| self.ratio(required, events as f64 * 1000.0, self.inst as f64))
+            .flatten()
+    }
+
+    /// Rates derived from complete, comparable raw observations. Pack selection alone does not
+    /// establish collection. Numeric free-base fields must be interpreted alongside availability.
     pub fn derived_rates(&self, enabled_packs: &[MetricPack]) -> DerivedBaselineRates {
-        let has = |pack: MetricPack| enabled_packs.contains(&pack);
-        let eff_cycles = if self.aperf > 0 {
-            self.aperf
-        } else {
-            self.cycles
-        };
-
-        let ipc = if eff_cycles > 0 {
-            self.inst as f64 / eff_cycles as f64
-        } else {
-            0.0
-        };
-        let actual_cpi = if self.inst > 0 {
-            eff_cycles as f64 / self.inst as f64
-        } else {
-            0.0
-        };
-        let eff_ghz = if self.mperf > 0 {
-            (self.base_mhz / 1000.0) * (self.aperf as f64 / self.mperf as f64)
-        } else {
-            0.0
-        };
-        let l3_hit_pct = if self.l3_access > 0 {
-            let hits = self.l3_access.saturating_sub(self.l3_miss);
-            ((hits as f64 / self.l3_access as f64) * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        let l3_lat_cyc = if self.l3_mtype > 0 {
-            (self.l3_lat as f64 * 16.0) / self.l3_mtype as f64
-        } else {
-            0.0
-        };
-        let l3_lat_ns = if eff_ghz > 0.0 {
-            l3_lat_cyc / eff_ghz
-        } else {
-            0.0
-        };
-
-        let dem_dram_mpki = has(MetricPack::DcDemand).then(|| mpki(self.dc_dem_dram, self.inst));
-        let hwpf_dram_mpki = has(MetricPack::DcHwpf).then(|| mpki(self.dc_hwpf_dram, self.inst));
-        let dram_mpki = has(MetricPack::DcDemand).then(|| {
-            let total_dram = self
-                .dc_dem_dram
-                .saturating_add(if has(MetricPack::DcHwpf) {
-                    self.dc_hwpf_dram
-                } else {
-                    0
-                })
-                .saturating_add(if has(MetricPack::L2Hwpf) {
-                    self.l2_pf_dram
-                } else {
-                    0
-                });
-            mpki(total_dram, self.inst)
-        });
-        let l3_hit_mpki = has(MetricPack::DcDemand).then(|| mpki(self.dc_dem_l3, self.inst));
-        let l2_dc_excl_mpki = has(MetricPack::L1L2Dc)
-            .then(|| mpki(self.l1_dc_miss.saturating_sub(self.l2_dc_miss), self.inst));
-        let l2_ic_miss_mpki = has(MetricPack::L1L2Ic).then(|| mpki(self.l2_ic_miss, self.inst));
-        let l1_ic_miss_mpki = has(MetricPack::L1L2Ic).then(|| mpki(self.l1_ic_miss, self.inst));
-        let l2_pf_dram_mpki = has(MetricPack::L2Hwpf).then(|| mpki(self.l2_pf_dram, self.inst));
-        let branch_miss_mpki = has(MetricPack::Branches).then(|| mpki(self.branch_miss, self.inst));
-        let branch_miss_pct = has(MetricPack::Branches).then(|| {
-            if self.branches > 0 {
-                (self.branch_miss as f64 / self.branches as f64) * 100.0
-            } else {
-                0.0
+        let has_pack = |pack: MetricPack| enabled_packs.contains(&pack);
+        let cycles = self.effective_cycles().map(|v| v as f64);
+        let inst = self.has("inst").then_some(self.inst as f64);
+        let ipc = inst.zip(cycles).and_then(|(i, c)| checked_ratio(i, c));
+        let actual_cpi = inst.zip(cycles).and_then(|(i, c)| checked_ratio(c, i));
+        let eff_ghz = self
+            .ratio(
+                &["aperf", "mperf"],
+                self.aperf as f64 * self.base_mhz / 1000.0,
+                self.mperf as f64,
+            )
+            .filter(|_| self.base_mhz.is_finite() && self.base_mhz > 0.0);
+        let l3_hit_pct = (self.l3_miss <= self.l3_access)
+            .then(|| {
+                self.ratio(
+                    &["l3_access", "l3_miss"],
+                    (self.l3_access - self.l3_miss) as f64 * 100.0,
+                    self.l3_access as f64,
+                )
+            })
+            .flatten();
+        let l3_lat_cyc = self.ratio(
+            &["l3_lat", "l3_mtype"],
+            self.l3_lat as f64 * 16.0,
+            self.l3_mtype as f64,
+        );
+        let l3_lat_ns = l3_lat_cyc
+            .zip(eff_ghz)
+            .and_then(|(cycles, ghz)| checked_ratio(cycles, ghz));
+        let mpki = |pack, key, count| has_pack(pack).then(|| self.mpki(&[key], count)).flatten();
+        let dem_dram_mpki = mpki(MetricPack::DcDemand, "dc_dem_dram", self.dc_dem_dram);
+        let hwpf_dram_mpki = mpki(MetricPack::DcHwpf, "dc_hwpf_dram", self.dc_hwpf_dram);
+        let l2_pf_dram_mpki = mpki(MetricPack::L2Hwpf, "l2_pf_dram", self.l2_pf_dram);
+        let mut available = BTreeSet::new();
+        for (name, value) in [
+            ("ipc", ipc),
+            ("actual_cpi", actual_cpi),
+            ("eff_ghz", eff_ghz),
+            ("l3_hit_pct", l3_hit_pct),
+            ("l3_lat_cyc", l3_lat_cyc),
+            ("l3_lat_ns", l3_lat_ns),
+        ] {
+            if value.is_some() {
+                available.insert(name.to_owned());
             }
-        });
-        let l2_itlb_mpki = has(MetricPack::ItlbFull).then(|| mpki(self.l2_itlb_miss, self.inst));
-        let l2_dtlb_mpki = has(MetricPack::DtlbFull).then(|| mpki(self.l2_dtlb_miss, self.inst));
-        let dc_cross_ccx_mpki =
-            has(MetricPack::CrossCcxLocks).then(|| mpki(self.dc_cross_ccx, self.inst));
-        let locks_serial_mpki =
-            has(MetricPack::CrossCcxLocks).then(|| mpki(self.locks_serial, self.inst));
-        let opcache_hit_pct = has(MetricPack::OpCacheDecode).then(|| {
-            let total_uops = self.oc_uops.saturating_add(self.dec_uops);
-            if total_uops > 0 {
-                (self.oc_uops as f64 / total_uops as f64) * 100.0
-            } else {
-                0.0
-            }
-        });
-        let stlf_interlock_mpki =
-            has(MetricPack::StlfSplits).then(|| mpki(self.stlf_interlock, self.inst));
-        let misal_access_mpki =
-            has(MetricPack::StlfSplits).then(|| mpki(self.misal_access, self.inst));
-        let retiring_pct = has(MetricPack::ExactRetiring).then(|| {
-            if eff_cycles > 0 {
-                ((self.ret_uops as f64 / (6.0 * eff_cycles as f64)) * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            }
-        });
-
-        DerivedBaselineRates {
-            ipc,
-            actual_cpi,
-            eff_ghz,
-            l3_hit_pct,
-            l3_lat_cyc,
-            l3_lat_ns,
-            dram_mpki,
+        }
+        let mut rates = DerivedBaselineRates {
+            available,
+            ipc: ipc.unwrap_or_default(),
+            actual_cpi: actual_cpi.unwrap_or_default(),
+            eff_ghz: eff_ghz.unwrap_or_default(),
+            l3_hit_pct: l3_hit_pct.unwrap_or_default(),
+            l3_lat_cyc: l3_lat_cyc.unwrap_or_default(),
+            l3_lat_ns: l3_lat_ns.unwrap_or_default(),
+            dram_mpki: None,
             dem_dram_mpki,
             hwpf_dram_mpki,
-            l3_hit_mpki,
-            l2_dc_excl_mpki,
-            l2_ic_miss_mpki,
-            l1_ic_miss_mpki,
             l2_pf_dram_mpki,
-            branch_miss_mpki,
-            branch_miss_pct,
-            l2_itlb_mpki,
-            l2_dtlb_mpki,
-            dc_cross_ccx_mpki,
-            locks_serial_mpki,
-            opcache_hit_pct,
-            stlf_interlock_mpki,
-            misal_access_mpki,
-            retiring_pct,
-        }
+            l3_hit_mpki: mpki(MetricPack::DcDemand, "dc_dem_l3", self.dc_dem_l3),
+            l2_dc_excl_mpki: has_pack(MetricPack::L1L2Dc)
+                .then(|| {
+                    self.mpki(
+                        &["l1_dc_miss", "l2_dc_miss"],
+                        self.l1_dc_miss.saturating_sub(self.l2_dc_miss),
+                    )
+                })
+                .flatten(),
+            l2_ic_miss_mpki: mpki(MetricPack::L1L2Ic, "l2_ic_miss", self.l2_ic_miss),
+            l1_ic_miss_mpki: mpki(MetricPack::L1L2Ic, "l1_ic_miss", self.l1_ic_miss),
+            branch_miss_mpki: mpki(MetricPack::Branches, "branch_miss", self.branch_miss),
+            branch_miss_pct: (has_pack(MetricPack::Branches) && self.branch_miss <= self.branches)
+                .then(|| {
+                    self.ratio(
+                        &["branches", "branch_miss"],
+                        self.branch_miss as f64 * 100.0,
+                        self.branches as f64,
+                    )
+                })
+                .flatten(),
+            l2_itlb_mpki: mpki(MetricPack::ItlbFull, "l2_itlb_miss", self.l2_itlb_miss),
+            l2_dtlb_mpki: mpki(MetricPack::DtlbFull, "l2_dtlb_miss", self.l2_dtlb_miss),
+            dc_cross_ccx_mpki: mpki(MetricPack::CrossCcxLocks, "dc_cross_ccx", self.dc_cross_ccx),
+            locks_serial_mpki: mpki(MetricPack::CrossCcxLocks, "locks_serial", self.locks_serial),
+            opcache_hit_pct: has_pack(MetricPack::OpCacheDecode)
+                .then(|| {
+                    self.ratio(
+                        &["oc_uops", "dec_uops"],
+                        self.oc_uops as f64 * 100.0,
+                        self.oc_uops as f64 + self.dec_uops as f64,
+                    )
+                })
+                .flatten(),
+            stlf_interlock_mpki: mpki(
+                MetricPack::StlfSplits,
+                "stlf_interlock",
+                self.stlf_interlock,
+            ),
+            misal_access_mpki: mpki(MetricPack::StlfSplits, "misal_access", self.misal_access),
+            retiring_pct: has_pack(MetricPack::ExactRetiring)
+                .then(|| {
+                    cycles
+                        .and_then(|c| {
+                            self.ratio(&["ret_uops"], self.ret_uops as f64 * 100.0, 6.0 * c)
+                        })
+                        .map(|v| v.clamp(0.0, 100.0))
+                })
+                .flatten(),
+        };
+        rates.dram_mpki = rates.dram_mpki_for_packs(enabled_packs);
+        rates
     }
 }
 
@@ -271,6 +314,33 @@ pub struct BaselineSnapshot {
     pub counters: RawCumulativeCounters,
 }
 
+impl BaselineSnapshot {
+    pub fn is_measured(&self) -> bool {
+        self.sample_count > 0
+            && !self.counters.cpu_ids.is_empty()
+            && self.affinity_mask.is_none_or(|mask| {
+                self.counters
+                    .cpu_ids
+                    .iter()
+                    .all(|&id| id < 64 && mask & (1u64 << id) != 0)
+            })
+            && self.elapsed_sec.is_finite()
+            && self.elapsed_sec > 0.0
+            && self.counters.has("inst")
+            && self
+                .counters
+                .effective_cycles()
+                .is_some_and(|cycles| cycles > 0)
+    }
+
+    /// A matching requested affinity alone does not establish equal CPU coverage.
+    pub fn same_cpu_scope(&self, other: &Self) -> bool {
+        self.affinity_mask == other.affinity_mask
+            && !self.counters.cpu_ids.is_empty()
+            && self.counters.cpu_ids == other.counters.cpu_ids
+    }
+}
+
 /// Serializes a `BaselineSnapshot` to pretty-printed JSON.
 pub fn serialize_baseline_json(snapshot: &BaselineSnapshot) -> Result<String> {
     Ok(serde_json::to_string_pretty(snapshot)?)
@@ -280,6 +350,24 @@ pub fn serialize_baseline_json(snapshot: &BaselineSnapshot) -> Result<String> {
 /// partial payloads via `#[serde(default)]` and backfilling `core_pmc_slots` / `mux_groups`.
 pub fn deserialize_baseline_json(input: &str) -> Result<BaselineSnapshot> {
     let mut snapshot: BaselineSnapshot = serde_json::from_str(input)?;
+    if !snapshot.counters.present.is_empty() {
+        let payload: serde_json::Value = serde_json::from_str(input)?;
+        let fields = serde_json::to_value(&snapshot.counters)?;
+        for name in &snapshot.counters.present {
+            anyhow::ensure!(
+                fields
+                    .get(name)
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some()
+                    && payload
+                        .get("counters")
+                        .and_then(|c| c.get(name))
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some(),
+                "Baseline claims measured counter {name} without an explicit valid value"
+            );
+        }
+    }
     if !snapshot.enabled_packs.is_empty()
         && (snapshot.core_pmc_slots == 0 || snapshot.mux_groups == 0)
     {
@@ -302,7 +390,8 @@ pub struct BaselineMetricDelta {
     pub label: String,
     pub baseline: f64,
     pub current: f64,
-    pub delta_pct: f64,
+    pub delta_pct: Option<f64>,
+    pub absolute_delta: f64,
 }
 
 /// Comparison result between a saved baseline and a current snapshot.
@@ -317,11 +406,20 @@ pub struct BaselineDiff {
     pub skipped_metrics: Vec<String>,
 }
 
-fn delta_pct(baseline: f64, current: f64) -> f64 {
-    if baseline.abs() > f64::EPSILON {
-        ((current - baseline) / baseline) * 100.0
-    } else {
-        0.0
+fn delta_pct(baseline: f64, current: f64) -> Option<f64> {
+    (baseline != 0.0)
+        .then(|| (current - baseline) / baseline * 100.0)
+        .filter(|v| v.is_finite())
+}
+
+fn metric_delta(key: &str, label: &str, baseline: f64, current: f64) -> BaselineMetricDelta {
+    BaselineMetricDelta {
+        key: key.to_owned(),
+        label: label.to_owned(),
+        baseline,
+        current,
+        delta_pct: delta_pct(baseline, current),
+        absolute_delta: current - baseline,
     }
 }
 
@@ -329,6 +427,16 @@ fn delta_pct(baseline: f64, current: f64) -> f64 {
 pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot) -> BaselineDiff {
     let b = baseline.counters.derived_rates(&baseline.enabled_packs);
     let c = current.counters.derived_rates(&current.enabled_packs);
+    // Compare the same constituents for composite DRAM, even when enabled packs differ.
+    let shared_packs: Vec<_> = baseline
+        .enabled_packs
+        .iter()
+        .copied()
+        .filter(|pack| current.enabled_packs.contains(pack))
+        .collect();
+    let same_cycle_source = baseline.counters.has("aperf") == current.counters.has("aperf");
+    let comparable =
+        baseline.is_measured() && current.is_measured() && baseline.same_cpu_scope(current);
 
     let mut deltas = Vec::with_capacity(24);
     let mut skipped_metrics = Vec::new();
@@ -341,17 +449,24 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         ("l3_lat_cyc", "L3 Latency (cyc)", b.l3_lat_cyc, c.l3_lat_cyc),
         ("l3_lat_ns", "L3 Latency (ns)", b.l3_lat_ns, c.l3_lat_ns),
     ] {
-        deltas.push(BaselineMetricDelta {
-            key: key.to_string(),
-            label: label.to_string(),
-            baseline: bv,
-            current: cv,
-            delta_pct: delta_pct(bv, cv),
-        });
+        if comparable
+            && b.has(key)
+            && c.has(key)
+            && (!matches!(key, "ipc" | "actual_cpi") || same_cycle_source)
+        {
+            deltas.push(metric_delta(key, label, bv, cv));
+        } else {
+            skipped_metrics.push(key.to_owned());
+        }
     }
 
     for (key, label, bv, cv) in [
-        ("dram_mpki", "DRAM MPKI", b.dram_mpki, c.dram_mpki),
+        (
+            "dram_mpki",
+            "DRAM MPKI (shared packs)",
+            b.dram_mpki_for_packs(&shared_packs),
+            c.dram_mpki_for_packs(&shared_packs),
+        ),
         (
             "dem_dram_mpki",
             "Demand DRAM MPKI",
@@ -446,13 +561,9 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         ("retiring_pct", "Retiring %", b.retiring_pct, c.retiring_pct),
     ] {
         match (bv, cv) {
-            (Some(bv), Some(cv)) => deltas.push(BaselineMetricDelta {
-                key: key.to_string(),
-                label: label.to_string(),
-                baseline: bv,
-                current: cv,
-                delta_pct: delta_pct(bv, cv),
-            }),
+            (Some(bv), Some(cv)) if comparable && (key != "retiring_pct" || same_cycle_source) => {
+                deltas.push(metric_delta(key, label, bv, cv))
+            }
             (None, None) => {}
             _ => skipped_metrics.push(key.to_string()),
         }
@@ -466,12 +577,17 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
         )
     });
 
-    let ipc_delta_pct = delta_pct(b.ipc, c.ipc);
-    let small_delta_mux_warning =
-        !mux_diff_warning && current.mux_groups >= 2 && ipc_delta_pct.abs() < 3.0;
+    let ipc_delta_pct = deltas
+        .iter()
+        .find(|delta| delta.key == "ipc")
+        .and_then(|delta| delta.delta_pct);
+    let small_delta_mux_warning = !mux_diff_warning
+        && current.mux_groups >= 2
+        && ipc_delta_pct.is_some_and(|delta| delta.abs() < 3.0);
     let small_delta_reason = small_delta_mux_warning.then(|| {
         format!(
-            "IPC delta ({ipc_delta_pct:+.2}%) is under 3.0% noise floor under {}-mux scheduling",
+            "IPC delta ({:+.2}%) is under 3.0% noise floor under {}-mux scheduling",
+            ipc_delta_pct.unwrap_or_default(),
             current.mux_groups
         )
     });

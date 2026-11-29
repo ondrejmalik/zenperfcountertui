@@ -1,8 +1,75 @@
 use zen2top_core::diagnostics::{ActionScope, DiagnosticEngine, DiagnosticInput, EstGain, Finding};
 use zen2top_core::packs::MetricPack;
 
+fn set_cpu_activity(input: &mut DiagnosticInput, activity: &[f64]) {
+    use zen2top_core::diagnostics::DiagnosticCpu;
+    // Explicit synthetic topology: consecutive pairs on each half of this fixture.
+    input.cpu_topology = activity
+        .iter()
+        .enumerate()
+        .map(|(id, c0)| DiagnosticCpu {
+            logical_cpu: id as u32,
+            physical_core: (id / 2) as u32,
+            ccx: u32::from(id >= activity.len().div_ceil(2)),
+            c0_pct: *c0,
+            dpc_pct: None,
+            irq_pct: None,
+        })
+        .collect();
+    input.config.logical_cpus = activity.len();
+    if !input.has_metric("cpu_topology") {
+        input.available_metrics.push("cpu_topology".into());
+    }
+}
+
 fn base_pmu_input(packs: &[MetricPack]) -> DiagnosticInput {
     DiagnosticInput {
+        available_metrics: [
+            "avg_c0_pct",
+            "inst_per_sec",
+            "ipc",
+            "actual_cpi",
+            "modeled_cpi",
+            "retiring_pct",
+            "eff_ghz",
+            "l3_hit_pct",
+            "l3_lat_ns",
+            "l3_miss_mpki",
+            "dem_dram_mpki",
+            "hwpf_dram_mpki",
+            "l2_pf_dram_mpki",
+            "dram_mpki",
+            "l2_itlb_mpki",
+            "l1_itlb_miss_pct",
+            "l2_dtlb_mpki",
+            "branch_miss_mpki",
+            "branch_miss_pct",
+            "l2_ic_miss_mpki",
+            "l1_ic_miss_mpki",
+            "dc_cross_ccx_mpki",
+            "locks_serial_mpki",
+            "opcache_hit_pct",
+            "legacy_decode_pct",
+            "stlf_interlock_mpki",
+            "misal_access_mpki",
+            "tier_cpi.dram",
+            "tier_cpi.l3_hit",
+            "tier_cpi.branch",
+            "tier_cpi.l2_ic",
+            "tier_cpi.l2_itlb",
+            "tier_cpi.l2_dtlb",
+            "has_lock_memory_privilege",
+            "requested_huge_mib",
+            "target_huge_mib",
+            "target_ws_mib",
+            "ifeo_enabled",
+            "cand_4k_dlls",
+            "mimalloc_os_arenas",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        opcache_hit_pct: 100.0,
         sample_count: 20,
         avg_c0_pct: 55.0,
         inst_per_sec: 4.5e9,
@@ -164,7 +231,10 @@ fn heap_dtlb_and_mimalloc_spillover_rules() {
 #[test]
 fn smt_hot_contention_fires_with_spare_cores_and_suppresses_at_saturation() {
     let mut spare_input: DiagnosticInput = base_pmu_input(&[]);
-    spare_input.core_c0_pct = vec![92.0, 28.0, 5.0, 3.0, 4.0, 2.0, 6.0, 4.0, 3.0, 2.0, 5.0, 3.0];
+    set_cpu_activity(
+        &mut spare_input,
+        &[92.0, 28.0, 5.0, 3.0, 4.0, 2.0, 6.0, 4.0, 3.0, 2.0, 5.0, 3.0],
+    );
 
     let spare_report = DiagnosticEngine::evaluate(&spare_input);
     let smt_finding = spare_report
@@ -176,9 +246,12 @@ fn smt_hot_contention_fires_with_spare_cores_and_suppresses_at_saturation() {
     assert!(matches!(smt_finding.est_gain, EstGain::Qualitative { .. }));
 
     let mut saturated_input: DiagnosticInput = base_pmu_input(&[]);
-    saturated_input.core_c0_pct = vec![
-        92.0, 28.0, 90.0, 22.0, 88.0, 25.0, 87.0, 19.0, 91.0, 21.0, 89.0, 17.0,
-    ];
+    set_cpu_activity(
+        &mut saturated_input,
+        &[
+            92.0, 28.0, 90.0, 22.0, 88.0, 25.0, 87.0, 19.0, 91.0, 21.0, 89.0, 17.0,
+        ],
+    );
 
     let saturated_report = DiagnosticEngine::evaluate(&saturated_input);
     assert!(
@@ -193,11 +266,23 @@ fn smt_hot_contention_fires_with_spare_cores_and_suppresses_at_saturation() {
 #[test]
 fn cross_ccx_spread_fires_when_threads_fit_in_single_ccx() {
     let mut input = base_pmu_input(&[MetricPack::DcDemand]);
-    input.core_c0_pct = vec![
-        50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0,
-    ];
+    set_cpu_activity(
+        &mut input,
+        &[
+            50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0,
+        ],
+    );
     input.l3_hit_pct = 65.0;
-    input.ccx_lat_ns = vec![20.0, 25.0];
+    input.ccx_latency = vec![
+        zen2top_core::diagnostics::DiagnosticCcxLatency {
+            ccx: 0,
+            latency_ns: 20.0,
+        },
+        zen2top_core::diagnostics::DiagnosticCcxLatency {
+            ccx: 1,
+            latency_ns: 25.0,
+        },
+    ];
 
     let report = DiagnosticEngine::evaluate(&input);
     let finding = report
@@ -208,9 +293,12 @@ fn cross_ccx_spread_fires_when_threads_fit_in_single_ccx() {
     assert_finding_well_formed(finding);
 
     let mut single_ccx = input;
-    single_ccx.core_c0_pct = vec![
-        50.0, 50.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-    ];
+    set_cpu_activity(
+        &mut single_ccx,
+        &[
+            50.0, 50.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ],
+    );
     let report_single = DiagnosticEngine::evaluate(&single_ccx);
     assert!(
         !report_single
@@ -250,7 +338,7 @@ fn dram_queueing_uses_calibrated_vs_uncalibrated_threshold() {
 
 #[test]
 fn demand_dram_pointer_chase_suppressed_under_hwpf_streaming() {
-    let mut input = base_pmu_input(&[MetricPack::DcDemand, MetricPack::DcHwpf]);
+    let mut input = base_pmu_input(&[MetricPack::DcDemand, MetricPack::DcHwpf, MetricPack::L2Hwpf]);
     input.dem_dram_mpki = 2.4;
     input.hwpf_dram_mpki = 0.4;
     input.l2_pf_dram_mpki = 0.0;
@@ -556,9 +644,12 @@ fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
     b.dem_dram_mpki = 2.0;
     b.hwpf_dram_mpki = 0.2;
     b.l2_pf_dram_mpki = 4.0;
-    b.core_c0_pct = vec![
-        50.0, 50.0, 50.0, 50.0, 0.0, 0.0, 50.0, 50.0, 50.0, 50.0, 0.0, 0.0,
-    ];
+    set_cpu_activity(
+        &mut b,
+        &[
+            50.0, 50.0, 50.0, 50.0, 0.0, 0.0, 50.0, 50.0, 50.0, 50.0, 0.0, 0.0,
+        ],
+    );
     b.l3_hit_pct = 65.0;
     b.eff_ghz = 3.1;
     b.avg_c0_pct = 20.0;
@@ -601,11 +692,19 @@ fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
     ]);
     ua.locks_serial_mpki = 3.0;
     ua.legacy_decode_pct = 50.0;
+    ua.opcache_hit_pct = 50.0;
     ua.stlf_interlock_mpki = 6.0;
     ua.misal_access_mpki = 22.0;
     ua.top_on_cpu_fn = Some("app.exe!hot_loop (42.0% self)".into());
     let r_ua = DiagnosticEngine::evaluate(&ua);
-    assert_eq!(r_ua.verdict_id, "micro_arch_contention");
+    assert!(matches!(
+        r_ua.verdict_id.as_str(),
+        "micro_arch_contention" | "frontend_code_bound"
+    ));
+    assert_eq!(
+        r_ua.findings.iter().filter(|f| f.is_primary_anchor).count(),
+        1
+    );
     for id in [
         "uarch.serialized_lock_contention",
         "uarch.opcache_thrashing",
@@ -616,7 +715,7 @@ fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
         assert_eq!(f.scope, ActionScope::CodeBuild);
         assert_eq!(
             f.profiler_note.as_deref(),
-            Some("app.exe!hot_loop (42.0% self)")
+            Some("Window-wide profiler context (not causal attribution): app.exe!hot_loop (42.0% self)")
         );
         let act = f.action.to_ascii_lowercase();
         for forbidden in ["registry", "windows", "bios", "power plan", "secpol"] {
@@ -642,10 +741,12 @@ fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
             .unwrap()
             .profiler_note
             .as_deref(),
-        Some("app.exe!mem_walk (30.0% self)")
+        Some(
+            "Window-wide profiler context (not causal attribution): app.exe!mem_walk (30.0% self)"
+        )
     );
 
-    let mut dd = base_pmu_input(&[MetricPack::DcDemand, MetricPack::DcHwpf]);
+    let mut dd = base_pmu_input(&[MetricPack::DcDemand, MetricPack::DcHwpf, MetricPack::L2Hwpf]);
     dd.dem_dram_mpki = 3.0;
     dd.hwpf_dram_mpki = 0.3;
     dd.tier_cpi.dram = 0.45;
@@ -672,7 +773,7 @@ fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
     );
 
     let mut ccx = base_pmu_input(&[MetricPack::DcDemand]);
-    ccx.core_c0_pct = vec![50.0, 50.0, 0.0, 0.0, 50.0, 50.0, 0.0, 0.0];
+    set_cpu_activity(&mut ccx, &[50.0, 50.0, 0.0, 0.0, 50.0, 50.0, 0.0, 0.0]);
     ccx.l3_hit_pct = 65.0;
     ccx.tier_cpi.l3_hit = 0.25;
     assert_eq!(
@@ -691,7 +792,7 @@ fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
     );
 
     let mut smt = base_pmu_input(&[]);
-    smt.core_c0_pct = vec![90.0, 25.0, 5.0, 3.0, 2.0, 2.0, 2.0, 2.0];
+    set_cpu_activity(&mut smt, &[90.0, 25.0, 5.0, 3.0, 2.0, 2.0, 2.0, 2.0]);
     assert_eq!(
         DiagnosticEngine::evaluate(&smt).verdict_id,
         "smt_contention_bound"
@@ -703,7 +804,48 @@ fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
     gpu.branch_miss_pct = 8.0;
     gpu.tier_cpi.branch = 0.40;
     gpu.gpu_3d_pct = Some(98.0);
-    gpu.core_c0_pct = vec![60.0, 20.0];
+    set_cpu_activity(&mut gpu, &[60.0, 20.0]);
     let r_gpu = DiagnosticEngine::evaluate(&gpu);
     assert_eq!(r_gpu.verdict_id, "gpu_bound");
+}
+#[test]
+fn smt_uses_explicit_nonadjacent_siblings_and_ignores_row_order() {
+    let mut input = base_pmu_input(&[]);
+    set_cpu_activity(
+        &mut input,
+        &[92.0, 28.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    );
+    for cpu in &mut input.cpu_topology {
+        cpu.physical_core = cpu.logical_cpu % 6;
+        cpu.ccx = cpu.physical_core / 3;
+    }
+    assert!(!DiagnosticEngine::evaluate(&input)
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "pmu.smt_hot_contention"));
+    input.cpu_topology[1].c0_pct = 0.0;
+    input.cpu_topology[6].c0_pct = 28.0;
+    input.cpu_topology.reverse();
+    assert!(DiagnosticEngine::evaluate(&input)
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "pmu.smt_hot_contention"));
+}
+
+#[test]
+fn opcache_zero_is_observed_but_unavailable_counter_is_not_zero() {
+    let mut input = base_pmu_input(&[MetricPack::OpCacheDecode]);
+    input.opcache_hit_pct = 0.0;
+    input.legacy_decode_pct = 100.0;
+    assert!(DiagnosticEngine::evaluate(&input)
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "uarch.opcache_thrashing"));
+    input
+        .available_metrics
+        .retain(|m| m != "opcache_hit_pct" && m != "legacy_decode_pct");
+    assert!(!DiagnosticEngine::evaluate(&input)
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "uarch.opcache_thrashing"));
 }

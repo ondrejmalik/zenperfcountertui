@@ -36,34 +36,104 @@ pub enum MetricPack {
     ExactRetiring,
 }
 
-type PackDef = (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static [&'static str],
-    &'static [&'static str],
-);
-
-macro_rules! pack_table {
-    ($([$id:expr, $disp:expr, $short:expr, $ev:expr, $hx:expr]),* $(,)?) => {
-        [$(($id, $disp, $short, $ev, $hx)),*]
-    };
+struct PackDef {
+    id: &'static str,
+    display_name: &'static str,
+    short_name: &'static str,
+    events: &'static [&'static str],
 }
 
-const PACK_DEFS: [PackDef; 12] = pack_table! {
-    ["DcDemand", "D-Cache L3/DRAM Demand", "DC Demand", &["core/dc_dem_l3=(0x430243)", "core/dc_dem_dram=(0x430843)"], &["0x430243", "0x430843"]],
-    ["DcHwpf", "D-Cache L1 HWPF L3/DRAM", "DC HWPF", &["core/dc_hwpf_l3=(0x43025A)", "core/dc_hwpf_dram=(0x43085A)"], &["0x43025A", "0x43085A"]],
-    ["L1L2Dc", "L1/L2 D-Cache Hierarchy", "L1/L2 DC", &["core/l1_dc_miss=(0x43C860)", "core/l2_dc_miss=(0x430864)"], &["0x43C860", "0x430864"]],
-    ["L1L2Ic", "L1/L2 I-Cache Hierarchy", "L1/L2 IC", &["core/l1_ic_miss=(0x431060)", "core/l2_ic_miss=(0x430164)"], &["0x431060", "0x430164"]],
-    ["L2Hwpf", "L2 HWPF L3/DRAM", "L2 HWPF", &["core/l2_pf_l3=(0x431F71)", "core/l2_pf_dram=(0x431F72)"], &["0x431F71", "0x431F72"]],
-    ["Branches", "Branches & Mispredicts", "Branches", &["core/branches=(0x4300C2)", "core/branch_miss=(0x4300C3)"], &["0x4300C2", "0x4300C3"]],
-    ["ItlbFull", "iTLB Full", "iTLB", &["core/l1_itlb_hit=(0x430794)", "core/l1_itlb_miss_l2_hit=(0x430084)", "core/l2_itlb_miss=(0x430785)"], &["0x430794", "0x430084", "0x430785"]],
-    ["DtlbFull", "dTLB Full", "dTLB", &["core/l1_dtlb_miss_l2_hit=(0x430F45)", "core/l2_dtlb_miss=(0x43F045)"], &["0x430F45", "0x43F045"]],
-    ["CrossCcxLocks", "Cross-CCX Fills & Serialized Locks", "CCX+Locks", &["core/dc_cross_ccx=(0x430443)", "core/locks_serial=(0x430325)"], &["0x430443", "0x430325"]],
-    ["OpCacheDecode", "Op-Cache vs. Legacy Decode", "Op-Cache", &["core/dec_uops=(0x4301AA)", "core/oc_uops=(0x4302AA)"], &["0x4301AA", "0x4302AA"]],
-    ["StlfSplits", "STLF Interlocks & Line Splits", "STLF+Splits", &["core/stlf_interlock=(0x430224)", "core/misal_access=(0x430047)"], &["0x430224", "0x430047"]],
-    ["ExactRetiring", "Exact Macro-Op Retiring", "Retiring", &["core/ret_uops=(0x4300C1)"], &["0x4300C1"]],
-};
+impl MetricPack {
+    const fn definition(self) -> PackDef {
+        match self {
+            Self::DcDemand => PackDef {
+                id: "DcDemand",
+                display_name: "D-Cache L3/DRAM Demand",
+                short_name: "DC Demand",
+                events: &["core/dc_dem_l3=(0x430243)", "core/dc_dem_dram=(0x430843)"],
+            },
+            Self::DcHwpf => PackDef {
+                id: "DcHwpf",
+                display_name: "D-Cache L1 HWPF L3/DRAM",
+                short_name: "DC HWPF",
+                events: &["core/dc_hwpf_l3=(0x43025A)", "core/dc_hwpf_dram=(0x43085A)"],
+            },
+            Self::L1L2Dc => PackDef {
+                id: "L1L2Dc",
+                display_name: "L1/L2 D-Cache Hierarchy",
+                short_name: "L1/L2 DC",
+                events: &["core/l1_dc_miss=(0x43C860)", "core/l2_dc_miss=(0x430864)"],
+            },
+            Self::L1L2Ic => PackDef {
+                id: "L1L2Ic",
+                display_name: "L1/L2 I-Cache Hierarchy",
+                short_name: "L1/L2 IC",
+                events: &["core/l1_ic_miss=(0x431060)", "core/l2_ic_miss=(0x430164)"],
+            },
+            Self::L2Hwpf => PackDef {
+                id: "L2Hwpf",
+                display_name: "L2 HWPF L3/DRAM",
+                short_name: "L2 HWPF",
+                events: &["core/l2_pf_l3=(0x431F71)", "core/l2_pf_dram=(0x431F72)"],
+            },
+            Self::Branches => PackDef {
+                id: "Branches",
+                display_name: "Branches & Mispredicts",
+                short_name: "Branches",
+                events: &["core/branches=(0x4300C2)", "core/branch_miss=(0x4300C3)"],
+            },
+            Self::ItlbFull => PackDef {
+                id: "ItlbFull",
+                display_name: "iTLB Full",
+                short_name: "iTLB",
+                events: &[
+                    "core/l1_itlb_hit=(0x430794)",
+                    "core/l1_itlb_miss_l2_hit=(0x430084)",
+                    "core/l2_itlb_miss=(0x430785)",
+                ],
+            },
+            Self::DtlbFull => PackDef {
+                id: "DtlbFull",
+                display_name: "dTLB Full",
+                short_name: "dTLB",
+                events: &[
+                    "core/l1_dtlb_miss_l2_hit=(0x430F45)",
+                    "core/l2_dtlb_miss=(0x43F045)",
+                ],
+            },
+            Self::CrossCcxLocks => PackDef {
+                id: "CrossCcxLocks",
+                display_name: "Cross-CCX Fills & Serialized Locks",
+                short_name: "CCX+Locks",
+                events: &[
+                    "core/dc_cross_ccx=(0x430443)",
+                    "core/locks_serial=(0x430325)",
+                ],
+            },
+            Self::OpCacheDecode => PackDef {
+                id: "OpCacheDecode",
+                display_name: "Op-Cache vs. Legacy Decode",
+                short_name: "Op-Cache",
+                events: &["core/dec_uops=(0x4301AA)", "core/oc_uops=(0x4302AA)"],
+            },
+            Self::StlfSplits => PackDef {
+                id: "StlfSplits",
+                display_name: "STLF Interlocks & Line Splits",
+                short_name: "STLF+Splits",
+                events: &[
+                    "core/stlf_interlock=(0x430224)",
+                    "core/misal_access=(0x430047)",
+                ],
+            },
+            Self::ExactRetiring => PackDef {
+                id: "ExactRetiring",
+                display_name: "Exact Macro-Op Retiring",
+                short_name: "Retiring",
+                events: &["core/ret_uops=(0x4300C1)"],
+            },
+        }
+    }
+}
 
 impl MetricPack {
     /// All 12 metric packs in canonical order.
@@ -86,40 +156,41 @@ impl MetricPack {
         self as usize
     }
     pub const fn id_str(self) -> &'static str {
-        PACK_DEFS[self as usize].0
+        self.definition().id
     }
     pub const fn display_name(self) -> &'static str {
-        PACK_DEFS[self as usize].1
+        self.definition().display_name
     }
     pub const fn short_name(self) -> &'static str {
-        PACK_DEFS[self as usize].2
+        self.definition().short_name
     }
     pub const fn slots(self) -> u8 {
-        PACK_DEFS[self as usize].3.len() as u8
+        self.events().len() as u8
     }
     pub const fn events(self) -> &'static [&'static str] {
-        PACK_DEFS[self as usize].3
+        self.definition().events
     }
-    pub const fn hex_codes(self) -> &'static [&'static str] {
-        PACK_DEFS[self as usize].4
+    pub fn hex_codes(self) -> Vec<&'static str> {
+        self.events()
+            .iter()
+            .map(|event| event_hex_code(event))
+            .collect()
     }
 
     /// Case-insensitive parser accepting canonical IDs, slugs, and common shorthand names.
     pub fn parse_name(input: &str) -> Option<Self> {
-        match normalize_token(input).as_str() {
-            "dcdemand" => Some(Self::DcDemand),
-            "dchwpf" => Some(Self::DcHwpf),
-            "l1l2dc" => Some(Self::L1L2Dc),
-            "l1l2ic" => Some(Self::L1L2Ic),
-            "l2hwpf" => Some(Self::L2Hwpf),
-            "branches" | "branch" => Some(Self::Branches),
-            "itlbfull" | "itlb" => Some(Self::ItlbFull),
-            "dtlbfull" | "dtlb" => Some(Self::DtlbFull),
-            "crossccxlocks" | "ccxlocks" | "ccx" => Some(Self::CrossCcxLocks),
-            "opcachedecode" | "opcache" => Some(Self::OpCacheDecode),
-            "stlfsplits" | "stlf" => Some(Self::StlfSplits),
-            "exactretiring" | "retiring" => Some(Self::ExactRetiring),
-            _ => None,
+        let normalized = normalize_token(input);
+        match normalized.as_str() {
+            "branch" => Some(Self::Branches),
+            "itlb" => Some(Self::ItlbFull),
+            "dtlb" => Some(Self::DtlbFull),
+            "ccxlocks" | "ccx" => Some(Self::CrossCcxLocks),
+            "opcache" => Some(Self::OpCacheDecode),
+            "stlf" => Some(Self::StlfSplits),
+            "retiring" => Some(Self::ExactRetiring),
+            _ => Self::ALL
+                .into_iter()
+                .find(|pack| pack.id_str().eq_ignore_ascii_case(&normalized)),
         }
     }
 }
@@ -135,68 +206,59 @@ pub enum PresetId {
     MicroArch,
 }
 
-const PRESET_DEFS: [(&str, &str, &[MetricPack], u8); 6] = [
-    (
-        "full",
-        "Full",
-        &[
-            MetricPack::DcDemand,
-            MetricPack::DcHwpf,
-            MetricPack::L1L2Dc,
-            MetricPack::L1L2Ic,
-            MetricPack::L2Hwpf,
-            MetricPack::Branches,
-            MetricPack::ItlbFull,
-            MetricPack::DtlbFull,
-            MetricPack::ExactRetiring,
-        ],
-        18,
-    ),
-    ("kitchen-sink", "Kitchen Sink", &MetricPack::ALL, 24),
-    (
-        "balanced",
-        "Balanced Daily",
-        &[
-            MetricPack::DcDemand,
-            MetricPack::L1L2Dc,
-            MetricPack::L1L2Ic,
-            MetricPack::Branches,
-            MetricPack::DtlbFull,
-            MetricPack::CrossCcxLocks,
-        ],
-        12,
-    ),
-    (
-        "tlb-only",
-        "TLB-Only",
-        &[
-            MetricPack::ItlbFull,
-            MetricPack::DtlbFull,
-            MetricPack::ExactRetiring,
-        ],
-        6,
-    ),
-    (
-        "mem-ccx-lab",
-        "Mem + CCX Lab",
-        &[
-            MetricPack::DcDemand,
-            MetricPack::DtlbFull,
-            MetricPack::CrossCcxLocks,
-        ],
-        6,
-    ),
-    (
-        "micro-arch",
-        "Micro-Arch",
-        &[
-            MetricPack::CrossCcxLocks,
-            MetricPack::OpCacheDecode,
-            MetricPack::StlfSplits,
-        ],
-        6,
-    ),
-];
+struct PresetDef {
+    slug: &'static str,
+    display_name: &'static str,
+    packs: &'static [MetricPack],
+}
+
+impl PresetId {
+    const fn definition(self) -> PresetDef {
+        use MetricPack::*;
+        match self {
+            Self::Full => PresetDef {
+                slug: "full",
+                display_name: "Full",
+                packs: &[
+                    DcDemand,
+                    DcHwpf,
+                    L1L2Dc,
+                    L1L2Ic,
+                    L2Hwpf,
+                    Branches,
+                    ItlbFull,
+                    DtlbFull,
+                    ExactRetiring,
+                ],
+            },
+            Self::KitchenSink => PresetDef {
+                slug: "kitchen-sink",
+                display_name: "Kitchen Sink",
+                packs: &MetricPack::ALL,
+            },
+            Self::Balanced => PresetDef {
+                slug: "balanced",
+                display_name: "Balanced Daily",
+                packs: &[DcDemand, L1L2Dc, L1L2Ic, Branches, DtlbFull, CrossCcxLocks],
+            },
+            Self::TlbOnly => PresetDef {
+                slug: "tlb-only",
+                display_name: "TLB-Only",
+                packs: &[ItlbFull, DtlbFull, ExactRetiring],
+            },
+            Self::MemCcxLab => PresetDef {
+                slug: "mem-ccx-lab",
+                display_name: "Mem + CCX Lab",
+                packs: &[DcDemand, DtlbFull, CrossCcxLocks],
+            },
+            Self::MicroArch => PresetDef {
+                slug: "micro-arch",
+                display_name: "Micro-Arch",
+                packs: &[CrossCcxLocks, OpCacheDecode, StlfSplits],
+            },
+        }
+    }
+}
 
 impl PresetId {
     pub const ALL: [PresetId; 6] = [
@@ -208,33 +270,39 @@ impl PresetId {
         Self::MicroArch,
     ];
     pub const fn slug(self) -> &'static str {
-        PRESET_DEFS[self as usize].0
+        self.definition().slug
     }
     pub const fn display_name(self) -> &'static str {
-        PRESET_DEFS[self as usize].1
+        self.definition().display_name
     }
     pub const fn packs(self) -> &'static [MetricPack] {
-        PRESET_DEFS[self as usize].2
+        self.definition().packs
     }
-    pub const fn core_pmc_slots(self) -> u8 {
-        PRESET_DEFS[self as usize].3
+    pub fn core_pmc_slots(self) -> u8 {
+        self.plan().core_slots
     }
-    pub const fn mux_groups(self) -> u8 {
-        self.core_pmc_slots() / CORE_PMC_SLOTS_PER_GROUP
+    pub fn mux_groups(self) -> u8 {
+        self.plan().mux_groups
+    }
+    pub fn plan(self) -> PackPlan {
+        pack_core_pmcs(self.packs()).expect("canonical preset contains a nonempty selection")
     }
 }
 
 /// Resolve a canonical preset slug or legacy alias into a `PresetId`.
 pub fn resolve_preset(name: &str) -> Option<PresetId> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "full" => Some(PresetId::Full),
-        "kitchen-sink" | "all" => Some(PresetId::KitchenSink),
-        "balanced" | "daily" => Some(PresetId::Balanced),
-        "tlb-only" | "tlb" => Some(PresetId::TlbOnly),
-        "mem-ccx-lab" | "mem-ccx" => Some(PresetId::MemCcxLab),
-        "micro-arch" | "uarch" => Some(PresetId::MicroArch),
-        _ => None,
-    }
+    let name = name.trim().to_ascii_lowercase();
+    let canonical = match name.as_str() {
+        "all" => "kitchen-sink",
+        "daily" => "balanced",
+        "tlb" => "tlb-only",
+        "mem-ccx" => "mem-ccx-lab",
+        "uarch" => "micro-arch",
+        _ => &name,
+    };
+    PresetId::ALL
+        .into_iter()
+        .find(|preset| preset.slug() == canonical)
 }
 
 /// Parse a comma-separated list of pack names into a deduplicated, canonically ordered `Vec<MetricPack>`.
@@ -243,7 +311,7 @@ pub fn resolve_packs_csv(csv: &str) -> anyhow::Result<Vec<MetricPack>> {
     if trimmed.is_empty() {
         bail!("pack list cannot be empty");
     }
-    let mut present = [false; 12];
+    let mut selected = Vec::new();
     for raw in trimmed.split(',') {
         let token = raw.trim();
         if token.is_empty() {
@@ -251,12 +319,9 @@ pub fn resolve_packs_csv(csv: &str) -> anyhow::Result<Vec<MetricPack>> {
         }
         let pack = MetricPack::parse_name(token)
             .ok_or_else(|| anyhow!("unknown metric pack: '{token}'"))?;
-        present[pack.canonical_index()] = true;
+        selected.push(pack);
     }
-    Ok(MetricPack::ALL
-        .into_iter()
-        .filter(|p| present[p.canonical_index()])
-        .collect())
+    Ok(canonical_selection(&selected))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,15 +376,29 @@ fn normalize_token(input: &str) -> String {
         .collect()
 }
 
+fn canonical_selection(selected: &[MetricPack]) -> Vec<MetricPack> {
+    MetricPack::ALL
+        .into_iter()
+        .filter(|pack| selected.contains(pack))
+        .collect()
+}
+
+fn event_hex_code(event: &str) -> &str {
+    event
+        .split_once("=(")
+        .and_then(|(_, code)| code.strip_suffix(')'))
+        .expect("canonical Core PMC event has an encoded hex code")
+}
+
 fn push_pack_to_bin(bin: &mut PackBin, pack: MetricPack, auto_padded: bool) {
     bin.used += pack.slots();
     bin.auto_padded |= auto_padded;
     bin.packs.push(pack);
-    for (&metric, &hex_code) in pack.events().iter().zip(pack.hex_codes()) {
+    for &metric in pack.events() {
         bin.events.push(PackedEvent {
             pack,
             metric: metric.to_string(),
-            hex_code: hex_code.to_string(),
+            hex_code: event_hex_code(metric).to_string(),
             auto_padded,
         });
     }
@@ -327,14 +406,7 @@ fn push_pack_to_bin(bin: &mut PackBin, pack: MetricPack, auto_padded: bool) {
 
 /// Pack a non-empty set of `MetricPack`s into 6-slot Zen 2 Core PMC mux groups using First-Fit Decreasing.
 pub fn pack_core_pmcs(selected: &[MetricPack]) -> anyhow::Result<PackPlan> {
-    let mut present = [false; 12];
-    for &pack in selected {
-        present[pack.canonical_index()] = true;
-    }
-    let selected_packs: Vec<MetricPack> = MetricPack::ALL
-        .into_iter()
-        .filter(|p| present[p.canonical_index()])
-        .collect();
+    let selected_packs = canonical_selection(selected);
     if selected_packs.is_empty() {
         bail!("cannot build Core PMC pack plan from an empty pack selection");
     }
@@ -369,7 +441,7 @@ pub fn pack_core_pmcs(selected: &[MetricPack]) -> anyhow::Result<PackPlan> {
     }
 
     let mut auto_padded_retiring = false;
-    if bins.len() > 1 && !present[MetricPack::ExactRetiring.canonical_index()] {
+    if bins.len() > 1 && !selected_packs.contains(&MetricPack::ExactRetiring) {
         let last_idx = bins.len() - 1;
         for bin in &mut bins[..last_idx] {
             if bin.used == CORE_PMC_SLOTS_PER_GROUP - 1 {
@@ -379,14 +451,11 @@ pub fn pack_core_pmcs(selected: &[MetricPack]) -> anyhow::Result<PackPlan> {
         }
     }
 
-    let mut effective_present = present;
+    let mut effective_packs = selected_packs.clone();
     if auto_padded_retiring {
-        effective_present[MetricPack::ExactRetiring.canonical_index()] = true;
+        effective_packs.push(MetricPack::ExactRetiring);
+        effective_packs = canonical_selection(&effective_packs);
     }
-    let effective_packs: Vec<MetricPack> = MetricPack::ALL
-        .into_iter()
-        .filter(|p| effective_present[p.canonical_index()])
-        .collect();
     let core_slots: u8 = bins.iter().map(|b| b.used).sum();
     let mux_groups = bins.len() as u8;
     let capacity_slots = mux_groups * CORE_PMC_SLOTS_PER_GROUP;

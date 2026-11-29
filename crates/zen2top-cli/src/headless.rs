@@ -14,10 +14,10 @@ use zen2top_platform::{
         config::parse_config,
         HeadlessExitCode,
     },
-    headless_host::{find_target, outputs_alias},
+    headless::run_no_pmu_capture_with_symbols,
+    headless_host::{attach_target, outputs_alias},
     pmu::contention::PmcContentionReport,
-    run_no_pmu_capture,
-    symbols::parse_sidecar_json,
+    symbols::{SymbolResolver, TieredSymbolResolver},
     CaptureRequest,
 };
 
@@ -29,6 +29,28 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         .as_deref()
         .filter(|path| path.as_os_str() != "-");
     let baseline_path = cli.save_baseline.as_deref();
+    validate_outputs(report_path, baseline_path)?;
+    for output in [report_path, baseline_path].into_iter().flatten() {
+        for input in [
+            cli.config.as_deref(),
+            cli.baseline.as_deref(),
+            cli.symbols.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            anyhow::ensure!(
+                !outputs_alias(output, input)?,
+                "output {} aliases input {}",
+                output.display(),
+                input.display()
+            );
+        }
+    }
+    anyhow::ensure!(
+        baseline_path.is_none() || !cli.no_pmu,
+        "Cannot save a performance baseline without measured PMU counters."
+    );
     let mut req = CaptureRequest {
         config: cli
             .config
@@ -38,7 +60,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             })
             .transpose()?
             .unwrap_or_default(),
-        preset: cli.preset,
+        preset: cli.preset.unwrap_or_default(),
         packs: cli.packs.map(|selection| selection.0),
         interval_sec: cli.interval,
         duration_sec: cli.duration,
@@ -52,17 +74,30 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                     .with_context(|| format!("parse {}", path.display()))
             })
             .transpose()?,
-        timestamp_utc: utc_timestamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
         ..Default::default()
     };
+    req.config.resolve_default_packs(
+        (!req.preset.is_empty()).then_some(req.preset.as_str()),
+        req.packs.as_deref(),
+    )?;
 
-    if let Some(path) = &cli.symbols {
-        parse_sidecar_json(&read(path)?).with_context(|| format!("parse {}", path.display()))?;
-    }
+    let resolver = cli
+        .symbols
+        .as_ref()
+        .map(|path| {
+            let mut resolver = TieredSymbolResolver::new();
+            resolver
+                .load_sidecar_json(&read(path)?)
+                .with_context(|| format!("load {}", path.display()))?;
+            Ok::<_, anyhow::Error>(resolver)
+        })
+        .transpose()?;
+    let mut attached = None;
     if let Some(target) = &cli.target {
-        if let Some((name, pid)) = find_target(target)? {
-            req.target_name = Some(name);
-            req.target_pid = Some(pid);
+        if let Some(process) = attach_target(target)? {
+            req.target_name = Some(process.name.clone());
+            req.target_pid = Some(process.pid);
+            attached = Some(process);
         } else {
             req.target_name = Some(target.clone());
             req.target_missing_or_exited = true;
@@ -91,15 +126,54 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         })
         .transpose()?;
     if let Some(child) = &mut child {
-        let exited = child.wait_until(Duration::from_secs(cli.warmup.unwrap_or(0)))?
-            || child.wait_until(Duration::from_secs(cli.duration))?;
+        req.target_missing_or_exited =
+            child.wait_until(Duration::from_secs(cli.warmup.unwrap_or(0)))?;
+    }
+    req.timestamp_utc = utc_timestamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    let started = Instant::now();
+    let duration = Duration::from_secs(cli.duration);
+    let capture_started = !req.target_missing_or_exited && req.no_pmu;
+    if capture_started {
+        let exited = if let Some(child) = &mut child {
+            child.wait_until(duration)?
+        } else if let Some(process) = &attached {
+            process.wait_for_exit(duration)?
+        } else {
+            thread::sleep(duration);
+            false
+        };
         // The foundation runner has no live samples to retain after an early exit.
         req.target_missing_or_exited = exited;
-        if !exited {
-            child.stop()?;
-        }
     }
-    write_capture(&req, report_path, baseline_path, &mut io::stdout().lock())
+    let elapsed_sec = if capture_started {
+        started.elapsed().as_secs_f64()
+    } else {
+        0.0
+    };
+    if let Some(child) = &mut child {
+        child.stop()?;
+    }
+    write_capture(
+        &req,
+        report_path,
+        baseline_path,
+        &mut io::stdout().lock(),
+        resolver.as_ref().map(|r| r as &dyn SymbolResolver),
+        elapsed_sec,
+    )
+}
+
+fn validate_outputs(
+    report_path: Option<&Path>,
+    baseline_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    if let (Some(report_path), Some(baseline_path)) = (report_path, baseline_path) {
+        anyhow::ensure!(
+            !outputs_alias(report_path, baseline_path)?,
+            "--json-report and --save-baseline resolve to the same file"
+        );
+    }
+    Ok(())
 }
 
 fn write_capture(
@@ -107,20 +181,21 @@ fn write_capture(
     report_path: Option<&Path>,
     baseline_path: Option<&Path>,
     stdout: &mut impl Write,
+    resolver: Option<&dyn SymbolResolver>,
+    elapsed_sec: f64,
 ) -> anyhow::Result<HeadlessExitCode> {
-    let (code, report) = run_no_pmu_capture(req)?;
-    if let (Some(report_path), Some(baseline_path)) = (report_path, baseline_path) {
-        anyhow::ensure!(
-            !outputs_alias(report_path, baseline_path)?,
-            "--json-report and --save-baseline resolve to the same file"
-        );
+    validate_outputs(report_path, baseline_path)?;
+    let (code, mut report) = run_no_pmu_capture_with_symbols(req, resolver)?;
+    if req.no_pmu {
+        // Wall time spent observing the capture is not a count of measured samples.
+        report.meta.elapsed_sec = elapsed_sec;
     }
     if code == HeadlessExitCode::Ok {
         if let Some(path) = baseline_path {
             let baseline = BaselineSnapshot {
                 name: "capture".into(),
                 timestamp_utc: report.meta.timestamp_utc.clone(),
-                elapsed_sec: report.meta.elapsed_sec,
+                elapsed_sec: report.summary.measurement_elapsed_sec,
                 sample_count: report.meta.sample_count,
                 target_name: report.target.name.clone(),
                 affinity_mask: report.target.affinity_mask,
@@ -130,6 +205,10 @@ fn write_capture(
                 counters: report.summary.raw_cumulative_counters.clone(),
                 ..Default::default()
             };
+            anyhow::ensure!(
+                baseline.is_measured(),
+                "Cannot save a performance baseline without measured PMU counters."
+            );
             write_file(path, &serialize_baseline_json(&baseline)?)?;
         }
     }

@@ -1,7 +1,7 @@
 use zen2top_core::config::Zen2Config;
 use zen2top_core::csv_parser::{
-    parse_report_core_csv, parse_report_l3_csv, CoreCounters, CoreCsvRow, CsvSampleOptions,
-    ParsedL3Csv,
+    parse_report_core_csv, parse_report_l3_csv, CoreCounters, CoreCsvRow, CounterId,
+    CsvSampleOptions, ParsedL3Csv,
 };
 use zen2top_core::diagnostics::TierCpiSummary;
 use zen2top_core::metrics::{
@@ -17,6 +17,7 @@ fn approx(a: f64, b: f64) {
 #[test]
 fn throughput_reports_rates_ipc_cpi_and_never_nan() {
     let c = CoreCounters {
+        present: [CounterId::Inst, CounterId::Aperf].into_iter().collect(),
         inst: 6e9,
         aperf: 4e9,
         ..CoreCounters::default()
@@ -29,6 +30,7 @@ fn throughput_reports_rates_ipc_cpi_and_never_nan() {
 
     // `cycles` is used only when `aperf` is absent.
     let fallback = CoreCounters {
+        present: [CounterId::Inst, CounterId::Cycles].into_iter().collect(),
         inst: 3e9,
         cycles: 6e9,
         ..CoreCounters::default()
@@ -36,14 +38,15 @@ fn throughput_reports_rates_ipc_cpi_and_never_nan() {
     approx(compute_throughput(&fallback, 1.0).ipc, 0.5);
 
     let zero = compute_throughput(&CoreCounters::default(), 0.0);
-    assert_eq!(zero.ipc, 0.0);
-    assert_eq!(zero.actual_cpi, 0.0);
-    assert_eq!(zero.inst_per_sec, 0.0);
+    assert!(!zero.ipc_valid && !zero.actual_cpi_valid && !zero.inst_per_sec_valid);
 }
 
 #[test]
 fn retiring_is_exact_with_pack_and_estimated_without() {
     let c = CoreCounters {
+        present: [CounterId::Inst, CounterId::Aperf, CounterId::RetUops]
+            .into_iter()
+            .collect(),
         inst: 6e9,
         aperf: 4e9,
         ret_uops: 9e9,
@@ -65,6 +68,7 @@ fn retiring_is_exact_with_pack_and_estimated_without() {
     approx(compute_retiring(&c, 2.0, false).pct, 50.0);
     // Never exceeds the 6-wide limit.
     let over = CoreCounters {
+        present: [CounterId::Aperf, CounterId::RetUops].into_iter().collect(),
         aperf: 1e9,
         ret_uops: 9e9,
         ..CoreCounters::default()
@@ -77,6 +81,16 @@ fn exclusive_tiers_clamp_multiplexed_skew_to_zero() {
     let cfg = Zen2Config::default();
     // Multiplexing skew: L2 misses exceed L1 misses.
     let skewed = CoreCounters {
+        present: [
+            CounterId::Inst,
+            CounterId::Aperf,
+            CounterId::L1DcMiss,
+            CounterId::L2DcMiss,
+            CounterId::L1IcMiss,
+            CounterId::L2IcMiss,
+        ]
+        .into_iter()
+        .collect(),
         inst: 1e6,
         aperf: 1e6,
         l1_dc_miss: 1000.0,
@@ -91,6 +105,8 @@ fn exclusive_tiers_clamp_multiplexed_skew_to_zero() {
     assert_eq!(s.l2_ic.mpki, 0.0);
     assert_eq!(s.l2_ic.cpi, 0.0);
     assert_eq!(s.modeled_cpi, 0.0);
+    assert!(s.l2_dc.valid && s.l2_ic.valid);
+    assert!(!s.modeled_complete);
 
     // Normal case: (5000 - 2000) per 1M inst = 3.0 MPKI * 12 cyc L2 hit / 1000 = 0.036 CPI.
     let normal = CoreCounters {
@@ -107,6 +123,9 @@ fn exclusive_tiers_clamp_multiplexed_skew_to_zero() {
 fn dram_tier_prefers_valid_live_latency_over_config_fallback() {
     let cfg = Zen2Config::default();
     let c = CoreCounters {
+        present: [CounterId::Inst, CounterId::Aperf, CounterId::DcDemDram]
+            .into_iter()
+            .collect(),
         inst: 1e6,
         aperf: 1e6,
         dc_dem_dram: 2000.0,
@@ -128,6 +147,21 @@ fn dram_tier_prefers_valid_live_latency_over_config_fallback() {
 
 fn stack_counters(aperf: f64) -> CoreCounters {
     CoreCounters {
+        present: [
+            CounterId::Inst,
+            CounterId::BranchMiss,
+            CounterId::L1IcMiss,
+            CounterId::L2IcMiss,
+            CounterId::L2ItlbMiss,
+            CounterId::L1DcMiss,
+            CounterId::L2DcMiss,
+            CounterId::DcDemL3,
+            CounterId::DcDemDram,
+            CounterId::L2DtlbMiss,
+            CounterId::Aperf,
+        ]
+        .into_iter()
+        .collect(),
         inst: 1e9,
         aperf,
         branch_miss: 5e6,
@@ -181,10 +215,10 @@ fn ring_buffer_wraps_and_sanitizes_samples() {
     }
     assert_eq!(rb.len(), 3);
     assert_eq!(rb.capacity(), 3);
-    assert_eq!(rb.to_vec(), vec![3.0, 4.0, 5.0]);
+    assert_eq!(rb.to_vec(), vec![Some(3.0), Some(4.0), Some(5.0)]);
     assert_eq!(rb.latest(), Some(5.0));
     rb.push(f64::NAN);
-    assert_eq!(rb.to_vec(), vec![4.0, 5.0, 0.0]);
+    assert_eq!(rb.to_vec(), vec![Some(4.0), Some(5.0), None]);
     rb.clear();
     assert!(rb.is_empty());
 
@@ -192,7 +226,7 @@ fn ring_buffer_wraps_and_sanitizes_samples() {
     tiny.push(1.0);
     tiny.push(2.0);
     assert_eq!(tiny.capacity(), 1);
-    assert_eq!(tiny.to_vec(), vec![2.0]);
+    assert_eq!(tiny.to_vec(), vec![Some(2.0)]);
 
     let cfg = Zen2Config::default();
     let mut hist = MetricHistory::new(2);
@@ -200,8 +234,8 @@ fn ring_buffer_wraps_and_sanitizes_samples() {
         let m = compute_core_metrics(&stack_counters(aperf), &cfg, &[], None, 1.0);
         hist.push(&m);
     }
-    assert_eq!(hist.ipc.to_vec(), vec![0.5, 0.25]);
-    assert_eq!(hist.actual_cpi.to_vec(), vec![2.0, 4.0]);
+    assert_eq!(hist.ipc.to_vec(), vec![Some(0.5), Some(0.25)]);
+    assert_eq!(hist.actual_cpi.to_vec(), vec![Some(2.0), Some(4.0)]);
     assert_eq!(hist.modeled_cpi.len(), 2);
 }
 
@@ -210,6 +244,11 @@ fn row(cpu_id: usize, c0_pct: f64, ipc: f64) -> CoreCsvRow {
         cpu_id,
         c0_pct,
         ipc,
+        valid: zen2top_core::csv_parser::CoreMetricValidity {
+            ipc: true,
+            c0_pct: true,
+            ..Default::default()
+        },
         ..CoreCsvRow::default()
     }
 }
@@ -233,11 +272,12 @@ fn smt_pair_classification_uses_15_and_2_percent_thresholds() {
     let pairs = aggregate_smt_pairs(&rows, &[(0, 6), (1, 7), (2, 9)]);
     assert_eq!(pairs.len(), 3);
     assert_eq!(pairs[0].state, SmtPairState::BothActive);
-    approx(pairs[0].ipc_a, 1.42);
+    approx(pairs[0].ipc_a.unwrap(), 1.42);
     assert_eq!(pairs[1].state, SmtPairState::BothIdle);
     assert!(pairs[1].idle_a() && pairs[1].idle_b());
-    assert_eq!(pairs[2].state, SmtPairState::SingleThread);
-    assert!(!pairs[2].idle_a() && pairs[2].idle_b());
+    assert_eq!(pairs[2].state, SmtPairState::Unavailable);
+    assert!(!pairs[2].idle_a() && !pairs[2].idle_b());
+    assert_eq!(pairs[2].c0_b, None);
     assert_eq!(pairs[2].cpu_b, 9);
 }
 
@@ -260,23 +300,271 @@ CCX 1,1000,500,1000,100
 
     // CCX0: IPC 2.0, 4.0 GHz, 8M DRAM per 8B inst = 1.0 MPKI, L3 hit 90%, 80 cyc / 20 ns.
     assert_eq!((out[0].ccx_id, out[0].cpu_count), (0, 1));
-    approx(out[0].ipc, 2.0);
-    approx(out[0].eff_ghz, 4.0);
-    approx(out[0].dram_mpki, 1.0);
-    approx(out[0].l3_hit_pct, 90.0);
-    approx(out[0].l3_lat_cyc, 80.0);
-    approx(out[0].l3_lat_ns, 20.0);
+    approx(out[0].ipc.unwrap(), 2.0);
+    approx(out[0].eff_ghz.unwrap(), 4.0);
+    approx(out[0].dram_mpki.unwrap(), 1.0);
+    approx(out[0].l3_hit_pct.unwrap(), 90.0);
+    approx(out[0].l3_lat_cyc.unwrap(), 80.0);
+    approx(out[0].l3_lat_ns.unwrap(), 20.0);
 
     // CCX1: IPC 0.5, 8M DRAM per 2B inst = 4.0 MPKI, L3 hit 50%, 160 cyc / 40 ns.
-    approx(out[1].ipc, 0.5);
-    approx(out[1].dram_mpki, 4.0);
-    approx(out[1].l3_hit_pct, 50.0);
-    approx(out[1].l3_lat_cyc, 160.0);
-    approx(out[1].l3_lat_ns, 40.0);
+    approx(out[1].ipc.unwrap(), 0.5);
+    approx(out[1].dram_mpki.unwrap(), 4.0);
+    approx(out[1].l3_hit_pct.unwrap(), 50.0);
+    approx(out[1].l3_lat_cyc.unwrap(), 160.0);
+    approx(out[1].l3_lat_ns.unwrap(), 40.0);
 
-    // Missing L3 data degrades to zeros instead of panicking.
+    // Missing L3 data remains unavailable.
     let no_l3 = summarize_ccx(&core, &ParsedL3Csv::default());
     assert_eq!(no_l3.len(), 2);
-    assert_eq!(no_l3[0].l3_hit_pct, 0.0);
-    approx(no_l3[0].dram_mpki, 1.0);
+    assert_eq!(no_l3[0].l3_hit_pct, None);
+    approx(no_l3[0].dram_mpki.unwrap(), 1.0);
+}
+
+#[test]
+fn selected_but_unmeasured_retiring_is_not_exact() {
+    let counters = CoreCounters {
+        inst: 1000.0,
+        aperf: 1000.0,
+        present: [CounterId::Inst, CounterId::Aperf].into_iter().collect(),
+        ..Default::default()
+    };
+    let m = compute_core_metrics(
+        &counters,
+        &Zen2Config::default(),
+        &[MetricPack::ExactRetiring],
+        None,
+        1.0,
+    );
+    assert!(m.retiring.valid && !m.retiring.exact);
+    assert!(!m.cpi_stack.modeled_complete);
+    let mut measured = counters;
+    measured.present.insert_counter(CounterId::RetUops);
+    let m = compute_core_metrics(
+        &measured,
+        &Zen2Config::default(),
+        &[MetricPack::ExactRetiring],
+        None,
+        1.0,
+    );
+    assert!(m.retiring.valid && m.retiring.exact);
+    assert_eq!(m.retiring.pct, 0.0);
+}
+
+#[test]
+fn disabled_packs_cannot_contribute_to_modeled_cpi() {
+    let counters = stack_counters(1e9);
+    let cfg = Zen2Config::default();
+    let metrics = compute_core_metrics(&counters, &cfg, &[MetricPack::Branches], None, 1.0);
+    let stack = metrics.cpi_stack;
+    assert!(stack.branch.valid);
+    assert!(
+        !stack.dram.valid
+            && !stack.l3_hit.valid
+            && !stack.l2_dc.valid
+            && !stack.l2_ic.valid
+            && !stack.l2_itlb.valid
+            && !stack.l2_dtlb.valid
+    );
+    assert!(!stack.modeled_complete);
+    approx(stack.modeled_cpi, stack.branch.cpi);
+    assert_eq!(stack.hidden_ooo_mlp, 0.0);
+    let all = compute_core_metrics(&counters, &cfg, &MetricPack::ALL, None, 1.0);
+    assert!(all.cpi_stack.modeled_complete);
+    approx(all.cpi_stack.modeled_cpi, 1.687);
+}
+
+#[test]
+fn invalid_counter_values_and_overflow_cannot_become_valid_zero_or_infinite_cpi() {
+    let cfg = Zen2Config::default();
+    let mut counters = stack_counters(1e9);
+    counters.branch_miss = f64::NAN;
+    counters.l1_dc_miss = -1.0;
+    let stack = compute_cpi_stack(&counters, &cfg.latencies, None);
+    assert!(!stack.branch.valid && !stack.l2_dc.valid && !stack.modeled_complete);
+    assert!(stack.modeled_cpi.is_finite());
+    let mut counters = stack_counters(1.0);
+    counters.inst = 1.0;
+    counters.branch_miss = 10.0;
+    let mut latency = cfg.latencies.clone();
+    latency.branch_mispredict = f64::MAX;
+    let stack = compute_cpi_stack(&counters, &latency, None);
+    assert!(!stack.branch.valid && !stack.modeled_complete);
+    assert!(stack.modeled_cpi.is_finite());
+    latency.branch_mispredict = f64::NAN;
+    assert!(compute_cpi_stack(&counters, &latency, None)
+        .branch
+        .cpi
+        .is_finite());
+
+    counters.aperf = f64::NAN;
+    counters.cycles = 1.0;
+    counters.present.insert_counter(CounterId::Cycles);
+    assert!(!compute_throughput(&counters, 1.0).ipc_valid);
+    counters.inst = 0.5;
+    assert!(!compute_throughput(&counters, 1.0).inst_per_sec_valid);
+}
+
+#[test]
+fn shared_metric_inputs_preserve_independent_availability() {
+    let cfg = Zen2Config::default();
+    let mut c = stack_counters(1000.0);
+    c.inst = 0.0;
+    c.ret_uops = 3000.0;
+    c.present.insert_counter(CounterId::RetUops);
+    let m = compute_core_metrics(&c, &cfg, &MetricPack::ALL, None, 0.0);
+    assert!(m.throughput.ipc_valid && m.throughput.ipc == 0.0);
+    assert!(!m.throughput.actual_cpi_valid && !m.throughput.inst_per_sec_valid);
+    assert!(!m.throughput.cyc_per_sec_valid && !m.cpi_stack.actual_cpi_valid);
+    assert!(!m.cpi_stack.modeled_complete && !m.cpi_stack.branch.valid);
+    assert!(m.retiring.exact && m.retiring.valid);
+    approx(m.retiring.pct, 50.0);
+
+    c.inst = 1000.0;
+    c.aperf = 0.0;
+    c.cycles = 2000.0;
+    c.present.insert_counter(CounterId::Cycles);
+    let m = compute_core_metrics(&c, &cfg, &MetricPack::ALL, None, 1.0);
+    assert!(!m.throughput.ipc_valid && !m.retiring.valid);
+    assert!(m.throughput.actual_cpi_valid && m.cpi_stack.actual_cpi_valid);
+    assert_eq!(m.cpi_stack.actual_cpi, 0.0);
+    assert!(m.cpi_stack.modeled_complete);
+
+    c.present.remove_counter(CounterId::Aperf);
+    c.ret_uops = f64::NAN;
+    let m = compute_core_metrics(&c, &cfg, &MetricPack::ALL, None, 1.0);
+    approx(m.throughput.ipc, 0.5);
+    approx(m.cpi_stack.actual_cpi, 2.0);
+    assert!(
+        !m.retiring.valid,
+        "invalid exact counter must not become an estimate"
+    );
+    c.present.remove_counter(CounterId::RetUops);
+    let m = compute_core_metrics(&c, &cfg, &MetricPack::ALL, None, 1.0);
+    assert!(m.retiring.valid && !m.retiring.exact);
+    approx(
+        m.retiring.pct,
+        0.5 * cfg.retiring.uops_per_inst / 6.0 * 100.0,
+    );
+}
+
+#[test]
+fn invalid_sibling_identity_and_activity_are_unavailable() {
+    assert_eq!(classify_smt_pair(-1.0, 0.0), SmtPairState::Unavailable);
+    assert_eq!(classify_smt_pair(f64::NAN, 80.0), SmtPairState::Unavailable);
+    assert_eq!(classify_smt_pair(101.0, 80.0), SmtPairState::Unavailable);
+    let mut rows = [row(0, 80.0, 1.0), row(6, 40.0, 1.0), row(7, 40.0, 1.0)];
+    assert_eq!(
+        aggregate_smt_pairs(&rows, &[(0, 0)])[0].state,
+        SmtPairState::Unavailable
+    );
+    assert!(aggregate_smt_pairs(&rows, &[(0, 6), (0, 7)])
+        .iter()
+        .all(|p| p.state == SmtPairState::Unavailable));
+    rows[1].ccx_id = 1;
+    assert_eq!(
+        aggregate_smt_pairs(&rows, &[(0, 6)])[0].state,
+        SmtPairState::Unavailable
+    );
+    rows[1].ccx_id = 0;
+    rows[2].cpu_id = 6;
+    assert_eq!(
+        aggregate_smt_pairs(&rows, &[(0, 6)])[0].state,
+        SmtPairState::Unavailable
+    );
+}
+
+#[test]
+fn bounded_count_ratios_match_checked_reference() {
+    fn reference(num: f64, den: f64) -> Option<f64> {
+        if num.is_finite() && num >= 0.0 && den.is_finite() && den > 0.0 {
+            let ratio = num / den;
+            ratio.is_finite().then_some(ratio)
+        } else {
+            None
+        }
+    }
+    fn valid_count(value: f64) -> bool {
+        (0.0..9_007_199_254_740_992.0).contains(&value) && value.fract() == 0.0
+    }
+    fn bits(value: f64, valid: bool) -> Option<u64> {
+        valid.then(|| value.to_bits())
+    }
+    let values = [
+        -0.0,
+        0.0,
+        1.0,
+        2.0,
+        9_007_199_254_740_991.0,
+        9_007_199_254_740_992.0,
+        -1.0,
+        0.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let cfg = Zen2Config::default();
+    for inst in values {
+        for cycles in values {
+            for interval in [
+                -0.0,
+                0.0,
+                f64::from_bits(1),
+                1.0,
+                2.0,
+                f64::MAX,
+                f64::NAN,
+                f64::INFINITY,
+            ] {
+                let c = CoreCounters {
+                    present: [CounterId::Inst, CounterId::Aperf, CounterId::RetUops]
+                        .into_iter()
+                        .collect(),
+                    inst,
+                    aperf: cycles,
+                    ret_uops: inst,
+                    ..Default::default()
+                };
+                let m = compute_core_metrics(&c, &cfg, &MetricPack::ALL, None, interval);
+                let both = valid_count(inst) && valid_count(cycles);
+                let ipc = both.then(|| reference(inst, cycles)).flatten();
+                let cpi = both.then(|| reference(cycles, inst)).flatten();
+                let ips = valid_count(inst)
+                    .then(|| reference(inst, interval))
+                    .flatten();
+                let cps = valid_count(cycles)
+                    .then(|| reference(cycles, interval))
+                    .flatten();
+                let ret = both.then(|| reference(inst, 6.0 * cycles)).flatten();
+                let t = m.throughput;
+                assert_eq!(bits(t.ipc, t.ipc_valid), ipc.map(f64::to_bits));
+                assert_eq!(
+                    bits(t.actual_cpi, t.actual_cpi_valid),
+                    cpi.map(f64::to_bits)
+                );
+                assert_eq!(
+                    bits(t.inst_per_sec, t.inst_per_sec_valid),
+                    ips.map(f64::to_bits)
+                );
+                assert_eq!(
+                    bits(t.cyc_per_sec, t.cyc_per_sec_valid),
+                    cps.map(f64::to_bits)
+                );
+                assert_eq!(
+                    bits(m.cpi_stack.actual_cpi, m.cpi_stack.actual_cpi_valid),
+                    cpi.map(f64::to_bits)
+                );
+                assert_eq!(
+                    bits(m.retiring.pct, m.retiring.valid),
+                    ret.map(|r| (r.clamp(0.0, 1.0) * 100.0).to_bits())
+                );
+                let estimated = compute_retiring(&c, cfg.retiring.uops_per_inst, false);
+                let estimate = ipc.and_then(|i| reference(i * cfg.retiring.uops_per_inst, 6.0));
+                assert_eq!(
+                    bits(estimated.pct, estimated.valid),
+                    estimate.map(|r| (r.clamp(0.0, 1.0) * 100.0).to_bits())
+                );
+            }
+        }
+    }
 }

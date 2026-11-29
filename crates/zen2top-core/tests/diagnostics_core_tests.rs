@@ -4,9 +4,42 @@ use zen2top_core::diagnostics::{
 };
 use zen2top_core::packs::PresetId;
 
+fn set_cpu_activity(input: &mut DiagnosticInput, activity: &[f64]) {
+    use zen2top_core::diagnostics::DiagnosticCpu;
+    // Explicit synthetic topology: consecutive pairs on each half of this fixture.
+    input.cpu_topology = activity
+        .iter()
+        .enumerate()
+        .map(|(id, c0)| DiagnosticCpu {
+            logical_cpu: id as u32,
+            physical_core: (id / 2) as u32,
+            ccx: u32::from(id >= activity.len().div_ceil(2)),
+            c0_pct: *c0,
+            dpc_pct: None,
+            irq_pct: None,
+        })
+        .collect();
+    input.config.logical_cpus = activity.len();
+    if !input.has_metric("cpu_topology") {
+        input.available_metrics.push("cpu_topology".into());
+    }
+}
+
 fn active_base_input() -> DiagnosticInput {
     DiagnosticInput {
         enabled_packs: PresetId::Balanced.packs().to_vec(),
+        available_metrics: [
+            "avg_c0_pct",
+            "inst_per_sec",
+            "ipc",
+            "actual_cpi",
+            "modeled_cpi",
+            "retiring_pct",
+            "tier_cpi.dram",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
         no_pmu: false,
         mux_groups: 2,
         sample_count: 15,
@@ -102,6 +135,88 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
     input.modeled_cpi = 0.45;
     input.retiring_pct = 15.5;
     input.tier_cpi = TierCpiSummary::default();
+    input.enabled_packs = zen2top_core::packs::MetricPack::ALL.to_vec();
+    input.available_metrics = [
+        "avg_c0_pct",
+        "inst_per_sec",
+        "ipc",
+        "actual_cpi",
+        "modeled_cpi",
+        "retiring_pct",
+        "eff_ghz",
+        "l3_hit_pct",
+        "l3_lat_ns",
+        "l3_miss_mpki",
+        "dem_dram_mpki",
+        "hwpf_dram_mpki",
+        "l2_pf_dram_mpki",
+        "dram_mpki",
+        "l2_itlb_mpki",
+        "l1_itlb_miss_pct",
+        "l2_dtlb_mpki",
+        "branch_miss_mpki",
+        "branch_miss_pct",
+        "l2_ic_miss_mpki",
+        "l1_ic_miss_mpki",
+        "dc_cross_ccx_mpki",
+        "locks_serial_mpki",
+        "opcache_hit_pct",
+        "legacy_decode_pct",
+        "stlf_interlock_mpki",
+        "misal_access_mpki",
+        "tier_cpi.dram",
+        "tier_cpi.l3_hit",
+        "tier_cpi.branch",
+        "tier_cpi.l2_ic",
+        "tier_cpi.l2_itlb",
+        "tier_cpi.l2_dtlb",
+        "has_lock_memory_privilege",
+        "requested_huge_mib",
+        "target_huge_mib",
+        "target_ws_mib",
+        "ifeo_enabled",
+        "cand_4k_dlls",
+        "mimalloc_os_arenas",
+        "tier_cpi.l2_dc",
+        "l2_dc_excl_mpki",
+        "hard_page_faults_per_sec",
+        "avail_phys_pct",
+        "ctx_sw_per_sec",
+        "sync_wait_pct",
+        "cpu_sys_pct",
+        "noisy_neighbors",
+        "priority_class",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    input.l3_hit_pct = 95.0;
+    input.l3_lat_ns = 30.0;
+    input.opcache_hit_pct = 100.0;
+    input.eff_ghz = 3.8;
+    input.avail_phys_pct = 50.0;
+    input.priority_class = "NORMAL".into();
+    input.ecoqos_active = Some(false);
+    input.gpu_3d_pct = Some(20.0);
+    set_cpu_activity(&mut input, &[50.0, 0.0, 50.0, 0.0]);
+    for cpu in &mut input.cpu_topology {
+        cpu.dpc_pct = Some(0.0);
+        cpu.irq_pct = Some(0.0);
+    }
+    let mut incomplete = input.clone();
+    incomplete.enabled_packs = vec![zen2top_core::packs::MetricPack::Branches];
+    assert_ne!(
+        DiagnosticEngine::evaluate(&incomplete).verdict_id,
+        "data_dependency_ilp_bound"
+    );
+    incomplete = input.clone();
+    incomplete
+        .available_metrics
+        .retain(|m| m != "locks_serial_mpki");
+    assert_ne!(
+        DiagnosticEngine::evaluate(&incomplete).verdict_id,
+        "data_dependency_ilp_bound"
+    );
 
     let report = DiagnosticEngine::evaluate(&input);
     assert!(report.ready);
@@ -127,24 +242,38 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
 fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
     let mut mem = active_base_input();
     mem.tier_cpi.dram = 0.65;
+    mem.priority_class = "IDLE".into();
+    mem.available_metrics.push("priority_class".into());
     let mem_report = DiagnosticEngine::evaluate(&mem);
     assert_eq!(mem_report.verdict_id, "memory_latency_bound");
     assert_eq!(mem_report.verdict_label, "Memory Latency Bound");
     assert!(!mem_report.proof.is_empty());
     assert!(!mem_report.findings.is_empty());
     assert!(mem_report.findings[0].is_primary_anchor);
+    assert_eq!(
+        mem_report.findings[0].rule_id,
+        "anchor.memory_latency_bound"
+    );
+    assert_eq!(
+        mem_report
+            .findings
+            .iter()
+            .filter(|f| f.is_primary_anchor)
+            .count(),
+        1
+    );
     assert!(mem_report.findings[0].jump_tab >= 1 && mem_report.findings[0].jump_tab <= 7);
 
     // GPU-Bound requires >=97% GPU 3D AND <75% hottest CPU C0, and also never emits an orphan verdict.
     let mut gpu = active_base_input();
     gpu.gpu_3d_pct = Some(98.0);
-    gpu.core_c0_pct = vec![70.0, 20.0];
+    set_cpu_activity(&mut gpu, &[70.0, 20.0]);
     let gpu_report = DiagnosticEngine::evaluate(&gpu);
     assert!(gpu_report.gpu_bound);
     assert_eq!(gpu_report.verdict_id, "gpu_bound");
     assert!(!gpu_report.findings.is_empty());
 
-    gpu.core_c0_pct = vec![75.0, 20.0];
+    set_cpu_activity(&mut gpu, &[75.0, 20.0]);
     let non_gpu = DiagnosticEngine::evaluate(&gpu);
     assert!(!non_gpu.gpu_bound);
 
@@ -183,4 +312,35 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
     assert_eq!(hooked.findings.len(), 1);
     assert_eq!(hooked.findings[0].rule_id, "pmu.dtlb_pressure");
     assert_eq!(hooked.verified_healthy.len(), 1);
+}
+#[test]
+fn configured_thresholds_cannot_weaken_hard_floors_or_invent_activity() {
+    let mut input = active_base_input();
+    input.config.advisor.min_samples = 0;
+    input.config.advisor.min_avg_c0_pct = 0.0;
+    input.config.advisor.min_inst_per_sec = 0.0;
+    input.sample_count = 9;
+    assert!(!DiagnosticEngine::evaluate(&input).ready);
+    input.sample_count = 10;
+    input.avg_c0_pct = 9.9;
+    input.inst_per_sec = 1.49e9;
+    assert!(!DiagnosticEngine::evaluate(&input).ready);
+    input.avg_c0_pct = 80.0;
+    input.available_metrics.retain(|m| m != "avg_c0_pct");
+    assert!(!DiagnosticEngine::evaluate(&input).ready);
+    input.available_metrics.push("avg_c0_pct".into());
+    input.avg_c0_pct = f64::NAN;
+    assert!(!DiagnosticEngine::evaluate(&input).ready);
+}
+
+#[test]
+fn gpu_headroom_requires_measured_cpu_coverage() {
+    let mut input = active_base_input();
+    input.gpu_3d_pct = Some(98.0);
+    input.core_c0_pct = vec![20.0, 30.0];
+    assert!(!DiagnosticEngine::evaluate(&input).gpu_bound);
+    set_cpu_activity(&mut input, &[20.0, 30.0]);
+    assert!(DiagnosticEngine::evaluate(&input).gpu_bound);
+    input.cpu_topology[1].logical_cpu = input.cpu_topology[0].logical_cpu;
+    assert!(!DiagnosticEngine::evaluate(&input).gpu_bound);
 }

@@ -27,7 +27,7 @@ fn cli_parses_headless_flags() {
     .expect("CLI flags should parse");
     assert!(cli.headless);
     assert!(cli.no_pmu);
-    assert_eq!(cli.preset, "tlb-only");
+    assert_eq!(cli.preset.as_deref(), Some("tlb-only"));
     assert_eq!(cli.duration, 1);
     assert_eq!(cli.interval, Some(5));
     assert_eq!(cli.warmup, Some(2));
@@ -43,4 +43,11 @@ fn cli_print_presets_returns_ok() {
     let cli = Cli::try_parse_from(["zen2top", "--print-presets"]).expect("should parse");
     let code = run(cli).expect("--print-presets should succeed");
     assert_eq!(code, HeadlessExitCode::Ok);
+}
+
+#[test]
+fn omitted_preset_preserves_configuration_and_zero_duration_is_invalid() {
+    let cli = Cli::try_parse_from(["zen2top", "--headless", "--no-pmu"]).unwrap();
+    assert!(cli.preset.is_none());
+    assert!(Cli::try_parse_from(["zen2top", "--headless", "--duration", "0"]).is_err());
 }

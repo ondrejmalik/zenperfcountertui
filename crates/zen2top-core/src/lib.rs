@@ -43,93 +43,26 @@ impl HeadlessExitCode {
 pub struct PresetSummary {
     pub slug: String,
     pub display_name: String,
+    pub packs: Vec<packs::MetricPack>,
     pub core_pmc_slots: u8,
     pub mux_groups: u8,
 }
 
-/// Returns the 6 canonical quick presets defined in `AGENTS.md` §3.2.
+/// Returns the six canonical quick presets and their actual bin-packing metadata.
 pub fn canonical_presets() -> Vec<PresetSummary> {
-    vec![
-        PresetSummary {
-            slug: "full".to_string(),
-            display_name: "Full".to_string(),
-            core_pmc_slots: 18,
-            mux_groups: 3,
-        },
-        PresetSummary {
-            slug: "kitchen-sink".to_string(),
-            display_name: "Kitchen Sink".to_string(),
-            core_pmc_slots: 24,
-            mux_groups: 4,
-        },
-        PresetSummary {
-            slug: "balanced".to_string(),
-            display_name: "Balanced Daily".to_string(),
-            core_pmc_slots: 12,
-            mux_groups: 2,
-        },
-        PresetSummary {
-            slug: "tlb-only".to_string(),
-            display_name: "TLB-Only".to_string(),
-            core_pmc_slots: 6,
-            mux_groups: 1,
-        },
-        PresetSummary {
-            slug: "mem-ccx-lab".to_string(),
-            display_name: "Mem + CCX Lab".to_string(),
-            core_pmc_slots: 6,
-            mux_groups: 1,
-        },
-        PresetSummary {
-            slug: "micro-arch".to_string(),
-            display_name: "Micro-Arch".to_string(),
-            core_pmc_slots: 6,
-            mux_groups: 1,
-        },
-    ]
-}
-
-/// Minimal `config.toml` bootstrap settings (expanded by `G-01`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct BootstrapConfig {
-    pub calibrated: bool,
-    pub default_preset: String,
-    pub uops_per_inst: f64,
-}
-
-impl Default for BootstrapConfig {
-    fn default() -> Self {
-        Self {
-            calibrated: false,
-            default_preset: "balanced".to_string(),
-            uops_per_inst: 1.15,
-        }
-    }
-}
-
-/// Parse a `BootstrapConfig` from TOML text with safe defaults.
-pub fn parse_bootstrap_config(input: &str) -> anyhow::Result<BootstrapConfig> {
-    Ok(toml::from_str(input)?)
-}
-
-/// Top-level metadata block for `zen2top --headless` JSON (`schema_version: 1`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HeadlessMeta {
-    pub schema_version: u32,
-    pub zen2top_version: String,
-    pub preset: String,
-    pub no_pmu: bool,
-    pub duration_sec: u64,
-    pub sample_count: u64,
-    pub evidence_gate_passed: bool,
-    pub evidence_gate_reason: String,
-}
-
-/// Machine-readable report envelope emitted by `zen2top --headless`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HeadlessReport {
-    pub meta: HeadlessMeta,
+    packs::PresetId::ALL
+        .into_iter()
+        .map(|preset| {
+            let plan = preset.plan();
+            PresetSummary {
+                slug: preset.slug().to_string(),
+                display_name: preset.display_name().to_string(),
+                packs: plan.selected_packs,
+                core_pmc_slots: plan.core_slots,
+                mux_groups: plan.mux_groups,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -152,9 +85,17 @@ mod tests {
                 "micro-arch",
             ]
         );
-        for preset in &presets {
-            assert_eq!(preset.core_pmc_slots % 6, 0);
-            assert_eq!(preset.core_pmc_slots / 6, preset.mux_groups);
+        for (preset, (slots, groups)) in
+            presets
+                .iter()
+                .zip([(18, 3), (24, 4), (12, 2), (6, 1), (6, 1), (6, 1)])
+        {
+            assert_eq!(preset.core_pmc_slots, slots);
+            assert_eq!(preset.mux_groups, groups);
+            assert_eq!(
+                preset.packs,
+                packs::resolve_preset(&preset.slug).unwrap().packs()
+            );
         }
     }
 
@@ -164,37 +105,5 @@ mod tests {
         assert_eq!(HeadlessExitCode::RuntimeError.as_i32(), 1);
         assert_eq!(HeadlessExitCode::TargetUnavailable.as_i32(), 2);
         assert_eq!(HeadlessExitCode::PmcContention.as_i32(), 3);
-    }
-
-    #[test]
-    fn bootstrap_config_round_trips_with_defaults() {
-        let cfg = parse_bootstrap_config("").expect("empty TOML should use defaults");
-        assert!(!cfg.calibrated);
-        assert_eq!(cfg.default_preset, "balanced");
-        assert!((cfg.uops_per_inst - 1.15).abs() < f64::EPSILON);
-
-        let serialized = toml::to_string(&cfg).expect("TOML serialization succeeds");
-        let parsed = parse_bootstrap_config(&serialized).expect("round-trip TOML parses");
-        assert_eq!(cfg, parsed);
-    }
-
-    #[test]
-    fn headless_report_serializes_schema_version_one() {
-        let report = HeadlessReport {
-            meta: HeadlessMeta {
-                schema_version: HEADLESS_SCHEMA_VERSION,
-                zen2top_version: env!("CARGO_PKG_VERSION").to_string(),
-                preset: "balanced".to_string(),
-                no_pmu: true,
-                duration_sec: 1,
-                sample_count: 0,
-                evidence_gate_passed: false,
-                evidence_gate_reason: "insufficient_samples".to_string(),
-            },
-        };
-        let json = serde_json::to_string(&report).expect("JSON serialization succeeds");
-        let back: HeadlessReport = serde_json::from_str(&json).expect("JSON deserializes");
-        assert_eq!(back.meta.schema_version, 1);
-        assert_eq!(back, report);
     }
 }

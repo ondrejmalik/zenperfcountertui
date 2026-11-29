@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync kind and size labels using the trusted base-branch policy."""
+"""Sync kind labels using the trusted base-branch policy."""
 from __future__ import annotations
 
 import json
@@ -7,11 +7,6 @@ import os
 import re
 import subprocess
 import sys
-
-if __package__:
-    from .diff_size import LARGE, SOFT_CAP, measure_diff
-else:
-    from diff_size import LARGE, SOFT_CAP, measure_diff
 
 KIND_LABELS = ("bug", "feature", "perf", "parity", "tooling", "docs")
 CHECKED_RE = re.compile(r"^\s*-\s*\[[xX]\]\s*([a-z]+)\s*:", re.MULTILINE)
@@ -39,9 +34,7 @@ def main() -> int:
         print(f"pr_labels: PR #{pr_num} advanced. A newer run will handle it.")
         return 0
     selected = set(parse_checked_kinds(pr["body"] or ""))
-    if measure_diff(base, head).production > SOFT_CAP:
-        selected.add(LARGE)
-    managed = set(KIND_LABELS) | {LARGE}
+    managed = set(KIND_LABELS) | {"size/large"}
     existing = {label["name"] for label in pr["labels"]} & managed
     edits = []
     for labels, flag in ((selected - existing, "--add-label"), (existing - selected, "--remove-label")):

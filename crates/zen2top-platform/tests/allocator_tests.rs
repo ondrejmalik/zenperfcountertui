@@ -190,3 +190,44 @@ fn rminject_guardrails_block_protected_and_lock_large_without_privilege_or_ram()
     assert!(!blocked.rminject_eligibility.can_relaunch);
     assert_eq!(blocked.rminject_eligibility.recommended_huge_gib, 0);
 }
+
+#[test]
+fn loaded_crt_without_allocation_imports_is_not_eligible() {
+    let report = classify_layer1(&AllocatorObservation {
+        modules: vec![mod_only("ucrtbase.dll")],
+        ..Default::default()
+    });
+    assert_eq!(report.kind, AllocatorKind::UnknownFallback);
+    assert!(!report.rminject_eligibility.can_relaunch);
+    assert_eq!(report.matched_module.as_deref(), Some("ucrtbase.dll"));
+}
+
+#[test]
+fn large_page_recommendation_requires_observed_ram_budget_and_working_set() {
+    let base = AllocatorObservation {
+        has_crt_malloc: true,
+        has_lock_memory_privilege: true,
+        ws_mib: 1024.0,
+        avail_phys_pct: 25.0,
+        total_ram_gib: 4.0,
+        ..Default::default()
+    };
+    for total_ram_gib in [0.0, 4.0, f64::NAN, f64::INFINITY] {
+        let report = classify_layer1(&AllocatorObservation {
+            total_ram_gib,
+            ..base.clone()
+        });
+        let eligibility = report.rminject_eligibility;
+        assert!(eligibility.can_relaunch);
+        assert_eq!(eligibility.max_safe_gib, 0);
+        assert_eq!(eligibility.recommended_huge_gib, 0);
+        assert_eq!(eligibility.recommended_mode, RminjectMode::Standard);
+        assert!(!eligibility.warnings.is_empty());
+    }
+    let report = classify_layer1(&AllocatorObservation {
+        ws_mib: 0.0,
+        total_ram_gib: 32.0,
+        ..base
+    });
+    assert_eq!(report.rminject_eligibility.recommended_huge_gib, 0);
+}

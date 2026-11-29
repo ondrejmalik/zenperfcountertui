@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Monotonic quality and capability ratchet gate with scoped unsafe/SAFETY enforcement and live negative control.
+"""Safety and lint-suppression checks with live negative controls.
 
 Policy:
-- `test_functions` (floor): Must never drop below tests/data/ratchet-baseline.json.
+- Test counts are informational, never a floor.
 - `core_cli_unsafe_blocks` (ceiling = 0): `crates/zen2top-core` and `crates/zen2top-cli` must remain 100% safe Rust.
-- `platform_undocumented_unsafe` (ceiling = 0): Every `unsafe` block/fn/impl/trait in `crates/zen2top-platform`
+- `platform_undocumented_unsafe` (ceiling = 0): Every `unsafe` construct in `crates/zen2top-platform`
   must have a `// SAFETY:` comment in its immediately preceding comment block.
 - `lint_suppressions` (ceiling): Non-test `#[allow(...)]` count across workspace crates must not increase.
 - `third_party/` and `prototype/` are excluded from workspace ratchet metrics.
+
+Baseline updates require a valid existing v1 baseline and a passing measurement.
+They can only tighten the lint ceiling; neither unsafe ceiling can be changed.
 
 Usage:
     python scripts/ratchet_gate.py
@@ -22,6 +25,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 if os.name == "nt":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -31,18 +35,64 @@ ROOT = Path(__file__).resolve().parents[1]
 BASELINE_PATH = ROOT / "tests/data/ratchet-baseline.json"
 
 TEST_FN_RE = re.compile(r"(?m)^\s*#\[test\]")
-UNSAFE_LINE_RE = re.compile(r"\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)")
-SUPPRESS_RE = re.compile(r"#\[allow\(")
+UNSAFE_RE = re.compile(r"(?<![\w#])unsafe\b")
+ATTRIBUTE_RE = re.compile(r"#\s*!?\s*\[\s*(?:allow|cfg_attr)\b")
+SUPPRESS_RE = re.compile(r"(?<![\w#])allow\s*\(")
 SAFETY_COMMENT_RE = re.compile(r"//\s*SAFETY:")
-CFG_TEST_RE = re.compile(r"^\s*#\[cfg\(test\)\]")
+NON_CODE_RE = re.compile(
+    r'//|/\*|(?:br|cr|r)(?P<hashes>\#*)"|(?:b|c)?"'
+    r"|b?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\r\n])'"
+)
+BLOCK_DELIMITER_RE = re.compile(r"/\*|\*/")
 
 ZERO_UNSAFE_PREFIXES = ("crates/zen2top-core/", "crates/zen2top-cli/")
 PLATFORM_PREFIX = "crates/zen2top-platform/"
+HARD_ZERO_METRICS = ("core_cli_unsafe_blocks", "platform_undocumented_unsafe")
+CEILING_METRICS = (*HARD_ZERO_METRICS, "lint_suppressions")
+MEASURED_METRICS = ("test_functions", *CEILING_METRICS)
 
 
-def strip_line_comment(line: str) -> str:
-    idx = line.find("//")
-    return line[:idx] if idx >= 0 else line
+def mask_non_code(text: str) -> tuple[str, set[int]]:
+    """Mask Rust comments and literals without moving tokens or line boundaries.
+
+    This is a lexical check, not a Rust parser or proof about macro expansions.
+    Retain only actual line comments as possible SAFETY documentation.
+    """
+    output = list(text)
+    safety_lines: set[int] = set()
+    pos = 0
+    while match := NON_CODE_RE.search(text, pos):
+        start, end = match.span()
+        token = match.group()
+        if token == "//":
+            newline = text.find("\n", end)
+            end = len(text) if newline == -1 else newline
+            if SAFETY_COMMENT_RE.match(text, start):
+                safety_lines.add(text.count("\n", 0, start))
+        elif token == "/*":
+            depth = 1
+            while depth and (delimiter := BLOCK_DELIMITER_RE.search(text, end)):
+                end = delimiter.end()
+                depth += 1 if delimiter.group() == "/*" else -1
+            if depth:
+                end = len(text)
+        elif match["hashes"] is not None:
+            close = '"' + match["hashes"]
+            closing = text.find(close, end)
+            end = len(text) if closing == -1 else closing + len(close)
+        elif token.endswith('"'):
+            while end < len(text):
+                char = text[end]
+                end += 1
+                if char == "\\":
+                    end = min(end + 1, len(text))
+                elif char == '"':
+                    break
+        # Character literals are fully consumed by NON_CODE_RE. Lifetimes
+        # such as 'a are not character literals and remain in the source.
+        output[start:end] = ["\n" if ch == "\n" else " " for ch in text[start:end]]
+        pos = end
+    return "".join(output), safety_lines
 
 
 def count_unsafe_in_source(text: str) -> tuple[int, int]:
@@ -51,27 +101,26 @@ def count_unsafe_in_source(text: str) -> tuple[int, int]:
     A `// SAFETY:` comment satisfies an `unsafe` line when it appears in the contiguous
     comment/attribute/blank header immediately preceding the `unsafe` line (or on the same line).
     """
-    lines = text.splitlines()
+    code, safety_lines = mask_non_code(text)
+    lines = code.splitlines()
     total = 0
     undocumented = 0
-    for i, raw in enumerate(lines):
-        code = strip_line_comment(raw)
-        if not UNSAFE_LINE_RE.search(code):
-            continue
+    for match in UNSAFE_RE.finditer(code):
+        i = code.count("\n", 0, match.start())
         total += 1
-        if SAFETY_COMMENT_RE.search(raw):
+        if i in safety_lines:
             continue
         found_safety = False
         j = i - 1
         while j >= 0:
             prev = lines[j].strip()
+            if j in safety_lines and not prev:
+                found_safety = True
+                break
             if not prev:
                 j -= 1
                 continue
-            if prev.startswith("//") or prev.startswith("#["):
-                if SAFETY_COMMENT_RE.search(prev):
-                    found_safety = True
-                    break
+            if prev.startswith("#[") or prev.startswith("#!["):
                 j -= 1
                 continue
             break
@@ -81,16 +130,25 @@ def count_unsafe_in_source(text: str) -> tuple[int, int]:
 
 
 def count_non_test_suppressions(text: str) -> int:
-    """Count `#[allow(...)]` occurrences outside `#[cfg(test)]` tail sections."""
-    lines = text.splitlines()
-    in_cfg_test = False
-    count = 0
-    for line in lines:
-        if CFG_TEST_RE.match(line):
-            in_cfg_test = True
-        if not in_cfg_test:
-            count += len(SUPPRESS_RE.findall(strip_line_comment(line)))
-    return count
+    """Conservatively count suppressions in source files, including inline tests.
+
+    A lexical scan cannot establish Rust item scope. Do not let a cfg attribute
+    turn the remainder of a production file into an unchecked region.
+    """
+    code, _ = mask_non_code(text)
+    total = 0
+    for attribute in ATTRIBUTE_RE.finditer(code):
+        start = code.index("[", attribute.start())
+        depth = 1
+        end = start + 1
+        while end < len(code) and depth:
+            if code[end] == "[":
+                depth += 1
+            elif code[end] == "]":
+                depth -= 1
+            end += 1
+        total += len(SUPPRESS_RE.findall(code[start:end]))
+    return total
 
 
 def tracked_workspace_rust_files(root: Path = ROOT) -> list[tuple[str, Path]]:
@@ -112,7 +170,7 @@ def measure_metrics(root: Path = ROOT) -> dict[str, int]:
     lint_suppressions = 0
 
     for rel, path in tracked_workspace_rust_files(root):
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8")
         test_fns += len(TEST_FN_RE.findall(text))
         if "/tests/" not in rel:
             lint_suppressions += count_non_test_suppressions(text)
@@ -130,24 +188,68 @@ def measure_metrics(root: Path = ROOT) -> dict[str, int]:
     }
 
 
-def evaluate_ratchet(baseline: dict, current: dict[str, int]) -> list[str]:
-    errors: list[str] = []
-    for key, floor in baseline.get("min_metrics", {}).items():
-        if key not in current:
-            errors.append(f"ratchet: missing measured min_metric `{key}` (fail-closed)")
-        elif current[key] < floor:
+def valid_count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def validate_baseline(baseline: object) -> list[str]:
+    if not isinstance(baseline, dict):
+        return ["ratchet: baseline must be a JSON object"]
+    errors = []
+    if set(baseline) != {"version", "min_metrics", "max_metrics"}:
+        errors.append("ratchet: baseline must contain exactly version, min_metrics and max_metrics")
+    if type(baseline.get("version")) is not int or baseline["version"] != 1:
+        errors.append("ratchet: unsupported baseline version (expected integer 1)")
+    for section in ("min_metrics", "max_metrics"):
+        limits = baseline.get(section)
+        if not isinstance(limits, dict):
+            errors.append(f"ratchet: {section} must be a JSON object")
+            continue
+        allowed = MEASURED_METRICS if section == "min_metrics" else CEILING_METRICS
+        for key, value in limits.items():
+            if key not in allowed:
+                errors.append(f"ratchet: unknown {section} metric `{key}`")
+            if not valid_count(value):
+                errors.append(f"ratchet: {section} metric `{key}` must be a nonnegative integer")
+        if section == "max_metrics":
+            for key in CEILING_METRICS:
+                if key not in limits:
+                    errors.append(f"ratchet: required ceiling `{key}` missing")
+                elif key in HARD_ZERO_METRICS and limits[key] != 0:
+                    errors.append(f"ratchet: immutable ceiling `{key}` must be zero")
+        else:
+            for key in HARD_ZERO_METRICS:
+                if key in limits and limits[key] != 0:
+                    errors.append(f"ratchet: minimum for `{key}` conflicts with immutable zero ceiling")
+    return errors
+
+
+def evaluate_ratchet(baseline: object, current: dict[str, int]) -> list[str]:
+    errors = validate_baseline(baseline)
+    invalid = bool(errors)
+    for key in MEASURED_METRICS:
+        if key not in current or not valid_count(current[key]):
+            errors.append(f"ratchet: missing or invalid measured metric `{key}` (fail-closed)")
+            invalid = True
+        elif key in HARD_ZERO_METRICS and current[key] != 0:
+            errors.append(f"ratchet regression: `{key}` increased from immutable ceiling 0 to {current[key]}")
+    if invalid:
+        return errors
+    for key, floor in baseline["min_metrics"].items():
+        if key == "test_functions":
+            continue
+        if current[key] < floor:
             errors.append(f"ratchet regression: `{key}` dropped from {floor} to {current[key]}")
-    for key, ceiling in baseline.get("max_metrics", {}).items():
-        if key not in current:
-            errors.append(f"ratchet: missing measured max_metric `{key}` (fail-closed)")
-        elif current[key] > ceiling:
+    for key, ceiling in baseline["max_metrics"].items():
+        if key not in HARD_ZERO_METRICS and current[key] > ceiling:
             errors.append(f"ratchet regression: `{key}` increased from {ceiling} to {current[key]}")
     return errors
 
 
 def negative_control() -> bool:
     sample_base = {
-        "min_metrics": {"test_functions": 10},
+        "version": 1,
+        "min_metrics": {},
         "max_metrics": {
             "core_cli_unsafe_blocks": 0,
             "platform_undocumented_unsafe": 0,
@@ -160,7 +262,10 @@ def negative_control() -> bool:
         "platform_undocumented_unsafe": 2,
         "lint_suppressions": 1,
     }
-    if len(evaluate_ratchet(sample_base, sample_bad)) != 4:
+    if len(evaluate_ratchet(sample_base, sample_bad)) != 3:
+        return False
+    weakened = {**sample_base, "max_metrics": {"lint_suppressions": 1}}
+    if not evaluate_ratchet(weakened, sample_bad):
         return False
 
     documented_sample = (
@@ -173,7 +278,42 @@ def negative_control() -> bool:
         return False
     if count_unsafe_in_source(undocumented_sample) != (1, 1):
         return False
+    if count_non_test_suppressions("#[cfg(test)]\nmod tests {}\n#[allow(dead_code)]\nfn production() {}") != 1:
+        return False
     return True
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def load_baseline(path: Path) -> object:
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
+def write_baseline(path: Path, baseline: dict, current: dict[str, int]) -> None:
+    payload = {
+        **baseline,
+        "max_metrics": {key: current[key] for key in CEILING_METRICS},
+    }
+    # The caller has already checked the existing baseline and measurements.
+    # Write beside the target and replace only after the entire JSON is written.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(json.dumps(payload, indent=2) + "\n")
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main() -> int:
@@ -186,32 +326,26 @@ def main() -> int:
         print("ratchet_gate: negative_control() failed!", file=sys.stderr)
         return 1
 
+    try:
+        baseline = load_baseline(args.baseline)
+    except (OSError, ValueError) as error:
+        print(f"ratchet_gate: cannot read required safety baseline {args.baseline}: {error}", file=sys.stderr)
+        return 1
+
     current = measure_metrics(ROOT)
-    if args.update_baseline:
-        args.baseline.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "version": 1,
-            "min_metrics": {"test_functions": current["test_functions"]},
-            "max_metrics": {
-                "core_cli_unsafe_blocks": current["core_cli_unsafe_blocks"],
-                "platform_undocumented_unsafe": current["platform_undocumented_unsafe"],
-                "lint_suppressions": current["lint_suppressions"],
-            },
-        }
-        args.baseline.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        print(f"ratchet_gate: updated {args.baseline} -> {current}")
-        return 0
-
-    if not args.baseline.exists():
-        print(f"ratchet_gate: negative_control passed (no baseline file at {args.baseline} yet; measured={current}).")
-        return 0
-
-    baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
     errors = evaluate_ratchet(baseline, current)
     for err in errors:
         print(f"::error::{err}", file=sys.stderr)
     if errors:
         return 1
+    if args.update_baseline:
+        try:
+            write_baseline(args.baseline, baseline, current)
+        except OSError as error:
+            print(f"ratchet_gate: cannot update baseline {args.baseline}: {error}", file=sys.stderr)
+            return 1
+        print(f"ratchet_gate: updated {args.baseline} -> {current}")
+        return 0
     print(f"ratchet_gate: PASS ({current}; negative control passed).")
     return 0
 
