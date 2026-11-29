@@ -144,14 +144,17 @@ def isolate_passing_subset(prs: list[dict]) -> list[dict]:
     mid = len(prs) // 2
     left = isolate_passing_subset(prs[:mid])
     right = isolate_passing_subset(prs[mid:])
+    if not left or not right:
+        return left or right
     combined = left + right
-    if combined and len(combined) < len(prs):
-        ok2, log2 = test_subset(combined)
-        if ok2:
+    # The full set has already failed. Only test a strictly smaller candidate.
+    if len(combined) < len(prs):
+        ok, log = test_subset(combined)
+        if ok:
             return combined
-        print(f"Right-side PRs conflict with {[p['number'] for p in left]}: {log2}")
-        return left
-    return combined
+    print(f"Combined subset {[p['number'] for p in combined]} failed; "
+          f"keeping verified left subset {[p['number'] for p in left]}: {log}")
+    return left
 
 
 def main() -> int:
