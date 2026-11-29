@@ -298,7 +298,7 @@ impl<B: PmuBackend> ResumeGuard<'_, B> {
                 "PMU post-resume state check failed: primary backend is not running."
             );
             Ok(())
-        });
+        })();
         if let Err(error) = &result {
             self.coordinator.last_resume_error = Some(format!("{error:#}"));
         }
