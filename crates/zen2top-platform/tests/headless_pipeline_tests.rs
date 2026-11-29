@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use zen2top_platform::allocator::{AllocatorObservation, ObservedModule};
 use zen2top_platform::core::baseline::{
@@ -203,6 +204,238 @@ fn sample(t: u64, interval: u64, core: Option<&str>, l3: Option<&str>) -> PmuSam
         interval_sec: interval,
         raw_csv_core: core.map(str::to_owned),
         raw_csv_l3: l3.map(str::to_owned),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LifecycleFault {
+    Error,
+    Panic,
+}
+
+fn fail_lifecycle(fault: Option<LifecycleFault>, stage: &'static str) -> anyhow::Result<()> {
+    match fault {
+        None => Ok(()),
+        Some(LifecycleFault::Error) => Err(std::io::Error::other(stage).into()),
+        Some(LifecycleFault::Panic) => std::panic::panic_any(stage),
+    }
+}
+
+#[derive(Default)]
+struct LifecycleBackend {
+    acquired: bool,
+    running: bool,
+    start_fault: Option<LifecycleFault>,
+    poll_fault: Option<LifecycleFault>,
+    stop_fault: Option<LifecycleFault>,
+    stop_leaves_running: bool,
+    stop_check_panics: bool,
+    samples: VecDeque<PmuSample>,
+    calls: Vec<&'static str>,
+}
+
+impl PmuBackend for LifecycleBackend {
+    fn start(&mut self) -> anyhow::Result<()> {
+        self.calls.push("start");
+        self.acquired = true;
+        fail_lifecycle(self.start_fault, "start failure")?;
+        self.running = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        self.calls.push("stop");
+        fail_lifecycle(self.stop_fault, "stop failure")?;
+        if self.stop_leaves_running {
+            return Ok(());
+        }
+        self.acquired = false;
+        self.running = false;
+        Ok(())
+    }
+
+    fn pause(&mut self) -> anyhow::Result<()> {
+        panic!("capture must not pause")
+    }
+
+    fn resume(&mut self) -> anyhow::Result<()> {
+        panic!("capture must not resume")
+    }
+
+    fn is_running(&self) -> bool {
+        if self.stop_check_panics && self.calls.last() == Some(&"stop") {
+            panic!("stop state check failure");
+        }
+        self.running
+    }
+
+    fn poll_sample(&mut self) -> anyhow::Result<Option<PmuSample>> {
+        self.calls.push("poll");
+        fail_lifecycle(self.poll_fault, "poll failure")?;
+        Ok(self.samples.pop_front())
+    }
+}
+
+fn lifecycle_request() -> CaptureRequest {
+    CaptureRequest {
+        duration_sec: 2,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn capture_preserves_start_and_poll_failures_and_attempts_stop_once() {
+    use LifecycleFault::{Error, Panic};
+    let req = lifecycle_request();
+    for (start_fault, poll_fault, primary, calls) in [
+        (Some(Error), None, "start failure", &["start", "stop"][..]),
+        (Some(Panic), None, "start failure", &["start", "stop"][..]),
+        (
+            None,
+            Some(Error),
+            "poll failure",
+            &["start", "poll", "stop"][..],
+        ),
+        (
+            None,
+            Some(Panic),
+            "poll failure",
+            &["start", "poll", "stop"][..],
+        ),
+    ] {
+        for stop_fault in [None, Some(Error), Some(Panic)] {
+            let mut coordinator = PmuCoordinator::new(LifecycleBackend {
+                start_fault,
+                poll_fault,
+                stop_fault,
+                ..Default::default()
+            });
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                run_headless_capture(&req, Some(&mut coordinator), None, None)
+            }));
+            if start_fault.or(poll_fault) == Some(Panic) {
+                let panic = result.unwrap_err();
+                assert_eq!(panic.downcast_ref::<&str>(), Some(&primary));
+            } else {
+                let error = result.unwrap().unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+                    primary
+                );
+                assert_eq!(
+                    format!("{error:#}").contains("stop failure"),
+                    stop_fault.is_some()
+                );
+            }
+            let expected_stop_error = match stop_fault {
+                None => None,
+                Some(Error) => Some("stop failure"),
+                Some(Panic) => Some("PMU stop panicked: stop failure"),
+            };
+            assert_eq!(coordinator.last_stop_error(), expected_stop_error);
+            assert_eq!(coordinator.backend().calls, calls);
+            assert_eq!(coordinator.backend().acquired, stop_fault.is_some());
+            assert_eq!(
+                coordinator.backend().is_running(),
+                start_fault.is_none() && stop_fault.is_some()
+            );
+            assert!(!coordinator.is_burst_active());
+        }
+    }
+}
+
+#[test]
+fn capture_stops_once_on_completion_and_reports_stop_failure() {
+    for (duration_sec, expected_calls) in [
+        (1, &["start", "poll", "stop"][..]),
+        (2, &["start", "poll", "poll", "stop"][..]),
+    ] {
+        for stop_fault in [None, Some(LifecycleFault::Error)] {
+            let req = CaptureRequest {
+                duration_sec,
+                ..lifecycle_request()
+            };
+            let mut coordinator = PmuCoordinator::new(LifecycleBackend {
+                samples: [sample(1000, 1, Some(FIXED), None)].into_iter().collect(),
+                stop_fault,
+                ..Default::default()
+            });
+            let result = run_headless_capture(&req, Some(&mut coordinator), None, None);
+            if stop_fault.is_some() {
+                assert!(format!("{:#}", result.unwrap_err()).contains("stop failure"));
+            } else {
+                let (code, report) = result.unwrap();
+                assert_eq!(code, HeadlessExitCode::Ok);
+                assert_eq!(report.meta.sample_count, 1);
+                assert_eq!(report.summary.ipc, 2.0);
+            }
+            assert_eq!(coordinator.backend().calls, expected_calls);
+            assert_eq!(coordinator.backend().acquired, stop_fault.is_some());
+            assert_eq!(
+                coordinator.last_stop_error(),
+                stop_fault.map(|_| "stop failure")
+            );
+        }
+    }
+}
+
+#[test]
+fn capture_detects_failed_stop_postcondition_without_masking_primary_failure() {
+    for (duration_sec, poll_fault, calls) in [
+        (1, None, &["start", "poll", "stop"][..]),
+        (2, None, &["start", "poll", "poll", "stop"][..]),
+        (
+            2,
+            Some(LifecycleFault::Error),
+            &["start", "poll", "stop"][..],
+        ),
+        (
+            2,
+            Some(LifecycleFault::Panic),
+            &["start", "poll", "stop"][..],
+        ),
+    ] {
+        for stop_check_panics in [false, true] {
+            let req = CaptureRequest {
+                duration_sec,
+                ..lifecycle_request()
+            };
+            let mut coordinator = PmuCoordinator::new(LifecycleBackend {
+                samples: [sample(1000, 1, Some(FIXED), None)].into_iter().collect(),
+                poll_fault,
+                stop_leaves_running: !stop_check_panics,
+                stop_check_panics,
+                ..Default::default()
+            });
+            let expected = if stop_check_panics {
+                "PMU stop panicked: stop state check failure"
+            } else {
+                "Primary PMU backend is still running after stop."
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                run_headless_capture(&req, Some(&mut coordinator), None, None)
+            }));
+            if poll_fault == Some(LifecycleFault::Panic) {
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"poll failure")
+                );
+            } else {
+                let error = result.unwrap().unwrap_err();
+                assert!(format!("{error:#}").contains(expected));
+                if poll_fault == Some(LifecycleFault::Error) {
+                    assert_eq!(
+                        error.downcast_ref::<std::io::Error>().unwrap().to_string(),
+                        "poll failure"
+                    );
+                }
+            }
+            assert_eq!(coordinator.last_stop_error(), Some(expected));
+            assert_eq!(coordinator.backend().calls, calls);
+            assert_eq!(coordinator.backend().acquired, !stop_check_panics);
+            assert_eq!(coordinator.backend().running, !stop_check_panics);
+        }
     }
 }
 

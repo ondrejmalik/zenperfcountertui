@@ -911,7 +911,6 @@ fn collect_pmu<B: PmuBackend>(
         .duration_sec
         .checked_mul(1000)
         .context("capture duration overflows milliseconds")?;
-    coordinator.start()?;
     let mut core_rows: BTreeMap<usize, CoreCsvRow> = BTreeMap::new();
     let mut l3_rows: BTreeMap<usize, CcxL3Row> = BTreeMap::new();
     let mut l3_complete = true;
@@ -924,7 +923,7 @@ fn collect_pmu<B: PmuBackend>(
         interval_sec: 1.0,
         topology,
     };
-    let result = (|| -> anyhow::Result<()> {
+    coordinator.with_capture(|coordinator| {
         while elapsed_ms < duration_ms {
             let Some(sample) = coordinator.poll_sample()? else {
                 break;
@@ -1009,18 +1008,7 @@ fn collect_pmu<B: PmuBackend>(
             sample_count += 1;
         }
         Ok(())
-    })();
-    let stop = coordinator.stop();
-    match (result, stop) {
-        (Err(capture), Err(stop)) => {
-            let message =
-                format!("Capture failed: {capture:#}; stop PMU capture also failed: {stop:#}");
-            return Err(capture.context(message));
-        }
-        (Err(capture), Ok(())) => return Err(capture),
-        (Ok(()), Err(stop)) => return Err(stop.context("stop PMU capture")),
-        (Ok(()), Ok(())) => {}
-    }
+    })?;
     let measured = measured as f64;
     let base_mhz = req.config.base_mhz;
     let mut per_cpu: Vec<_> = core_rows.into_values().collect();

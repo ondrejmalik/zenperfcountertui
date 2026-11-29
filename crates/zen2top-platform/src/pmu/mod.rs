@@ -3,6 +3,7 @@
 pub mod contention;
 
 use serde::{Deserialize, Serialize};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// One raw PMU telemetry sample emitted by a `PmuBackend`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,8 @@ pub struct BurstResult {
 /// Hardware/OS PMU streaming backend abstraction (e.g., `AMDuProfPcm`).
 pub trait PmuBackend: Send {
     fn start(&mut self) -> anyhow::Result<()>;
+    /// Releases owned resources, including those acquired by an unsuccessful start.
+    /// Must be safe even when `is_running()` is false.
     fn stop(&mut self) -> anyhow::Result<()>;
     fn pause(&mut self) -> anyhow::Result<()>;
     fn resume(&mut self) -> anyhow::Result<()>;
@@ -61,6 +64,7 @@ pub struct PmuCoordinator<B: PmuBackend> {
     backend: B,
     burst_active: bool,
     last_resume_error: Option<String>,
+    last_stop_error: Option<String>,
 }
 
 impl<B: PmuBackend> PmuCoordinator<B> {
@@ -70,6 +74,7 @@ impl<B: PmuBackend> PmuCoordinator<B> {
             backend,
             burst_active: false,
             last_resume_error: None,
+            last_stop_error: None,
         }
     }
 
@@ -78,12 +83,36 @@ impl<B: PmuBackend> PmuCoordinator<B> {
         if self.burst_active {
             anyhow::bail!("Cannot start primary PMU backend while a diagnostic burst is active.");
         }
-        self.backend.start()
+        self.last_stop_error = None;
+        let mut guard = StopGuard::new(self);
+        match guard.coordinator.backend.start() {
+            Ok(()) => {
+                guard.armed = false;
+                Ok(())
+            }
+            Err(error) => guard.finish(Err(error)),
+        }
     }
 
-    /// Stops the underlying PMU backend.
+    /// Starts sampling for the duration of a capture, including error and unwind cleanup.
+    pub(crate) fn with_capture<T>(
+        &mut self,
+        capture: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.start()?;
+        let mut guard = StopGuard::new(self);
+        let result = capture(guard.coordinator);
+        guard.finish(result)
+    }
+
+    /// Stops the underlying PMU backend and checks the observable stop postcondition.
     pub fn stop(&mut self) -> anyhow::Result<()> {
-        self.backend.stop()
+        self.backend.stop()?;
+        anyhow::ensure!(
+            !self.backend.is_running(),
+            "Primary PMU backend is still running after stop."
+        );
+        Ok(())
     }
 
     /// Polls the next sample from the underlying PMU backend.
@@ -112,6 +141,12 @@ impl<B: PmuBackend> PmuCoordinator<B> {
     /// Most recent failed resume, including one attempted during panic unwind.
     pub fn last_resume_error(&self) -> Option<&str> {
         self.last_resume_error.as_deref()
+    }
+
+    /// Most recent failed capture cleanup, including during panic unwind.
+    /// Cleared when a new start is attempted.
+    pub fn last_stop_error(&self) -> Option<&str> {
+        self.last_stop_error.as_deref()
     }
 
     /// Executes a diagnostic burst while ensuring the primary PMU backend is paused.
@@ -161,6 +196,61 @@ impl<B: PmuBackend> PmuCoordinator<B> {
                 Err(burst.context(message))
             }
         }
+    }
+}
+
+struct StopGuard<'a, B: PmuBackend> {
+    coordinator: &'a mut PmuCoordinator<B>,
+    armed: bool,
+}
+
+impl<'a, B: PmuBackend> StopGuard<'a, B> {
+    fn new(coordinator: &'a mut PmuCoordinator<B>) -> Self {
+        Self {
+            coordinator,
+            armed: true,
+        }
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        if !std::mem::take(&mut self.armed) {
+            return Ok(());
+        }
+        // A cleanup panic must not replace the primary error or abort an ongoing unwind.
+        let result =
+            catch_unwind(AssertUnwindSafe(|| self.coordinator.stop())).unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                Err(anyhow::anyhow!("PMU stop panicked: {message}"))
+            });
+        if let Err(error) = &result {
+            self.coordinator.last_stop_error = Some(format!("{error:#}"));
+        }
+        result
+    }
+
+    fn finish<T>(&mut self, result: anyhow::Result<T>) -> anyhow::Result<T> {
+        match (result, self.stop()) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(stop)) => Err(stop.context("stop PMU capture")),
+            (Err(primary), Err(stop)) => {
+                let message = format!(
+                    "PMU operation failed: {primary:#}; stop PMU capture also failed: {stop:#}"
+                );
+                Err(primary.context(message))
+            }
+        }
+    }
+}
+
+impl<B: PmuBackend> Drop for StopGuard<'_, B> {
+    fn drop(&mut self) {
+        // Explicit completion reports cleanup errors; unwind retains them on the coordinator.
+        let _ = self.stop();
     }
 }
 
