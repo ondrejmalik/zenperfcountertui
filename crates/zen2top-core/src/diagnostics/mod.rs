@@ -457,9 +457,12 @@ impl DiagnosticEngine {
                 evidence_gate_reason: reason.clone(),
                 verdict_id: "insufficient_data".into(),
                 verdict_label: "Insufficient Data".into(),
-                proof: format!(
-                    "Waiting for {min_samples} samples ({}/{min_samples}).",
-                    input.sample_count
+                proof: append_retiring_status(
+                    format!(
+                        "Waiting for {min_samples} samples ({}/{min_samples}).",
+                        input.sample_count
+                    ),
+                    input,
                 ),
                 winning_stall_line: reason,
                 inactive_rules,
@@ -479,7 +482,7 @@ impl DiagnosticEngine {
                 evidence_gate_reason: reason.clone(),
                 verdict_id: "insufficient_data".into(),
                 verdict_label: "Insufficient Data".into(),
-                proof: reason,
+                proof: append_retiring_status(reason, input),
                 winning_stall_line: "Workload mostly idle".into(),
                 inactive_rules,
                 ..DiagnosticReport::default()
@@ -488,33 +491,92 @@ impl DiagnosticEngine {
 
         let (mut findings, mut verified_healthy, mut signals) =
             (Vec::new(), Vec::new(), RuleSignals::default());
+        let mut preferred_finding = None;
         for rule in rules {
+            let first_new_finding = findings.len();
+            let previous_preferred_candidates = if preferred_finding.is_some() {
+                signals
+                    .preferred_verdict_id
+                    .as_deref()
+                    .zip(signals.preferred_proof.as_deref())
+                    .map(|(id, proof)| preferred_candidate_keys(&findings, id, proof))
+            } else {
+                None
+            };
+            let previous_verdict_id = signals.preferred_verdict_id.clone();
+            let previous_proof = signals.preferred_proof.clone();
+            let previous_label = signals.preferred_verdict_label.clone();
+            let previous_stall = signals.preferred_winning_stall.clone();
             rule(input, &mut findings, &mut verified_healthy, &mut signals);
+            let preferred_signal_changed = signals.preferred_verdict_id != previous_verdict_id
+                || signals.preferred_proof != previous_proof;
+            if preferred_signal_changed {
+                // These optional strings belong to the previous preferred signal unless this
+                // callback supplied replacements alongside its new verdict/proof.
+                if signals.preferred_verdict_id != previous_verdict_id
+                    && signals.preferred_verdict_label == previous_label
+                {
+                    signals.preferred_verdict_label = None;
+                }
+                if signals.preferred_winning_stall == previous_stall {
+                    signals.preferred_winning_stall = None;
+                }
+                preferred_finding = match (
+                    signals.preferred_verdict_id.as_deref(),
+                    signals.preferred_proof.as_deref(),
+                ) {
+                    (Some(id), Some(proof)) if !proof.trim().is_empty() => {
+                        preferred_finding_from_callback(&findings, first_new_finding, id, proof)
+                            .map(|index| findings[index].clone())
+                    }
+                    _ => None,
+                };
+            } else if let (Some(selected), Some(id), Some(proof)) = (
+                preferred_finding.as_ref(),
+                signals.preferred_verdict_id.as_deref(),
+                signals.preferred_proof.as_deref(),
+            ) {
+                // Callbacks can reorder or replace existing entries. Preserve the
+                // prior evidence only while no new exact or extension candidate appears.
+                // Compare candidate multiplicities so in-place mutations are covered too.
+                let current_candidates = preferred_candidate_keys(&findings, id, proof);
+                let has_new_candidate =
+                    previous_preferred_candidates
+                        .as_deref()
+                        .is_some_and(|previous| {
+                            has_new_preferred_candidate(previous, &current_candidates)
+                        });
+                if has_new_candidate || unique_finding_index(&findings, selected).is_none() {
+                    preferred_finding = None;
+                }
+            }
         }
+        let preferred_finding = preferred_finding
+            .as_ref()
+            .and_then(|finding| unique_finding_index(&findings, finding));
         let gpu_bound = findings.iter().any(|f| f.rule_id == "win32.gpu_bound");
-        let (verdict_id, verdict_label, winning_stall_line, proof) =
-            resolve_verdict(input, &findings, &verified_healthy, &signals, gpu_bound);
+        let (verdict_id, verdict_label, winning_stall_line, proof, selected_finding) =
+            resolve_verdict(
+                input,
+                &findings,
+                &verified_healthy,
+                &signals,
+                gpu_bound,
+                preferred_finding,
+            );
         let needs_anchor = !matches!(
             verdict_id.as_str(),
             "win32_only_clear" | "insufficient_data" | "no_bottleneck_identified"
         );
         let matching = if needs_anchor {
-            findings
-                .iter()
-                .position(|f| {
-                    finding_verdict(f) == Some(verdict_id.as_str())
-                        && f.why == proof
-                        && matches!(f.severity, Severity::Hi | Severity::Md)
-                })
-                .or_else(|| {
-                    findings.iter().position(|f| {
-                        f.is_primary_anchor
-                            && signals.preferred_verdict_id.as_deref() == Some(verdict_id.as_str())
-                    })
-                })
+            selected_finding.filter(|index| *index < findings.len())
         } else {
             None
         };
+        let proof = matching.map_or_else(
+            || append_retiring_status(proof, input),
+            |index| selected_finding_proof(&findings[index], input),
+        );
         for (index, finding) in findings.iter_mut().enumerate() {
             finding.is_primary_anchor = matching == Some(index);
         }
@@ -651,20 +713,164 @@ fn finding_verdict(finding: &Finding) -> Option<&'static str> {
     })
 }
 
+fn retiring_status(input: &DiagnosticInput) -> String {
+    if !input.has_metric("retiring_pct") {
+        return "Retiring unavailable".into();
+    }
+
+    let (approximation, qualifier) = if input.retiring_exact {
+        ("", "exact")
+    } else {
+        ("~", "estimated")
+    };
+    format!(
+        "Retiring {approximation}{:.1}% ({qualifier})",
+        input.retiring_pct
+    )
+}
+
+fn append_retiring_status(proof: String, input: &DiagnosticInput) -> String {
+    format!("{proof}; {}", retiring_status(input))
+}
+
+fn selected_finding_evidence(finding: &Finding) -> String {
+    let observed = finding
+        .observed_metrics
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = name.trim();
+            let value = value.trim();
+            (!name.is_empty() && !value.is_empty() && !value.eq_ignore_ascii_case("unavailable"))
+                .then(|| format!("{name}: {value}"))
+        })
+        .collect::<Vec<_>>();
+    let evidence = if observed.is_empty() {
+        let key_metric = finding.key_metric.trim();
+        if key_metric.is_empty() || key_metric.eq_ignore_ascii_case("unavailable") {
+            "no observed winning metric available".into()
+        } else {
+            format!("key metric: {key_metric}")
+        }
+    } else {
+        observed.join(" | ")
+    };
+    evidence
+}
+
+fn selected_finding_proof(finding: &Finding, input: &DiagnosticInput) -> String {
+    format!(
+        "Selected finding \"{}\": Observed: {}; {}",
+        finding.title,
+        selected_finding_evidence(finding),
+        retiring_status(input)
+    )
+}
+
+fn is_exact_preferred_finding(finding: &Finding, verdict_id: &str, proof: &str) -> bool {
+    finding_verdict(finding) == Some(verdict_id)
+        && finding.why == proof
+        && matches!(finding.severity, Severity::Hi | Severity::Md)
+}
+
+fn is_compatible_preferred_extension(finding: &Finding, proof: &str) -> bool {
+    finding.is_primary_anchor
+        && finding_verdict(finding).is_none()
+        && (finding.why.is_empty() || finding.why == proof)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreferredCandidateKind {
+    Exact,
+    Extension,
+}
+
+fn preferred_candidate_keys(
+    findings: &[Finding],
+    verdict_id: &str,
+    proof: &str,
+) -> Vec<(PreferredCandidateKind, String)> {
+    findings
+        .iter()
+        .filter_map(|finding| {
+            if is_exact_preferred_finding(finding, verdict_id, proof) {
+                Some((PreferredCandidateKind::Exact, finding.rule_id.clone()))
+            } else if is_compatible_preferred_extension(finding, proof) {
+                Some((PreferredCandidateKind::Extension, finding.rule_id.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn has_new_preferred_candidate(
+    previous: &[(PreferredCandidateKind, String)],
+    current: &[(PreferredCandidateKind, String)],
+) -> bool {
+    // Multiplicity matters: two findings with the same rule id are still ambiguous.
+    let mut unmatched_previous = previous.to_vec();
+    current.iter().any(|candidate| {
+        if let Some(index) = unmatched_previous
+            .iter()
+            .position(|previous| previous == candidate)
+        {
+            unmatched_previous.swap_remove(index);
+            false
+        } else {
+            true
+        }
+    })
+}
+
+fn preferred_finding_from_callback(
+    findings: &[Finding],
+    first_new_finding: usize,
+    verdict_id: &str,
+    proof: &str,
+) -> Option<usize> {
+    let candidates = findings.iter().enumerate().skip(first_new_finding);
+    // Prefer a unique exact match. Two exact matches are ambiguous even when
+    // only one is marked primary.
+    let mut exact = candidates
+        .clone()
+        .filter(|(_, finding)| is_exact_preferred_finding(finding, verdict_id, proof));
+    if let Some((index, _)) = exact.next() {
+        return exact.next().is_none().then_some(index);
+    }
+
+    // Custom RuleEvaluator extensions may use an unmapped rule id and omit why.
+    let mut extensions =
+        candidates.filter(|(_, finding)| is_compatible_preferred_extension(finding, proof));
+    let (index, _) = extensions.next()?;
+    extensions.next().is_none().then_some(index)
+}
+
+fn unique_finding_index(findings: &[Finding], selected: &Finding) -> Option<usize> {
+    let mut matching = findings
+        .iter()
+        .enumerate()
+        .filter(|(_, finding)| *finding == selected);
+    let (index, _) = matching.next()?;
+    matching.next().is_none().then_some(index)
+}
+
 fn resolve_verdict(
     input: &DiagnosticInput,
     findings: &[Finding],
     healthy: &[HealthyCheck],
     signals: &RuleSignals,
     gpu_bound: bool,
-) -> (String, String, String, String) {
+    preferred_finding: Option<usize>,
+) -> (String, String, String, String, Option<usize>) {
     if gpu_bound {
-        if let Some(finding) = findings.iter().find(|f| f.rule_id == "win32.gpu_bound") {
+        if let Some(index) = findings.iter().position(|f| f.rule_id == "win32.gpu_bound") {
+            let finding = &findings[index];
             return (
                 "gpu_bound".into(),
                 verdict_meta("gpu_bound").label.into(),
-                finding.key_metric.clone(),
-                finding.why.clone(),
+                selected_finding_evidence(finding),
+                String::new(),
+                Some(index),
             );
         }
     }
@@ -674,11 +880,18 @@ fn resolve_verdict(
                 .preferred_verdict_label
                 .clone()
                 .unwrap_or_else(|| verdict_meta(id).label.into());
-            let stall = signals
-                .preferred_winning_stall
-                .clone()
-                .unwrap_or_else(|| label.clone());
-            return (id.clone(), label, stall, proof.clone());
+            let selected_finding = preferred_finding.filter(|index| *index < findings.len());
+            // A free-form stall string has no finding identity and cannot be
+            // reported as measured evidence when callback-local selection failed.
+            let stall = selected_finding
+                .map(|index| selected_finding_evidence(&findings[index]))
+                .unwrap_or_else(|| "Winning stall evidence unavailable".into());
+            let proof = if selected_finding.is_some() {
+                String::new()
+            } else {
+                "Preferred verdict evidence unavailable: no unique callback-local finding".into()
+            };
+            return (id.clone(), label, stall, proof, selected_finding);
         }
     }
     if !input.no_pmu {
@@ -741,13 +954,14 @@ fn resolve_verdict(
         if let Some((id, _, _, cpi, _, description)) = dominant {
             let matching = findings
                 .iter()
-                .filter(|f| {
-                    matches!(f.severity, Severity::Hi | Severity::Md)
-                        && (finding_verdict(f) == Some(id)
+                .enumerate()
+                .filter(|(_, finding)| {
+                    matches!(finding.severity, Severity::Hi | Severity::Md)
+                        && (finding_verdict(finding) == Some(id)
                             || (id == "memory_latency_bound"
-                                && finding_verdict(f) == Some("memory_bandwidth_queueing")))
+                                && finding_verdict(finding) == Some("memory_bandwidth_queueing")))
                 })
-                .min_by(|a, b| {
+                .min_by(|(_, a), (_, b)| {
                     let rank =
                         |f: &Finding| usize::from(f.rule_id == "pmu.dram_queueing_inflation");
                     rank(b)
@@ -755,13 +969,14 @@ fn resolve_verdict(
                         .then_with(|| a.severity.cmp(&b.severity))
                         .then_with(|| b.impact.total_cmp(&a.impact))
                 });
-            if let Some(finding) = matching {
+            if let Some((index, finding)) = matching {
                 let selected = finding_verdict(finding).expect("matching");
                 return (
                     selected.into(),
                     verdict_meta(selected).label.into(),
-                    finding.key_metric.clone(),
-                    finding.why.clone(),
+                    selected_finding_evidence(finding),
+                    String::new(),
+                    Some(index),
                 );
             }
             let proof =
@@ -771,36 +986,40 @@ fn resolve_verdict(
                 verdict_meta(id).label.into(),
                 proof.clone(),
                 proof,
+                None,
             );
         }
         if ilp_exclusion(input, findings, healthy) {
-            let approx = if input.retiring_exact { "" } else { "~" };
-            let proof = format!("IPC {:.2} (< 1.10), Retiring {approx}{:.1}% (< 22.0%), and measured competing stall indicators below thresholds suggest a core execution/ILP ceiling; dependency chains are not directly observed.", input.ipc, input.retiring_pct);
+            let proof = format!("IPC {:.2} (< 1.10), and measured competing stall indicators below thresholds suggest a core execution/ILP ceiling; dependency chains are not directly observed.", input.ipc);
             return (
                 "data_dependency_ilp_bound".into(),
                 verdict_meta("data_dependency_ilp_bound").label.into(),
                 "Low IPC and Retiring with no measured dominant stall".into(),
                 proof,
+                None,
             );
         }
     }
     let top = findings
         .iter()
-        .filter(|f| {
-            matches!(f.severity, Severity::Hi | Severity::Md) && finding_verdict(f).is_some()
+        .enumerate()
+        .filter(|(_, finding)| {
+            matches!(finding.severity, Severity::Hi | Severity::Md)
+                && finding_verdict(finding).is_some()
         })
-        .min_by(|a, b| {
+        .min_by(|(_, a), (_, b)| {
             a.severity
                 .cmp(&b.severity)
                 .then_with(|| b.impact.total_cmp(&a.impact))
         });
-    if let Some(top) = top {
+    if let Some((index, top)) = top {
         let id = finding_verdict(top).expect("filtered");
         return (
             id.into(),
             verdict_meta(id).label.into(),
-            top.key_metric.clone(),
-            top.why.clone(),
+            selected_finding_evidence(top),
+            String::new(),
+            Some(index),
         );
     }
     let (id, label) = if input.no_pmu {
@@ -808,8 +1027,13 @@ fn resolve_verdict(
     } else {
         ("no_bottleneck_identified", "No bottleneck identified")
     };
-    (id.into(), label.into(), "No supported dominant bottleneck".into(),
-        "Available evidence does not establish a dominant bottleneck; unavailable metrics are not healthy observations.".into())
+    (
+        id.into(),
+        label.into(),
+        "No supported dominant bottleneck".into(),
+        "Available evidence does not establish a dominant bottleneck; unavailable metrics are not healthy observations.".into(),
+        None,
+    )
 }
 
 fn ilp_exclusion(input: &DiagnosticInput, findings: &[Finding], healthy: &[HealthyCheck]) -> bool {
