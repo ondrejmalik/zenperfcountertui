@@ -382,6 +382,142 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
 }
 
 #[test]
+fn preferred_verdict_uses_the_primary_anchor_from_the_callback_that_sets_it() {
+    fn earlier_dram_rule(
+        _input: &DiagnosticInput,
+        findings: &mut Vec<Finding>,
+        _healthy: &mut Vec<HealthyCheck>,
+        signals: &mut RuleSignals,
+    ) {
+        signals.preferred_verdict_id = Some("memory_latency_bound".into());
+        signals.preferred_verdict_label = Some("Earlier DRAM verdict".into());
+        signals.preferred_proof = Some("Earlier callback proof: DRAM 12.0 MPKI".into());
+        signals.preferred_winning_stall = Some("Earlier callback stall: DRAM 12.0 MPKI".into());
+        findings.push(Finding {
+            rule_id: "pmu.demand_dram_pointer_chase".into(),
+            is_primary_anchor: true,
+            severity: Severity::Hi,
+            title: "Earlier DRAM anchor".into(),
+            key_metric: "12.0 DRAM MPKI".into(),
+            observed_metrics: vec![("DRAM MPKI".into(), "12.0".into())],
+            ..Finding::default()
+        });
+    }
+
+    fn later_branch_rule(
+        _input: &DiagnosticInput,
+        findings: &mut Vec<Finding>,
+        _healthy: &mut Vec<HealthyCheck>,
+        signals: &mut RuleSignals,
+    ) {
+        signals.preferred_verdict_id = Some("branch_mispredict_bound".into());
+        signals.preferred_verdict_label = Some("Branch Mispredict Bound".into());
+        signals.preferred_proof = Some("Later callback proof: Branch MPKI 7.1".into());
+        signals.preferred_winning_stall = Some("Preferred stall: unrelated 99.0 MPKI".into());
+        findings.push(Finding {
+            rule_id: "pmu.branch_mispredict_bound".into(),
+            is_primary_anchor: true,
+            severity: Severity::Hi,
+            title: "Later branch anchor".into(),
+            key_metric: "7.1 branch MPKI".into(),
+            observed_metrics: vec![("Branch MPKI".into(), "7.1".into())],
+            ..Finding::default()
+        });
+    }
+
+    let report = DiagnosticEngine::evaluate_with_rules(
+        &active_base_input(),
+        &[earlier_dram_rule, later_branch_rule],
+    );
+
+    assert_eq!(report.verdict_id, "branch_mispredict_bound");
+    assert_eq!(report.verdict_label, "Branch Mispredict Bound");
+    let anchors: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.is_primary_anchor)
+        .collect();
+    assert_eq!(anchors.len(), 1);
+    assert_eq!(anchors[0].rule_id, "pmu.branch_mispredict_bound");
+    assert_eq!(anchors[0].title, "Later branch anchor");
+    assert!(report
+        .proof
+        .contains("Selected finding \"Later branch anchor\""));
+    assert!(report.proof.contains("Branch MPKI: 7.1"));
+    assert!(report.proof.contains("Retiring ~32.0% (estimated)"));
+    assert!(!report.proof.contains("Earlier DRAM"));
+    assert!(!report.proof.contains("12.0"));
+    assert!(!report.proof.contains("Later callback proof"));
+    assert_eq!(report.winning_stall_line, "Branch MPKI: 7.1");
+    assert!(!report.winning_stall_line.contains("12.0"));
+    assert!(!report.winning_stall_line.contains("99.0"));
+}
+
+#[test]
+fn preferred_verdict_refuses_ambiguous_anchors_across_callbacks_and_keeps_fallback_honest() {
+    fn first_branch_rule(
+        _input: &DiagnosticInput,
+        findings: &mut Vec<Finding>,
+        _healthy: &mut Vec<HealthyCheck>,
+        signals: &mut RuleSignals,
+    ) {
+        signals.preferred_verdict_id = Some("branch_mispredict_bound".into());
+        signals.preferred_proof = Some("Ambiguous branch callback proof".into());
+        signals.preferred_winning_stall = Some("Branch evidence unavailable".into());
+        findings.push(Finding {
+            rule_id: "pmu.branch_mispredict_bound".into(),
+            is_primary_anchor: true,
+            severity: Severity::Hi,
+            title: "First branch candidate".into(),
+            key_metric: "7.1 branch MPKI".into(),
+            observed_metrics: vec![("Branch MPKI".into(), "7.1".into())],
+            ..Finding::default()
+        });
+    }
+
+    fn second_branch_rule(
+        _input: &DiagnosticInput,
+        findings: &mut Vec<Finding>,
+        _healthy: &mut Vec<HealthyCheck>,
+        signals: &mut RuleSignals,
+    ) {
+        // Repeating the same preferred signal still leaves two compatible candidates.
+        signals.preferred_verdict_id = Some("branch_mispredict_bound".into());
+        signals.preferred_proof = Some("Ambiguous branch callback proof".into());
+        signals.preferred_winning_stall = Some("Branch evidence unavailable".into());
+        findings.push(Finding {
+            rule_id: "pmu.branch_mispredict_bound".into(),
+            is_primary_anchor: true,
+            severity: Severity::Hi,
+            title: "Second branch candidate".into(),
+            key_metric: "8.2 branch MPKI".into(),
+            observed_metrics: vec![("Branch MPKI".into(), "8.2".into())],
+            ..Finding::default()
+        });
+    }
+
+    let report = DiagnosticEngine::evaluate_with_rules(
+        &active_base_input(),
+        &[first_branch_rule, second_branch_rule],
+    );
+
+    assert_eq!(report.verdict_id, "branch_mispredict_bound");
+    assert_eq!(report.winning_stall_line, "Branch evidence unavailable");
+    let anchors: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.is_primary_anchor)
+        .collect();
+    assert_eq!(anchors.len(), 1);
+    assert_eq!(anchors[0].rule_id, "anchor.branch_mispredict_bound");
+    assert!(report
+        .proof
+        .contains("Preferred verdict has no selected finding evidence"));
+    assert!(!report.proof.contains("7.1"));
+    assert!(!report.proof.contains("8.2"));
+}
+
+#[test]
 fn selected_pmu_finding_proof_uses_observations_and_preserves_exact_zero_retiring() {
     let mut input = active_base_input();
     input.tier_cpi.dram = 0.65;

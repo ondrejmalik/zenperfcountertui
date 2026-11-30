@@ -491,12 +491,48 @@ impl DiagnosticEngine {
 
         let (mut findings, mut verified_healthy, mut signals) =
             (Vec::new(), Vec::new(), RuleSignals::default());
+        let mut preferred_finding = None;
         for rule in rules {
+            let first_new_finding = findings.len();
+            let previous_verdict_id = signals.preferred_verdict_id.clone();
+            let previous_proof = signals.preferred_proof.clone();
+            let previous_label = signals.preferred_verdict_label.clone();
+            let previous_stall = signals.preferred_winning_stall.clone();
             rule(input, &mut findings, &mut verified_healthy, &mut signals);
+            let preferred_signal_changed = signals.preferred_verdict_id != previous_verdict_id
+                || signals.preferred_proof != previous_proof;
+            if preferred_signal_changed {
+                // These optional strings belong to the previous preferred signal unless this
+                // callback supplied replacements alongside its new verdict/proof.
+                if signals.preferred_verdict_id != previous_verdict_id
+                    && signals.preferred_verdict_label == previous_label
+                {
+                    signals.preferred_verdict_label = None;
+                }
+                if signals.preferred_winning_stall == previous_stall {
+                    signals.preferred_winning_stall = None;
+                }
+                preferred_finding = signals.preferred_verdict_id.as_deref().and_then(|id| {
+                    preferred_finding_from_callback(&findings, first_new_finding, id)
+                });
+            } else if let Some(id) = signals.preferred_verdict_id.as_deref() {
+                // Repeating an unchanged signal is still ambiguous if another callback adds
+                // a compatible anchor; there is no safe way to infer which callback owns it.
+                if has_compatible_primary_anchor_from_callback(&findings, first_new_finding, id) {
+                    preferred_finding = None;
+                }
+            }
         }
         let gpu_bound = findings.iter().any(|f| f.rule_id == "win32.gpu_bound");
         let (verdict_id, verdict_label, winning_stall_line, proof, selected_finding) =
-            resolve_verdict(input, &findings, &verified_healthy, &signals, gpu_bound);
+            resolve_verdict(
+                input,
+                &findings,
+                &verified_healthy,
+                &signals,
+                gpu_bound,
+                preferred_finding,
+            );
         let needs_anchor = !matches!(
             verdict_id.as_str(),
             "win32_only_clear" | "insufficient_data" | "no_bottleneck_identified"
@@ -699,12 +735,46 @@ fn selected_finding_proof(finding: &Finding, input: &DiagnosticInput) -> String 
     )
 }
 
+fn preferred_finding_from_callback(
+    findings: &[Finding],
+    first_new_finding: usize,
+    verdict_id: &str,
+) -> Option<usize> {
+    let mut compatible =
+        findings
+            .iter()
+            .enumerate()
+            .skip(first_new_finding)
+            .filter(|(_, finding)| {
+                finding.is_primary_anchor
+                    && finding_verdict(finding).map_or(true, |candidate| candidate == verdict_id)
+            });
+    let index = compatible.next()?.0;
+    compatible.next().is_none().then_some(index)
+}
+
+fn has_compatible_primary_anchor_from_callback(
+    findings: &[Finding],
+    first_new_finding: usize,
+    verdict_id: &str,
+) -> bool {
+    findings
+        .iter()
+        .enumerate()
+        .skip(first_new_finding)
+        .any(|(_, finding)| {
+            finding.is_primary_anchor
+                && finding_verdict(finding).map_or(true, |candidate| candidate == verdict_id)
+        })
+}
+
 fn resolve_verdict(
     input: &DiagnosticInput,
     findings: &[Finding],
     healthy: &[HealthyCheck],
     signals: &RuleSignals,
     gpu_bound: bool,
+    preferred_finding: Option<usize>,
 ) -> (String, String, String, String, Option<usize>) {
     if gpu_bound {
         if let Some(index) = findings.iter().position(|f| f.rule_id == "win32.gpu_bound") {
@@ -724,9 +794,11 @@ fn resolve_verdict(
                 .preferred_verdict_label
                 .clone()
                 .unwrap_or_else(|| verdict_meta(id).label.into());
-            let selected_finding = findings
-                .iter()
-                .position(|finding| finding.is_primary_anchor);
+            let selected_finding = preferred_finding.filter(|index| {
+                findings
+                    .get(*index)
+                    .is_some_and(|finding| finding.is_primary_anchor)
+            });
             let stall = selected_finding
                 .map(|index| selected_finding_evidence(&findings[index]))
                 .or_else(|| signals.preferred_winning_stall.clone())
