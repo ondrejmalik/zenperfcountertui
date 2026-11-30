@@ -184,6 +184,17 @@ fn critical_name_or_path_blocks_all_targets_even_when_forged() {
         process(Some(23), "CSRSS.EXE", None),
         process(Some(23), "svchost.exe ", None),
         process(Some(23), "profiler.exe", Some(r"C:\Windows\lsass.exe")),
+        process(Some(23), "WINLOGON.EXE", None),
+        process(
+            Some(23),
+            "winlogon.exe",
+            Some(r"C:\Windows\System32\winlogon.exe"),
+        ),
+        process(
+            Some(23),
+            "WINLOGON.EXE",
+            Some("/Windows/System32/WINLOGON.EXE"),
+        ),
     ] {
         let mut state = prompt(true, vec![session(Some("SHS-valid")), forged(critical)]);
         state.set_confirm(true);
@@ -197,6 +208,70 @@ fn critical_name_or_path_blocks_all_targets_even_when_forged() {
             EvictionDecision::RefusedCriticalProcess
         );
         assert!(executor.0.is_empty());
+    }
+}
+
+#[test]
+fn confirmed_serialized_winlogon_path_blocks_all_evictions() {
+    let safe_session = session(Some("SHS-valid"));
+    assert!(safe_session.evictable);
+    let occupant = forged(process(
+        Some(23),
+        "profiler.exe",
+        Some(r"C:\Windows\System32\winlogon.exe"),
+    ));
+    let state = prompt(true, vec![safe_session, occupant]);
+    let mut restored: EvictionPromptState =
+        serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    assert_eq!(restored.report(), state.report());
+
+    restored.set_confirm(true);
+    let mut executor = RecordingExecutor::default();
+    assert_eq!(
+        apply_confirmed_eviction(&restored, false, &mut executor).unwrap(),
+        EvictionDecision::RefusedCriticalProcess
+    );
+    assert!(executor.0.is_empty());
+}
+
+#[test]
+fn winlogon_name_and_full_path_are_classified_as_critical_for_valid_pid() {
+    for occupant in [
+        process(Some(23), "WINLOGON.EXE", None),
+        process(
+            Some(23),
+            "winlogon.exe",
+            Some(r"C:\Windows\System32\winlogon.exe"),
+        ),
+        process(
+            Some(23),
+            "WINLOGON.EXE",
+            Some("/Windows/System32/WINLOGON.EXE"),
+        ),
+    ] {
+        assert_eq!(occupant.kind, PmcOccupantKind::CompetingProcess);
+        assert_eq!(occupant.pid, Some(23));
+        assert!(!occupant.evictable);
+        assert_eq!(
+            occupant.refusal_reason.as_deref(),
+            Some("Refused: critical OS process cannot be evicted.")
+        );
+    }
+
+    for lookalike in [
+        process(
+            Some(24),
+            "notwinlogon.exe",
+            Some(r"C:\Windows\System32\notwinlogon.exe"),
+        ),
+        process(
+            Some(25),
+            "winlogon.exe.bak",
+            Some("/Windows/System32/winlogon.exe.bak"),
+        ),
+    ] {
+        assert!(lookalike.evictable, "{lookalike:?}");
+        assert_eq!(lookalike.refusal_reason, None);
     }
 }
 
