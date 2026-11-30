@@ -808,7 +808,8 @@ class RepositoryPolicyTests(unittest.TestCase):
     def test_local_apply_requires_verified_repository_admin_from_gh_session(self):
         repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": False,
                      "permissions": {"admin": False}}
-        with patch.object(github_api, "api", return_value=repo_data) as api, \
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "api", return_value=repo_data) as api, \
              patch.object(repo_policy, "_get_protection", return_value=None), \
              patch.object(github_api, "pages", return_value=[]), \
              patch.object(repo_policy, "_check_contexts", return_value=(True, "checks observed")):
@@ -819,7 +820,8 @@ class RepositoryPolicyTests(unittest.TestCase):
     def test_active_rulesets_require_manual_reconciliation_before_apply(self):
         repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": False,
                      "permissions": {"admin": True}}
-        with patch.object(github_api, "api", return_value=repo_data) as api, \
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "api", return_value=repo_data) as api, \
              patch.object(repo_policy, "_get_protection", return_value=None), \
              patch.object(github_api, "pages", return_value=[{"id": 7, "target": "branch", "enforcement": "active"}]):
             with self.assertRaisesRegex(ValueError, "active repository rulesets"):

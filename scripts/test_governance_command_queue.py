@@ -535,7 +535,8 @@ class DurableClaimCommandQueueTests(unittest.TestCase):
             self.assertEqual(command_queue.pending_commands("owner/repo"), [])
 
     def test_malformed_pagination_fails_closed_before_any_command(self):
-        with patch.object(github_api, "pages", side_effect=github_api.GitHubError("bad page")), \
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "pages", side_effect=github_api.GitHubError("bad page")), \
              patch.object(command_queue, "_invoke", side_effect=AssertionError("must not process")):
             with self.assertRaisesRegex(github_api.GitHubError, "bad page"):
                 command_queue.recover("owner/repo")

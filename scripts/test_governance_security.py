@@ -804,13 +804,15 @@ class PolicyTests(unittest.TestCase):
             "allow_auto_merge", "allow_squash_merge", "allow_merge_commit", "allow_rebase_merge",
         )}
         readback = {**disabled, "permissions": {"admin": True}}
-        with patch.object(github_api, "api", side_effect=[current, {}, readback]) as api:
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "api", side_effect=[current, {}, readback]) as api:
             self.assertEqual(repo_policy.emergency_disable_merges(REPO), disabled)
         self.assertEqual(api.call_count, 3)
         self.assertEqual(api.call_args_list[1].kwargs["body"], disabled)
 
     def test_emergency_outage_brake_fails_closed_on_missing_settings(self):
-        with patch.object(github_api, "api", return_value={"allow_auto_merge": True, "permissions": {"admin": True}}) as api:
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "api", return_value={"allow_auto_merge": True, "permissions": {"admin": True}}) as api:
             with self.assertRaisesRegex(ValueError, "omitted a merge setting"):
                 repo_policy.emergency_disable_merges(REPO)
         api.assert_called_once()
@@ -840,10 +842,12 @@ class PolicyTests(unittest.TestCase):
 
     def test_hidden_protection_endpoint_cannot_be_treated_as_unprotected(self):
         unavailable = github_api.GitHubError("gh api failed: HTTP 404")
-        with patch.object(github_api, "api", side_effect=[unavailable, {"name": "main", "protected": True}]):
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "api", side_effect=[unavailable, {"name": "main", "protected": True}]):
             with self.assertRaisesRegex(ValueError, "Cannot establish"):
                 repo_policy._get_protection(REPO)
-        with patch.object(github_api, "api", side_effect=[unavailable, {"name": "main", "protected": False}]):
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "api", side_effect=[unavailable, {"name": "main", "protected": False}]):
             self.assertIsNone(repo_policy._get_protection(REPO))
 
     def test_invalid_protection_or_bypass_never_matches(self):
