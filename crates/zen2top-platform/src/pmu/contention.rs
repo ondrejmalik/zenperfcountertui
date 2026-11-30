@@ -105,9 +105,7 @@ fn valid_session_identity(value: &str) -> bool {
 fn windows_session_names_equal_ignore_case(first: &str, second: &str) -> Option<bool> {
     compare_session_names_ordinal(first, second, |first, first_len, second, second_len| {
         // SAFETY: Both slices contain the stated number of readable UTF-16 code units.
-        unsafe {
-            CompareStringOrdinal(first.as_ptr(), first_len, second.as_ptr(), second_len, 1)
-        }
+        unsafe { CompareStringOrdinal(first.as_ptr(), first_len, second.as_ptr(), second_len, 1) }
     })
 }
 
@@ -475,8 +473,7 @@ mod tests {
             let mut executor = RecordingExecutor::default();
 
             assert_eq!(
-                apply_confirmed_eviction_with(&state, false, &mut executor, &mut compare)
-                    .unwrap(),
+                apply_confirmed_eviction_with(&state, false, &mut executor, &mut compare).unwrap(),
                 EvictionDecision::RefusedUnsafeOccupant,
                 "raw CompareStringOrdinal result {raw_result} must fail closed"
             );
@@ -499,8 +496,7 @@ mod tests {
         let mut executor = RecordingExecutor::default();
 
         assert_eq!(
-            apply_confirmed_eviction_with(&state, false, &mut executor, &mut compare)
-                .unwrap(),
+            apply_confirmed_eviction_with(&state, false, &mut executor, &mut compare).unwrap(),
             EvictionDecision::RefusedUnsafeOccupant
         );
         assert_eq!(comparisons, 3);
@@ -521,8 +517,7 @@ mod tests {
         let mut executor = RecordingExecutor::default();
 
         assert_eq!(
-            apply_confirmed_eviction_with(&state, false, &mut executor, &mut compare)
-                .unwrap(),
+            apply_confirmed_eviction_with(&state, false, &mut executor, &mut compare).unwrap(),
             EvictionDecision::ConfirmedEvict
         );
         assert_eq!(comparisons, 3);
