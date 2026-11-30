@@ -53,7 +53,9 @@ def run_and_capture(cmd: list[str], timeout_s: float = 15.0) -> tuple[int, str, 
 
 
 def verify_unicode_target(headless: list[str], scratch: Path, env: dict[str, str]) -> None:
-    executable = scratch / "zen2top-é-測試.exe"
+    # The process-name selector is global to the host, so concurrent harnesses
+    # must use distinct executable basenames as well as scratch directories.
+    executable = scratch / f"{scratch.name}-é-測試.exe"
     shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32/ping.exe", executable)
     with subprocess.Popen(
         [str(executable), "-n", "60", "127.0.0.1"],
@@ -105,6 +107,84 @@ def verify_output_aliases(headless: list[str], scratch: Path, env: dict[str, str
             )
         if existing.read_bytes() != original or (scratch / "new").exists():
             raise SystemExit("headless_e2e: output collision changed a destination")
+
+
+def verify_launch_aliases(headless: list[str], scratch: Path, env: dict[str, str]) -> None:
+    # Never point a destructive regression at the installed executable.
+    launch_dir = scratch / "launch-bin"
+    launch_dir.mkdir()
+    executable = launch_dir / "zen2top-launch-fixture.exe"
+    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32/cmd.exe", executable)
+    original = executable.read_bytes()
+    alias = scratch / "launch-alias.exe"
+    os.link(executable, alias)
+    marker = scratch / "launch-marker.txt"
+    report = scratch / "launch-report.json"
+    launch_env = env.copy()
+    launch_env["PATH"] = str(launch_dir) + os.pathsep + env.get("PATH", "")
+
+    def capture(program: str, *outputs: str, command: str = "echo ran>launch-marker.txt") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            headless + ["--duration", "1", "--warmup", "1", *outputs, "--launch",
+                        program, "--", "/d", "/c", command],
+            cwd=scratch,
+            env=launch_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+
+    # Prove the copied executable runs and produces the marker under this setup.
+    result = capture(executable.stem, "--json-report", str(report))
+    if (result.returncode != 2 or not marker.exists()
+            or not json.loads(report.read_text(encoding="utf-8"))["target"]["exited_early"]):
+        raise SystemExit(f"headless_e2e: distinct launch report failed: {result.returncode}: {result.stderr}")
+    marker.unlink()
+    report.unlink()
+
+    # A later PATH entry with the same name is not the launch input.
+    shadow_dir = scratch / "later-path"
+    shadow_dir.mkdir()
+    shadow = shadow_dir / executable.name
+    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32/ping.exe", shadow)
+    launch_env["PATH"] = os.pathsep.join((str(launch_dir), str(shadow_dir), env.get("PATH", "")))
+    result = capture(executable.name, "--json-report", str(shadow))
+    if (result.returncode != 2 or not marker.exists() or executable.read_bytes() != original
+            or not json.loads(shadow.read_text(encoding="utf-8"))["target"]["exited_early"]):
+        raise SystemExit(f"headless_e2e: PATH precedence changed: {result.returncode}: {result.stderr}")
+    marker.unlink()
+
+    cases = [
+        (str(executable), "--json-report", str(executable)),
+        (str(executable), "--json-report", "./launch-bin/" + executable.name),
+        ("./launch-bin/" + executable.name, "--json-report", str(executable)),
+        (str(executable), "--json-report", str(alias)),
+        (str(executable.with_suffix("")), "--json-report", str(alias)),
+        (executable.name, "--json-report", str(alias)),
+        (executable.stem, "--json-report", str(executable)),
+        (executable.stem, "--save-baseline", str(alias)),
+    ]
+    for program, flag, output in cases:
+        other_output = ["--json-report", str(report)] if flag == "--save-baseline" else []
+        result = capture(program, flag, output, *other_output)
+        if result.returncode != 1 or f"{flag} " not in result.stderr or "aliases launch executable" not in result.stderr:
+            raise SystemExit(
+                f"headless_e2e: launch collision {program} / {flag} {output} returned "
+                f"{result.returncode}: {result.stderr}"
+            )
+        if marker.exists() or report.exists() or executable.read_bytes() != original or alias.read_bytes() != original:
+            raise SystemExit("headless_e2e: launch collision spawned a child or changed a destination")
+
+    # The child may create a hard link after preflight. Recheck before writing.
+    result = capture(
+        executable.name, "--json-report", str(report),
+        command=f"mklink /H launch-report.json launch-bin\\{executable.name}",
+    )
+    if (result.returncode != 1 or "aliases launch executable" not in result.stderr
+            or not report.exists() or not os.path.samefile(report, executable)
+            or executable.read_bytes() != original):
+        raise SystemExit(f"headless_e2e: late launch alias was not protected: {result.returncode}: {result.stderr}")
 
 
 def main() -> int:
@@ -163,6 +243,7 @@ def main() -> int:
         verify_output_aliases(headless, scratch, env)
         if os.name == "nt":
             verify_unicode_target(headless, scratch, env)
+            verify_launch_aliases(headless, scratch, env)
         config = scratch / "config.toml"
         config.write_text('default_preset = "tlb-only"\n', encoding="utf-8")
         for args, expected in (
@@ -229,7 +310,7 @@ def main() -> int:
     if rc != 2 or not json.loads(out)["target"]["exited_early"]:
         raise SystemExit(f"headless_e2e: early child exit returned {rc}: {err}")
 
-    print("headless_e2e: PASS (presets and precedence, JSON v1, invalid args, target lifecycle, Unicode lookup on Windows, output aliases, unavailable baseline and profiler evidence).")
+    print("headless_e2e: PASS (presets and precedence, JSON v1, invalid args, target lifecycle, Unicode lookup on Windows, output and launch aliases, unavailable baseline and profiler evidence).")
     return 0
 
 

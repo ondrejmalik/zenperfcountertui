@@ -14,7 +14,9 @@ pub fn find_target(_target: &str) -> anyhow::Result<Option<(String, u32)>> {
 }
 
 #[cfg(windows)]
-pub use windows::{attach_target, find_target, wait_for_target_exit, TargetProcess};
+pub use windows::{
+    attach_target, find_target, resolve_launch_path, wait_for_target_exit, TargetProcess,
+};
 
 #[cfg(not(windows))]
 pub struct TargetProcess {
@@ -37,6 +39,31 @@ pub fn attach_target(_target: &str) -> anyhow::Result<Option<TargetProcess>> {
 #[cfg(not(windows))]
 pub fn wait_for_target_exit(_pid: u32, _duration: std::time::Duration) -> anyhow::Result<bool> {
     anyhow::bail!("Process monitoring requires Windows.")
+}
+
+/// Resolves the launch input for file identity checks before spawning.
+#[cfg(not(windows))]
+pub fn resolve_launch_path(program: &Path) -> anyhow::Result<PathBuf> {
+    if program.as_os_str().as_encoded_bytes().contains(&b'/') {
+        return Ok(program.to_owned());
+    }
+    let paths = std::env::var_os("PATH").context("resolve launch executable: PATH is unset")?;
+    for directory in std::env::split_paths(&paths) {
+        let candidate = directory.join(program);
+        if let Ok(metadata) = fs::metadata(&candidate) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            if metadata.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    anyhow::bail!("launch executable {} not found", program.display())
 }
 
 /// Checks whether two output paths name the same file without creating either.
@@ -117,16 +144,17 @@ use windows::{file_identity, same_missing_path, FileIdentity};
 #[cfg(windows)]
 mod windows {
     use std::{
-        ffi::c_void,
-        fs::OpenOptions,
+        env,
+        ffi::{c_void, OsString},
+        fs::{self, OpenOptions},
         io,
         mem::size_of,
         os::windows::{
-            ffi::OsStrExt,
+            ffi::{OsStrExt, OsStringExt},
             fs::OpenOptionsExt,
             io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
         },
-        path::Path,
+        path::{Path, PathBuf},
     };
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -167,6 +195,65 @@ mod windows {
             second_len: i32,
             ignore_case: i32,
         ) -> i32;
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    /// Mirrors std::process::Command's Windows lookup for the inherited environment.
+    /// Explicit paths try an appended .exe; bare names search the application and
+    /// Windows directories before PATH, adding .exe only if there is no dot.
+    pub fn resolve_launch_path(program: &Path) -> anyhow::Result<PathBuf> {
+        let bytes = program.as_os_str().as_encoded_bytes();
+        if bytes.iter().any(|&byte| byte == b'\\' || byte == b'/') {
+            if !bytes[bytes.len().saturating_sub(4)..].eq_ignore_ascii_case(b".exe") {
+                let mut candidate = program.as_os_str().to_owned();
+                candidate.push(".exe");
+                let candidate = PathBuf::from(candidate);
+                if launch_candidate_exists(&candidate)? {
+                    return Ok(candidate);
+                }
+            }
+            return Ok(program.to_owned());
+        }
+
+        let application_dir = env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_owned));
+        let system_dir = windows_directory(GetSystemDirectoryW);
+        let windows_dir = windows_directory(GetWindowsDirectoryW);
+        let paths = env::var_os("PATH").unwrap_or_default();
+        for directory in [application_dir, system_dir, windows_dir]
+            .into_iter()
+            .flatten()
+            .chain(env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()))
+        {
+            let mut candidate = directory.join(program);
+            if !bytes.contains(&b'.') {
+                candidate.set_extension("exe");
+            }
+            if launch_candidate_exists(&candidate)? {
+                return Ok(candidate);
+            }
+        }
+        anyhow::bail!("launch executable {} not found", program.display())
+    }
+
+    fn launch_candidate_exists(path: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    // SAFETY: The callback must be GetSystemDirectoryW or GetWindowsDirectoryW,
+    // which share the documented buffer and length contract used below.
+    fn windows_directory(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
+        let mut buffer = vec![0u16; 32768];
+        // SAFETY: The buffer has the advertised length and the API writes a UTF-16 path.
+        let length = unsafe { get(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        (length > 0 && length < buffer.len())
+            .then(|| PathBuf::from(OsString::from_wide(&buffer[..length])))
     }
 
     #[repr(C)]
