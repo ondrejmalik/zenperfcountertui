@@ -22,8 +22,12 @@ QUEUE = {"implement": 3, "review": 1, "fix": 2}
 BLOCKED = {"blocked", "needs-human", "needs-human-review", "needs-triage", "off-goal", "anti-goal"}
 TOKEN = r"[a-zA-Z0-9][a-zA-Z0-9-]{7,63}"
 COMMAND = re.compile(rf"(?:🤖\s*Agent:\s*)?/(claim(?:-review|-fix)?|unclaim|expire-claim) ({TOKEN})")
-RECEIPT = re.compile(rf"<!-- agent-claim:(\w+) ({TOKEN}) ([a-zA-Z0-9-]+) -->")
-PENDING = re.compile(rf"<!-- agent-claim-pending:(\w+) ({TOKEN}) ([a-zA-Z0-9-]+) -->")
+# Old receipts remain readable for releasing existing reservations. Only PR
+# receipts carrying a number and head can establish exact-head peer evidence.
+IDENTITY = rf"(\w+) ({TOKEN}) ([a-zA-Z0-9-]+)(?: ([0-9]+) ([0-9a-f]{{40}}))?"
+RECEIPT = re.compile(rf"<!-- agent-claim:{IDENTITY} -->")
+PENDING = re.compile(rf"<!-- agent-claim-pending:{IDENTITY} -->")
+RELEASE = re.compile(rf"<!-- agent-claim-release:{IDENTITY} ([0-9]+) -->")
 SCOPE_SECTION = re.compile(r"(?im)^#{2,3} Touch Scope\s*\n(.*?)(?=^#|\Z)", re.DOTALL)
 NATIVE_LINK_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
@@ -163,12 +167,22 @@ def linked_open_pr(repo: str, number: str) -> int | None:
     return None
 
 
+def claim_receipt(body: str) -> re.Match | None:
+    """Recognize the ClaimBot comment envelope, not markers quoted by other bots."""
+    lines = body.splitlines()
+    if len(lines) != 3 or not lines[0].startswith("🤖 Agent: ClaimBot | ") or lines[1]:
+        return None
+    return RELEASE.fullmatch(lines[2]) or RECEIPT.fullmatch(lines[2]) or PENDING.fullmatch(lines[2])
+
+
 def latest_claim(repo: str, number: str, role: str) -> tuple[dict, re.Match] | None:
     for comment in reversed(pages(repo, f"issues/{number}/comments?per_page=100")):
         if comment["user"]["login"] != "github-actions[bot]":
             continue
-        match = RECEIPT.search(comment["body"]) or PENDING.search(comment["body"])
+        match = claim_receipt(comment["body"])
         if match and match[1] == role:
+            if match.re is RELEASE:
+                return None
             return comment, match
     return None
 
@@ -186,6 +200,15 @@ def release_if_unchanged(repo: str, number: str, role: str, expected: tuple[dict
     if not latest or latest[0] != expected[0] or latest[1].group(0) != expected[1].group(0):
         return False
     gh("api", "--method", "DELETE", f"repos/{repo}/issues/{number}/labels/{label}")
+    if role != "implement":
+        # A failed write after removal leaves no successful receipt. Preview
+        # must then refuse approval; it must not infer a release from a label.
+        comment, match = expected
+        identity = " ".join(value for value in match.groups() if value is not None)
+        released = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        gh("api", "--method", "POST", f"repos/{repo}/issues/{number}/comments",
+           "-f", f"body=🤖 Agent: ClaimBot | Released `{match[2]}` ({role}) at {released}.\n\n"
+           f"<!-- agent-claim-release:{identity} {comment['id']} -->")
     return True
 
 
@@ -262,6 +285,7 @@ def main() -> int:
 
     if labels & (set(CLAIM_LABEL.values()) - {label} | {"in progress"}):
         return deny("another role or legacy session owns this item")
+    binding = ""
     if role == "implement":
         scope = touch_scope(item["body"] or "")
         if "ready" not in labels or not scope:
@@ -277,14 +301,20 @@ def main() -> int:
         required = "needs-review" if role == "review" else "changes-requested"
         if pr["draft"] or required not in labels or (role == "review" and "changes-requested" in labels):
             return deny("PR is draft or its queue state changed")
+        head = pr["head"]["sha"]
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            return deny("PR head cannot be established")
+        binding = f" {number} {head}"
+        if label in labels and receipt[1].groups()[3:] != (number, head):
+            return deny("reservation is not bound to this PR head; use a fresh session")
 
     # Persist the session identity before changing the label. A pending receipt
     # never authorizes work, but lets the same token retry if the grant fails.
     # The workflow serializes these transitions across issues and PRs.
     if label not in labels:
-        reply(f"Claim pending for `{token}` ({role}).\n\n<!-- agent-claim-pending:{role} {token} {author} -->")
+        reply(f"Claim pending for `{token}` ({role}).\n\n<!-- agent-claim-pending:{role} {token} {author}{binding} -->")
         gh("api", "--method", "POST", f"repos/{repo}/issues/{number}/labels", "-F", f"labels[]={label}")
-    reply(f"Claim granted for `{token}` ({role}) to @{author}.\n\n<!-- agent-claim:{role} {token} {author} -->")
+    reply(f"Claim granted for `{token}` ({role}) to @{author}.\n\n<!-- agent-claim:{role} {token} {author}{binding} -->")
     return 0
 
 

@@ -19,6 +19,7 @@ from scripts.gh_ci import claim_command
 TOKEN = "first-token"
 REPO = "owner/repo"
 NUMBER = "12"
+HEAD = "2" * 40
 
 
 class ClaimState:
@@ -34,6 +35,7 @@ class ClaimState:
         if role != "implement":
             self.item["pull_request"] = {}
         self.draft = False
+        self.head = HEAD
         self.board = f"**Stage Gate:** `active`\n## {claim_command.QUEUE[role]}. Queue\n| #{NUMBER} |"
         self.comments = []
         self.open_prs = []
@@ -51,7 +53,7 @@ class ClaimState:
                 self.before_item_read()
             return {**self.item, "labels": [{"name": label} for label in self.labels]}
         if endpoint == f"pulls/{NUMBER}":
-            return {"draft": self.draft}
+            return {"draft": self.draft, "head": {"sha": self.head}}
         raise AssertionError(endpoint)
 
     def pages(self, repo, endpoint):
@@ -82,6 +84,8 @@ class ClaimState:
             return json.dumps(response)
         method = args[2]
         if method == "DELETE":
+            if self.fail == "delete":
+                raise RuntimeError("label deletion failed")
             self.labels.remove(args[3].rsplit("/", 1)[1])
         elif args[-1].startswith("labels[]="):
             if self.fail == "label":
@@ -93,10 +97,15 @@ class ClaimState:
             if self.fail == "grant" and "Claim granted" in body:
                 self.fail = None
                 raise RuntimeError("grant receipt write failed")
+            if self.fail == "release" and claim_command.RELEASE.search(body):
+                raise RuntimeError("release receipt write failed")
+            created = datetime.now(timezone.utc).isoformat()
             self.comments.append({
+                "id": len(self.comments) + 1,
                 "user": {"login": "github-actions[bot]"},
                 "body": body,
-                "created_at": datetime.now(timezone.utc).isoformat(),
+                "created_at": created,
+                "updated_at": created,
             })
         else:
             raise AssertionError(args)
@@ -113,6 +122,7 @@ class ClaimState:
 
     def age_receipt(self, hours):
         self.comments[-1]["created_at"] = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        self.comments[-1]["updated_at"] = self.comments[-1]["created_at"]
 
 
 def native_page(issues=(), cursor=None):
@@ -123,6 +133,53 @@ def native_page(issues=(), cursor=None):
 
 
 class ClaimRecoveryTests(unittest.TestCase):
+    def test_pr_grant_and_release_are_bound_to_original_head_and_grant(self):
+        for role in ("review", "fix"):
+            with self.subTest(role=role):
+                state = ClaimState(role)
+                self.assertEqual(state.run(), 0)
+                grant = state.comments[-1]
+                identity = (role, TOKEN, "shared", NUMBER, HEAD)
+                self.assertEqual(claim_command.RECEIPT.search(grant["body"]).groups(), identity)
+                state.head = "3" * 40
+                self.assertEqual(state.run("/unclaim"), 0)
+                release = state.comments[-1]
+                self.assertEqual(claim_command.RELEASE.search(release["body"]).groups(),
+                                 (*identity, str(grant["id"])))
+                self.assertNotIn(state.label, state.labels)
+                # Re-adding a label manually cannot resurrect a released claim.
+                state.labels.add(state.label)
+                self.assertEqual(state.run(), 0)
+                self.assertIn("another session", state.comments[-1]["body"])
+
+    def test_head_change_cannot_renew_a_bound_grant_or_recover_pending(self):
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                state = self.interrupted_grant("review") if pending else ClaimState()
+                if not pending:
+                    self.assertEqual(state.run(), 0)
+                state.head = "3" * 40
+                self.assertEqual(state.run(), 0)
+                self.assertIn("not bound to this PR head", state.comments[-1]["body"])
+                self.assertEqual(state.label in state.labels, not pending)
+                self.assertFalse(any(match and match[5] == state.head for match in
+                                     (claim_command.RECEIPT.search(c["body"]) for c in state.comments)))
+
+    def test_failed_or_denied_release_has_no_successful_receipt(self):
+        for failure in ("delete", "release", "wrong owner", "wrong token"):
+            with self.subTest(failure=failure):
+                state = ClaimState()
+                self.assertEqual(state.run(), 0)
+                if failure in {"delete", "release"}:
+                    state.fail = failure
+                    with self.assertRaises(RuntimeError):
+                        state.run("/unclaim")
+                else:
+                    self.assertEqual(state.run("/unclaim", author="different" if failure == "wrong owner" else "shared",
+                                               token="other-token" if failure == "wrong token" else TOKEN), 0)
+                self.assertFalse(any(claim_command.RELEASE.search(c["body"]) for c in state.comments))
+                self.assertEqual(state.label in state.labels, failure != "release")
+
     def interrupted_grant(self, role):
         state = ClaimState(role)
         state.fail = "grant"
@@ -321,7 +378,8 @@ class ClaimRecoveryTests(unittest.TestCase):
                             token = TOKEN if change == "renewal" else "other-token"
                             state.comments.append({
                                 "user": {"login": "github-actions[bot]"},
-                                "body": f"<!-- agent-claim:review {token} shared -->",
+                                "body": f"🤖 Agent: ClaimBot | Claim granted for `{token}` (review) to @shared.\n\n"
+                                        f"<!-- agent-claim:review {token} shared -->",
                                 "created_at": datetime.now(timezone.utc).isoformat(),
                             })
 
