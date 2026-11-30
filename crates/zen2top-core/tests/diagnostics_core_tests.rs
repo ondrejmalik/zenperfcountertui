@@ -458,7 +458,7 @@ fn preferred_verdict_uses_the_primary_anchor_from_the_callback_that_sets_it() {
 
 #[test]
 fn preferred_verdict_uses_a_unique_exact_match_even_when_not_primary() {
-    fn exact_and_mismatched_findings(
+    fn exact_and_compatible_extension_findings(
         _input: &DiagnosticInput,
         findings: &mut Vec<Finding>,
         _healthy: &mut Vec<HealthyCheck>,
@@ -478,20 +478,22 @@ fn preferred_verdict_uses_a_unique_exact_match_even_when_not_primary() {
             ..Finding::default()
         });
         findings.push(Finding {
-            rule_id: "pmu.branch_mispredict_bound".into(),
+            rule_id: "custom.branch_extension".into(),
             is_primary_anchor: true,
             severity: Severity::Hi,
-            title: "Other primary with a different proof".into(),
-            why: "Different branch explanation".into(),
+            title: "Compatible custom primary extension".into(),
+            why: String::new(),
             key_metric: "8.2 branch MPKI".into(),
             observed_metrics: vec![("Branch MPKI".into(), "8.2".into())],
             ..Finding::default()
         });
     }
 
+    let keep_candidates: RuleEvaluator = |_input, _findings, _healthy, _signals| {};
+
     let report = DiagnosticEngine::evaluate_with_rules(
         &active_base_input(),
-        &[exact_and_mismatched_findings],
+        &[exact_and_compatible_extension_findings, keep_candidates],
     );
 
     assert_eq!(report.verdict_id, "branch_mispredict_bound");
@@ -742,6 +744,68 @@ fn preferred_verdict_refuses_ambiguous_anchors_across_callbacks_and_keeps_fallba
     assert!(report.proof.contains("no unique callback-local finding"));
     assert!(!report.proof.contains("7.1"));
     assert!(!report.proof.contains("8.2"));
+}
+
+#[test]
+fn preferred_verdict_refuses_existing_finding_mutated_into_second_exact_candidate() {
+    let select_branch: RuleEvaluator = |_input, findings, _healthy, signals| {
+        signals.preferred_verdict_id = Some("branch_mispredict_bound".into());
+        signals.preferred_proof = Some("Selected branch evidence".into());
+        signals.preferred_winning_stall = Some("Untrusted stall: 99.0 MPKI".into());
+        findings.push(Finding {
+            rule_id: "pmu.branch_mispredict_bound".into(),
+            severity: Severity::Hi,
+            title: "Selected branch finding".into(),
+            why: "Selected branch evidence".into(),
+            observed_metrics: vec![("Branch MPKI".into(), "7.1".into())],
+            ..Finding::default()
+        });
+        findings.push(Finding {
+            rule_id: "pmu.demand_dram_pointer_chase".into(),
+            severity: Severity::Hi,
+            title: "Previously unrelated finding".into(),
+            why: "Unrelated DRAM evidence".into(),
+            observed_metrics: vec![("DRAM MPKI".into(), "12.0".into())],
+            ..Finding::default()
+        });
+    };
+
+    let mutate_existing: RuleEvaluator = |_input, findings, _healthy, _signals| {
+        let second = &mut findings[1];
+        second.rule_id = "pmu.branch_mispredict_bound".into();
+        second.title = "Mutated second branch candidate".into();
+        second.why = "Selected branch evidence".into();
+        second.key_metric = "8.2 branch MPKI".into();
+        second.observed_metrics = vec![("Branch MPKI".into(), "8.2".into())];
+    };
+
+    let report = DiagnosticEngine::evaluate_with_rules(
+        &active_base_input(),
+        &[select_branch, mutate_existing],
+    );
+
+    assert_eq!(report.verdict_id, "branch_mispredict_bound");
+    assert_eq!(
+        report.winning_stall_line,
+        "Winning stall evidence unavailable"
+    );
+    assert!(report.proof.contains("no unique callback-local finding"));
+    for metric in ["7.1", "8.2", "99.0"] {
+        assert!(!report.proof.contains(metric));
+        assert!(!report.winning_stall_line.contains(metric));
+    }
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.is_primary_anchor)
+            .count(),
+        1
+    );
+    assert_eq!(report.findings[0].rule_id, "anchor.branch_mispredict_bound");
+    assert!(report.findings[1..]
+        .iter()
+        .all(|finding| !finding.is_primary_anchor));
 }
 
 #[test]

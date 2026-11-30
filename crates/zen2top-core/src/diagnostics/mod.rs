@@ -494,6 +494,15 @@ impl DiagnosticEngine {
         let mut preferred_finding = None;
         for rule in rules {
             let first_new_finding = findings.len();
+            let previous_preferred_candidates = if preferred_finding.is_some() {
+                signals
+                    .preferred_verdict_id
+                    .as_deref()
+                    .zip(signals.preferred_proof.as_deref())
+                    .map(|(id, proof)| preferred_candidate_keys(&findings, id, proof))
+            } else {
+                None
+            };
             let previous_verdict_id = signals.preferred_verdict_id.clone();
             let previous_proof = signals.preferred_proof.clone();
             let previous_label = signals.preferred_verdict_label.clone();
@@ -528,12 +537,15 @@ impl DiagnosticEngine {
                 signals.preferred_proof.as_deref(),
             ) {
                 // Callbacks can reorder or replace existing entries. Preserve the
-                // prior evidence only while its contents still identify one finding.
-                let has_new_candidate = findings.iter().skip(first_new_finding).any(|finding| {
-                    finding != selected
-                        && (is_exact_preferred_finding(finding, id, proof)
-                            || is_compatible_preferred_extension(finding, proof))
-                });
+                // prior evidence only while no new exact or extension candidate appears.
+                // Compare candidate multiplicities so in-place mutations are covered too.
+                let current_candidates = preferred_candidate_keys(&findings, id, proof);
+                let has_new_candidate =
+                    previous_preferred_candidates
+                        .as_deref()
+                        .is_some_and(|previous| {
+                            has_new_preferred_candidate(previous, &current_candidates)
+                        });
                 if has_new_candidate || unique_finding_index(&findings, selected).is_none() {
                     preferred_finding = None;
                 }
@@ -764,6 +776,50 @@ fn is_compatible_preferred_extension(finding: &Finding, proof: &str) -> bool {
     finding.is_primary_anchor
         && finding_verdict(finding).is_none()
         && (finding.why.is_empty() || finding.why == proof)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreferredCandidateKind {
+    Exact,
+    Extension,
+}
+
+fn preferred_candidate_keys(
+    findings: &[Finding],
+    verdict_id: &str,
+    proof: &str,
+) -> Vec<(PreferredCandidateKind, String)> {
+    findings
+        .iter()
+        .filter_map(|finding| {
+            if is_exact_preferred_finding(finding, verdict_id, proof) {
+                Some((PreferredCandidateKind::Exact, finding.rule_id.clone()))
+            } else if is_compatible_preferred_extension(finding, proof) {
+                Some((PreferredCandidateKind::Extension, finding.rule_id.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn has_new_preferred_candidate(
+    previous: &[(PreferredCandidateKind, String)],
+    current: &[(PreferredCandidateKind, String)],
+) -> bool {
+    // Multiplicity matters: two findings with the same rule id are still ambiguous.
+    let mut unmatched_previous = previous.to_vec();
+    current.iter().any(|candidate| {
+        if let Some(index) = unmatched_previous
+            .iter()
+            .position(|previous| previous == candidate)
+        {
+            unmatched_previous.swap_remove(index);
+            false
+        } else {
+            true
+        }
+    })
 }
 
 fn preferred_finding_from_callback(
