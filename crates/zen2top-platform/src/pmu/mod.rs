@@ -260,13 +260,41 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("non-string panic payload")
 }
 
+fn resume_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    let message = panic_message(payload.as_ref()).to_owned();
+    if let Err(disposal_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        // A destructor can panic with another instance of the same payload type.
+        // Do not run that destructor again while handling cleanup.
+        std::mem::forget(disposal_panic);
+    }
+    message
+}
+
 fn resume_step<T>(phase: &str, operation: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(error.context(format!("PMU {phase} failed"))),
+        Ok(Err(error)) => {
+            // Keep ownership outside the formatting catch so a broken Display and
+            // a broken destructor cannot unwind through the same catch boundary.
+            let detail =
+                catch_unwind(AssertUnwindSafe(|| format!("{error:#}"))).unwrap_or_else(|panic| {
+                    format!(
+                        "backend error formatting panicked: {}",
+                        resume_panic_message(panic)
+                    )
+                });
+            let detail = match catch_unwind(AssertUnwindSafe(|| drop(error))) {
+                Ok(()) => detail,
+                Err(panic) => format!(
+                    "{detail}; backend error disposal panicked: {}",
+                    resume_panic_message(panic)
+                ),
+            };
+            Err(anyhow::anyhow!("PMU {phase} failed: {detail}"))
+        }
         Err(panic) => Err(anyhow::anyhow!(
             "PMU {phase} panicked: {}",
-            panic_message(panic.as_ref())
+            resume_panic_message(panic)
         )),
     }
 }
@@ -313,7 +341,7 @@ impl<B: PmuBackend> Drop for ResumeGuard<'_, B> {
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.restore())) {
             self.coordinator.last_resume_error = Some(format!(
                 "PMU resume cleanup panicked in Drop: {}",
-                panic_message(panic.as_ref())
+                resume_panic_message(panic)
             ));
         }
     }

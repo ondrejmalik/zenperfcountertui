@@ -20,6 +20,37 @@ enum CallEvent {
     Stop,
 }
 
+#[derive(Clone, Copy)]
+enum ResumeFault {
+    PanicPayload,
+    ReturnedError,
+}
+
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        std::panic::panic_any(Self);
+    }
+}
+
+#[derive(Debug)]
+struct BrokenResumeError;
+
+impl std::fmt::Display for BrokenResumeError {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("backend error Display");
+    }
+}
+
+impl std::error::Error for BrokenResumeError {}
+
+impl Drop for BrokenResumeError {
+    fn drop(&mut self) {
+        panic!("backend error Drop");
+    }
+}
+
 struct MockPmuBackend {
     running: bool,
     acquired: bool,
@@ -29,6 +60,7 @@ struct MockPmuBackend {
     fail_pause: bool,
     panic_pause: bool,
     panic_resume: bool,
+    resume_fault: Option<ResumeFault>,
     panic_is_running_after_resume: bool,
     panic_next_is_running: Arc<AtomicBool>,
     log: Arc<Mutex<Vec<CallEvent>>>,
@@ -45,6 +77,7 @@ impl MockPmuBackend {
             fail_pause: false,
             panic_pause: false,
             panic_resume: false,
+            resume_fault: None,
             panic_is_running_after_resume: false,
             panic_next_is_running: Arc::new(AtomicBool::new(false)),
             log,
@@ -82,6 +115,11 @@ impl PmuBackend for MockPmuBackend {
     fn resume(&mut self) -> anyhow::Result<()> {
         self.log.lock().expect("log lock").push(CallEvent::Resume);
         assert!(!self.panic_resume, "simulated resume panic");
+        match self.resume_fault {
+            Some(ResumeFault::PanicPayload) => std::panic::panic_any(PanicsOnDrop),
+            Some(ResumeFault::ReturnedError) => return Err(BrokenResumeError.into()),
+            None => {}
+        }
         if self.fail_resume {
             anyhow::bail!("simulated resume failure");
         }
@@ -460,6 +498,83 @@ fn resume_panic_on_normal_completion_is_returned_to_the_caller() {
             CallEvent::Resume
         ]
     );
+}
+
+#[test]
+fn pathological_resume_failures_stay_inside_cleanup() {
+    const CHILD_ENV: &str = "ZEN2TOP_TEST_PMURESUME_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // A regression can abort during the primary unwind. Keep the test harness alive.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pathological_resume_failures_stay_inside_cleanup",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cleanup subprocess failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    for fault in [ResumeFault::PanicPayload, ResumeFault::ReturnedError] {
+        for primary_panics in [false, true] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut backend = MockPmuBackend::new(Arc::clone(&log));
+            backend.resume_fault = Some(fault);
+            let mut coordinator = PmuCoordinator::new(backend);
+            coordinator.start().unwrap();
+            let behavior = if primary_panics {
+                BurstBehavior::Panic
+            } else {
+                BurstBehavior::Succeed
+            };
+            let mut runner = MockBurstRunner::new(behavior, Arc::clone(&log));
+
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                coordinator.run_coordinated_burst(&mut runner, &sample_burst_request())
+            }));
+            let diagnostic = coordinator.last_resume_error().unwrap();
+            if primary_panics {
+                let primary = result.unwrap_err();
+                assert_eq!(
+                    primary.downcast_ref::<&str>().copied(),
+                    Some("simulated burst panic")
+                );
+            } else {
+                let error = result.unwrap().unwrap_err();
+                assert!(format!("{error:#}").contains(diagnostic));
+            }
+
+            match fault {
+                ResumeFault::PanicPayload => {
+                    assert!(diagnostic.contains("resume call panicked: non-string panic payload"));
+                }
+                ResumeFault::ReturnedError => {
+                    assert!(diagnostic.contains("resume call failed"));
+                    assert!(diagnostic.contains("backend error formatting panicked"));
+                    assert!(diagnostic.contains("backend error disposal panicked"));
+                }
+            }
+            assert!(!coordinator.is_burst_active());
+            assert!(!coordinator.backend().is_running());
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    CallEvent::Start,
+                    CallEvent::Pause,
+                    CallEvent::Burst,
+                    CallEvent::Resume
+                ]
+            );
+        }
+    }
 }
 
 #[test]
