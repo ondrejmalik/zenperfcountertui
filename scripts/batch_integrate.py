@@ -113,15 +113,15 @@ def fetch_eligible_prs(goal_label: str) -> list[dict]:
     return sorted(eligible, key=lambda p: p["number"])
 
 
-def test_subset(prs: list[dict], base_ref: str = "origin/main") -> tuple[bool, str]:
-    run(["git", "checkout", "-B", "agent-batch-integration", base_ref])
+def test_subset(prs: list[dict], base_sha: str) -> tuple[bool, str]:
+    run(["git", "checkout", "-B", "agent-batch-integration", base_sha])
     for pr in prs:
         num = pr["number"]
         run(["git", "fetch", "origin", f"+pull/{num}/head:refs/batch/pr-{num}"])
         actual_head = run(["git", "rev-parse", f"refs/batch/pr-{num}"]).stdout.strip()
         if actual_head != pr["headRefOid"]:
             return False, f"PR #{num} changed after selection."
-        merge = run(["git", "merge", "--no-ff", "--no-edit", f"refs/batch/pr-{num}"], check=False)
+        merge = run(["git", "merge", "--no-ff", "--no-edit", actual_head], check=False)
         if merge.returncode != 0:
             run(["git", "merge", "--abort"], check=False)
             return False, f"Merge conflict integrating PR #{num}:\n{merge.stderr}"
@@ -132,26 +132,29 @@ def test_subset(prs: list[dict], base_ref: str = "origin/main") -> tuple[bool, s
     return True, "ok"
 
 
-def isolate_passing_subset(prs: list[dict]) -> list[dict]:
+def isolate_passing_subset(prs: list[dict], base_sha: str) -> list[dict]:
     if not prs:
         return []
-    ok, log = test_subset(prs)
+    ok, log = test_subset(prs, base_sha)
     if ok:
         return prs
     if len(prs) == 1:
         print(f"PR #{prs[0]['number']} did not integrate: {log}")
         return []
     mid = len(prs) // 2
-    left = isolate_passing_subset(prs[:mid])
-    right = isolate_passing_subset(prs[mid:])
+    left = isolate_passing_subset(prs[:mid], base_sha)
+    right = isolate_passing_subset(prs[mid:], base_sha)
+    if not left or not right:
+        return left or right
     combined = left + right
-    if combined and len(combined) < len(prs):
-        ok2, log2 = test_subset(combined)
-        if ok2:
+    # The full set has already failed. Only test a strictly smaller candidate.
+    if len(combined) < len(prs):
+        ok, log = test_subset(combined, base_sha)
+        if ok:
             return combined
-        print(f"Right-side PRs conflict with {[p['number'] for p in left]}: {log2}")
-        return left
-    return combined
+    print(f"Combined subset {[p['number'] for p in combined]} failed; "
+          f"keeping verified left subset {[p['number'] for p in left]}: {log}")
+    return left
 
 
 def main() -> int:
@@ -163,14 +166,17 @@ def main() -> int:
     if run(["git", "status", "--porcelain"]).stdout.strip():
         parser.error("Use a clean, disposable checkout for the integration branch.")
     run(["git", "fetch", "origin", "main"])
+    base_sha = run(["git", "rev-parse", "--verify", "origin/main^{commit}"]).stdout.strip()
     candidates = fetch_eligible_prs(args.goal_label)
     if not candidates:
         print(f"batch_integrate: no eligible agent-verified PRs for {args.goal_label}.")
         return 0
 
-    print(f"batch_integrate: testing batch {[p['number'] for p in candidates]}...")
-    passing = isolate_passing_subset(candidates)
+    print(f"batch_integrate: testing batch {[p['number'] for p in candidates]} on {base_sha}...")
+    passing = isolate_passing_subset(candidates, base_sha)
     print(f"batch_integrate: verified passing subset = {[p['number'] for p in passing]}")
+    for pr in passing:
+        print(f"  PR #{pr['number']}: {pr['headRefOid']}")
 
     return 0 if len(passing) == len(candidates) else 1
 
