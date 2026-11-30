@@ -56,11 +56,12 @@ pub struct PmcContentionReport {
 }
 
 /// Critical Windows OS processes that must never be terminated or evicted.
-pub const CRITICAL_OS_PROCESSES: [&str; 7] = [
+pub const CRITICAL_OS_PROCESSES: [&str; 8] = [
     "system",
     "smss.exe",
     "csrss.exe",
     "wininit.exe",
+    "winlogon.exe",
     "services.exe",
     "lsass.exe",
     "svchost.exe",
@@ -452,6 +453,18 @@ mod tests {
         )
     }
 
+    fn forged_session(name: &str) -> PmcOccupant {
+        PmcOccupant {
+            kind: PmcOccupantKind::EtwPmcSession,
+            name: "ETW session".to_owned(),
+            pid: None,
+            path: None,
+            session_name: Some(name.to_owned()),
+            evictable: true,
+            refusal_reason: None,
+        }
+    }
+
     fn confirmed_sessions(first: &str, second: &str) -> EvictionPromptState {
         let mut state = EvictionPromptState::new(PmcContentionReport {
             detected: true,
@@ -482,8 +495,20 @@ mod tests {
     }
 
     #[test]
-    fn final_revalidation_refuses_when_every_occupant_becomes_ambiguous() {
-        let state = confirmed_sessions("Trace-A", "Trace-B");
+    fn final_revalidation_refuses_forged_serialized_occupants_when_they_become_ambiguous() {
+        let state = EvictionPromptState::new(PmcContentionReport {
+            detected: true,
+            occupants: vec![forged_session("Trace-A"), forged_session("Trace-B")],
+            summary: "PMC busy".to_owned(),
+            remediation: "Review contention".to_owned(),
+        });
+        let serialized = serde_json::to_value(&state).unwrap();
+        assert!(serialized["report"]["occupants"][0]["evictable"]
+            .as_bool()
+            .unwrap());
+        assert!(serialized["report"]["occupants"][0]["refusal_reason"].is_null());
+        let mut state: EvictionPromptState = serde_json::from_value(serialized).unwrap();
+        state.set_confirm(true);
         let mut comparisons = 0;
         let mut compare = |_: &str, _: &str| {
             comparisons += 1;

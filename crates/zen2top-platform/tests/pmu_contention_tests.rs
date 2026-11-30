@@ -1,6 +1,6 @@
 use zen2top_platform::pmu::contention::{
-    apply_confirmed_eviction, classify_occupant, EvictionDecision, EvictionExecutor,
-    EvictionPromptState, PmcContentionReport, PmcOccupant, PmcOccupantKind,
+    apply_confirmed_eviction, classify_occupant, is_critical_os_process, EvictionDecision,
+    EvictionExecutor, EvictionPromptState, PmcContentionReport, PmcOccupant, PmcOccupantKind,
 };
 
 #[derive(Default)]
@@ -197,6 +197,47 @@ fn critical_name_or_path_blocks_all_targets_even_when_forged() {
             EvictionDecision::RefusedCriticalProcess
         );
         assert!(executor.0.is_empty());
+    }
+}
+
+#[test]
+fn winlogon_critical_name_matching_is_case_insensitive_for_both_path_separators() {
+    for candidate in [
+        "WINLOGON.EXE",
+        r"C:\Windows\System32\winlogon.exe",
+        "/usr/bin/WinLogOn.ExE",
+    ] {
+        assert!(is_critical_os_process(candidate), "{candidate}");
+    }
+}
+
+#[test]
+fn winlogon_competing_process_with_valid_pid_is_refused_even_when_forged() {
+    for (name, path) in [
+        ("WINLOGON.EXE", None),
+        ("profiler.exe", Some(r"C:\Windows\System32\winlogon.exe")),
+        (
+            "WINLOGON.EXE",
+            Some(r"C:\Windows\System32\winlogon.exe"),
+        ),
+    ] {
+        let occupant = process(Some(23), name, path);
+        assert_eq!(occupant.pid, Some(23));
+        assert!(!occupant.evictable, "{occupant:?}");
+        assert_eq!(
+            occupant.refusal_reason.as_deref(),
+            Some("Refused: critical OS process cannot be evicted.")
+        );
+
+        let forged = forged(occupant);
+        let serialized = serde_json::to_vec(&forged).unwrap();
+        let forged: PmcOccupant = serde_json::from_slice(&serialized).unwrap();
+        assert!(forged.evictable);
+        assert!(forged.refusal_reason.is_none());
+        assert_refused(
+            prompt(true, vec![forged]),
+            EvictionDecision::RefusedCriticalProcess,
+        );
     }
 }
 
