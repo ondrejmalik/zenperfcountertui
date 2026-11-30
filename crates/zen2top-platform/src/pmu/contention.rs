@@ -56,7 +56,7 @@ pub struct PmcContentionReport {
 }
 
 /// Critical Windows OS processes that must never be terminated or evicted.
-pub const CRITICAL_OS_PROCESSES: [&str; 7] = [
+pub const CRITICAL_OS_PROCESSES: [&str; 8] = [
     "system",
     "smss.exe",
     "csrss.exe",
@@ -64,6 +64,7 @@ pub const CRITICAL_OS_PROCESSES: [&str; 7] = [
     "services.exe",
     "lsass.exe",
     "svchost.exe",
+    "winlogon.exe",
 ];
 
 /// Returns `true` if `name_or_path` refers to a critical OS process.
