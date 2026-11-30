@@ -518,25 +518,30 @@ impl DiagnosticEngine {
                 ) {
                     (Some(id), Some(proof)) if !proof.trim().is_empty() => {
                         preferred_finding_from_callback(&findings, first_new_finding, id, proof)
+                            .map(|index| findings[index].clone())
                     }
                     _ => None,
                 };
-            } else if let (Some(id), Some(proof)) = (
+            } else if let (Some(selected), Some(id), Some(proof)) = (
+                preferred_finding.as_ref(),
                 signals.preferred_verdict_id.as_deref(),
                 signals.preferred_proof.as_deref(),
             ) {
-                // Repeating an unchanged signal is still ambiguous if another callback adds
-                // a compatible finding; there is no safe way to infer which callback owns it.
-                if has_compatible_preferred_finding_from_callback(
-                    &findings,
-                    first_new_finding,
-                    id,
-                    proof,
-                ) {
+                // Callbacks can reorder or replace existing entries. Preserve the
+                // prior evidence only while its contents still identify one finding.
+                let has_new_candidate = findings.iter().skip(first_new_finding).any(|finding| {
+                    finding != selected
+                        && (is_exact_preferred_finding(finding, id, proof)
+                            || is_compatible_preferred_extension(finding, proof))
+                });
+                if has_new_candidate || unique_finding_index(&findings, selected).is_none() {
                     preferred_finding = None;
                 }
             }
         }
+        let preferred_finding = preferred_finding
+            .as_ref()
+            .and_then(|finding| unique_finding_index(&findings, finding));
         let gpu_bound = findings.iter().any(|f| f.rule_id == "win32.gpu_bound");
         let (verdict_id, verdict_label, winning_stall_line, proof, selected_finding) =
             resolve_verdict(
@@ -749,63 +754,48 @@ fn selected_finding_proof(finding: &Finding, input: &DiagnosticInput) -> String 
     )
 }
 
+fn is_exact_preferred_finding(finding: &Finding, verdict_id: &str, proof: &str) -> bool {
+    finding_verdict(finding) == Some(verdict_id)
+        && finding.why == proof
+        && matches!(finding.severity, Severity::Hi | Severity::Md)
+}
+
+fn is_compatible_preferred_extension(finding: &Finding, proof: &str) -> bool {
+    finding.is_primary_anchor
+        && finding_verdict(finding).is_none()
+        && (finding.why.is_empty() || finding.why == proof)
+}
+
 fn preferred_finding_from_callback(
     findings: &[Finding],
     first_new_finding: usize,
     verdict_id: &str,
     proof: &str,
 ) -> Option<usize> {
-    // Restore the mapped-verdict plus exact-why identity path before considering
-    // the primary-anchor extension. Duplicate exact matches are ambiguous.
-    let mut exact = findings
-        .iter()
-        .enumerate()
-        .skip(first_new_finding)
-        .filter(|(_, finding)| {
-            finding_verdict(finding) == Some(verdict_id)
-                && finding.why.as_str() == proof
-                && matches!(finding.severity, Severity::Hi | Severity::Md)
-        });
-    let exact_index = exact.next().map(|(index, _)| index);
-    if exact.next().is_some() {
-        return None;
-    }
-    if exact_index.is_some() {
-        return exact_index;
+    let candidates = findings.iter().enumerate().skip(first_new_finding);
+    // Prefer a unique exact match. Two exact matches are ambiguous even when
+    // only one is marked primary.
+    let mut exact = candidates
+        .clone()
+        .filter(|(_, finding)| is_exact_preferred_finding(finding, verdict_id, proof));
+    if let Some((index, _)) = exact.next() {
+        return exact.next().is_none().then_some(index);
     }
 
-    // Preserve custom RuleEvaluator extensions whose rule id is unmapped and
-    // whose finding may intentionally have an empty `why` string.
-    let mut compatible_primary =
-        findings
-            .iter()
-            .enumerate()
-            .skip(first_new_finding)
-            .filter(|(_, finding)| {
-                finding.is_primary_anchor
-                    && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id)
-            });
-    let index = compatible_primary.next()?.0;
-    compatible_primary.next().is_none().then_some(index)
+    // Custom RuleEvaluator extensions may use an unmapped rule id and omit why.
+    let mut extensions =
+        candidates.filter(|(_, finding)| is_compatible_preferred_extension(finding, proof));
+    let (index, _) = extensions.next()?;
+    extensions.next().is_none().then_some(index)
 }
 
-fn has_compatible_preferred_finding_from_callback(
-    findings: &[Finding],
-    first_new_finding: usize,
-    verdict_id: &str,
-    proof: &str,
-) -> bool {
-    findings
+fn unique_finding_index(findings: &[Finding], selected: &Finding) -> Option<usize> {
+    let mut matching = findings
         .iter()
         .enumerate()
-        .skip(first_new_finding)
-        .any(|(_, finding)| {
-            (finding_verdict(finding) == Some(verdict_id)
-                && finding.why.as_str() == proof
-                && matches!(finding.severity, Severity::Hi | Severity::Md))
-                || (finding.is_primary_anchor
-                    && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id))
-        })
+        .filter(|(_, finding)| *finding == selected);
+    let (index, _) = matching.next()?;
+    matching.next().is_none().then_some(index)
 }
 
 fn resolve_verdict(
