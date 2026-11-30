@@ -1,4 +1,4 @@
-use crate::csv_parser::checked_ratio;
+use crate::csv_parser::{checked_ratio, checked_raw_count};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -158,6 +158,60 @@ impl RawCumulativeCounters {
         names.iter().all(|name| self.has(name))
     }
 
+    /// Validate every explicitly observed raw count against the CSV parser's exact f64 domain.
+    /// Absent legacy fields are deliberately ignored; their default zero is not an observation.
+    fn validate_raw_counts(&self) -> Result<()> {
+        let values = [
+            ("inst", self.inst),
+            ("aperf", self.aperf),
+            ("mperf", self.mperf),
+            ("cycles", self.cycles),
+            ("ret_uops", self.ret_uops),
+            ("l3_access", self.l3_access),
+            ("l3_miss", self.l3_miss),
+            ("l3_lat", self.l3_lat),
+            ("l3_mtype", self.l3_mtype),
+            ("dc_dem_l3", self.dc_dem_l3),
+            ("dc_dem_dram", self.dc_dem_dram),
+            ("dc_hwpf_l3", self.dc_hwpf_l3),
+            ("dc_hwpf_dram", self.dc_hwpf_dram),
+            ("l1_dc_miss", self.l1_dc_miss),
+            ("l2_dc_miss", self.l2_dc_miss),
+            ("l1_ic_miss", self.l1_ic_miss),
+            ("l2_ic_miss", self.l2_ic_miss),
+            ("l2_pf_l3", self.l2_pf_l3),
+            ("l2_pf_dram", self.l2_pf_dram),
+            ("branches", self.branches),
+            ("branch_miss", self.branch_miss),
+            ("l1_itlb_hit", self.l1_itlb_hit),
+            ("l1_itlb_miss_l2_hit", self.l1_itlb_miss_l2_hit),
+            ("l2_itlb_miss", self.l2_itlb_miss),
+            ("l1_dtlb_miss_l2_hit", self.l1_dtlb_miss_l2_hit),
+            ("l2_dtlb_miss", self.l2_dtlb_miss),
+            ("dc_cross_ccx", self.dc_cross_ccx),
+            ("locks_serial", self.locks_serial),
+            ("dec_uops", self.dec_uops),
+            ("oc_uops", self.oc_uops),
+            ("stlf_interlock", self.stlf_interlock),
+            ("misal_access", self.misal_access),
+        ];
+
+        for name in &self.present {
+            let Some((_, value)) = values.iter().find(|(field, _)| *field == name.as_str()) else {
+                return Err(anyhow::anyhow!("Unknown present raw counter: {name}"));
+            };
+            // The 2^53 boundary is exactly representable; every u64 at or above it remains
+            // at or above the limit after conversion, so the shared CSV validator is safe here.
+            checked_raw_count(*value as f64).map_err(|error| {
+                anyhow::anyhow!(
+                    "Raw baseline counter {name} is outside the exact numeric range: {error}"
+                )
+            })?;
+        }
+
+        Ok(())
+    }
+
     pub fn effective_cycles(&self) -> Option<u64> {
         if self.has("aperf") {
             Some(self.aperf)
@@ -183,6 +237,10 @@ impl RawCumulativeCounters {
     /// Rates derived from complete, comparable raw observations. Pack selection alone does not
     /// establish collection. Numeric free-base fields must be interpreted alongside availability.
     pub fn derived_rates(&self, enabled_packs: &[MetricPack]) -> DerivedBaselineRates {
+        if self.validate_raw_counts().is_err() {
+            return DerivedBaselineRates::default();
+        }
+
         let has_pack = |pack: MetricPack| enabled_packs.contains(&pack);
         let cycles = self.effective_cycles().map(|v| v as f64);
         let inst = self.has("inst").then_some(self.inst as f64);
@@ -338,7 +396,8 @@ impl BaselineSnapshot {
     }
 
     pub fn is_measured(&self) -> bool {
-        self.sample_count > 0
+        self.counters.validate_raw_counts().is_ok()
+            && self.sample_count > 0
             && !self.counters.cpu_ids.is_empty()
             && self.affinity_mask.is_none_or(|mask| {
                 self.counters
@@ -366,6 +425,7 @@ impl BaselineSnapshot {
 /// Serializes a `BaselineSnapshot` to pretty-printed JSON.
 pub fn serialize_baseline_json(snapshot: &BaselineSnapshot) -> Result<String> {
     let mut snapshot = snapshot.clone();
+    snapshot.counters.validate_raw_counts()?;
     if let Some((slots, groups)) = snapshot.validated_plan()? {
         snapshot.core_pmc_slots = slots;
         snapshot.mux_groups = groups;
@@ -395,6 +455,7 @@ pub fn deserialize_baseline_json(input: &str) -> Result<BaselineSnapshot> {
             );
         }
     }
+    snapshot.counters.validate_raw_counts()?;
     if let Some((slots, groups)) = snapshot.validated_plan()? {
         anyhow::ensure!(
             payload.get("core_pmc_slots").is_none() || snapshot.core_pmc_slots == slots,
