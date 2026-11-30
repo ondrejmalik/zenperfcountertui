@@ -126,15 +126,20 @@ class DurableClaimCommandQueueTests(unittest.TestCase):
         edited_body = {**source, "body": "/claim token-source-race-edited",
                        "updated_at": (datetime.fromisoformat(source["updated_at"]) + timedelta(seconds=1)).isoformat()}
         changed_author = {**source, "user": {**source["user"], "id": 67890}}
+        changed_login = {**source, "user": {**source["user"], "login": "renamed-agent"}}
         changed_association = {**source, "author_association": "OWNER"}
         changed_timestamp = {**source, "created_at": (datetime.fromisoformat(source["created_at"])
                                                         + timedelta(seconds=1)).isoformat()}
+        changed_updated_at = {**source, "updated_at": (datetime.fromisoformat(source["updated_at"])
+                                                         + timedelta(seconds=1)).isoformat()}
         cases = (
             ("edited body", [edited_body]),
             ("deleted source", []),
             ("changed author", [changed_author]),
+            ("changed login", [changed_login]),
             ("changed association", [changed_association]),
             ("changed timestamp", [changed_timestamp]),
+            ("changed update timestamp", [changed_updated_at]),
         )
         for label, fresh_comments in cases:
             with self.subTest(label=label), \
