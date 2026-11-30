@@ -727,12 +727,9 @@ fn resolve_verdict(
             let selected_finding = findings
                 .iter()
                 .position(|finding| finding.is_primary_anchor);
-            let stall = signals
-                .preferred_winning_stall
-                .clone()
-                .or_else(|| {
-                    selected_finding.map(|index| selected_finding_evidence(&findings[index]))
-                })
+            let stall = selected_finding
+                .map(|index| selected_finding_evidence(&findings[index]))
+                .or_else(|| signals.preferred_winning_stall.clone())
                 .unwrap_or_else(|| label.clone());
             let proof = if selected_finding.is_some() {
                 String::new()

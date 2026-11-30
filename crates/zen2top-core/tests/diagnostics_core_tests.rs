@@ -341,7 +341,8 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
         signals: &mut RuleSignals,
     ) {
         signals.preferred_verdict_id = Some("tlb_translation_bound".to_string());
-        signals.preferred_proof = Some("Custom hook proof: L2 dTLB 4.2 MPKI".to_string());
+        signals.preferred_proof = Some("Custom hook proof: unrelated DRAM 99.0 MPKI".to_string());
+        signals.preferred_winning_stall = Some("Preferred stall: 99.0 MPKI".to_string());
         findings.push(Finding {
             rule_id: "pmu.dtlb_pressure".to_string(),
             category: "TLB".to_string(),
@@ -353,6 +354,7 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
             title: "High L2 dTLB Walk Rate".to_string(),
             key_metric: "4.2 MPKI".to_string(),
             jump_tab: 3,
+            observed_metrics: vec![("L2 dTLB".to_string(), "4.2 MPKI".to_string())],
             ..Finding::default()
         });
         healthy.push(HealthyCheck {
@@ -368,7 +370,10 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
     assert!(hooked
         .proof
         .contains("Selected finding \"High L2 dTLB Walk Rate\""));
-    assert!(hooked.proof.contains("key metric: 4.2 MPKI"));
+    assert!(hooked.proof.contains("L2 dTLB: 4.2 MPKI"));
+    assert!(!hooked.proof.contains("99.0 MPKI"));
+    assert_eq!(hooked.winning_stall_line, "L2 dTLB: 4.2 MPKI");
+    assert!(!hooked.winning_stall_line.contains("99.0 MPKI"));
     assert!(hooked.proof.contains("Retiring ~32.0% (estimated)"));
     assert_eq!(hooked.findings.len(), 1);
     assert_eq!(hooked.findings[0].rule_id, "pmu.dtlb_pressure");
