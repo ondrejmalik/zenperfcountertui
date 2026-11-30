@@ -512,13 +512,32 @@ impl DiagnosticEngine {
                 if signals.preferred_winning_stall == previous_stall {
                     signals.preferred_winning_stall = None;
                 }
-                preferred_finding = signals.preferred_verdict_id.as_deref().and_then(|id| {
-                    preferred_finding_from_callback(&findings, first_new_finding, id)
-                });
-            } else if let Some(id) = signals.preferred_verdict_id.as_deref() {
+                preferred_finding = match (
+                    signals.preferred_verdict_id.as_deref(),
+                    signals.preferred_proof.as_deref(),
+                ) {
+                    (Some(id), Some(proof)) if !proof.trim().is_empty() => {
+                        preferred_finding_from_callback(
+                            &findings,
+                            first_new_finding,
+                            id,
+                            proof,
+                        )
+                    }
+                    _ => None,
+                };
+            } else if let (Some(id), Some(proof)) = (
+                signals.preferred_verdict_id.as_deref(),
+                signals.preferred_proof.as_deref(),
+            ) {
                 // Repeating an unchanged signal is still ambiguous if another callback adds
-                // a compatible anchor; there is no safe way to infer which callback owns it.
-                if has_compatible_primary_anchor_from_callback(&findings, first_new_finding, id) {
+                // a compatible finding; there is no safe way to infer which callback owns it.
+                if has_compatible_preferred_finding_from_callback(
+                    &findings,
+                    first_new_finding,
+                    id,
+                    proof,
+                ) {
                     preferred_finding = None;
                 }
             }
@@ -739,32 +758,58 @@ fn preferred_finding_from_callback(
     findings: &[Finding],
     first_new_finding: usize,
     verdict_id: &str,
+    proof: &str,
 ) -> Option<usize> {
-    let mut compatible =
-        findings
-            .iter()
-            .enumerate()
-            .skip(first_new_finding)
-            .filter(|(_, finding)| {
-                finding.is_primary_anchor
-                    && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id)
-            });
-    let index = compatible.next()?.0;
-    compatible.next().is_none().then_some(index)
+    // Restore the mapped-verdict plus exact-why identity path before considering
+    // the primary-anchor extension. Duplicate exact matches are ambiguous.
+    let mut exact = findings
+        .iter()
+        .enumerate()
+        .skip(first_new_finding)
+        .filter(|(_, finding)| {
+            finding_verdict(finding) == Some(verdict_id)
+                && finding.why.as_str() == proof
+                && matches!(finding.severity, Severity::Hi | Severity::Md)
+        });
+    let exact_index = exact.next().map(|(index, _)| index);
+    if exact.next().is_some() {
+        return None;
+    }
+    if exact_index.is_some() {
+        return exact_index;
+    }
+
+    // Preserve custom RuleEvaluator extensions whose rule id is unmapped and
+    // whose finding may intentionally have an empty `why` string.
+    let mut compatible_primary = findings
+        .iter()
+        .enumerate()
+        .skip(first_new_finding)
+        .filter(|(_, finding)| {
+            finding.is_primary_anchor
+                && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id)
+        });
+    let index = compatible_primary.next()?.0;
+    compatible_primary.next().is_none().then_some(index)
 }
 
-fn has_compatible_primary_anchor_from_callback(
+fn has_compatible_preferred_finding_from_callback(
     findings: &[Finding],
     first_new_finding: usize,
     verdict_id: &str,
+    proof: &str,
 ) -> bool {
     findings
         .iter()
         .enumerate()
         .skip(first_new_finding)
         .any(|(_, finding)| {
-            finding.is_primary_anchor
-                && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id)
+            (finding_verdict(finding) == Some(verdict_id)
+                && finding.why.as_str() == proof
+                && matches!(finding.severity, Severity::Hi | Severity::Md))
+                || (finding.is_primary_anchor
+                    && finding_verdict(finding)
+                        .is_none_or(|candidate| candidate == verdict_id))
         })
 }
 
@@ -794,19 +839,16 @@ fn resolve_verdict(
                 .preferred_verdict_label
                 .clone()
                 .unwrap_or_else(|| verdict_meta(id).label.into());
-            let selected_finding = preferred_finding.filter(|index| {
-                findings
-                    .get(*index)
-                    .is_some_and(|finding| finding.is_primary_anchor)
-            });
+            let selected_finding = preferred_finding.filter(|index| *index < findings.len());
+            // A free-form stall string has no finding identity and cannot be
+            // reported as measured evidence when callback-local selection failed.
             let stall = selected_finding
                 .map(|index| selected_finding_evidence(&findings[index]))
-                .or_else(|| signals.preferred_winning_stall.clone())
-                .unwrap_or_else(|| label.clone());
+                .unwrap_or_else(|| "Winning stall evidence unavailable".into());
             let proof = if selected_finding.is_some() {
                 String::new()
             } else {
-                "Preferred verdict has no selected finding evidence".into()
+                "Preferred verdict evidence unavailable: no unique callback-local finding".into()
             };
             return (id.clone(), label, stall, proof, selected_finding);
         }
