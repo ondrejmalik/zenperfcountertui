@@ -74,6 +74,7 @@ class RatchetPolicyTests(unittest.TestCase):
             ("#[cfg_attr(test, allow(unused), cfg_attr(windows, expect(dead_code)), expect(unused_variables))]", 3),
             ("#[ /* comment */ expect\n (unused_variables)]", 1),
             ("#[r#expect(dead_code)] #![r#allow(unused)]", 2),
+            ("#[r#cfg_attr(test, r#expect(dead_code))]", 1),
             ("#[r#cfg_attr(windows, cfg_attr(debug_assertions, r#expect(dead_code)))]", 1),
         ):
             with self.subTest(source=source):
@@ -91,6 +92,10 @@ class RatchetPolicyTests(unittest.TestCase):
             '#[cfg_attr(test, doc = "expect(unused)")]',
             '#[cfg_attr(test, doc = r#"expect(unused)"#)]',
             '#[cfg_attr(test, /* expect(dead_code) */ unrelated)]',
+            '#[cfg_attr(test, vendor::expect(dead_code))]',
+            '#[cfg_attr(test, custom(expect(dead_code)))]',
+            '#[cfg_attr(test, custom(cfg_attr(windows, expect(dead_code))))]',
+            '#[cfg_attr(test, custom(foo, expect(dead_code)))]',
             '#[unexpected(dead_code)] #[expectation(dead_code)]',
             '#[cfg_attr(test, unexpected(dead_code), my_expect(unused), expect_more(unused))]',
             '#[cfg_attr(test, r#unexpected(dead_code), r#expect_more(unused))]',
@@ -102,6 +107,27 @@ class RatchetPolicyTests(unittest.TestCase):
         # early or prevent detection of the following real suppression.
         source = "#[cfg_attr(test, custom(']', b']', '['), expect(dead_code))]"
         self.assertEqual(ratchet_gate.count_non_test_suppressions(source), 1)
+
+    def test_expect_counts_only_direct_and_cfg_attr_nested_meta_items(self):
+        source = (
+            "#[cfg_attr(test, custom(expect(dead_code)), "
+            "vendor::expect(unused), expect(unused_variables), "
+            "cfg_attr(windows, custom(foo, expect(unused)), expect(dead_code)))]"
+        )
+        self.assertEqual(ratchet_gate.count_non_test_suppressions(source), 2)
+        nested_tokens = "#[cfg_attr(test, custom([nested(foo, bar)]), expect(dead_code))]"
+        self.assertEqual(ratchet_gate.count_non_test_suppressions(nested_tokens), 1)
+
+    def test_existing_allow_counting_is_unchanged(self):
+        source = (
+            "#[allow(dead_code)]\n"
+            "#![allow(unused)]\n"
+            "#[cfg_attr(test, allow(unused), cfg_attr(windows, allow(dead_code)))]\n"
+            "#[expect(allow(unused))]\n"
+            "#[r#allow(dead_code)]\n"
+            "#[r#cfg_attr(test, allow(dead_code))]\n"
+        )
+        self.assertEqual(ratchet_gate.count_non_test_suppressions(source), 7)
 
     def test_literals_and_comments_do_not_hide_code_or_fake_safety(self):
         source = (

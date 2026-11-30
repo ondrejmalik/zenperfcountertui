@@ -36,8 +36,13 @@ BASELINE_PATH = ROOT / "tests/data/ratchet-baseline.json"
 
 TEST_FN_RE = re.compile(r"(?m)^\s*#\[test\]")
 UNSAFE_RE = re.compile(r"(?<![\w#])unsafe\b")
-ATTRIBUTE_RE = re.compile(r"#\s*!?\s*\[\s*(?:r#)?(?:allow|expect|cfg_attr)\b")
-SUPPRESS_RE = re.compile(r"(?<![\w#])(?:r#)?(?:allow|expect)\s*\(")
+ATTRIBUTE_RE = re.compile(
+    r"#\s*!?\s*\[\s*(?:r#)?(?P<name>allow|expect|cfg_attr)\b"
+)
+SUPPRESS_RE = re.compile(r"(?<![\w#])(?:r#)?allow\s*\(")
+META_PATH_RE = re.compile(
+    r"\s*(?:r#)?(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)"
+)
 SAFETY_COMMENT_RE = re.compile(r"//\s*SAFETY:")
 NON_CODE_RE = re.compile(
     r'//|/\*|(?:br|cr|r)(?P<hashes>\#*)"|(?:b|c)?"'
@@ -133,21 +138,88 @@ def count_non_test_suppressions(text: str) -> int:
     """Conservatively count suppressions in source files, including inline tests.
 
     A lexical scan cannot establish Rust item scope. Do not let a cfg attribute
-    turn the remainder of a production file into an unchecked region.
+    turn the remainder of a production file into an unchecked region. Keep
+    the existing lexical allow count unchanged; for expect, recognize only
+    direct meta items and recurse through cfg_attr so nested arguments to
+    unrelated attributes are not suppressions.
     """
     code, _ = mask_non_code(text)
     total = 0
     for attribute in ATTRIBUTE_RE.finditer(code):
         start = code.index("[", attribute.start())
-        depth = 1
-        end = start + 1
-        while end < len(code) and depth:
-            if code[end] == "[":
-                depth += 1
-            elif code[end] == "]":
-                depth -= 1
-            end += 1
-        total += len(SUPPRESS_RE.findall(code[start:end]))
+        end = find_matching_delimiter(code, start, "[", "]")
+        if end != -1:
+            attribute_text = code[start : end + 1]
+            name = attribute.group("name")
+            if name in {"allow", "cfg_attr"}:
+                total += len(SUPPRESS_RE.findall(attribute_text))
+            if name in {"expect", "cfg_attr"}:
+                total += count_expect_suppressions_in_meta_item(code, start + 1, end)
+    return total
+
+
+def find_matching_delimiter(text: str, start: int, opening: str, closing: str) -> int:
+    """Return the matching delimiter index, or -1 for an incomplete group."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    if start >= len(text) or pairs.get(opening) != closing or text[start] != opening:
+        return -1
+    expected = [closing]
+    for pos in range(start + 1, len(text)):
+        char = text[pos]
+        if char in pairs:
+            expected.append(pairs[char])
+        elif char in pairs.values():
+            if not expected or char != expected[-1]:
+                return -1
+            expected.pop()
+            if not expected:
+                return pos
+    return -1
+
+
+def split_top_level_commas(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Split a meta-item list at commas outside nested delimiter groups."""
+    parts = []
+    item_start = start
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    expected = []
+    for pos in range(start, end):
+        char = text[pos]
+        if char in pairs:
+            expected.append(pairs[char])
+        elif char in pairs.values():
+            if expected and char == expected[-1]:
+                expected.pop()
+        elif char == "," and not expected:
+            parts.append((item_start, pos))
+            item_start = pos + 1
+    parts.append((item_start, end))
+    return parts
+
+
+def count_expect_suppressions_in_meta_item(code: str, start: int, end: int) -> int:
+    """Count direct expect items and nested cfg_attr branches."""
+    pending = [(start, end)]
+    total = 0
+    while pending:
+        item_start, item_end = pending.pop()
+        match = META_PATH_RE.match(code, item_start, item_end)
+        if match is None:
+            continue
+        path = match.group("path")
+        open_paren = match.end()
+        while open_paren < item_end and code[open_paren].isspace():
+            open_paren += 1
+        if open_paren >= item_end or code[open_paren] != "(":
+            continue
+        close_paren = find_matching_delimiter(code, open_paren, "(", ")")
+        if close_paren == -1 or close_paren > item_end:
+            continue
+        if path == "expect":
+            total += 1
+        elif path == "cfg_attr":
+            arguments = split_top_level_commas(code, open_paren + 1, close_paren)
+            pending.extend(arguments[1:])
     return total
 
 
