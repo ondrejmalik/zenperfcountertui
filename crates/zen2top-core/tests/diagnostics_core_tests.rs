@@ -488,10 +488,8 @@ fn preferred_verdict_uses_a_unique_exact_match_even_when_not_primary() {
         });
     }
 
-    let report = DiagnosticEngine::evaluate_with_rules(
-        &active_base_input(),
-        &[exact_and_fallback_findings],
-    );
+    let report =
+        DiagnosticEngine::evaluate_with_rules(&active_base_input(), &[exact_and_fallback_findings]);
 
     assert_eq!(report.verdict_id, "branch_mispredict_bound");
     assert_eq!(report.winning_stall_line, "Branch MPKI: 7.1");
@@ -538,16 +536,15 @@ fn preferred_verdict_refuses_multiple_exact_matches_from_one_callback() {
         }
     }
 
-    let report = DiagnosticEngine::evaluate_with_rules(
-        &active_base_input(),
-        &[duplicate_exact_findings],
-    );
+    let report =
+        DiagnosticEngine::evaluate_with_rules(&active_base_input(), &[duplicate_exact_findings]);
 
     assert_eq!(report.verdict_id, "branch_mispredict_bound");
-    assert_eq!(report.winning_stall_line, "Winning stall evidence unavailable");
-    assert!(report
-        .proof
-        .contains("no unique callback-local finding"));
+    assert_eq!(
+        report.winning_stall_line,
+        "Winning stall evidence unavailable"
+    );
+    assert!(report.proof.contains("no unique callback-local finding"));
     assert!(!report.proof.contains("7.1"));
     assert!(!report.proof.contains("8.2"));
     assert!(!report.proof.contains("99.0"));
@@ -572,8 +569,7 @@ fn preferred_verdict_refuses_ambiguous_anchors_across_callbacks_and_keeps_fallba
     ) {
         signals.preferred_verdict_id = Some("branch_mispredict_bound".into());
         signals.preferred_proof = Some("Ambiguous branch callback proof".into());
-        signals.preferred_winning_stall =
-            Some("Earlier callback stall: 7.1 branch MPKI".into());
+        signals.preferred_winning_stall = Some("Earlier callback stall: 7.1 branch MPKI".into());
         findings.push(Finding {
             rule_id: "pmu.branch_mispredict_bound".into(),
             is_primary_anchor: true,
@@ -594,8 +590,7 @@ fn preferred_verdict_refuses_ambiguous_anchors_across_callbacks_and_keeps_fallba
         // Repeating the same preferred signal still leaves two compatible candidates.
         signals.preferred_verdict_id = Some("branch_mispredict_bound".into());
         signals.preferred_proof = Some("Ambiguous branch callback proof".into());
-        signals.preferred_winning_stall =
-            Some("Later callback stall: 8.2 branch MPKI".into());
+        signals.preferred_winning_stall = Some("Later callback stall: 8.2 branch MPKI".into());
         findings.push(Finding {
             rule_id: "pmu.branch_mispredict_bound".into(),
             is_primary_anchor: true,
@@ -613,10 +608,11 @@ fn preferred_verdict_refuses_ambiguous_anchors_across_callbacks_and_keeps_fallba
     );
 
     assert_eq!(report.verdict_id, "branch_mispredict_bound");
-    assert_eq!(report.winning_stall_line, "Winning stall evidence unavailable");
-    assert!(!report
-        .winning_stall_line
-        .contains("Earlier callback stall"));
+    assert_eq!(
+        report.winning_stall_line,
+        "Winning stall evidence unavailable"
+    );
+    assert!(!report.winning_stall_line.contains("Earlier callback stall"));
     assert!(!report.winning_stall_line.contains("Later callback stall"));
     assert!(!report.winning_stall_line.contains("7.1"));
     assert!(!report.winning_stall_line.contains("8.2"));
@@ -627,9 +623,7 @@ fn preferred_verdict_refuses_ambiguous_anchors_across_callbacks_and_keeps_fallba
         .collect();
     assert_eq!(anchors.len(), 1);
     assert_eq!(anchors[0].rule_id, "anchor.branch_mispredict_bound");
-    assert!(report
-        .proof
-        .contains("no unique callback-local finding"));
+    assert!(report.proof.contains("no unique callback-local finding"));
     assert!(!report.proof.contains("7.1"));
     assert!(!report.proof.contains("8.2"));
 }

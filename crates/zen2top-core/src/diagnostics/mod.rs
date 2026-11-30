@@ -517,12 +517,7 @@ impl DiagnosticEngine {
                     signals.preferred_proof.as_deref(),
                 ) {
                     (Some(id), Some(proof)) if !proof.trim().is_empty() => {
-                        preferred_finding_from_callback(
-                            &findings,
-                            first_new_finding,
-                            id,
-                            proof,
-                        )
+                        preferred_finding_from_callback(&findings, first_new_finding, id, proof)
                     }
                     _ => None,
                 };
@@ -781,14 +776,15 @@ fn preferred_finding_from_callback(
 
     // Preserve custom RuleEvaluator extensions whose rule id is unmapped and
     // whose finding may intentionally have an empty `why` string.
-    let mut compatible_primary = findings
-        .iter()
-        .enumerate()
-        .skip(first_new_finding)
-        .filter(|(_, finding)| {
-            finding.is_primary_anchor
-                && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id)
-        });
+    let mut compatible_primary =
+        findings
+            .iter()
+            .enumerate()
+            .skip(first_new_finding)
+            .filter(|(_, finding)| {
+                finding.is_primary_anchor
+                    && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id)
+            });
     let index = compatible_primary.next()?.0;
     compatible_primary.next().is_none().then_some(index)
 }
@@ -808,8 +804,7 @@ fn has_compatible_preferred_finding_from_callback(
                 && finding.why.as_str() == proof
                 && matches!(finding.severity, Severity::Hi | Severity::Md))
                 || (finding.is_primary_anchor
-                    && finding_verdict(finding)
-                        .is_none_or(|candidate| candidate == verdict_id))
+                    && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id))
         })
 }
 
