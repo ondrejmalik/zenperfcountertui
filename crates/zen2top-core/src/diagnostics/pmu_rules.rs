@@ -371,7 +371,7 @@ impl RuleContext<'_> {
         if self
             .input
             .has_metrics(&["actual_cpi", "modeled_cpi", source_metric])
-            && self.input.actual_cpi >= 0.25
+            && (0.25..10.0).contains(&self.input.actual_cpi)
             && self.input.modeled_cpi > 0.0
             && tier_cpi.is_finite()
             && tier_cpi > 0.0

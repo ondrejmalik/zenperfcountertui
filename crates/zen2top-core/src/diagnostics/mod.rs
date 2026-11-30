@@ -406,15 +406,18 @@ pub fn estimate_amdahl_gain(
             detail: "Invalid CPI evidence, modeled tier, or reduction fraction.".into(),
         };
     }
+    let vis_ratio = (actual_cpi / modeled_cpi).clamp(0.25, 1.0);
     if tier_cpi <= 0.0001 {
+        let vis_pct = (vis_ratio * 100.0).round() as u32;
         return EstGain::Numeric {
             low_pct: 0.0,
             high_pct: 0.0,
-            vis_ratio: 1.0,
-            detail: format!("<0.5% IPC ({assumption}; negligible stall tier)"),
+            vis_ratio,
+            detail: format!(
+                "<0.5% IPC ({assumption}; negligible stall tier; {vis_pct}% visible overlap)"
+            ),
         };
     }
-    let vis_ratio = (actual_cpi / modeled_cpi).clamp(0.25, 1.0);
     let delta_raw = tier_cpi * reduction_frac.min(1.0);
     let delta_low = match kind {
         StallKind::Flush => delta_raw * vis_ratio.min(0.90),

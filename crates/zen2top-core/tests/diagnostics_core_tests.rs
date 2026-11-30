@@ -140,6 +140,22 @@ fn estimate_amdahl_gain_requires_valid_cpi_and_clamps_visibility_and_floor() {
         other => panic!("expected Numeric, got {other:?}"),
     }
 
+    let negligible = estimate_amdahl_gain(1.0, 4.0, 0.0, 0.5, StallKind::Flush, "negligible tier");
+    match negligible {
+        EstGain::Numeric {
+            low_pct,
+            high_pct,
+            vis_ratio,
+            detail,
+        } => {
+            assert_eq!(low_pct, 0.0);
+            assert_eq!(high_pct, 0.0);
+            assert_eq!(vis_ratio, 0.25);
+            assert!(detail.contains("25% visible overlap"));
+        }
+        other => panic!("expected Numeric negligible-tier gain, got {other:?}"),
+    }
+
     // Extreme stall reduction must clamp new_cpi at >= 0.25 (max gain on 0.50 CPI is +100%).
     let clamped = estimate_amdahl_gain(0.50, 0.50, 2.0, 1.0, StallKind::Flush, "clamped");
     match clamped {
@@ -301,6 +317,30 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
         DiagnosticEngine::evaluate(&unavailable_modeled).verdict_id,
         "data_dependency_ilp_bound",
         "an unavailable modeled CPI must not qualify"
+    );
+
+    let mut negative_modeled = input.clone();
+    negative_modeled.modeled_cpi = -0.01;
+    assert_ne!(
+        DiagnosticEngine::evaluate(&negative_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "a negative modeled CPI must not qualify"
+    );
+
+    let mut positive_infinite_modeled = input.clone();
+    positive_infinite_modeled.modeled_cpi = f64::INFINITY;
+    assert_ne!(
+        DiagnosticEngine::evaluate(&positive_infinite_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "a positive-infinite modeled CPI must not qualify"
+    );
+
+    let mut negative_infinite_modeled = input.clone();
+    negative_infinite_modeled.modeled_cpi = f64::NEG_INFINITY;
+    assert_ne!(
+        DiagnosticEngine::evaluate(&negative_infinite_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "a negative-infinite modeled CPI must not qualify"
     );
 
     let mut invalid_modeled = input;

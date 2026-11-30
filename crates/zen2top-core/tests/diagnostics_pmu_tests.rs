@@ -501,6 +501,19 @@ fn modeled_amdahl_gain_uses_total_modeled_cpi_and_requires_complete_evidence() {
         .iter()
         .any(|(name, _)| name == "Estimated CPI"));
 
+    let mut out_of_range_actual = input.clone();
+    out_of_range_actual.actual_cpi = 10.0;
+    let out_of_range_report = DiagnosticEngine::evaluate(&out_of_range_actual);
+    let out_of_range_finding = out_of_range_report
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "uarch.cross_ccx_cache_bouncing")
+        .expect("the observed rule remains useful with out-of-range actual CPI");
+    assert!(matches!(
+        out_of_range_finding.est_gain,
+        EstGain::Qualitative { .. }
+    ));
+
     let mut missing_modeled = input.clone();
     missing_modeled
         .available_metrics
