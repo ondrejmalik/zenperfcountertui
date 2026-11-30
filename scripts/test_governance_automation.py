@@ -1030,6 +1030,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("github.event.workflow_run.event == 'workflow_dispatch'", publisher)
         self.assertIn("github.event.workflow_run.head_branch == 'main'", publisher)
         self.assertIn("github.event.workflow_run.actor.login == github.repository_owner", publisher)
+        self.assertIn("github.event.workflow_run.triggering_actor.login == github.repository_owner", publisher)
         self.assertIn("github.event.workflow_run.repository.full_name == github.repository", publisher)
         self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", publisher)
         self.assertIn("github.event.workflow_run.path == '.github/workflows/release.yml'", publisher)
