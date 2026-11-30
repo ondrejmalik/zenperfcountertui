@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use zen2top_core::csv_parser::{
     parse_report_core_csv, parse_report_l3_csv, CcxTopology, CounterId, CounterSet,
     CsvSampleOptions,
 };
+use zen2top_core::packs::MetricPack;
 
 fn approx_eq(a: f64, b: f64, eps: f64) {
     assert!(
@@ -454,4 +457,94 @@ fn raw_count_conversion_preserves_exact_domain_boundaries() {
     ] {
         assert!(checked_raw_count(value).is_err(), "invalid count {value:?}");
     }
+}
+
+#[test]
+fn every_metric_pack_event_code_matches_the_core_parser_identity() {
+    let mut event_by_counter = BTreeMap::<&'static str, &'static str>::new();
+
+    for pack in MetricPack::ALL {
+        let events = pack.events();
+        let hex_codes = pack.hex_codes();
+        assert_eq!(
+            events.len(),
+            hex_codes.len(),
+            "{} event/code pairs",
+            pack.id_str()
+        );
+
+        for (event, declared_code) in events.iter().zip(hex_codes) {
+            let body = event
+                .strip_prefix("core/")
+                .expect("pack events use the core namespace");
+            let (name, assigned) = body
+                .split_once("=(")
+                .expect("pack event includes an explicit code");
+            let assigned = assigned
+                .strip_suffix(')')
+                .expect("pack event code closes its parentheses");
+            assert_eq!(assigned, declared_code, "{} code accessor", pack.id_str());
+
+            let id = CounterId::from_name(name)
+                .unwrap_or_else(|| panic!("{} has unknown counter name {name}", pack.id_str()));
+            if let Some(existing) = event_by_counter.insert(id.name(), *event) {
+                assert_eq!(
+                    existing,
+                    *event,
+                    "shared {} declarations must retain one canonical event",
+                    id.name()
+                );
+            }
+        }
+    }
+
+    let event_headers = event_by_counter.values().copied().collect::<Vec<_>>();
+    let header = format!("cpu,aperf,mperf,cycles,inst,{}", event_headers.join(","));
+    let mut row = vec!["0", "100", "100", "100", "100"];
+    row.extend(std::iter::repeat_n("1", event_headers.len()));
+    let csv = format!("{header}\n{}\n", row.join(","));
+    let parsed = parse_report_core_csv(&csv, &CsvSampleOptions::default())
+        .expect("all canonical pack event/code pairs should parse together");
+
+    for name in event_by_counter.keys() {
+        let id = CounterId::from_name(name).expect("canonical counter name");
+        assert!(
+            parsed.total.counters.has_counter(id),
+            "parser omitted declared pack counter {name}"
+        );
+    }
+
+    let uppercase_headers = event_headers
+        .iter()
+        .map(|event| event.to_ascii_uppercase())
+        .collect::<Vec<_>>();
+    let uppercase_header = format!(
+        "cpu,aperf,mperf,cycles,inst,{}",
+        uppercase_headers.join(",")
+    );
+    let uppercase_csv = format!("{uppercase_header}\n{}\n", row.join(","));
+    let uppercase = parse_report_core_csv(&uppercase_csv, &CsvSampleOptions::default())
+        .expect("event namespace, names and hexadecimal codes are case-normalized");
+    for name in event_by_counter.keys() {
+        let id = CounterId::from_name(name).expect("canonical counter name");
+        assert!(uppercase.total.counters.has_counter(id), "uppercase {name}");
+    }
+
+    let fixed_alias = "cpu,aperf,mperf,cycles,core/inst=(irperf)\n0,100,100,100,100\n";
+    let alias = parse_report_core_csv(fixed_alias, &CsvSampleOptions::default())
+        .expect("irperf remains the canonical fixed instruction counter alias");
+    assert!(alias.total.counters.has_counter(CounterId::Inst));
+    assert!(event_by_counter.contains_key(CounterId::RetUops.name()));
+
+    let mismatched = "cpu,aperf,mperf,cycles,inst,core/branches=(0x4300c3)\n0,100,100,100,100,1\n";
+    assert!(
+        parse_report_core_csv(mismatched, &CsvSampleOptions::default()).is_err(),
+        "a known name paired with another counter's code must be rejected"
+    );
+
+    let duplicate = "cpu,aperf,mperf,cycles,inst,core/branches=(0x4300c2),core/branches=(0x4300c2)\n0,100,100,100,100,1,1\n";
+    assert!(
+        parse_report_core_csv(duplicate, &CsvSampleOptions::default()).is_err(),
+        "duplicate declarations must not create an extra counter"
+    );
 }

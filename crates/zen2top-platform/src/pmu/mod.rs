@@ -219,12 +219,10 @@ impl<'a, B: PmuBackend> StopGuard<'a, B> {
         // A cleanup panic must not replace the primary error or abort an ongoing unwind.
         let result =
             catch_unwind(AssertUnwindSafe(|| self.coordinator.stop())).unwrap_or_else(|panic| {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("non-string panic payload");
-                Err(anyhow::anyhow!("PMU stop panicked: {message}"))
+                Err(anyhow::anyhow!(
+                    "PMU stop panicked: {}",
+                    panic_message(panic.as_ref())
+                ))
             });
         if let Err(error) = &result {
             self.coordinator.last_stop_error = Some(format!("{error:#}"));
@@ -254,6 +252,53 @@ impl<B: PmuBackend> Drop for StopGuard<'_, B> {
     }
 }
 
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+fn resume_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    let message = panic_message(payload.as_ref()).to_owned();
+    if let Err(disposal_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        // A destructor can panic with another instance of the same payload type.
+        // Do not run that destructor again while handling cleanup.
+        std::mem::forget(disposal_panic);
+    }
+    message
+}
+
+fn resume_step<T>(phase: &str, operation: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            // Keep ownership outside the formatting catch so a broken Display and
+            // a broken destructor cannot unwind through the same catch boundary.
+            let detail =
+                catch_unwind(AssertUnwindSafe(|| format!("{error:#}"))).unwrap_or_else(|panic| {
+                    format!(
+                        "backend error formatting panicked: {}",
+                        resume_panic_message(panic)
+                    )
+                });
+            let detail = match catch_unwind(AssertUnwindSafe(|| drop(error))) {
+                Ok(()) => detail,
+                Err(panic) => format!(
+                    "{detail}; backend error disposal panicked: {}",
+                    resume_panic_message(panic)
+                ),
+            };
+            Err(anyhow::anyhow!("PMU {phase} failed: {detail}"))
+        }
+        Err(panic) => Err(anyhow::anyhow!(
+            "PMU {phase} panicked: {}",
+            resume_panic_message(panic)
+        )),
+    }
+}
+
 struct ResumeGuard<'a, B: PmuBackend> {
     coordinator: &'a mut PmuCoordinator<B>,
     should_resume: bool,
@@ -262,16 +307,26 @@ struct ResumeGuard<'a, B: PmuBackend> {
 impl<B: PmuBackend> ResumeGuard<'_, B> {
     fn restore(&mut self) -> anyhow::Result<()> {
         self.coordinator.burst_active = false;
-        if !std::mem::take(&mut self.should_resume) || self.coordinator.backend.is_running() {
+        if !std::mem::take(&mut self.should_resume) {
             return Ok(());
         }
-        let result = self.coordinator.backend.resume().and_then(|()| {
+
+        let result = (|| {
+            if resume_step("pre-resume state check", || {
+                Ok(self.coordinator.backend.is_running())
+            })? {
+                return Ok(());
+            }
+
+            resume_step("resume call", || self.coordinator.backend.resume())?;
             anyhow::ensure!(
-                self.coordinator.backend.is_running(),
-                "Primary PMU backend is not running after resume."
+                resume_step("post-resume state check", || {
+                    Ok(self.coordinator.backend.is_running())
+                })?,
+                "PMU post-resume state check failed: primary backend is not running."
             );
             Ok(())
-        });
+        })();
         if let Err(error) = &result {
             self.coordinator.last_resume_error = Some(format!("{error:#}"));
         }
@@ -281,8 +336,13 @@ impl<B: PmuBackend> ResumeGuard<'_, B> {
 
 impl<B: PmuBackend> Drop for ResumeGuard<'_, B> {
     fn drop(&mut self) {
-        // On unwind, preserve the error on the coordinator for the caller to inspect.
-        // Normal completion handles the result explicitly before dropping the guard.
-        let _ = self.restore();
+        // Backend panics are contained by restore; this final boundary also prevents an
+        // unexpected internal cleanup panic from replacing an existing unwind.
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.restore())) {
+            self.coordinator.last_resume_error = Some(format!(
+                "PMU resume cleanup panicked in Drop: {}",
+                resume_panic_message(panic)
+            ));
+        }
     }
 }

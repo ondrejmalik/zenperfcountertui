@@ -80,6 +80,15 @@ fn sample_counters() -> RawCumulativeCounters {
     }
 }
 
+fn snapshot_with_counters(counters: RawCumulativeCounters) -> BaselineSnapshot {
+    BaselineSnapshot {
+        sample_count: 1,
+        elapsed_sec: 1.0,
+        counters,
+        ..BaselineSnapshot::default()
+    }
+}
+
 #[test]
 fn json_round_trip_and_partial_legacy_deserialization() {
     let original = BaselineSnapshot {
@@ -441,4 +450,136 @@ fn impossible_percentage_counters_are_unavailable() {
     let rates = counts.derived_rates(&[MetricPack::Branches]);
     assert!(!rates.has("l3_hit_pct"));
     assert_eq!(rates.branch_miss_pct, None);
+}
+
+#[test]
+fn raw_baseline_counts_match_the_exact_csv_numeric_domain() {
+    const LIMIT: u64 = 1 << 53;
+
+    let mut valid_counts = sample_counters();
+    valid_counts.inst = LIMIT - 1;
+    valid_counts.aperf = LIMIT - 1;
+    let valid = snapshot_with_counters(valid_counts);
+    assert!(valid.is_measured());
+    assert!(valid.counters.derived_rates(&[]).has("ipc"));
+    let valid_json = serialize_baseline_json(&valid).expect("2^53 - 1 is exactly representable");
+    assert!(deserialize_baseline_json(&valid_json)
+        .expect("valid boundary round trip")
+        .is_measured());
+
+    for invalid_value in [LIMIT, LIMIT + 1] {
+        let mut required_counts = sample_counters();
+        required_counts.inst = invalid_value;
+        let invalid_required = snapshot_with_counters(required_counts);
+        assert!(!invalid_required.is_measured());
+        assert!(invalid_required
+            .counters
+            .derived_rates(&[])
+            .available
+            .is_empty());
+        assert!(serialize_baseline_json(&invalid_required).is_err());
+        let raw_json = serde_json::to_string(&invalid_required)
+            .expect("raw serde serialization bypasses the checked baseline API");
+        assert!(deserialize_baseline_json(&raw_json).is_err());
+        let diff = compare_baselines(&invalid_required, &valid);
+        assert!(diff.deltas.is_empty());
+        assert!(diff.skipped_metrics.iter().any(|metric| metric == "ipc"));
+
+        let mut optional_counts = sample_counters();
+        optional_counts.l3_miss = invalid_value;
+        let invalid_optional = snapshot_with_counters(optional_counts);
+        assert!(!invalid_optional.is_measured());
+        assert!(invalid_optional
+            .counters
+            .derived_rates(&[])
+            .available
+            .is_empty());
+        assert!(serialize_baseline_json(&invalid_optional).is_err());
+        let raw_json = serde_json::to_string(&invalid_optional)
+            .expect("raw serde serialization bypasses the checked baseline API");
+        assert!(deserialize_baseline_json(&raw_json).is_err());
+        assert!(compare_baselines(&invalid_optional, &valid)
+            .deltas
+            .is_empty());
+    }
+
+    // These snapshots differ only in an invalid instruction count. Both values round to the
+    // same f64, so comparing them as measured observations would report a false zero IPC delta.
+    let mut comparable = valid.clone();
+    comparable.enabled_packs = vec![MetricPack::DcDemand];
+    comparable.core_pmc_slots = 2;
+    comparable.mux_groups = 1;
+
+    let mut invalid_at_limit = comparable.clone();
+    invalid_at_limit.counters.inst = LIMIT;
+    let mut invalid_above_limit = comparable.clone();
+    invalid_above_limit.counters.inst = LIMIT + 1;
+
+    let invalid_pair = compare_baselines(&invalid_at_limit, &invalid_above_limit);
+    assert!(invalid_pair.deltas.is_empty());
+    assert!(invalid_pair
+        .skipped_metrics
+        .iter()
+        .any(|metric| metric == "ipc"));
+
+    for invalid_current in [&invalid_at_limit, &invalid_above_limit] {
+        let diff = compare_baselines(&comparable, invalid_current);
+        assert!(diff.deltas.is_empty());
+        assert!(diff.skipped_metrics.iter().any(|metric| metric == "ipc"));
+    }
+}
+
+#[test]
+fn raw_baseline_validation_preserves_valid_zero_and_absent_legacy_fields() {
+    let mut zero_counts = sample_counters();
+    zero_counts.inst = 0;
+    zero_counts.aperf = 1;
+    zero_counts.cycles = 1;
+    zero_counts.l3_miss = 0;
+    let zero = snapshot_with_counters(zero_counts);
+    assert!(zero.is_measured());
+    let zero_rates = zero.counters.derived_rates(&[]);
+    assert!(zero_rates.has("ipc"));
+    assert_eq!(zero_rates.ipc, 0.0);
+    assert!(serialize_baseline_json(&zero).is_ok());
+
+    let legacy = BaselineSnapshot::default();
+    let legacy_json =
+        serialize_baseline_json(&legacy).expect("absent legacy counters remain valid");
+    let decoded = deserialize_baseline_json(&legacy_json).expect("legacy round trip");
+    assert!(decoded.counters.present.is_empty());
+    assert!(!decoded.is_measured());
+    assert!(decoded.counters.derived_rates(&[]).available.is_empty());
+
+    let legacy_with_absent_out_of_range = snapshot_with_counters(RawCumulativeCounters {
+        cpu_ids: [0, 1].into_iter().collect(),
+        present: ["inst", "aperf"].into_iter().map(str::to_owned).collect(),
+        inst: 100,
+        aperf: 50,
+        l3_miss: (1 << 53) + 1,
+        ..RawCumulativeCounters::default()
+    });
+    let legacy_json = serialize_baseline_json(&legacy_with_absent_out_of_range)
+        .expect("an absent out-of-range legacy counter is not an observation");
+    let decoded = deserialize_baseline_json(&legacy_json)
+        .expect("checked deserialization preserves an absent out-of-range legacy counter");
+    assert!(!decoded.counters.has("l3_miss"));
+    assert_eq!(decoded.counters.l3_miss, (1 << 53) + 1);
+    assert!(decoded.is_measured());
+
+    let rates = decoded.counters.derived_rates(&[]);
+    assert!(rates.has("ipc"));
+    assert_eq!(rates.ipc, 2.0);
+
+    let mut current = decoded.clone();
+    current.counters.inst = 200;
+    let diff = compare_baselines(&decoded, &current);
+    let ipc = diff
+        .deltas
+        .iter()
+        .find(|delta| delta.key == "ipc")
+        .expect("valid observed IPC remains comparable");
+    assert_eq!(ipc.baseline, 2.0);
+    assert_eq!(ipc.current, 4.0);
+    assert_eq!(ipc.delta_pct, Some(100.0));
 }
