@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import os
 import shlex
@@ -200,7 +201,7 @@ class PrCheckTests(unittest.TestCase):
     def test_rejects_slower_baab_without_override_label(self) -> None:
         blocks = [(arm, 10.0 if arm == "A" else 11.0) for i in range(6)
                   for arm in (("B", "A") if i % 2 == 0 else ("A", "B"))]
-        result = bench_baab.evaluate_baab(blocks)
+        result = bench_baab.evaluate_baab(blocks, mode="wall")
         baab = "\n" + bench_baab.format_markdown_report("parser", result, HEAD, "a" * 40, False, "release") + "\n"
         ctx = PrContext(
             body=make_valid_body(extra=baab),
@@ -233,16 +234,16 @@ class BaabRegressionTests(unittest.TestCase):
                 for arm in (("B", "A") if i % 2 == 0 else ("A", "B"))]
 
     def test_negligible_requires_bounded_confidence_interval_and_relative_cost(self):
-        self.assertEqual(bench_baab.evaluate_baab(self.blocks(10.0, [0.01] * 8)).verdict, "negligible")
-        wide = bench_baab.evaluate_baab(self.blocks(10.0, [0.01] * 6 + [0.5] * 2))
+        self.assertEqual(bench_baab.evaluate_baab(self.blocks(10.0, [0.01] * 8), mode="wall").verdict, "negligible")
+        wide = bench_baab.evaluate_baab(self.blocks(10.0, [0.01] * 6 + [0.5] * 2), mode="wall")
         self.assertLess(wide.diff, 0.05)
         self.assertGreater(wide.ci95[1], 0.05)
         self.assertEqual(wide.verdict, "slower")
-        self.assertEqual(bench_baab.evaluate_baab(self.blocks(0.001, [0.001] * 8)).verdict, "slower")
+        self.assertEqual(bench_baab.evaluate_baab(self.blocks(0.001, [0.001] * 8), mode="wall").verdict, "slower")
         for kwargs in ({"abs_floor": 100.0}, {"rel_floor": 1.0}, {"unit": "ns", "abs_floor": 0.05},
                        {"abs_floor": float("inf")}, {"rel_floor": float("nan")}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
-                bench_baab.evaluate_baab(self.blocks(10.0, [1.0] * 8), **kwargs)
+                bench_baab.evaluate_baab(self.blocks(10.0, [1.0] * 8), mode="stdout", **kwargs)
 
     def test_nonfinite_raw_samples_cannot_disappear_in_block_median(self):
         for value in (float("nan"), float("inf"), -1.0, True):
@@ -251,13 +252,99 @@ class BaabRegressionTests(unittest.TestCase):
                     with patch.object(bench_baab, "measure_one_sample", side_effect=[value, 1.0, 1.0]):
                         with self.assertRaises(ValueError):
                             bench_baab.run_baab_schedule("a", "b", pairs=1, samples_per_block=3,
-                                                         warmup_samples=warmup)
-        for stdout in ("NaN", "inf", "1e999", '{"value": NaN}', '{"value": "bad"}', '{"other": 10}', "{bad"):
+                                                         warmup_samples=warmup, mode="stdout", unit="ns")
+        for stdout in ("NaN", "inf", "1e999", '{"value": NaN, "unit": "ns"}',
+                       '{"value": "bad", "unit": "ns"}', '{"other": 10, "unit": "ns"}', "{bad",
+                       '{"value": 1e999, "unit": "ns"}', '{"value": true, "unit": "ns"}',
+                       '{"value": -1, "unit": "ns"}'):
             with self.subTest(stdout=stdout), patch.object(
                 bench_baab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=stdout)
             ):
                 with self.assertRaises(ValueError):
-                    bench_baab.measure_one_sample("benchmark")
+                    bench_baab.measure_one_sample("benchmark", mode="stdout", unit="ns")
+
+    def test_explicit_measurement_never_substitutes_wall_time_for_stdout(self):
+        for malformed in ("", "diagnostic only", "100", '{"value": 100}', '{"value": 1, "unit": "ms"}',
+                          '{"value": 1, "unit": "ns", "unit": "ms"}'):
+            for invalid_arm in ("a", "b"):
+                def probe(args, **kwargs):
+                    stdout = malformed if args[0] == invalid_arm else '{"value": 100, "unit": "ns"}'
+                    return subprocess.CompletedProcess(args, 0, stdout=stdout)
+
+                with self.subTest(stdout=malformed, arm=invalid_arm), patch.object(
+                    bench_baab.subprocess, "run", side_effect=probe
+                ), patch.object(bench_baab.time, "perf_counter", side_effect=[0.0, 0.001] * 2):
+                    # A malformed B previously fell back to 1 ms and could
+                    # appear faster than a correctly parsed 100 ns A.
+                    with self.assertRaises(ValueError):
+                        bench_baab.run_baab_schedule("a", "b", pairs=1, samples_per_block=1,
+                                                     warmup_samples=0, mode="stdout", unit="ns")
+
+        with patch.object(bench_baab.subprocess, "run", return_value=subprocess.CompletedProcess(
+            [], 0, stdout='log\n{"value": 100, "unit": "ns"}\n'
+        )), patch.object(bench_baab.time, "perf_counter", side_effect=[0.0, 0.001] * 2):
+            self.assertEqual(bench_baab.measure_one_sample("benchmark", mode="stdout", unit="ns"), 100)
+            self.assertEqual(bench_baab.measure_one_sample("benchmark", mode="wall", unit="ms"), 1)
+            with self.assertRaises(ValueError):
+                bench_baab.measure_one_sample("benchmark", mode="wall", unit="ns")
+
+    def test_stdout_schedule_uses_one_contract_for_both_arms_and_warmups(self):
+        def probe(args, **kwargs):
+            value = 100 if args[0] == "a" else 90
+            return subprocess.CompletedProcess(args, 0, stdout=f'{{"value": {value}, "unit": "ns"}}')
+
+        with patch.object(bench_baab.subprocess, "run", side_effect=probe) as run:
+            blocks = bench_baab.run_baab_schedule("a", "b", pairs=6, samples_per_block=2,
+                                                 warmup_samples=1, mode="stdout", unit="ns")
+        self.assertEqual(run.call_count, 36)
+        self.assertEqual(blocks, self.blocks(100, [-10] * 6))
+        result = bench_baab.evaluate_baab(blocks, mode="stdout", unit="ns")
+        self.assertEqual(result.verdict, "faster")
+        report = bench_baab.format_markdown_report("probe", result, HEAD, "a" * 40, False, "release")
+        ctx = PrContext(make_valid_body(extra="\n" + report), HEAD, [], set(), DiffSize(240, 18, 0, (), ()))
+        self.assertEqual(validate_pr(ctx), [])
+
+    def test_uncertainty_is_not_equivalence(self):
+        for differences, verdict in (
+            ([-0.01, 0.01] * 4, "negligible"),
+            ([0.0] * 8, "negligible"),
+            ([-0.5, 0.5] * 4, "inconclusive"),
+            ([0.5] * 8, "slower"),
+            ([-0.5] * 8, "faster"),
+        ):
+            with self.subTest(differences=differences):
+                result = bench_baab.evaluate_baab(self.blocks(10.0, differences), mode="wall")
+                self.assertEqual(result.verdict, verdict)
+                report = bench_baab.format_markdown_report("probe", result, HEAD, "a" * 40, False, "release")
+                ctx = PrContext(make_valid_body(extra="\n" + report), HEAD, [],
+                                {"perf-override-approved"}, DiffSize(240, 18, 0, (), ()))
+                errors = validate_pr(ctx)
+                if verdict == "inconclusive":
+                    self.assertTrue(any("additional representative evidence" in e for e in errors))
+                    ctx.body = ctx.body.replace("verdict: inconclusive", "verdict: negligible")
+                    self.assertTrue(any("contradicts recomputation" in e for e in validate_pr(ctx)))
+                else:
+                    self.assertEqual(errors, [])
+
+    def test_cli_requires_measurement_contract_and_preserves_inconclusive_evidence(self):
+        argv = ["bench_baab.py", "--cmd-a", "a", "--cmd-b", "b"]
+        with patch.object(sys, "argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exit_code:
+            bench_baab.main()
+        self.assertEqual(exit_code.exception.code, 2)
+        blocks = self.blocks(10.0, [-0.5, 0.5] * 4)
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "report.json"
+            args = argv + ["--mode", "wall", "--unit", "ms", "--allow-slower", "--out", str(output)]
+            with patch.object(sys, "argv", args), patch.object(
+                bench_baab, "git_meta", return_value=(HEAD, "a" * 40, False)
+            ), patch.object(bench_baab, "run_baab_schedule", return_value=blocks), \
+                 redirect_stdout(StringIO()) as report, redirect_stderr(StringIO()):
+                self.assertEqual(bench_baab.main(), 1)
+            self.assertIn("verdict: inconclusive", report.getvalue())
+            payload = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual((payload["version"], payload["mode"], payload["unit"]), (4, "wall", "ms"))
+            self.assertEqual(payload["ab"]["verdict"], "inconclusive")
+            self.assertEqual(bench_baab.decode_blocks(payload["blocks"], "wall", "ms"), blocks)
 
     def test_intermediate_overflow_is_rejected(self):
         for blocks in (
@@ -267,14 +354,15 @@ class BaabRegressionTests(unittest.TestCase):
             self.blocks(1e-308, [1e100] * 7), # percentage alone
         ):
             with self.subTest(blocks=blocks), self.assertRaises(ValueError):
-                bench_baab.evaluate_baab(blocks)
+                bench_baab.evaluate_baab(blocks, mode="wall")
         with patch.object(bench_baab, "measure_one_sample", return_value=1e308):
             with self.assertRaises(ValueError):
-                bench_baab.run_baab_schedule("a", "b", pairs=1, samples_per_block=2, warmup_samples=0)
+                bench_baab.run_baab_schedule("a", "b", pairs=1, samples_per_block=2, warmup_samples=0,
+                                             mode="wall", unit="ms")
 
     def test_pr_gate_recomputes_exact_evidence_and_rejects_threshold_tampering(self):
         blocks = self.blocks(0.001, [0.001] * 8)
-        result = bench_baab.evaluate_baab(blocks)
+        result = bench_baab.evaluate_baab(blocks, mode="wall")
         report = "\n" + bench_baab.format_markdown_report("probe", result, HEAD, "a" * 40, False, "release")
         def validate(evidence, approved=False):
             labels = {"perf-override-approved"} if approved else set()
@@ -286,10 +374,16 @@ class BaabRegressionTests(unittest.TestCase):
             ("verdict: slower", "verdict: negligible"),
             ("rel_floor: 0.02", "rel_floor: 100"),
             ("abs_floor: 0.05", "abs_floor: 100"),
-            ("format: baab v2", "format: baab v1"),
+            ("format: baab v3", "format: baab v2"),
+            ("mode: wall", "mode: stdout"),
+            ("mode: wall", "mode: auto"),
+            ("unit: ms", "unit: ns"),
             ("diff: 0.001 ms", "diff: 0.002 ms"),
             ("ci95: [0.001, 0.001]", "ci95: [0.0, 0.001]"),
-            ('["B",0.002]', '["B",NaN]'),
+            ('"value":0.002', '"value":NaN'),
+            ('"unit":"ms"', '"unit":"ns"'),
+            ('"mode":"wall"', '"mode":"stdout"'),
+            ('"unit":"ms"', '"unit":"ms","unit":"ns"'),
         ):
             with self.subTest(before=before):
                 self.assertIn(before, report)
@@ -329,15 +423,15 @@ class GovernanceHelpersTests(unittest.TestCase):
 
     def test_baab_rejects_invalid_observations_and_revision_mutation(self) -> None:
         with self.assertRaises(ValueError):
-            bench_baab.evaluate_baab([("B", float("nan")), ("A", 1.0)])
+            bench_baab.evaluate_baab([("B", float("nan")), ("A", 1.0)], mode="wall")
         with self.assertRaises(ValueError):
-            bench_baab.evaluate_baab([("A", 1.0), ("B", 1.0)])
+            bench_baab.evaluate_baab([("A", 1.0), ("B", 1.0)], mode="wall")
         blocks = [(arm, 1.0) for i in range(6)
                   for arm in (("B", "A") if i % 2 == 0 else ("A", "B"))]
         with patch.object(bench_baab, "git_meta", side_effect=[(HEAD, "a" * 40, False),
                                                                ("f" * 40, "a" * 40, False)]), \
              patch.object(bench_baab, "run_baab_schedule", return_value=blocks), \
-             patch.object(sys, "argv", ["bench_baab.py", "--cmd-a", "a", "--cmd-b", "b"]), \
+             patch.object(sys, "argv", ["bench_baab.py", "--cmd-a", "a", "--cmd-b", "b", "--mode", "wall", "--unit", "ms"]), \
              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
             self.assertEqual(bench_baab.main(), 1)
             self.assertIn("dirty: true", output.getvalue())
