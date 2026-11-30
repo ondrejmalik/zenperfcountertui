@@ -747,7 +747,7 @@ fn preferred_finding_from_callback(
             .skip(first_new_finding)
             .filter(|(_, finding)| {
                 finding.is_primary_anchor
-                    && finding_verdict(finding).map_or(true, |candidate| candidate == verdict_id)
+                    && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id)
             });
     let index = compatible.next()?.0;
     compatible.next().is_none().then_some(index)
@@ -764,7 +764,7 @@ fn has_compatible_primary_anchor_from_callback(
         .skip(first_new_finding)
         .any(|(_, finding)| {
             finding.is_primary_anchor
-                && finding_verdict(finding).map_or(true, |candidate| candidate == verdict_id)
+                && finding_verdict(finding).is_none_or(|candidate| candidate == verdict_id)
         })
 }
 
