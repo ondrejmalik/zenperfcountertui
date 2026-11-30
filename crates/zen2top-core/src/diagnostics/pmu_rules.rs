@@ -324,7 +324,7 @@ impl RuleContext<'_> {
         if self
             .input
             .has_metrics(&["actual_cpi", "modeled_cpi", metric])
-            && self.input.actual_cpi >= 0.25
+            && (0.25..10.0).contains(&self.input.actual_cpi)
             && self.input.modeled_cpi > 0.0
         {
             estimate_amdahl_gain(
@@ -338,7 +338,7 @@ impl RuleContext<'_> {
         } else {
             self.q(
                 "Gain unavailable",
-                "Insufficient measured CPI evidence for a numeric estimate.",
+                "Insufficient observed actual CPI, total modeled CPI, or tier evidence for a numeric estimate.",
             )
         }
     }
@@ -359,18 +359,33 @@ impl RuleContext<'_> {
         }
     }
 
-    fn opt(&self, c: f64, f: f64, m: &str, l: &str, d: &str) -> EstGain {
-        if self.input.has_metric("actual_cpi") && (0.25..10.0).contains(&self.input.actual_cpi) {
+    fn opt(
+        &self,
+        source_metric: &str,
+        tier_cpi: f64,
+        reduction: f64,
+        assumption: &str,
+        label: &str,
+        detail: &str,
+    ) -> EstGain {
+        if self
+            .input
+            .has_metrics(&["actual_cpi", "modeled_cpi", source_metric])
+            && self.input.actual_cpi >= 0.25
+            && self.input.modeled_cpi > 0.0
+            && tier_cpi.is_finite()
+            && tier_cpi > 0.0
+        {
             estimate_amdahl_gain(
                 self.input.actual_cpi,
-                self.input.actual_cpi.max(c),
-                c,
-                f,
+                self.input.modeled_cpi,
+                tier_cpi,
+                reduction,
                 Mlp,
-                m,
+                assumption,
             )
         } else {
-            self.q(l, d)
+            self.q(label, detail)
         }
     }
     fn q(&self, l: &str, d: &str) -> EstGain {
@@ -403,12 +418,13 @@ fn eval_tlb(cx: &mut RuleContext<'_>) {
     if !i.target_present {
         return;
     }
-    let sil = i.ifeo_enabled && !i.silent_ifeo_fail_dlls.is_empty();
+    let silent_fail_observed = i.has_metric("silent_ifeo_fail_dlls");
+    let ifeo_enabled = i.has_metric("ifeo_enabled") && i.ifeo_enabled;
+    let sil = silent_fail_observed && ifeo_enabled && !i.silent_ifeo_fail_dlls.is_empty();
     if i.has_metrics(&[
         "has_lock_memory_privilege",
         "target_huge_mib",
         "requested_huge_mib",
-        "ifeo_enabled",
     ]) && (sil || (i.requested_huge_mib > 0.0 && i.target_huge_mib <= 0.0))
     {
         let (ok, req) = (i.has_lock_memory_privilege, i.requested_huge_mib);
@@ -429,11 +445,18 @@ fn eval_tlb(cx: &mut RuleContext<'_>) {
             },
             &[
                 ("Priv", if ok { "granted" } else { "missing" }.into()),
-                ("Fail", i.silent_ifeo_fail_dlls.len().to_string()),
+                (
+                    "Fail",
+                    if silent_fail_observed {
+                        i.silent_ifeo_fail_dlls.len().to_string()
+                    } else {
+                        "unavailable".into()
+                    },
+                ),
                 ("Huge", format!("{:.0}/{req:.0}M", i.target_huge_mib)),
             ],
         );
-        if i.silent_ifeo_fail_dlls.is_empty() {
+        if !sil {
             f.jump_tab = 4;
         }
     }
@@ -850,13 +873,17 @@ fn eval_uarch(cx: &mut RuleContext<'_>) {
                 c.max(0.12),
                 format!("{ccx:.2} MPKI (~{c:.2} CPI)"),
                 cx.opt(
+                    "dc_cross_ccx_mpki",
                     c,
                     0.70,
                     "70% cross-CCX cut",
                     "Coherency",
                     "Avoids ~90c fills.",
                 ),
-                &[("CCX", format!("{ccx:.2}")), ("CPI", format!("{c:.2}"))],
+                &[
+                    ("CCX", format!("{ccx:.2}")),
+                    ("Estimated CPI", format!("{c:.2}")),
+                ],
             );
         }
         let both = i.locks_serial_mpki >= 0.5 && i.dc_cross_ccx_mpki >= 0.5;
@@ -931,6 +958,7 @@ fn eval_uarch(cx: &mut RuleContext<'_>) {
                 c.max(0.10),
                 format!("{:.2} MPKI (~{c:.2} CPI)", i.stlf_interlock_mpki),
                 cx.opt(
+                    "stlf_interlock_mpki",
                     c,
                     0.60,
                     "60% STLF cut",
@@ -939,7 +967,7 @@ fn eval_uarch(cx: &mut RuleContext<'_>) {
                 ),
                 &[
                     ("STLF", format!("{:.2}", i.stlf_interlock_mpki)),
-                    ("CPI", format!("{c:.2}")),
+                    ("Estimated CPI", format!("{c:.2}")),
                 ],
             );
         }
