@@ -501,7 +501,7 @@ fn every_metric_pack_event_code_matches_the_core_parser_identity() {
     let event_headers = event_by_counter.values().copied().collect::<Vec<_>>();
     let header = format!("cpu,aperf,mperf,cycles,inst,{}", event_headers.join(","));
     let mut row = vec!["0", "100", "100", "100", "100"];
-    row.extend(std::iter::repeat("1").take(event_headers.len()));
+    row.extend(std::iter::repeat_n("1", event_headers.len()));
     let csv = format!("{header}\n{}\n", row.join(","));
     let parsed = parse_report_core_csv(&csv, &CsvSampleOptions::default())
         .expect("all canonical pack event/code pairs should parse together");
