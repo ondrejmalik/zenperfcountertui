@@ -6,7 +6,7 @@ Policy:
 - `core_cli_unsafe_blocks` (ceiling = 0): `crates/zen2top-core` and `crates/zen2top-cli` must remain 100% safe Rust.
 - `platform_undocumented_unsafe` (ceiling = 0): Every `unsafe` construct in `crates/zen2top-platform`
   must have a `// SAFETY:` comment in its immediately preceding comment block.
-- `lint_suppressions` (ceiling): Non-test `#[allow(...)]` count across workspace crates must not increase.
+- `lint_suppressions` (ceiling): Non-test `allow` and `expect` attribute count across workspace crates must not increase.
 - `third_party/` and `prototype/` are excluded from workspace ratchet metrics.
 
 Baseline updates require a valid existing v1 baseline and a passing measurement.
@@ -36,8 +36,8 @@ BASELINE_PATH = ROOT / "tests/data/ratchet-baseline.json"
 
 TEST_FN_RE = re.compile(r"(?m)^\s*#\[test\]")
 UNSAFE_RE = re.compile(r"(?<![\w#])unsafe\b")
-ATTRIBUTE_RE = re.compile(r"#\s*!?\s*\[\s*(?:allow|cfg_attr)\b")
-SUPPRESS_RE = re.compile(r"(?<![\w#])allow\s*\(")
+ATTRIBUTE_RE = re.compile(r"#\s*!?\s*\[\s*(?:r#)?(?:allow|expect|cfg_attr)\b")
+SUPPRESS_RE = re.compile(r"(?<![\w#])(?:r#)?(?:allow|expect)\s*\(")
 SAFETY_COMMENT_RE = re.compile(r"//\s*SAFETY:")
 NON_CODE_RE = re.compile(
     r'//|/\*|(?:br|cr|r)(?P<hashes>\#*)"|(?:b|c)?"'
@@ -280,6 +280,21 @@ def negative_control() -> bool:
         return False
     if count_non_test_suppressions("#[cfg(test)]\nmod tests {}\n#[allow(dead_code)]\nfn production() {}") != 1:
         return False
+    for source in (
+        "#[expect(dead_code, unused_variables)]\nfn production() {}",
+        "#[cfg_attr(windows, cfg_attr(debug_assertions, expect(dead_code)))]\nfn production() {}",
+    ):
+        count = count_non_test_suppressions(source)
+        measured = {
+            "test_functions": 0,
+            "core_cli_unsafe_blocks": 0,
+            "platform_undocumented_unsafe": 0,
+            "lint_suppressions": count,
+        }
+        if count != 1 or evaluate_ratchet(sample_base, measured) != [
+            "ratchet regression: `lint_suppressions` increased from 0 to 1"
+        ]:
+            return False
     return True
 
 

@@ -65,6 +65,44 @@ class RatchetPolicyTests(unittest.TestCase):
         )
         self.assertEqual(ratchet_gate.count_non_test_suppressions(source), 4)
 
+    def test_expect_suppressions_match_allow_counting(self):
+        for source, expected in (
+            ("#[expect(dead_code, unused_variables)]", 1),
+            ("#![expect(dead_code)]", 1),
+            ("#[cfg_attr(windows, expect(dead_code))]", 1),
+            ("#![cfg_attr(windows, expect(dead_code), cfg_attr(debug_assertions, expect(unused)))]", 2),
+            ("#[cfg_attr(test, allow(unused), cfg_attr(windows, expect(dead_code)), expect(unused_variables))]", 3),
+            ("#[ /* comment */ expect\n (unused_variables)]", 1),
+            ("#[r#expect(dead_code)] #![r#allow(unused)]", 2),
+            ("#[r#cfg_attr(windows, cfg_attr(debug_assertions, r#expect(dead_code)))]", 1),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(ratchet_gate.count_non_test_suppressions(source), expected)
+
+    def test_expect_decoys_are_not_suppressions(self):
+        for source in (
+            'let text = "#[expect(dead_code)]";',
+            'let raw = r##"#[expect(dead_code)] "quoted""##;',
+            'let bytes = b"#[expect(dead_code)]";',
+            'let raw_bytes = br#"#[expect(dead_code)]"#;',
+            '// #[expect(dead_code)]\n/// #[expect(unused)]',
+            '/* #[expect(dead_code)] /* nested */ #![expect(unused)] */',
+            '#[doc = "#[expect(dead_code)]"]',
+            '#[cfg_attr(test, doc = "expect(unused)")]',
+            '#[cfg_attr(test, doc = r#"expect(unused)"#)]',
+            '#[cfg_attr(test, /* expect(dead_code) */ unrelated)]',
+            '#[unexpected(dead_code)] #[expectation(dead_code)]',
+            '#[cfg_attr(test, unexpected(dead_code), my_expect(unused), expect_more(unused))]',
+            '#[cfg_attr(test, r#unexpected(dead_code), r#expect_more(unused))]',
+            'value.expect("message"); fn expect() {}',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(ratchet_gate.count_non_test_suppressions(source), 0)
+        # Character literals containing brackets must not end the attribute
+        # early or prevent detection of the following real suppression.
+        source = "#[cfg_attr(test, custom(']', b']', '['), expect(dead_code))]"
+        self.assertEqual(ratchet_gate.count_non_test_suppressions(source), 1)
+
     def test_literals_and_comments_do_not_hide_code_or_fake_safety(self):
         source = (
             'let text = "https://example.invalid/unsafe { }"; unsafe {};\n'
@@ -168,6 +206,26 @@ class RatchetUpdateTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("regression", error)
                 self.assertEqual(self.path.read_bytes(), original)
+
+    def test_measured_expect_cannot_raise_zero_ceiling(self):
+        original = json.dumps(baseline()).encode()
+        self.path.write_bytes(original)
+        path = self.path.parent / "lib.rs"
+        for source in (
+            "#[expect(dead_code)]\nfn unused() {}",
+            "#[cfg_attr(windows, cfg_attr(debug_assertions, expect(dead_code)))]\nfn unused() {}",
+        ):
+            with self.subTest(source=source):
+                path.write_text(source, encoding="utf-8")
+                with patch.object(ratchet_gate, "tracked_workspace_rust_files",
+                                  return_value=[("crates/example/src/lib.rs", path)]):
+                    measured = ratchet_gate.measure_metrics()
+                self.assertEqual(measured, current(lint=1))
+                for update in (False, True):
+                    code, error = self.run_gate(measured, update=update)
+                    self.assertEqual(code, 1)
+                    self.assertIn("lint_suppressions` increased from 0 to 1", error)
+                    self.assertEqual(self.path.read_bytes(), original)
 
     def test_update_tightens_lint_limit_and_preserves_policy(self):
         policy = baseline(3)
