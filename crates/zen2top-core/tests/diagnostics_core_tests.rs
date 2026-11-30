@@ -1,6 +1,6 @@
 use zen2top_core::diagnostics::{
     estimate_amdahl_gain, ActionScope, Confidence, DiagnosticEngine, DiagnosticInput, EstGain,
-    Finding, HealthyCheck, RuleSignals, Severity, StallKind, TierCpiSummary,
+    Finding, HealthyCheck, RuleEvaluator, RuleSignals, Severity, StallKind, TierCpiSummary,
 };
 use zen2top_core::packs::PresetId;
 
@@ -586,23 +586,13 @@ fn preferred_verdict_revalidates_the_finding_after_callback_mutation() {
         });
     }
 
-    fn swap_findings(
-        _input: &DiagnosticInput,
-        findings: &mut Vec<Finding>,
-        _healthy: &mut Vec<HealthyCheck>,
-        _signals: &mut RuleSignals,
-    ) {
+    let swap_findings: RuleEvaluator = |_input, findings, _healthy, _signals| {
         findings.swap(0, 1);
-    }
+    };
 
-    fn replace_selected(
-        _input: &DiagnosticInput,
-        findings: &mut Vec<Finding>,
-        _healthy: &mut Vec<HealthyCheck>,
-        _signals: &mut RuleSignals,
-    ) {
+    let replace_selected: RuleEvaluator = |_input, findings, _healthy, _signals| {
         findings[0] = findings[1].clone();
-    }
+    };
 
     let reordered = DiagnosticEngine::evaluate_with_rules(
         &active_base_input(),
