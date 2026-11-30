@@ -1,0 +1,50 @@
+name: Governance repository policy setup
+on:
+  workflow_dispatch:
+    inputs:
+      verify_pr:
+        description: "PR whose exact-head checks prove all required status contexts exist"
+        required: false
+        type: number
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  checks: read
+  statuses: read
+  actions: read
+# Branch protection and environment metadata are read with the environment
+# scoped App installation token; GITHUB_TOKEN has no administration or
+# environments workflow permission.
+concurrency:
+  group: roadmap-governance-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  setup:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: governance-status-publisher
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Read-only policy dry-run (owner applies settings locally)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VERIFY_PR: ${{ inputs.verify_pr }}
+          GOVERNANCE_STATUS_PUBLISHER_PRIVATE_KEY: ${{ secrets.GOVERNANCE_STATUS_PUBLISHER_PRIVATE_KEY }}
+          GOVERNANCE_STATUS_PUBLISHER_APP_ID: ${{ vars.GOVERNANCE_STATUS_PUBLISHER_APP_ID }}
+          GOVERNANCE_STATUS_PUBLISHER_BOT_LOGIN: ${{ vars.GOVERNANCE_STATUS_PUBLISHER_BOT_LOGIN }}
+          GOVERNANCE_STATUS_PUBLISHER_BOT_USER_ID: ${{ vars.GOVERNANCE_STATUS_PUBLISHER_BOT_USER_ID }}
+        run: |
+          ARGS=()
+          if [ -n "$VERIFY_PR" ]; then
+            ARGS+=(--verify-pr "$VERIFY_PR")
+          fi
+          python -m scripts.governance.repo_policy "${ARGS[@]}"

@@ -70,7 +70,12 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None, cwd: Path = ROOT)
 
 def stage_hygiene(env: dict[str, str]) -> None:
     run_cmd([sys.executable, "scripts/check_hygiene.py"], env=env)
-    required = ("test_pr_check", "test_claim_recovery", "test_ratchet_gate")
+    required = (
+        "test_pr_check", "test_claim_recovery", "test_ratchet_gate",
+        "test_governance_automation", "test_governance_batch", "test_governance_routing",
+        "test_governance_stage", "test_governance_security", "test_governance_command_queue",
+        "test_governance_issue_lint",
+    )
     for module in required:
         if not (ROOT / "scripts" / f"{module}.py").is_file():
             raise SystemExit(f"Required governance regression suite is missing: {module}")

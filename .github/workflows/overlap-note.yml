@@ -1,8 +1,9 @@
 name: overlap-note
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, edited, synchronize, reopened]
+    branches: [main]
 
 permissions:
   contents: read
@@ -19,13 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: main
           sparse-checkout: |
             scripts/gh_ci/overlap_note.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Detect overlapping issues and modified functions across open PRs
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: python3 scripts/gh_ci/overlap_note.py

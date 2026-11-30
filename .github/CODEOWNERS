@@ -1,6 +1,8 @@
 # Changes to goals, pipeline, toolchain, build/signing, and governance require human maintainer review.
 /GOALS.md                                @ondrejmalik
 /.github/                                @ondrejmalik
+/.github/workflows/governance-status-publisher.yml @ondrejmalik
+/.github/workflows/release-publish.yml  @ondrejmalik
 /Jenkinsfile                             @ondrejmalik
 /rust-toolchain.toml                     @ondrejmalik
 /scripts/                               @ondrejmalik
@@ -13,3 +15,4 @@
 /docs/ARCHITECTURE_RULES.md                @ondrejmalik
 /CONTRIBUTING.md                         @ondrejmalik
 /docs/ROADMAP_TEMPLATE.md                @ondrejmalik
+/docs/GOVERNANCE.md                      @ondrejmalik
