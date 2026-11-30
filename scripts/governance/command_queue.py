@@ -186,6 +186,7 @@ def pending_commands(repo: str, *, run_started_at: datetime | None = None) -> li
             association = comment.get("author_association")
             if (type(comment_id) is not int or comment_id <= 0 or not isinstance(author, dict)
                     or not isinstance(author.get("login"), str) or not author["login"]
+                    or type(author.get("id")) is not int
                     or not isinstance(association, str)):
                 raise github_api.GitHubError("Recognized ClaimBot command omitted its exact source identity")
             if association not in ASSOCIATIONS or comment.get("updated_at") != comment.get("created_at"):
@@ -202,6 +203,33 @@ def pending_commands(repo: str, *, run_started_at: datetime | None = None) -> li
             pending.append((created, comment_id, number, comment, comments, match))
     pending.sort(key=lambda entry: (entry[0], entry[1]))
     return pending
+
+
+def _refresh_source_comment(repo: str, number: int, source: dict[str, Any]) -> tuple[
+    dict[str, Any] | None, list[dict[str, Any]],
+]:
+    """Re-fetch the issue timeline and prove the queued source is still immutable."""
+    comments = github_api.comment_pages(repo, number)
+    if any(not isinstance(comment, dict) for comment in comments):
+        raise github_api.GitHubError("ClaimBot comment refresh returned a malformed item")
+    source_id = source.get("id")
+    matches = [comment for comment in comments if comment.get("id") == source_id]
+    if len(matches) != 1:
+        return None, comments
+    fresh = matches[0]
+    source_user = source.get("user")
+    fresh_user = fresh.get("user")
+    if (type(source_id) is not int or type(fresh.get("id")) is not int or fresh.get("id") != source_id
+            or fresh.get("body") != source.get("body")
+            or fresh.get("author_association") != source.get("author_association")
+            or fresh.get("created_at") != source.get("created_at")
+            or fresh.get("updated_at") != source.get("updated_at")
+            or not isinstance(source_user, dict) or not isinstance(fresh_user, dict)
+            or type(source_user.get("id")) is not int or type(fresh_user.get("id")) is not int
+            or fresh_user.get("id") != source_user.get("id")
+            or fresh_user.get("login") != source_user.get("login")):
+        return None, comments
+    return fresh, comments
 
 
 def _current_run_start(repo: str) -> datetime | None:
@@ -328,11 +356,17 @@ def recover(repo: str, *, mode: str | None = None) -> int:
         raise ValueError("MODE must be active or paused")
     completed = 0
     run_started_at = _current_run_start(repo)
-    for _, comment_id, number, comment, comments, match in pending_commands(
+    for _, comment_id, number, source, _comments, match in pending_commands(
         repo, run_started_at=run_started_at,
     ):
         token = match[2]
         command = match[1]
+        comment, comments = _refresh_source_comment(repo, number, source)
+        if comment is None:
+            print(f"command-queue: #{number} source comment #{comment_id} changed or disappeared; skipped")
+            continue
+        if _processed(comments, comment_id, _digest(comment["body"])):
+            continue
         # A reply is attributable only to a start marker for this exact source
         # comment, digest, and command type. Reply-free releases remain safely
         # replayable because ClaimBot's release operation is idempotent.
@@ -350,7 +384,42 @@ def recover(repo: str, *, mode: str | None = None) -> int:
                 print(f"command-queue: #{number} {command} {token} deferred by an unresolved ClaimBot reservation")
                 continue
             _write_started_marker(repo, number, comment, command)
-            _invoke(repo, number, comment, match, effective_mode)
+            # A second read closes the window between the initial refresh and
+            # the start-marker write. If the source changed, leave the marker
+            # as an audit trail but never pass stale identity/body to ClaimBot.
+            comment, comments = _refresh_source_comment(repo, number, comment)
+            if comment is None:
+                print(f"command-queue: #{number} source comment #{comment_id} changed after start marker; skipped")
+                continue
+            if _processed(comments, comment_id, _digest(comment["body"])):
+                continue
+            if not _terminal_reply(comments, comment, token, command):
+                if command in CLAIM_ROLES:
+                    retirement_order = _pending_retirement_barriers(repo).get(number)
+                    if retirement_order is not None and auto_merge.comment_order(comment) > retirement_order:
+                        print(f"command-queue: #{number} {command} {token} deferred by an earlier owner retirement command")
+                        continue
+                if command in CLAIM_ROLES and not _claim_reservation_allows(
+                    repo, number, comments, command, token, comment["user"]["login"],
+                ):
+                    print(f"command-queue: #{number} {command} {token} deferred by an unresolved ClaimBot reservation")
+                    continue
+                # Reservation checks can make additional API calls. Refresh
+                # the source once more after those checks so the exact body
+                # and author passed to ClaimBot are current at invocation.
+                final_comment, final_comments = _refresh_source_comment(repo, number, comment)
+                if final_comment is None:
+                    print(f"command-queue: #{number} source comment #{comment_id} changed before invocation; skipped")
+                    continue
+                comment, comments = final_comment, final_comments
+                if _processed(comments, comment_id, _digest(comment["body"])):
+                    continue
+                if not _terminal_reply(comments, comment, token, command):
+                    fresh_match = claim_command.COMMAND.fullmatch(comment["body"].strip())
+                    if fresh_match is None:
+                        print(f"command-queue: #{number} source comment #{comment_id} is no longer a command; skipped")
+                        continue
+                    _invoke(repo, number, comment, fresh_match, effective_mode)
         digest = _digest(comment["body"])
         marker = f"<!-- governance-command-processed: source={comment_id} digest={digest} -->"
         github_api.api(repo, f"issues/{number}/comments", method="POST", fields={

@@ -13,8 +13,10 @@ def comment(comment_id: int, body: str, *, login: str = "agent", association: st
     changed = updated or when
     return {
         "id": comment_id, "body": body, "created_at": when.isoformat(), "updated_at": changed.isoformat(),
-        "user": {"login": login, **({"id": github_api.GITHUB_ACTIONS_BOT_ID}
-                                      if login == github_api.GITHUB_ACTIONS_BOT_LOGIN else {})},
+        "user": {
+            "login": login,
+            "id": github_api.GITHUB_ACTIONS_BOT_ID if login == github_api.GITHUB_ACTIONS_BOT_LOGIN else 12345,
+        },
         "author_association": association,
     }
 
@@ -116,6 +118,78 @@ class DurableClaimCommandQueueTests(unittest.TestCase):
              patch.object(command_queue, "_current_run_start", return_value=None):
             self.assertEqual(command_queue.recover("owner/repo"), 1)
         self.assertEqual(events, ["start", "invoke", "processed"])
+
+    def test_source_edit_or_deletion_after_queue_snapshot_prevents_claimbot_invocation(self):
+        source = comment(10, "/claim token-source-race")
+        match = command_queue.claim_command.COMMAND.fullmatch(source["body"])
+        queued = [(command_queue._time(source["created_at"]), source["id"], 1, source, [source], match)]
+        edited_body = {**source, "body": "/claim token-source-race-edited",
+                       "updated_at": (datetime.fromisoformat(source["updated_at"]) + timedelta(seconds=1)).isoformat()}
+        changed_author = {**source, "user": {**source["user"], "id": 67890}}
+        changed_association = {**source, "author_association": "OWNER"}
+        changed_timestamp = {**source, "created_at": (datetime.fromisoformat(source["created_at"])
+                                                        + timedelta(seconds=1)).isoformat()}
+        cases = (
+            ("edited body", [edited_body]),
+            ("deleted source", []),
+            ("changed author", [changed_author]),
+            ("changed association", [changed_association]),
+            ("changed timestamp", [changed_timestamp]),
+        )
+        for label, fresh_comments in cases:
+            with self.subTest(label=label), \
+                 patch.object(command_queue, "pending_commands", return_value=queued), \
+                 patch.object(command_queue, "_current_run_start", return_value=None), \
+                 patch.object(github_api, "comment_pages", return_value=fresh_comments), \
+                 patch.object(command_queue, "_invoke") as invoke, \
+                 patch.object(github_api, "api") as api:
+                self.assertEqual(command_queue.recover("owner/repo"), 0)
+            invoke.assert_not_called()
+            api.assert_not_called()
+
+    def test_source_edit_after_start_marker_prevents_claimbot_invocation(self):
+        source = comment(10, "/claim token-source-race-after-marker")
+        edited = {**source, "author_association": "OWNER"}
+        match = command_queue.claim_command.COMMAND.fullmatch(source["body"])
+        queued = [(command_queue._time(source["created_at"]), source["id"], 1, source, [source], match)]
+        writes = []
+
+        def api(_repo, _endpoint, *, method="GET", fields=None, body=None):
+            writes.append(fields["body"])
+            return {"id": 100 + len(writes)}
+
+        with patch.object(command_queue, "pending_commands", return_value=queued), \
+             patch.object(command_queue, "_current_run_start", return_value=None), \
+             patch.object(github_api, "comment_pages", side_effect=[[source], [edited]]), \
+             patch.object(command_queue, "_claim_reservation_allows", return_value=True), \
+             patch.object(command_queue, "_invoke") as invoke, \
+             patch.object(github_api, "api", side_effect=api):
+            self.assertEqual(command_queue.recover("owner/repo"), 0)
+        self.assertEqual(len(writes), 1)
+        self.assertIn("governance-command-started:", writes[0])
+        invoke.assert_not_called()
+
+    def test_source_edit_during_reservation_recheck_prevents_claimbot_invocation(self):
+        source = comment(10, "/claim token-source-race-final")
+        edited = {**source, "body": "/claim token-source-race-final-edited"}
+        match = command_queue.claim_command.COMMAND.fullmatch(source["body"])
+        queued = [(command_queue._time(source["created_at"]), source["id"], 1, source, [source], match)]
+        writes = []
+
+        def api(_repo, _endpoint, *, method="GET", fields=None, body=None):
+            writes.append(fields["body"])
+            return {"id": 100 + len(writes)}
+
+        with patch.object(command_queue, "pending_commands", return_value=queued), \
+             patch.object(command_queue, "_current_run_start", return_value=None), \
+             patch.object(github_api, "comment_pages", side_effect=[[source], [source], [edited]]), \
+             patch.object(command_queue, "_claim_reservation_allows", return_value=True), \
+             patch.object(command_queue, "_invoke") as invoke, \
+             patch.object(github_api, "api", side_effect=api):
+            self.assertEqual(command_queue.recover("owner/repo"), 0)
+        self.assertEqual(len(writes), 1)
+        self.assertIn("governance-command-started:", writes[0])
+        invoke.assert_not_called()
 
     def test_start_marker_must_match_source_digest_and_command_type(self):
         source = comment(10, "/claim token-marker")
@@ -465,6 +539,7 @@ class DurableClaimCommandQueueTests(unittest.TestCase):
         queued = [(command_queue._time(source["created_at"]), source["id"], 1, source, [source, pending], match)]
         with patch.object(command_queue, "pending_commands", return_value=queued), \
              patch.object(command_queue, "_current_run_start", return_value=None), \
+             patch.object(github_api, "comment_pages", return_value=[source, pending]), \
              patch.object(command_queue, "_terminal_reply", return_value=False), \
              patch.object(command_queue, "_write_started_marker") as started_marker, \
              patch.object(command_queue, "_invoke") as invoke, \
@@ -484,6 +559,7 @@ class DurableClaimCommandQueueTests(unittest.TestCase):
                        source, [source], match)]
             with patch.object(command_queue, "pending_commands", return_value=queued), \
                  patch.object(command_queue, "_current_run_start", return_value=None), \
+                 patch.object(github_api, "comment_pages", return_value=[source]), \
                  patch.object(command_queue, "_pending_retirement_barriers", return_value={1: barrier}), \
                  patch.object(command_queue, "_terminal_reply", return_value=False), \
                  patch.object(command_queue, "_claim_reservation_allows", return_value=True), \
