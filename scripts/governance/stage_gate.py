@@ -578,8 +578,9 @@ def _audit_digest(body: str) -> str:
     return hashlib.sha256((body[:start] + normalized + body[end:]).encode()).hexdigest()
 
 
-def _live_owner_command(repo: str, number: int, pattern: re.Pattern, *, command_id: int | None = None):
-    comments = github_api.comment_pages(repo, number)
+def _live_owner_command(repo: str, number: int, pattern: re.Pattern, *, command_id: int | None = None,
+                        comments: list[dict[str, Any]] | None = None):
+    comments = comments if comments is not None else github_api.comment_pages(repo, number)
     matches = [(comment, pattern.fullmatch((comment.get("body") or "").strip()))
                for comment in comments if auto_merge.owner_command(repo, comment)]
     matches = [pair for pair in matches if pair[1] is not None]
@@ -589,6 +590,27 @@ def _live_owner_command(repo: str, number: int, pattern: re.Pattern, *, command_
     if command_id is not None and latest[0]["id"] != command_id:
         return None
     return latest
+
+
+def _same_owner_command(current, expected) -> bool:
+    """Require the original immutable owner comment, not merely a matching token or ID."""
+    if current is None or expected is None:
+        return False
+    current_comment, current_match = current
+    expected_comment, expected_match = expected
+    current_user = (current_comment.get("user") or {}).get("login")
+    expected_user = (expected_comment.get("user") or {}).get("login")
+    return (
+        current_comment.get("id") == expected_comment.get("id")
+        and isinstance(current_user, str) and isinstance(expected_user, str)
+        and current_user.lower() == expected_user.lower()
+        and current_comment.get("body") == expected_comment.get("body")
+        and current_comment.get("author_association") == expected_comment.get("author_association") == "OWNER"
+        and current_comment.get("created_at") == expected_comment.get("created_at")
+        and current_comment.get("updated_at") == expected_comment.get("updated_at")
+        and current_comment.get("created_at") == current_comment.get("updated_at")
+        and current_match.group(0) == expected_match.group(0)
+    )
 
 
 def _audit_generation(comments: list[dict[str, Any]]) -> tuple[int, dict[str, Any] | None]:
@@ -1007,8 +1029,9 @@ def _revalidate_stage_approval_after_proposal(
     digest: str,
     generation: int,
     command_id: int,
+    expected_command=None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
-    """Re-read every approval input after proposal API writes, before advancing the gate."""
+    """Re-read every approval input after proposal or review-state writes, before advancing the gate."""
     roadmap = active_roadmap(repo)
     previous_body = expected_roadmap.get("body") or ""
     current_body = roadmap.get("body") or ""
@@ -1018,35 +1041,36 @@ def _revalidate_stage_approval_after_proposal(
             or milestone_number(roadmap) != milestone_number(expected_roadmap)
             or _baseline_sha(current_body) != baseline
             or _gate(current_body) not in {"awaiting-human-review", "approved-for-next-stage"}):
-        raise ValueError("Roadmap identity, milestone, baseline, gate or Stage Review link changed during proposal preparation")
+        raise ValueError("Roadmap identity, milestone, baseline, gate or Stage Review link changed during approval finalization")
 
     eligibility = evaluate_stage(repo, roadmap)
     if (not eligibility["eligible"] or eligibility["main_sha"] != sha
             or eligibility["baseline"] != baseline
             or milestone_number(eligibility["milestone"]) != milestone_number(roadmap)):
         raise ValueError(
-            "Stage eligibility, milestone, baseline or exact main SHA changed during proposal preparation"
+            "Stage eligibility, milestone, baseline or exact main SHA changed during approval finalization"
             + (": " + "; ".join(eligibility["blockers"]) if eligibility.get("blockers") else "")
         )
 
     review = github_api.api(repo, f"issues/{review_number}")
     if review.get("state") != "open" or milestone_number(review) != milestone_number(roadmap):
-        raise ValueError("Stage Review state or milestone changed during proposal preparation")
+        raise ValueError("Stage Review state or milestone changed during approval finalization")
     body = review.get("body") or ""
     state, audited_sha, current_range = _review_fields(body)
     if (state not in {"awaiting-approval", "approved"} or audited_sha != sha or current_range != audit_range
             or not _audit_checklist_complete(body) or not _audit_sections_complete(body)
             or not _historical_dispositions_complete(body, eligibility["warnings"])
             or _audit_digest(body) != digest):
-        raise ValueError("Stage Review audit body or human dispositions changed during proposal preparation")
+        raise ValueError("Stage Review audit body or human dispositions changed during approval finalization")
 
     command = _live_owner_command(repo, review_number, APPROVE_COMMAND, command_id=command_id)
-    if command is None or command[1][1] != sha:
-        raise ValueError("Owner approval command changed during proposal preparation")
+    if (command is None or command[1][1] != sha
+            or expected_command is not None and not _same_owner_command(command, expected_command)):
+        raise ValueError("Owner approval command changed during approval finalization")
     comments = github_api.comment_pages(repo, review_number)
     if (_ready_for_command(comments, sha, digest, command[0]) != generation
             or not _stage_approval_recorded(repo, review_number, sha, body, command_id=command_id)):
-        raise ValueError("Audit generation or approval receipt changed during proposal preparation")
+        raise ValueError("Audit generation or approval receipt changed during approval finalization")
     if _main_sha(repo) != sha:
         raise ValueError("Main advanced during final stage-approval revalidation")
     return roadmap, review, state
@@ -1130,22 +1154,31 @@ def approve_stage(repo: str, review: dict[str, Any], sha_arg: str, command_id: i
     proposal = _prepare_next_milestone_proposal(repo, sha_arg)
     fresh_roadmap, review, fresh_state = _revalidate_stage_approval_after_proposal(
         repo, fresh_roadmap, review["number"], sha_arg, eligibility["baseline"], expected_range,
-        digest, generation, command_id,
+        digest, generation, command_id, expected_command=command,
     )
     if fresh_state != "approved":
         review = _set_review_state(repo, review, "approved")
-    if _main_sha(repo) != sha_arg:
-        raise ValueError("Main advanced before the approved stage gate could be recorded")
+    # The review-state edit is an external mutation. Re-read the owner command,
+    # receipt, audit generation/body, Roadmap and stage eligibility after it and
+    # immediately before advancing the Roadmap gate.
+    fresh_roadmap, review, fresh_state = _revalidate_stage_approval_after_proposal(
+        repo, fresh_roadmap, review["number"], sha_arg, eligibility["baseline"], expected_range,
+        digest, generation, command_id, expected_command=command,
+    )
+    if fresh_state != "approved":
+        raise ValueError("Stage Review approval state did not persist before advancing the Roadmap gate")
     if _gate(fresh_roadmap.get("body") or "") != "approved-for-next-stage":
         _set_roadmap_fields(repo, fresh_roadmap, gate="approved-for-next-stage")
     if proposal is not None:
         print(f"stage-gate: next-milestone proposal prepared as issue #{proposal}")
 
 
-def _validate_retirement(repo: str, roadmap: dict[str, Any], number: int) -> dict[str, Any]:
+def _validate_retirement(repo: str, roadmap: dict[str, Any], number: int, *,
+                         issue: dict[str, Any] | None = None,
+                         comments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     milestone = roadmap.get("milestone")
     goal_label = stage_identity(roadmap.get("body") or "")[1]
-    issue = github_api.api(repo, f"issues/{number}")
+    issue = issue if issue is not None else github_api.api(repo, f"issues/{number}")
     names = github_api.labels(issue)
     if (_gate(roadmap.get("body") or "") != "active" or not isinstance(milestone, dict)
             or milestone.get("state") != "open" or milestone_number(issue) != milestone["number"]
@@ -1154,7 +1187,7 @@ def _validate_retirement(repo: str, roadmap: dict[str, Any], number: int) -> dic
         raise ValueError("Only an open non-meta issue in the active stage milestone can be retired")
     if names & CLAIM_LABELS:
         raise ValueError("Retirement cannot revoke an active ClaimBot reservation")
-    comments = github_api.comment_pages(repo, number)
+    comments = comments if comments is not None else github_api.comment_pages(repo, number)
     for role in ("implement", "review", "fix"):
         if reservation_status(repo, number, comments, role) not in {"none", "released"}:
             raise ValueError(f"Retirement cannot abandon a pending, malformed or unreleased ClaimBot {role} reservation")
@@ -1167,6 +1200,7 @@ def _retire_item(repo: str, roadmap: dict[str, Any], number: int, sha: str, comm
     command = _live_owner_command(repo, number, RETIREMENT_RE, command_id=command_id)
     if command is None or int(command[1][1]) != number or command[1][2] != sha:
         raise ValueError("No current original owner retirement command matches this issue and SHA")
+    original_command = command
     issue = github_api.api(repo, f"issues/{number}")
     if issue.get("state") == "closed":
         if ("retired-by-maintainer" in github_api.labels(issue)
@@ -1195,7 +1229,8 @@ def _retire_item(repo: str, roadmap: dict[str, Any], number: int, sha: str, comm
     # Receipt creation is a separate API mutation from issue labeling/closure.
     # Recheck the exact base and owner command after it, not just before it.
     command = _live_owner_command(repo, number, RETIREMENT_RE, command_id=command_id)
-    if _main_sha(repo) != sha or command is None or int(command[1][1]) != number or command[1][2] != sha:
+    if (_main_sha(repo) != sha or not _same_owner_command(command, original_command)
+            or int(command[1][1]) != number or command[1][2] != sha):
         raise ValueError("Main or owner retirement command changed while recording the retirement receipt")
     # Remove readiness in the same edit before closing; a failed close must
     # not let a queued ClaimBot job reserve an already-retired item.
@@ -1207,6 +1242,28 @@ def _retire_item(repo: str, roadmap: dict[str, Any], number: int, sha: str, comm
         args += ["--remove-label", "ready"]
     if len(args) > 5:
         github_api.gh(*args)
+    # Label mutation is another TOCTOU boundary. Re-fetch the active stage,
+    # issue, owner command, reservations and receipt after it; a revoked or
+    # edited command must never close an otherwise correctly labeled issue.
+    post_label_roadmap = active_roadmap(repo)
+    if (post_label_roadmap.get("number") != roadmap.get("number")
+            or milestone_number(post_label_roadmap) != milestone_number(roadmap)
+            or stage_identity(post_label_roadmap.get("body") or "") != stage_identity(roadmap.get("body") or "")):
+        raise ValueError("Active stage changed after retirement labeling; issue remains open")
+    post_label_issue = github_api.api(repo, f"issues/{number}")
+    post_label_comments = github_api.comment_pages(repo, number)
+    _validate_retirement(
+        repo, post_label_roadmap, number, issue=post_label_issue, comments=post_label_comments,
+    )
+    post_label_names = github_api.labels(post_label_issue)
+    if "retired-by-maintainer" not in post_label_names or "ready" in post_label_names:
+        raise ValueError("Retirement labels changed during final validation; issue remains open")
+    post_label_command = _live_owner_command(
+        repo, number, RETIREMENT_RE, command_id=command_id, comments=post_label_comments,
+    )
+    if (not _same_owner_command(post_label_command, original_command)
+            or not _retirement_receipt(post_label_comments, number, sha, original_command[0])):
+        raise ValueError("Owner retirement command or receipt changed after retirement labeling; issue remains open")
     if _main_sha(repo) != sha:
         raise ValueError("Main advanced after retirement labeling; issue remains open for a fresh owner decision")
     github_api.gh("issue", "close", str(number), "-R", repo)

@@ -85,17 +85,21 @@ def _matches(path: str, pattern: str) -> bool:
     return _glob_regex(candidate).fullmatch(normalized) is not None
 
 
-def protected_files(paths: list[str], codeowners_text: str) -> list[str]:
+def owners_for_paths(paths: list[str], codeowners_text: str) -> dict[str, tuple[str, ...]]:
+    """Resolve effective owners per path using GitHub's last-matching-rule-wins semantics."""
     entries = parse_codeowners(codeowners_text)
-    result = []
-    for path in paths:
+    result: dict[str, tuple[str, ...]] = {}
+    for path in dict.fromkeys(paths):
         owners: tuple[str, ...] = ()
         for pattern, candidates in entries:
             if _matches(path, pattern):
                 owners = candidates
-        if owners:
-            result.append(path)
-    return sorted(set(result))
+        result[path] = owners
+    return result
+
+
+def protected_files(paths: list[str], codeowners_text: str) -> list[str]:
+    return sorted(path for path, owners in owners_for_paths(paths, codeowners_text).items() if owners)
 
 
 def has_exact_disposition(repo: str, pr_number: int, head_sha: str,

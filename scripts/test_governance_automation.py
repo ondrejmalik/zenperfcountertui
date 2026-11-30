@@ -365,6 +365,33 @@ class ProtectedPathTests(unittest.TestCase):
             ["GOALS.md", "crates/zen2top-core/Cargo.toml", "scripts/ratchet_gate.py"],
         )
 
+    def test_effective_codeowners_preserve_multiple_owners_and_last_rule_wins(self):
+        codeowners = (
+            "/scripts/ @owner @maintainer\n"
+            "/scripts/experimental/ @security\n"
+            "*.toml @build-team\n"
+        )
+        self.assertEqual(
+            protected_path_review.owners_for_paths(
+                ["scripts/main.py", "scripts/experimental/probe.py", "Cargo.toml", "README.md"],
+                codeowners,
+            ),
+            {
+                "scripts/main.py": ("@owner", "@maintainer"),
+                "scripts/experimental/probe.py": ("@security",),
+                "Cargo.toml": ("@build-team",),
+                "README.md": (),
+            },
+        )
+
+    def test_effective_codeowners_include_both_sides_of_a_rename(self):
+        codeowners = "/scripts/ @owner\n/.github/ @workflow-owner\n"
+        owners = protected_path_review.owners_for_paths(
+            ["README.md", "scripts/critical.py", ".github/workflows/ci.yml"], codeowners,
+        )
+        self.assertEqual(owners["scripts/critical.py"], ("@owner",))
+        self.assertEqual(owners[".github/workflows/ci.yml"], ("@workflow-owner",))
+
     def test_exact_head_owner_disposition_and_stale_head(self):
         comments = [{
             "id": 1,

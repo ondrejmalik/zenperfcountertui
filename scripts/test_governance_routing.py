@@ -145,8 +145,7 @@ class RoutingRegressionTests(unittest.TestCase):
 
         with patch.object(github_api, "comment_pages", return_value=comments), \
              patch.object(github_api, "pages", side_effect=pages), \
-             patch.object(github_api, "check_runs", return_value=checks()), \
-             patch.object(roadmap_sync.protected_path_review, "evaluate", return_value=(True, [], "clear")):
+             patch.object(github_api, "check_runs", return_value=checks()):
             result = reconcile()
             self.assertTrue(claim_command.queue_contains(result, "review", "7"))
             self.assertFalse(claim_command.queue_contains(result, "fix", "7"))
@@ -164,6 +163,55 @@ class RoutingRegressionTests(unittest.TestCase):
             self.assertFalse(claim_command.queue_contains(result, "review", "7"))
             self.assertTrue(claim_command.queue_contains(result, "fix", "7"))
             self.assertIn("changes-requested", github_api.labels(current))
+
+    def test_peer_review_routing_does_not_wait_for_protected_path_disposition(self):
+        for label, peer_pass in (("needs-review", None), ("agent-verified", object())):
+            with self.subTest(label=label):
+                current = pr(label)
+                with patch.object(github_api, "comment_pages", return_value=[]), \
+                     patch.object(github_api, "check_runs", return_value=checks()), \
+                     patch.object(roadmap_sync, "_current_ready_evidence", return_value=True), \
+                     patch.object(roadmap_sync.pr_evidence, "peer_verification", return_value=peer_pass), \
+                     patch.object(roadmap_sync.pr_evidence, "peer_changes_requested", return_value=None), \
+                     patch.object(roadmap_sync.pr_evidence, "fix_completion", return_value=None):
+                    labels, _ = roadmap_sync.reconcile_pr_labels(REPO, current, apply=False)
+                self.assertIn(label, labels)
+
+                if label == "needs-review":
+                    def pages(_repo, endpoint, **_kwargs):
+                        if endpoint == "pulls/7/files?per_page=100":
+                            return [{"filename": "scripts/governance.py"}]
+                        raise AssertionError(endpoint)
+
+                    with patch.object(github_api, "comment_pages", return_value=[]), \
+                         patch.object(github_api, "pages", side_effect=pages), \
+                         patch.object(github_api, "check_runs", return_value=checks()):
+                        rows = roadmap_sync.build_rows(
+                            REPO, 3, [issue()], [current], goal_label=GOAL,
+                            main_sha=BASE, retired_issue_shas={},
+                        )
+                    body = roadmap_sync.replace_region(board(), "section-1", rows["section-1"])
+                    self.assertTrue(claim_command.queue_contains(body, "review", "7"))
+
+    def test_changes_requested_pr_is_fix_claimable_before_fix_reservation(self):
+        current = pr("changes-requested")
+
+        def pages(_repo, endpoint, **_kwargs):
+            if endpoint == "pulls/7/files?per_page=100":
+                return [{"filename": "scripts/governance.py"}]
+            raise AssertionError(endpoint)
+
+        with patch.object(github_api, "comment_pages", return_value=[]), \
+             patch.object(github_api, "pages", side_effect=pages), \
+             patch.object(github_api, "check_runs", return_value=checks()):
+            rows = roadmap_sync.build_rows(
+                REPO, 3, [issue()], [current], goal_label=GOAL,
+                main_sha=BASE, retired_issue_shas={},
+            )
+
+        body = roadmap_sync.replace_region(board(), "section-2", rows["section-2"])
+        self.assertIn("awaiting fix claim", rows["section-2"])
+        self.assertTrue(claim_command.queue_contains(body, "fix", "7"))
 
     def test_stale_head_check_cannot_route_review(self):
         stale = checks()

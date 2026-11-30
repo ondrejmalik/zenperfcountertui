@@ -194,16 +194,21 @@ def _check_contexts(repo: str, pr_number: int, *,
 
 
 def _check_bootstrap_contexts(repo: str, pr_number: int) -> tuple[bool, str]:
-    """Prove both temporary Actions contexts exist before installing bootstrap protection."""
+    """Prove exact-head CI and an eligible non-author reviewer before bootstrap protection."""
     pr = github_api.api(repo, f"pulls/{pr_number}")
     base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
     head_info = pr.get("head") if isinstance(pr.get("head"), dict) else {}
     head = head_info.get("sha")
     base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
+    author = (pr.get("user") or {}).get("login")
+    base_sha = base.get("sha")
     if (pr.get("number") != pr_number or pr.get("state") != "open"
-            or base.get("ref") != "main" or (base_repo.get("full_name") or "").lower() != repo.lower()
-            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
-        return False, "bootstrap verification PR must be open, target this repository's main, and have an exact head"
+            or pr.get("draft") is not False or base.get("ref") != "main"
+            or (base_repo.get("full_name") or "").lower() != repo.lower()
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+            or not isinstance(author, str) or not author or author.strip() != author):
+        return False, "bootstrap verification PR must be open, non-draft, target this repository's main, and have exact head/base and author identities"
     latest = github_api.latest_check_results(github_api.check_runs(repo, head))
     for name in ("verify", "pr-check"):
         run = latest.get(name)
@@ -211,11 +216,129 @@ def _check_bootstrap_contexts(repo: str, pr_number: int) -> tuple[bool, str]:
                 or (run.get("app") or {}).get("id") != TRUSTED_APP_ID
                 or run.get("status") != "completed" or run.get("conclusion") != "success"):
             return False, f"bootstrap required context {name} is missing or not successful on exact PR head {head}"
+
+    reviewers_ok, reviewers_detail = _check_bootstrap_reviewers(repo, pr)
+    if not reviewers_ok:
+        return False, reviewers_detail
+
     fresh = github_api.api(repo, f"pulls/{pr_number}")
-    if (fresh.get("number") != pr_number or fresh.get("state") != "open"
-            or fresh.get("head") != pr.get("head") or fresh.get("base") != pr.get("base")):
-        return False, "bootstrap verification PR head or base changed while checking required contexts"
-    return True, f"bootstrap verify and pr-check contexts exist on PR #{pr_number} exact head {head}"
+    if _bootstrap_pr_snapshot(fresh) != _bootstrap_pr_snapshot(pr):
+        return False, "bootstrap verification PR head, base, author or changed-file count changed while checking reviewers"
+    if _bootstrap_main_sha(repo) != base_sha:
+        return False, "main advanced while checking bootstrap reviewers; retry with a PR based on current main"
+    return True, f"bootstrap verify and pr-check contexts plus non-author reviewer eligibility exist on PR #{pr_number} exact head {head}: {reviewers_detail}"
+
+
+def _bootstrap_main_sha(repo: str) -> str:
+    value = github_api.api(repo, "git/ref/heads/main")
+    sha = (value.get("object") or {}).get("sha")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("GitHub did not return an exact current main SHA for bootstrap reviewer validation")
+    return sha
+
+
+def _bootstrap_pr_snapshot(pr: dict[str, Any]) -> tuple[Any, ...]:
+    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+    head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+    base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
+    user = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+    return (
+        pr.get("number"), pr.get("state"), pr.get("draft"), head.get("sha"),
+        base.get("ref"), base.get("sha"), base_repo.get("full_name"),
+        user.get("login"), pr.get("changed_files"),
+    )
+
+
+def _check_bootstrap_reviewers(repo: str, pr: dict[str, Any]) -> tuple[bool, str]:
+    """Require a non-author writer and an eligible individual CODEOWNER for every protected path."""
+    try:
+        number = pr["number"]
+        author = pr["user"]["login"]
+        base_sha = pr["base"]["sha"]
+        changed_files = pr["changed_files"]
+        if (type(number) is not int or not isinstance(author, str) or not author or author.strip() != author
+                or not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+                or type(changed_files) is not int or not 0 < changed_files < 3000):
+            return False, "bootstrap reviewer preflight requires exact PR author/base and a complete changed-file count below 3,000"
+
+        main_sha = _bootstrap_main_sha(repo)
+        if base_sha != main_sha:
+            return False, "verification PR base SHA is stale; it must equal current main before bootstrap"
+
+        codeowners_text = protected_path_review._current_codeowners(repo, base_sha)
+        files = github_api.pages(repo, f"pulls/{number}/files?per_page=100")
+        if not isinstance(files, list) or not files or len(files) >= 3000 or len(files) != changed_files:
+            return False, "GitHub changed-file list is incomplete or exceeds the 3,000-file cap"
+
+        paths: list[str] = []
+        seen: set[str] = set()
+        for item in files:
+            if not isinstance(item, dict):
+                return False, "GitHub changed-file list contains a malformed entry"
+            filename = item.get("filename")
+            status = item.get("status")
+            if not protected_path_review._valid_path(filename) or filename in seen:
+                return False, "GitHub changed-file list contains an invalid or duplicate path"
+            if status not in {"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"}:
+                return False, "GitHub changed-file list omitted a recognized file status"
+            seen.add(filename)
+            paths.append(filename)
+            previous = item.get("previous_filename")
+            if status in {"renamed", "copied"} and previous is None:
+                return False, "GitHub rename/copy omitted its original filename"
+            if previous is not None:
+                if not protected_path_review._valid_path(previous):
+                    return False, "GitHub rename/copy original filename is malformed"
+                paths.append(previous)
+
+        owners_by_path = protected_path_review.owners_for_paths(paths, codeowners_text)
+        collaborators = github_api.pages(repo, "collaborators?affiliation=all&per_page=100")
+        if not isinstance(collaborators, list):
+            return False, "GitHub collaborator response is malformed"
+        seen_logins: set[str] = set()
+        write_users: set[str] = set()
+        for collaborator in collaborators:
+            if not isinstance(collaborator, dict):
+                return False, "GitHub collaborator response contains a malformed entry"
+            login = collaborator.get("login")
+            user_id = collaborator.get("id")
+            kind = collaborator.get("type")
+            permissions = collaborator.get("permissions")
+            if (not isinstance(login, str) or not login or login.strip() != login
+                    or type(user_id) is not int or user_id <= 0 or kind not in {"User", "Bot"}
+                    or not isinstance(permissions, dict)
+                    or any(type(permissions.get(key)) is not bool for key in ("push", "maintain", "admin"))):
+                return False, "GitHub collaborator identity or write permissions are malformed/incomplete"
+            normalized = login.lower()
+            if normalized in seen_logins:
+                return False, "GitHub collaborator response contains duplicate login identities"
+            seen_logins.add(normalized)
+            if kind == "User" and normalized != author.lower() and any(
+                permissions[key] is True for key in ("push", "maintain", "admin")
+            ):
+                write_users.add(normalized)
+
+        if not write_users:
+            return False, "no non-author human collaborator has repository write access to approve the bootstrap PR"
+
+        protected = {path: owners for path, owners in owners_by_path.items() if owners}
+        for path, owners in protected.items():
+            eligible = [owner[1:].lower() for owner in owners
+                        if owner.startswith("@") and "/" not in owner[1:]
+                        and owner[1:].lower() in write_users]
+            if not eligible:
+                return False, (
+                    f"protected path {path} has no non-author write-enabled individual CODEOWNER; "
+                    "add a trusted write collaborator to base CODEOWNERS before bootstrap"
+                )
+
+        if _bootstrap_main_sha(repo) != main_sha:
+            return False, "main advanced during bootstrap reviewer eligibility checks"
+        detail = (f"{len(write_users)} non-author write collaborator(s); "
+                  f"{len(protected)} protected changed path(s) have eligible non-author CODEOWNER(s)")
+        return True, detail
+    except (ValueError, KeyError, TypeError, AttributeError, github_api.GitHubError) as error:
+        return False, f"bootstrap reviewer preflight could not verify CODEOWNERS, changed files or collaborators: {error}"
 
 
 def _settings_match(repo_data: dict[str, Any]) -> bool:
@@ -435,7 +558,6 @@ def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -
     active_main_rulesets = _active_rulesets(repo, producer_read_token)
     if active_main_rulesets:
         raise ValueError("Existing active repository rulesets require manual reconciliation; refusing to layer classic protection")
-    workflow_permissions = _ensure_workflow_permissions(repo, producer_read_token, apply=apply)
     protection = _get_protection(repo, producer_read_token)
     if protection is None and apply:
         # One-way bootstrap for the current unprotected main: keep Native
@@ -450,6 +572,10 @@ def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -
         contexts_ok, contexts_detail = _check_bootstrap_contexts(repo, verify_pr)
         if not contexts_ok:
             raise ValueError(f"Bootstrap required contexts are not ready: {contexts_detail}")
+        # Reviewer eligibility is a read-only preflight. Do not write even the
+        # Actions token policy until the verify PR can receive the required
+        # non-author approval and CODEOWNER review.
+        workflow_permissions = _ensure_workflow_permissions(repo, producer_read_token, apply=apply)
         if repo_data["allow_auto_merge"]:
             _disable_auto_merge(repo)
         github_api.api(repo, "branches/main/protection", method="PUT",
@@ -466,6 +592,7 @@ def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -
         }
         print(json.dumps(result, indent=2, sort_keys=True))
         return result
+    workflow_permissions = _ensure_workflow_permissions(repo, producer_read_token, apply=apply)
     # Readiness is established by the dedicated App session above.
     configured_ready = bool(producer_identity and producer_identity.get("main_protected") is True)
     context_ok = False

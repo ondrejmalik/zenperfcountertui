@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from contextlib import ExitStack
 from pathlib import Path
 import sys
 import unittest
@@ -42,6 +43,7 @@ def roadmap():
     start, end = stage_gate.marker_pair("gate")
     return {"number": 12, "milestone": {"number": 3, "state": "open"},
             "body": "# Roadmap: v0.1-foundation\n**Stage / Goal Label:** `goal:v0.1-foundation`\n"
+                    f"**Baseline Commit / Tag:** `{BASE}`\n"
                     f"{start}\n**Stage Gate:** `active`\n{end}"}
 
 
@@ -175,8 +177,9 @@ class ApprovalRevalidationTests(unittest.TestCase):
             "milestone": {"number": 3}, "warnings": [], "blockers": [],
         }
 
-    def _revalidate(self, *, ready_generation=4, main_sha=SHA, eligible=True):
+    def _revalidate(self, *, ready_generation=4, main_sha=SHA, eligible=True, live_command="original"):
         eligibility = {**self.eligibility, "eligible": eligible}
+        command = (self.command, self.command_match) if live_command == "original" else live_command
         with patch.object(stage_gate, "active_roadmap", return_value=self.roadmap), \
              patch.object(stage_gate, "_stage_review_number", return_value=27), \
              patch.object(stage_gate, "stage_identity", return_value=("v0.1-foundation", "goal:v0.1-foundation")), \
@@ -190,14 +193,14 @@ class ApprovalRevalidationTests(unittest.TestCase):
              patch.object(stage_gate, "_audit_sections_complete", return_value=True), \
              patch.object(stage_gate, "_historical_dispositions_complete", return_value=True), \
              patch.object(stage_gate, "_audit_digest", return_value=self.digest), \
-             patch.object(stage_gate, "_live_owner_command", return_value=(self.command, self.command_match)), \
+             patch.object(stage_gate, "_live_owner_command", return_value=command), \
              patch.object(github_api, "comment_pages", return_value=[]), \
              patch.object(stage_gate, "_ready_for_command", return_value=ready_generation), \
              patch.object(stage_gate, "_stage_approval_recorded", return_value=True) as recorded, \
              patch.object(stage_gate, "_main_sha", return_value=main_sha):
             result = stage_gate._revalidate_stage_approval_after_proposal(
                 REPO, self.expected_roadmap, 27, SHA, BASE, f"{BASE}..{SHA}",
-                self.digest, 4, 5,
+                self.digest, 4, 5, expected_command=(self.command, self.command_match),
             )
             if eligible and ready_generation == 4:
                 recorded.assert_called_once_with(REPO, 27, SHA, self.review["body"], command_id=5)
@@ -222,6 +225,68 @@ class ApprovalRevalidationTests(unittest.TestCase):
     def test_revalidation_rejects_stage_eligibility_loss(self):
         with self.assertRaisesRegex(ValueError, "Stage eligibility, milestone, baseline or exact main SHA changed"):
             self._revalidate(eligible=False)
+
+    def test_revalidation_rejects_edited_or_deleted_original_owner_command(self):
+        edited = {**self.command, "body": f"/approve-stage {BASE}",
+                  "updated_at": (EPOCH + timedelta(seconds=20)).isoformat()}
+        for current in ((edited, stage_gate.APPROVE_COMMAND.fullmatch(edited["body"])), None):
+            with self.subTest(current=current), \
+                 self.assertRaisesRegex(ValueError, "Owner approval command changed"):
+                self._revalidate(live_command=current)
+
+    def test_approve_stage_revalidates_after_review_state_write_before_roadmap_gate(self):
+        edited_live_command = dict(self.command)
+        revalidations = []
+
+        def revalidate(*_args, **_kwargs):
+            revalidations.append(True)
+            if len(revalidations) == 1:
+                return self.roadmap, self.review, "awaiting-approval"
+            self.assertNotEqual(edited_live_command["body"], self.command["body"])
+            raise ValueError("Owner approval command changed during approval finalization")
+
+        def set_review_state(_repo, review, state):
+            self.assertEqual(state, "approved")
+            edited_live_command["body"] = f"/approve-stage {BASE}"
+            edited_live_command["updated_at"] = (EPOCH + timedelta(seconds=30)).isoformat()
+            return {**review, "body": review_body().replace("awaiting-approval", "approved")}
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(stage_gate, "active_roadmap", return_value=self.roadmap))
+            stack.enter_context(patch.object(stage_gate, "_stage_review_number", return_value=27))
+            stack.enter_context(patch.object(
+                stage_gate, "_live_owner_command", return_value=(self.command, self.command_match),
+            ))
+            stack.enter_context(patch.object(stage_gate, "milestone_number", return_value=3))
+            stack.enter_context(patch.object(stage_gate, "_gate", return_value="awaiting-human-review"))
+            stack.enter_context(patch.object(stage_gate, "evaluate_stage", return_value=self.eligibility))
+            stack.enter_context(patch.object(stage_gate, "_ensure_review_metadata", return_value=self.review))
+            stack.enter_context(patch.object(
+                stage_gate, "_review_fields", return_value=("awaiting-approval", SHA, f"{BASE}..{SHA}"),
+            ))
+            stack.enter_context(patch.object(stage_gate, "_audit_checklist_complete", return_value=True))
+            stack.enter_context(patch.object(stage_gate, "_audit_sections_complete", return_value=True))
+            stack.enter_context(patch.object(stage_gate, "_historical_dispositions_complete", return_value=True))
+            stack.enter_context(patch.object(stage_gate, "_audit_digest", return_value=self.digest))
+            stack.enter_context(patch.object(github_api, "comment_pages", return_value=[]))
+            stack.enter_context(patch.object(stage_gate, "_ready_for_command", return_value=4))
+            stack.enter_context(patch.object(stage_gate, "_post_once"))
+            stack.enter_context(patch.object(stage_gate, "_prepare_next_milestone_proposal", return_value=None))
+            final_revalidation = stack.enter_context(patch.object(
+                stage_gate, "_revalidate_stage_approval_after_proposal", side_effect=revalidate,
+            ))
+            set_state = stack.enter_context(patch.object(
+                stage_gate, "_set_review_state", side_effect=set_review_state,
+            ))
+            set_gate = stack.enter_context(patch.object(stage_gate, "_set_roadmap_fields"))
+            stack.enter_context(patch.object(stage_gate, "_main_sha", return_value=SHA))
+            stack.enter_context(patch.object(github_api, "api", return_value=self.review))
+            with self.assertRaisesRegex(ValueError, "Owner approval command changed"):
+                stage_gate.approve_stage(REPO, self.review, SHA, command_id=5)
+
+        self.assertEqual(final_revalidation.call_count, 2)
+        set_state.assert_called_once()
+        set_gate.assert_not_called()
 
 
 class RetirementTests(unittest.TestCase):
@@ -472,6 +537,152 @@ class RetirementTests(unittest.TestCase):
                 stage_gate._retire_item(REPO, roadmap(), 8, SHA, 1)
         self.assertEqual(mutations, ["edit"])
         self.assertEqual(self.issue["state"], "open")
+
+    def test_owner_retirement_command_edit_or_delete_during_label_mutation_prevents_close(self):
+        for action in ("edit-command", "delete-command"):
+            with self.subTest(action=action):
+                self.issue = {"number": 8, "state": "open", "milestone": {"number": 3},
+                              "labels": [{"name": "goal:v0.1-foundation"}, {"name": "ready"}]}
+                comments = [self.command]
+                mutations = []
+
+                def api(_repo, endpoint, *, method="GET", fields=None, body=None):
+                    if endpoint == "issues/8":
+                        return self.issue
+                    self.assertEqual((endpoint, method), ("issues/8/comments", "POST"))
+                    receipt = comment(2, fields["body"])
+                    comments.append(receipt)
+                    return receipt
+
+                def gh(*args):
+                    action_name = args[1]
+                    mutations.append(action_name)
+                    if action_name == "edit":
+                        self.issue["labels"] = [
+                            {"name": "goal:v0.1-foundation"}, {"name": "retired-by-maintainer"},
+                        ]
+                        if action == "edit-command":
+                            comments[0] = {
+                                **comments[0], "body": f"/retire-stage-item #8 {BASE}",
+                                "updated_at": (EPOCH + timedelta(seconds=10)).isoformat(),
+                            }
+                        else:
+                            comments.pop(0)
+                    else:
+                        self.fail(f"unexpected close after revoked command: {args}")
+
+                with patch.object(github_api, "api", side_effect=api), \
+                     patch.object(github_api, "comment_pages", side_effect=lambda *_: list(comments)), \
+                     patch.object(stage_gate, "_main_sha", return_value=SHA), \
+                     patch.object(stage_gate, "active_roadmap", return_value=roadmap()), \
+                     patch.object(stage_gate.claim_command, "linked_open_pr", return_value=None), \
+                     patch.object(github_api, "pages", return_value=[]), \
+                     patch.object(stage_gate, "_ensure_label"), \
+                     patch.object(github_api, "gh", side_effect=gh):
+                    with self.assertRaisesRegex(ValueError, "Owner retirement command or receipt changed after retirement labeling"):
+                        stage_gate._retire_item(REPO, roadmap(), 8, SHA, 1)
+
+                self.assertEqual(mutations, ["edit"])
+                self.assertEqual(self.issue["state"], "open")
+
+    def test_retirement_receipt_edit_or_delete_during_label_mutation_prevents_close(self):
+        for action in ("edit-receipt", "delete-receipt"):
+            with self.subTest(action=action):
+                self.issue = {"number": 8, "state": "open", "milestone": {"number": 3},
+                              "labels": [{"name": "goal:v0.1-foundation"}, {"name": "ready"}]}
+                comments = [self.command]
+                mutations = []
+
+                def api(_repo, endpoint, *, method="GET", fields=None, body=None):
+                    if endpoint == "issues/8":
+                        return self.issue
+                    self.assertEqual((endpoint, method), ("issues/8/comments", "POST"))
+                    receipt = comment(2, fields["body"])
+                    comments.append(receipt)
+                    return receipt
+
+                def gh(*args):
+                    action_name = args[1]
+                    mutations.append(action_name)
+                    if action_name == "edit":
+                        self.issue["labels"] = [
+                            {"name": "goal:v0.1-foundation"}, {"name": "retired-by-maintainer"},
+                        ]
+                        if action == "edit-receipt":
+                            comments[1] = {
+                                **comments[1], "body": "receipt edited",
+                                "updated_at": (EPOCH + timedelta(seconds=10)).isoformat(),
+                            }
+                        else:
+                            comments.pop(1)
+                    else:
+                        self.fail(f"unexpected close after revoked receipt: {args}")
+
+                with patch.object(github_api, "api", side_effect=api), \
+                     patch.object(github_api, "comment_pages", side_effect=lambda *_: list(comments)), \
+                     patch.object(stage_gate, "_main_sha", return_value=SHA), \
+                     patch.object(stage_gate, "active_roadmap", return_value=roadmap()), \
+                     patch.object(stage_gate.claim_command, "linked_open_pr", return_value=None), \
+                     patch.object(github_api, "pages", return_value=[]), \
+                     patch.object(stage_gate, "_ensure_label"), \
+                     patch.object(github_api, "gh", side_effect=gh):
+                    with self.assertRaisesRegex(ValueError, "Owner retirement command or receipt changed after retirement labeling"):
+                        stage_gate._retire_item(REPO, roadmap(), 8, SHA, 1)
+
+                self.assertEqual(mutations, ["edit"])
+                self.assertEqual(self.issue["state"], "open")
+
+    def test_new_reservation_or_linked_open_pr_during_label_mutation_prevents_close(self):
+        for race in ("reservation", "linked-pr", "goal-label", "milestone"):
+            with self.subTest(race=race):
+                self.issue = {"number": 8, "state": "open", "milestone": {"number": 3},
+                              "labels": [{"name": "goal:v0.1-foundation"}, {"name": "ready"}]}
+                comments = [self.command]
+                mutations = []
+                linked = [None, None, {"number": 99}] if race == "linked-pr" else [None, None, None]
+
+                def api(_repo, endpoint, *, method="GET", fields=None, body=None):
+                    if endpoint == "issues/8":
+                        return self.issue
+                    self.assertEqual((endpoint, method), ("issues/8/comments", "POST"))
+                    receipt = comment(2, fields["body"])
+                    comments.append(receipt)
+                    return receipt
+
+                def gh(*args):
+                    action_name = args[1]
+                    mutations.append(action_name)
+                    if action_name != "edit":
+                        self.fail(f"unexpected close after new retirement blocker: {args}")
+                    self.issue["labels"] = [
+                        {"name": "goal:v0.1-foundation"}, {"name": "retired-by-maintainer"},
+                    ]
+                    if race == "reservation":
+                        comments.append(comment(3, "<!-- agent-claim-pending:implement implementation-123 owner -->"))
+                    elif race == "goal-label":
+                        self.issue["labels"] = [{"name": "retired-by-maintainer"}]
+                    elif race == "milestone":
+                        self.issue["milestone"] = {"number": 4}
+
+                with patch.object(github_api, "api", side_effect=api), \
+                     patch.object(github_api, "comment_pages", side_effect=lambda *_: list(comments)), \
+                     patch.object(stage_gate, "_main_sha", return_value=SHA), \
+                     patch.object(stage_gate, "active_roadmap", return_value=roadmap()), \
+                     patch.object(stage_gate.claim_command, "linked_open_pr", side_effect=linked), \
+                     patch.object(github_api, "pages", return_value=[]), \
+                     patch.object(stage_gate, "_ensure_label"), \
+                     patch.object(github_api, "gh", side_effect=gh):
+                    expected = {
+                        "reservation": "pending, malformed or unreleased",
+                        "linked-pr": "linked open delivery PR",
+                        "goal-label": "Only an open non-meta issue in the active stage milestone",
+                        "milestone": "Only an open non-meta issue in the active stage milestone",
+                    }[race]
+                    with self.assertRaisesRegex(ValueError, expected):
+                        stage_gate._retire_item(REPO, roadmap(), 8, SHA, 1)
+
+                self.assertEqual(mutations, ["edit"])
+                self.assertEqual(self.issue["state"], "open")
 
     def test_recovery_only_cli_blocks_later_claim_until_interrupted_retirement_finishes(self):
         board = roadmap()

@@ -11,7 +11,7 @@ import sys
 from typing import Any
 
 from scripts.governance import github_api
-from scripts.governance import pr_evidence, protected_path_review
+from scripts.governance import pr_evidence
 from scripts.gh_ci import claim_command, pr_check
 
 MARKER = "zen2top-roadmap"
@@ -439,11 +439,10 @@ def reconcile_pr_labels(repo: str, pr: dict[str, Any], *, apply: bool = True) ->
     if unresolved:
         return labels, unresolved
     checks_state = _pr_checks_state(repo, head)
-    protected_ok, _, protected_detail = protected_path_review.evaluate(repo, pr, comments=comments)
     base = (pr.get("base") or {}).get("sha")
     current_evidence = (isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) is not None
                         and _current_ready_evidence(pr, base))
-    if checks_state != "pass" or not protected_ok or not current_evidence:
+    if checks_state != "pass" or not current_evidence:
         remove = labels & {"agent-verified", "needs-review"}
         add = {"changes-requested"} if checks_state == "failed" else set()
         if "changes-requested" in labels:
@@ -452,7 +451,6 @@ def reconcile_pr_labels(repo: str, pr: dict[str, Any], *, apply: bool = True) ->
         if apply and (remove or add):
             _apply_labels(repo, pr, comments, add, remove)
         reason = (f"required verify/pr-check state is {checks_state}" if checks_state != "pass"
-                  else protected_detail if not protected_ok
                   else "local evidence does not establish exact head and current main")
         return next_labels, reason
 
@@ -587,8 +585,12 @@ def build_rows(repo: str, milestone_id: int, all_issues: list[dict[str, Any]],
             waiting_rows.append(f"| PR #{number} | Base SHA is stale; reconcile against current main |")
         elif checks_pending:
             waiting_rows.append(f"| PR #{number} | Required check evidence pending or missing; {cell(check)} |")
-        elif "changes-requested" in names and (fix_label or checks_failed):
-            blocker = fix_label or "latest required check failed"
+        elif fix_label:
+            blocker = fix_label
+            if "changes-requested" in names and "fix-in-progress" not in names:
+                blocker += "; awaiting fix claim"
+            elif checks_failed:
+                blocker += "; latest required check failed"
             fix_rows.append(
                 f"| #{number} | {issue_ref} | {cell(author + ' / ' + branch + ' / ' + scope)} | "
                 f"{cell(head + ' / ' + base + ' / ' + check)} | {cell(blocker)}; resolve current findings and refresh exact-head evidence |"
@@ -611,10 +613,6 @@ def build_rows(repo: str, milestone_id: int, all_issues: list[dict[str, Any]],
             issue = by_number.get(issue_numbers[0]) if issue_numbers else None
             if issue is None or milestone_number(issue) != milestone_id or goal_label not in _labels(issue):
                 waiting_rows.append(f"| PR #{number} | Missing or out-of-stage closing issue link |")
-                continue
-            protected_ok, _, protected_detail = protected_path_review.evaluate(repo, pr, comments=comments)
-            if not protected_ok:
-                waiting_rows.append(f"| PR #{number} | {cell(protected_detail)} |")
                 continue
             review_rows.append(
                 f"| #{number} | {issue_ref} | {cell(author + ' / ' + branch)} | {cell(scope)} | {cell(check)} | needs exact-head independent review |"

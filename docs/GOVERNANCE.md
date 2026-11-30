@@ -11,7 +11,7 @@ truth; [HANDOFF.md](../HANDOFF.md) is a historical snapshot.
 | Responsibility | Authority |
 | --- | --- |
 | Reconcile Roadmap rows and PR routing, including review/fix transitions and waiting work | Roadmap synchronization |
-| Grant, renew, release and expire claims | Consolidated publisher drains durable commands through the unchanged ClaimBot; scheduled expiry submits its existing expiry command |
+| Grant, renew, release and expire claims | Consolidated publisher drains durable commands through the unchanged ClaimBot; scheduled expiry only detects stale claims and fails closed until #62 supplies a trusted system-expiry principal |
 | Decide whether an exact PR head meets the issue's behavioral criteria | Independent peer verifier |
 | Reconcile governance state and publish trusted governance statuses | Consolidated governance status publisher |
 | Authorize protected-path changes, integration batches and final stage approval | Repository owner alone |
@@ -345,8 +345,18 @@ the owner has recorded evidence for every activation prerequisite below.
    installing the bootstrap policy, select an open PR targeting this repository's
    `main` and pass its number to `--verify-pr`; the setup independently fetches
    that exact PR head and requires successful `verify` and `pr-check` runs from
-   the shared Actions App. Missing, stale, pending or foreign-App contexts stop
-   before any protection write. For example:
+   the shared Actions App. The same read-only preflight requires the PR base SHA
+   to equal current `main`, reads `.github/CODEOWNERS` from that exact base
+   commit, and checks the complete changed-file inventory, including both
+   sides of renames and copies. It also reads all repository collaborators and
+   requires at least one non-author human write collaborator for the approving
+   review and at least one non-author write-enabled individual CODEOWNER for
+   every protected changed path. A general writer who is not a matching
+   CODEOWNER does not satisfy the CODEOWNER requirement. Missing or malformed
+   files, collaborator permissions, CODEOWNERS rules, unresolved team owners,
+   stale base/main or changed PR identity stop bootstrap before workflow-
+   permission or branch-protection writes. The early Auto-Merge disable remains
+   a safety brake if Native Auto-Merge was enabled. For example:
 
    ```powershell
    python -m scripts.governance.repo_policy --apply --verify-pr <exact-open-PR>
@@ -365,6 +375,14 @@ the owner has recorded evidence for every activation prerequisite below.
      conversation resolution.
    - No bypass allowances or push restrictions.
 
+   The PR author is excluded from reviewer eligibility: an author cannot
+   approve their own PR. If the current CODEOWNERS file names only the verify
+   PR author, bootstrap must fail closed. Add a second trusted collaborator
+   with repository write access and include that login in the relevant base
+   `.github/CODEOWNERS` rules first. The preparatory CODEOWNERS PR must be
+   authored by that second collaborator so the existing owner can provide the
+   independent CODEOWNER approval; merge it before retrying bootstrap.
+
    If Native Auto-Merge is enabled, this bootstrap path disables it and
    verifies that it remains **false**. It does not install the dedicated
    App-bound contexts, enable Auto-Merge, or apply the final squash-only
@@ -372,14 +390,15 @@ the owner has recorded evidence for every activation prerequisite below.
    are present, stop for manual reconciliation; do not layer or overwrite
    them. Do not proceed until the exact bootstrap protection is confirmed.
 
-2. **Have the human owner review and merge #69 under bootstrap protection.**
-   The owner supplies the required CODEOWNER approval and personally
-   completes the merge after both trusted Actions checks pass. Use the
+2. **Have an eligible non-author CODEOWNER review and merge the governance implementation PR for issue #69 (currently PR #71) under bootstrap protection.**
+   A different write-enabled CODEOWNER supplies the required CODEOWNER
+   approval; the PR author cannot approve their own PR. The repository owner
+   personally completes the merge after both trusted Actions checks pass. Use the
    protected maintainer procedure; do not bypass the bootstrap review or
    required checks. Native Auto-Merge is still disabled.
 
-3. **Create and install the dedicated status App.** After #69 is on
-   `main`, create a dedicated GitHub App and install it on this repository
+3. **Create and install the dedicated status App.** After PR #71 is merged
+   to `main`, create a dedicated GitHub App and install it on this repository
    **only**. Grant exactly these repository permissions:
    `Administration: read`, `Actions: read`, `Environments: read` and
    `Commit statuses: write`. GitHub's implicit `Metadata: read` is the
@@ -501,8 +520,9 @@ the owner has recorded evidence for every activation prerequisite below.
    `protected-path-review` and `stage-batch-authorization` are bound to
    the dedicated App. It preserves strict checks, admin enforcement,
    conversation resolution, no force pushes and no branch deletion. The
-   final policy replaces the temporary CODEOWNER-approval requirement with
-   the final context-based review policy. It verifies the complete branch
+   final policy retains the required one approving review and CODEOWNER
+   approval; the additional trusted status contexts do not replace either
+   review requirement. It verifies the complete branch
    protection and repository merge settings with Auto-Merge still disabled,
    rechecks the publisher key and exact PR evidence, and enables Native
    Auto-Merge as its **last policy write**. Any failed prerequisite leaves
