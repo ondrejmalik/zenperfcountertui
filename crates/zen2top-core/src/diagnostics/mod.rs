@@ -382,7 +382,8 @@ pub struct RuleSignals {
 pub type RuleEvaluator =
     fn(&DiagnosticInput, &mut Vec<Finding>, &mut Vec<HealthyCheck>, &mut RuleSignals);
 
-/// Estimate Amdahl IPC gain from reducing a single stall tier, clamped at Zen 2's 0.25 CPI floor.
+/// Estimate Amdahl IPC gain from actual CPI, total modeled CPI, and a valid modeled tier CPI.
+/// The visible-overlap ratio is clamped to [0.25, 1.0], and resulting CPI never falls below 0.25.
 pub fn estimate_amdahl_gain(
     actual_cpi: f64,
     modeled_cpi: f64,
@@ -395,21 +396,28 @@ pub fn estimate_amdahl_gain(
         || !modeled_cpi.is_finite()
         || !tier_cpi.is_finite()
         || !reduction_frac.is_finite()
+        || actual_cpi < 0.25
+        || modeled_cpi <= 0.0
+        || tier_cpi < 0.0
+        || reduction_frac <= 0.0
     {
         return EstGain::Qualitative {
             label: "Gain unavailable".into(),
-            detail: "Invalid CPI evidence or reduction fraction.".into(),
+            detail: "Invalid CPI evidence, modeled tier, or reduction fraction.".into(),
         };
     }
-    if actual_cpi <= 0.001 || tier_cpi <= 0.0001 || reduction_frac <= 0.0 {
+    let vis_ratio = (actual_cpi / modeled_cpi).clamp(0.25, 1.0);
+    if tier_cpi <= 0.0001 {
+        let vis_pct = (vis_ratio * 100.0).round() as u32;
         return EstGain::Numeric {
             low_pct: 0.0,
             high_pct: 0.0,
-            vis_ratio: 1.0,
-            detail: format!("<0.5% IPC ({assumption}; negligible stall tier)"),
+            vis_ratio,
+            detail: format!(
+                "<0.5% IPC ({assumption}; negligible stall tier; {vis_pct}% visible overlap)"
+            ),
         };
     }
-    let vis_ratio = (actual_cpi / modeled_cpi.max(0.001)).clamp(0.25, 1.0);
     let delta_raw = tier_cpi * reduction_frac.min(1.0);
     let delta_low = match kind {
         StallKind::Flush => delta_raw * vis_ratio.min(0.90),
@@ -1118,7 +1126,6 @@ fn ilp_exclusion(input: &DiagnosticInput, findings: &[Finding], healthy: &[Healt
         && (input.actual_cpi * input.ipc - 1.0).abs() <= 0.05
         && input.retiring_pct > 0.0
         && input.retiring_pct < 22.0
-        && input.modeled_cpi > 0.0
         && input.modeled_cpi < 0.85
         && input.eff_ghz > 0.0
         && input.eff_ghz >= input.config.base_mhz / 1000.0 * 0.98

@@ -138,6 +138,9 @@ fn silent_ifeo_and_mimalloc_failure_branches_on_lock_memory_privilege() {
     no_priv.target_present = true;
     no_priv.ifeo_enabled = true;
     no_priv.silent_ifeo_fail_dlls = vec!["engine.dll".into()];
+    no_priv
+        .available_metrics
+        .push("silent_ifeo_fail_dlls".into());
     no_priv.requested_huge_mib = 512.0;
     no_priv.target_huge_mib = 0.0;
     no_priv.mimalloc_os_arenas = 12;
@@ -150,6 +153,14 @@ fn silent_ifeo_and_mimalloc_failure_branches_on_lock_memory_privilege() {
         .find(|f| f.rule_id == "pmu.large_page_failure_root_cause")
         .expect("expected pmu.large_page_failure_root_cause without privilege");
     assert_finding_well_formed(f_no_priv);
+    assert_eq!(
+        f_no_priv
+            .observed_metrics
+            .iter()
+            .find(|(name, _)| name == "Fail")
+            .map(|(_, value)| value.as_str()),
+        Some("1")
+    );
     assert!(matches!(f_no_priv.est_gain, EstGain::Qualitative { .. }));
     let text_no_priv = format!("{} {}", f_no_priv.why, f_no_priv.action).to_lowercase();
     assert!(text_no_priv.contains("secpol.msc") || text_no_priv.contains("privilege"));
@@ -166,6 +177,45 @@ fn silent_ifeo_and_mimalloc_failure_branches_on_lock_memory_privilege() {
     assert!(matches!(f_with_priv.est_gain, EstGain::Qualitative { .. }));
     let text_with_priv = format!("{} {}", f_with_priv.why, f_with_priv.action).to_lowercase();
     assert!(text_with_priv.contains("fragment") || text_with_priv.contains("ram"));
+}
+
+#[test]
+fn silent_ifeo_requires_marked_observation_and_keeps_requested_page_failure_independent() {
+    let mut input = base_pmu_input(&[MetricPack::ItlbFull, MetricPack::DtlbFull]);
+    input.target_present = true;
+    input.ifeo_enabled = true;
+    input.silent_ifeo_fail_dlls = vec!["engine.dll".into()];
+
+    let unmarked = DiagnosticEngine::evaluate(&input);
+    assert!(
+        !unmarked
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "pmu.large_page_failure_root_cause"),
+        "an unmarked non-empty DLL list is unavailable and cannot trigger the rule"
+    );
+
+    input.requested_huge_mib = 512.0;
+    input.target_huge_mib = 0.0;
+    input
+        .available_metrics
+        .retain(|metric| metric != "ifeo_enabled");
+    let requested_failure = DiagnosticEngine::evaluate(&input);
+    let finding = requested_failure
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "pmu.large_page_failure_root_cause")
+        .expect("an independently observed requested-huge-page failure still triggers");
+    assert_eq!(finding.jump_tab, 4);
+    assert_eq!(
+        finding
+            .observed_metrics
+            .iter()
+            .find(|(name, _)| name == "Fail")
+            .map(|(_, value)| value.as_str()),
+        Some("unavailable"),
+        "an unmarked DLL count must never be quoted as measured"
+    );
 }
 
 #[test]
@@ -399,6 +449,21 @@ fn branch_mispredict_bound_is_code_build_only_without_os_tweaks() {
     assert_eq!(finding.scope, ActionScope::CodeBuild);
     assert!(matches!(finding.est_gain, EstGain::Numeric { .. }));
 
+    let mut missing_tier = input.clone();
+    missing_tier
+        .available_metrics
+        .retain(|metric| metric != "tier_cpi.branch");
+    let missing_tier_report = DiagnosticEngine::evaluate(&missing_tier);
+    let missing_tier_finding = missing_tier_report
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "pmu.branch_mispredict_bound")
+        .expect("the branch finding remains useful when tier evidence is unavailable");
+    assert!(matches!(
+        missing_tier_finding.est_gain,
+        EstGain::Qualitative { .. }
+    ));
+
     let action_lc = finding.action.to_ascii_lowercase();
     for forbidden in ["registry", "windows", "bios", "power plan", "secpol"] {
         assert!(
@@ -407,6 +472,75 @@ fn branch_mispredict_bound_is_code_build_only_without_os_tweaks() {
             finding.action
         );
     }
+}
+
+#[test]
+fn modeled_amdahl_gain_uses_total_modeled_cpi_and_requires_complete_evidence() {
+    let mut input = base_pmu_input(&[MetricPack::CrossCcxLocks]);
+    input.actual_cpi = 1.0;
+    input.modeled_cpi = 4.0;
+    input.dc_cross_ccx_mpki = 1.0;
+
+    let report = DiagnosticEngine::evaluate(&input);
+    let finding = report
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "uarch.cross_ccx_cache_bouncing")
+        .expect("cross-CCX evidence should produce its existing finding");
+    match &finding.est_gain {
+        EstGain::Numeric {
+            vis_ratio, detail, ..
+        } => {
+            assert_eq!(*vis_ratio, 0.25);
+            assert!(detail.contains("25% visible overlap"));
+        }
+        other => panic!("expected numeric gain with complete evidence, got {other:?}"),
+    }
+    assert!(finding
+        .observed_metrics
+        .iter()
+        .any(|(name, _)| name == "Estimated CPI"));
+
+    let mut out_of_range_actual = input.clone();
+    out_of_range_actual.actual_cpi = 10.0;
+    let out_of_range_report = DiagnosticEngine::evaluate(&out_of_range_actual);
+    let out_of_range_finding = out_of_range_report
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "uarch.cross_ccx_cache_bouncing")
+        .expect("the observed rule remains useful with out-of-range actual CPI");
+    assert!(matches!(
+        out_of_range_finding.est_gain,
+        EstGain::Qualitative { .. }
+    ));
+
+    let mut missing_modeled = input.clone();
+    missing_modeled
+        .available_metrics
+        .retain(|metric| metric != "modeled_cpi");
+    let missing_report = DiagnosticEngine::evaluate(&missing_modeled);
+    let missing_finding = missing_report
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "uarch.cross_ccx_cache_bouncing")
+        .expect("the observed rule remains useful without gain inputs");
+    assert!(matches!(
+        missing_finding.est_gain,
+        EstGain::Qualitative { .. }
+    ));
+
+    let mut invalid_modeled = input;
+    invalid_modeled.modeled_cpi = f64::NAN;
+    let invalid_report = DiagnosticEngine::evaluate(&invalid_modeled);
+    let invalid_finding = invalid_report
+        .findings
+        .iter()
+        .find(|finding| finding.rule_id == "uarch.cross_ccx_cache_bouncing")
+        .expect("the observed rule remains useful when modeled CPI is invalid");
+    assert!(matches!(
+        invalid_finding.est_gain,
+        EstGain::Qualitative { .. }
+    ));
 }
 
 #[test]

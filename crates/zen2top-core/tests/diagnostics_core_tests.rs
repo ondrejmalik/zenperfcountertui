@@ -126,20 +126,34 @@ fn evidence_gate_blocks_insufficient_samples_and_idle_load() {
 }
 
 #[test]
-fn estimate_amdahl_gain_clamps_at_zen2_cpi_floor_and_handles_zero_denominators() {
+fn estimate_amdahl_gain_requires_valid_cpi_and_clamps_visibility_and_floor() {
     let zero = estimate_amdahl_gain(0.0, 0.0, 0.5, 0.5, StallKind::Flush, "zero actual");
-    match zero {
+    assert!(matches!(zero, EstGain::Qualitative { .. }));
+    let zero_modeled = estimate_amdahl_gain(1.0, 0.0, 0.5, 0.5, StallKind::Flush, "zero modeled");
+    assert!(matches!(zero_modeled, EstGain::Qualitative { .. }));
+    let below_floor = estimate_amdahl_gain(0.20, 1.0, 0.5, 0.5, StallKind::Flush, "below floor");
+    assert!(matches!(below_floor, EstGain::Qualitative { .. }));
+
+    let visible = estimate_amdahl_gain(1.0, 4.0, 0.5, 0.5, StallKind::Flush, "visibility");
+    match visible {
+        EstGain::Numeric { vis_ratio, .. } => assert_eq!(vis_ratio, 0.25),
+        other => panic!("expected Numeric, got {other:?}"),
+    }
+
+    let negligible = estimate_amdahl_gain(1.0, 4.0, 0.0, 0.5, StallKind::Flush, "negligible tier");
+    match negligible {
         EstGain::Numeric {
             low_pct,
             high_pct,
             vis_ratio,
-            ..
+            detail,
         } => {
             assert_eq!(low_pct, 0.0);
             assert_eq!(high_pct, 0.0);
-            assert_eq!(vis_ratio, 1.0);
+            assert_eq!(vis_ratio, 0.25);
+            assert!(detail.contains("25% visible overlap"));
         }
-        other => panic!("expected Numeric, got {other:?}"),
+        other => panic!("expected Numeric negligible-tier gain, got {other:?}"),
     }
 
     // Extreme stall reduction must clamp new_cpi at >= 0.25 (max gain on 0.50 CPI is +100%).
@@ -285,6 +299,56 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
     assert!(
         !f.action.to_ascii_lowercase().contains("registry")
             && !f.action.to_ascii_lowercase().contains("power plan")
+    );
+
+    let mut zero_modeled = input.clone();
+    zero_modeled.modeled_cpi = 0.0;
+    assert_eq!(
+        DiagnosticEngine::evaluate(&zero_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "an observed zero modeled CPI is valid when the complete evidence set is present"
+    );
+
+    let mut unavailable_modeled = input.clone();
+    unavailable_modeled
+        .available_metrics
+        .retain(|metric| metric != "modeled_cpi");
+    assert_ne!(
+        DiagnosticEngine::evaluate(&unavailable_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "an unavailable modeled CPI must not qualify"
+    );
+
+    let mut negative_modeled = input.clone();
+    negative_modeled.modeled_cpi = -0.01;
+    assert_ne!(
+        DiagnosticEngine::evaluate(&negative_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "a negative modeled CPI must not qualify"
+    );
+
+    let mut positive_infinite_modeled = input.clone();
+    positive_infinite_modeled.modeled_cpi = f64::INFINITY;
+    assert_ne!(
+        DiagnosticEngine::evaluate(&positive_infinite_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "a positive-infinite modeled CPI must not qualify"
+    );
+
+    let mut negative_infinite_modeled = input.clone();
+    negative_infinite_modeled.modeled_cpi = f64::NEG_INFINITY;
+    assert_ne!(
+        DiagnosticEngine::evaluate(&negative_infinite_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "a negative-infinite modeled CPI must not qualify"
+    );
+
+    let mut invalid_modeled = input;
+    invalid_modeled.modeled_cpi = f64::NAN;
+    assert_ne!(
+        DiagnosticEngine::evaluate(&invalid_modeled).verdict_id,
+        "data_dependency_ilp_bound",
+        "a non-finite modeled CPI must not qualify"
     );
 }
 
