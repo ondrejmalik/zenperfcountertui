@@ -439,29 +439,97 @@ def _require_protected_branches(repo: str, expected: set[str], token: str | None
         raise ValueError("Unexpected protected branches; main must be the sole protected deployment branch after bootstrap")
 
 
+def _outage_protection(actual: dict[str, Any] | None) -> dict[str, Any]:
+    """Identify the exact deployed App-bound policy without a working App key."""
+    if not isinstance(actual, dict):
+        raise ValueError("Emergency branch lock requires existing full App-bound main protection")
+    checks = actual.get("required_status_checks")
+    rows = checks.get("checks") if isinstance(checks, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Emergency branch lock cannot establish exact App-bound checks")
+    app_ids = [row.get("app_id") for row in rows if row.get("context") in {
+        "protected-path-review", "stage-batch-authorization",
+    }]
+    if (len(app_ids) != 2 or any(type(value) is not int or value <= 0 or value == TRUSTED_APP_ID
+                                 for value in app_ids) or app_ids[0] != app_ids[1]):
+        raise ValueError("Emergency branch lock requires a distinct, consistent status App binding")
+    expected = _expected_protection(app_ids[0])
+    locked = {**expected, "lock_branch": {"enabled": True}}
+    if not (_protection_matches(actual, expected) or _protection_matches(actual, locked)):
+        raise ValueError("Emergency branch lock refuses unexpected or weaker existing protection")
+    return locked
+
+
 def emergency_disable_merges(repo: str) -> dict[str, bool]:
-    """Owner-operated outage brake; needs local repo admin, never an Actions secret."""
+    """Owner outage brake: disable native Auto-Merge and make main read-only."""
     if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
         raise ValueError("Emergency merge disable is a local repository-admin action, not a hosted workflow operation")
-    disabled = {
-        "allow_auto_merge": False,
-        "allow_squash_merge": False,
-        "allow_merge_commit": False,
-        "allow_rebase_merge": False,
-    }
     current = github_api.api(repo, "")
     permissions = current.get("permissions")
-    if not isinstance(permissions, dict) or permissions.get("admin") is not True:
-        raise ValueError("Emergency merge disable requires verified local repository Administration permission")
-    if any(type(current.get(key)) is not bool for key in disabled):
-        raise ValueError("Repository response omitted a merge setting; cannot establish the emergency brake")
-    if any(current[key] is not False for key in disabled):
-        github_api.api(repo, "", method="PATCH", body=disabled)
-    readback = github_api.api(repo, "")
-    if any(readback.get(key) is not False for key in disabled):
-        raise ValueError("Emergency merge brake did not converge; disable every merge method in repository settings")
-    print(json.dumps({"emergency_merge_brake": "enabled", "settings": disabled}, indent=2, sort_keys=True))
-    return disabled
+    owner = current.get("owner")
+    user = github_api.api_global("user")
+    if (not isinstance(permissions, dict) or permissions.get("admin") is not True
+            or not isinstance(owner, dict) or owner.get("login") != repo.split("/", 1)[0]
+            or user.get("login") != owner["login"]):
+        raise ValueError("Emergency merge disable requires the authenticated repository owner with Administration permission")
+    errors = []
+    try:
+        _disable_auto_merge(repo)
+    except (ValueError, github_api.GitHubError) as error:
+        errors.append(str(error))
+    # GitHub requires at least one repository merge method. Locking the exact
+    # admin-enforced main protection blocks manual AND native writes without
+    # dropping status bindings, even while the status App cannot authenticate.
+    try:
+        if current.get("default_branch") != "main" or _active_rulesets(repo):
+            raise ValueError("Emergency branch lock requires default main and no active competing rulesets")
+        before = _get_protection(repo)
+        locked = _outage_protection(before)
+        if not _protection_matches(before, locked):
+            if _get_protection(repo) != before or _active_rulesets(repo):
+                raise ValueError("Main protection changed before emergency lock")
+            github_api.api(repo, "branches/main/protection", method="PUT", body=_protection_payload_for(locked))
+        if not _protection_matches(_get_protection(repo), locked) or _active_rulesets(repo):
+            raise ValueError("Emergency main branch lock could not be verified")
+    except (ValueError, github_api.GitHubError) as error:
+        errors.append(str(error))
+    try:
+        for pr in github_api.pages(repo, "pulls?state=open&per_page=100"):
+            number = pr.get("number")
+            if type(number) is not int or number <= 0:
+                errors.append("Malformed open PR inventory during emergency brake")
+                continue
+            try:
+                detail = github_api.api(repo, f"pulls/{number}")
+                if detail.get("number") != number or detail.get("state") != "open" or "auto_merge" not in detail:
+                    raise ValueError(f"Cannot establish native merge state of PR #{number}")
+                if detail["auto_merge"] is not None:
+                    github_api.gh("pr", "merge", str(number), "--disable-auto", "-R", repo)
+                    detail = github_api.api(repo, f"pulls/{number}")
+                    if detail.get("number") != number or detail.get("state") != "open" or "auto_merge" not in detail or detail["auto_merge"] is not None:
+                        raise ValueError(f"Cannot verify native merge cancellation for PR #{number}")
+            except (ValueError, github_api.GitHubError) as error:
+                errors.append(str(error))
+    except (ValueError, github_api.GitHubError) as error:
+        errors.append(str(error))
+    if not errors:
+        try:
+            readback = github_api.api(repo, "")
+            unchanged_settings = set(REPOSITORY_SETTINGS) - {"allow_auto_merge"}
+            if (readback.get("allow_auto_merge") is not False
+                    or readback.get("default_branch") != "main"
+                    or any(type(current.get(key)) is not bool or readback.get(key) is not current[key]
+                           for key in unchanged_settings)):
+                raise ValueError("Emergency repository settings changed or could not be verified")
+            if not _protection_matches(_get_protection(repo), locked) or _active_rulesets(repo):
+                raise ValueError("Emergency main branch lock changed before final verification")
+        except (ValueError, github_api.GitHubError) as error:
+            errors.append(str(error))
+    if errors:
+        raise ValueError("Emergency brake not fully verified; keep main frozen, verify Auto-Merge is off and lock main manually without removing any protections: " + "; ".join(errors))
+    result = {"allow_auto_merge": False, "main_locked": True}
+    print(json.dumps({"emergency_merge_brake": "enabled", **result}, indent=2, sort_keys=True))
+    return result
 
 
 def _require_active_coordinator(repo: str) -> None:
@@ -672,7 +740,7 @@ def main() -> int:
     )
     actions.add_argument(
         "--emergency-disable-merges", action="store_true",
-        help="owner-operated outage brake: disable Auto-Merge and every manual merge method using local gh admin credentials",
+        help="owner-operated outage brake: disable Auto-Merge and lock exact protected main using local owner gh credentials",
     )
     parser.add_argument("--verify-pr", type=int, default=None, help="PR proving every required status context exists")
     args = parser.parse_args()
