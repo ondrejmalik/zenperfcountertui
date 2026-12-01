@@ -910,28 +910,126 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("exact PR file count", detail)
 
 
-    def test_emergency_outage_brake_disables_auto_and_all_manual_merge_methods(self):
-        current = {
-            "allow_auto_merge": True, "allow_squash_merge": True,
-            "allow_merge_commit": True, "allow_rebase_merge": True,
-            "permissions": {"admin": True},
-        }
-        disabled = {key: False for key in (
-            "allow_auto_merge", "allow_squash_merge", "allow_merge_commit", "allow_rebase_merge",
-        )}
-        readback = {**disabled, "permissions": {"admin": True}}
+    def test_emergency_outage_brake_locks_exact_policy_without_removing_merge_methods(self):
+        policy = repo_policy._expected_protection(STATUS_APP_ID)
+        locked = {**policy, "lock_branch": {"enabled": True}}
+        current = {**repo_policy.REPOSITORY_SETTINGS, "owner": {"login": "owner"},
+                   "default_branch": "main", "permissions": {"admin": True}}
+        readback = {**current, "allow_auto_merge": False}
         with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
-             patch.object(github_api, "api", side_effect=[current, {}, readback]) as api:
-            self.assertEqual(repo_policy.emergency_disable_merges(REPO), disabled)
-        self.assertEqual(api.call_count, 3)
-        self.assertEqual(api.call_args_list[1].kwargs["body"], disabled)
+             patch.object(github_api, "api_global", return_value={"login": "owner"}), \
+             patch.object(github_api, "api", side_effect=[current, {}, readback, {}, readback]) as api, \
+             patch.object(repo_policy, "_get_protection", side_effect=[policy, policy, locked, locked]), \
+             patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+             patch.object(github_api, "pages", return_value=[]):
+            self.assertEqual(repo_policy.emergency_disable_merges(REPO),
+                             {"allow_auto_merge": False, "main_locked": True})
+        writes = [call for call in api.call_args_list if call.kwargs.get("method")]
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(writes[0].kwargs["body"], {"allow_auto_merge": False})
+        self.assertEqual(writes[1].args, (REPO, "branches/main/protection"))
+        self.assertEqual(writes[1].kwargs["body"], {**repo_policy._protection_payload(STATUS_APP_ID), "lock_branch": True})
+        self.assertFalse(repo_policy._protection_match(locked, STATUS_APP_ID))
 
-    def test_emergency_outage_brake_fails_closed_on_missing_settings(self):
+    def test_emergency_outage_brake_rejects_unknown_or_unprotected_main_but_disables_auto(self):
+        policy = repo_policy._expected_protection(STATUS_APP_ID)
+        current = {"owner": {"login": "owner"}, "default_branch": "main", "permissions": {"admin": True}, "allow_auto_merge": False}
+        for invalid in (None, repo_policy._bootstrap_protection(),
+                        {**policy, "enforce_admins": {"enabled": False}},
+                        {**policy, "required_signatures": {"enabled": True}},
+                        repo_policy._expected_protection(github_api.GITHUB_ACTIONS_APP_ID)):
+            with self.subTest(protection=invalid), patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+                 patch.object(github_api, "api_global", return_value={"login": "owner"}), \
+                 patch.object(github_api, "api", return_value=current) as api, \
+                 patch.object(repo_policy, "_get_protection", return_value=invalid), \
+                 patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+                 patch.object(github_api, "pages", return_value=[]):
+                with self.assertRaisesRegex(ValueError, "Emergency brake not fully verified"):
+                    repo_policy.emergency_disable_merges(REPO)
+                self.assertEqual([call.kwargs["body"] for call in api.call_args_list if call.kwargs.get("method")],
+                                 [{"allow_auto_merge": False}])
+
+    def test_emergency_outage_brake_is_idempotent_and_requires_native_request_readback(self):
+        locked = {**repo_policy._expected_protection(STATUS_APP_ID), "lock_branch": {"enabled": True}}
+        current = {**repo_policy.REPOSITORY_SETTINGS, "owner": {"login": "owner"},
+                   "default_branch": "main", "permissions": {"admin": True}, "allow_auto_merge": False}
+        pending = {"number": 1, "state": "open", "auto_merge": {"enabled": True}}
+        for refreshed in ({**pending, "auto_merge": None}, pending):
+            with self.subTest(refreshed=refreshed), patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+                 patch.object(github_api, "api_global", return_value={"login": "owner"}), \
+                 patch.object(github_api, "api", side_effect=[current, {}, current, pending, refreshed, current]) as api, \
+                 patch.object(repo_policy, "_get_protection", return_value=locked), \
+                 patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+                 patch.object(github_api, "pages", return_value=[{"number": 1}]), \
+                 patch.object(github_api, "gh") as gh:
+                if refreshed["auto_merge"] is None:
+                    self.assertTrue(repo_policy.emergency_disable_merges(REPO)["main_locked"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "Cannot verify native merge cancellation"):
+                        repo_policy.emergency_disable_merges(REPO)
+                gh.assert_called_once_with("pr", "merge", "1", "--disable-auto", "-R", REPO)
+                self.assertFalse(any(call.kwargs.get("method") == "PUT" for call in api.call_args_list))
+
+    def test_emergency_outage_brake_rejects_nonowner_admin(self):
+        current = {"owner": {"login": "owner"}, "permissions": {"admin": True}}
         with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
-             patch.object(github_api, "api", return_value={"allow_auto_merge": True, "permissions": {"admin": True}}) as api:
-            with self.assertRaisesRegex(ValueError, "omitted a merge setting"):
+             patch.object(github_api, "api", return_value=current) as api, \
+             patch.object(github_api, "api_global", return_value={"login": "other"}):
+            with self.assertRaisesRegex(ValueError, "authenticated repository owner"):
                 repo_policy.emergency_disable_merges(REPO)
-        api.assert_called_once()
+            api.assert_called_once_with(REPO, "")
+
+    def test_emergency_outage_brake_still_locks_if_auto_merge_disable_fails(self):
+        policy = repo_policy._expected_protection(STATUS_APP_ID)
+        locked = {**policy, "lock_branch": {"enabled": True}}
+        current = {"owner": {"login": "owner"}, "default_branch": "main", "permissions": {"admin": True}, "allow_auto_merge": True}
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "api_global", return_value={"login": "owner"}), \
+             patch.object(github_api, "api", side_effect=[current, github_api.GitHubError("denied"), {}, current]) as api, \
+             patch.object(repo_policy, "_get_protection", side_effect=[policy, policy, locked]), \
+             patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+             patch.object(github_api, "pages", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "Emergency brake not fully verified"):
+                repo_policy.emergency_disable_merges(REPO)
+            self.assertEqual(api.call_args_list[2].kwargs["body"]["lock_branch"], True)
+
+    def test_emergency_brake_requires_final_unchanged_lock_and_repository_settings(self):
+        policy = repo_policy._expected_protection(STATUS_APP_ID)
+        locked = {**policy, "lock_branch": {"enabled": True}}
+        current = {**repo_policy.REPOSITORY_SETTINGS, "owner": {"login": "owner"},
+                   "default_branch": "main", "permissions": {"admin": True}, "allow_auto_merge": False}
+        for final_policy, final_repo in (
+            (policy, current),
+            (locked, {**current, "allow_auto_merge": True}),
+            (locked, {**current, "allow_merge_commit": True}),
+            (locked, {**current, "default_branch": "other"}),
+        ):
+            with self.subTest(final_policy=final_policy, final_repo=final_repo), \
+                 patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+                 patch.object(github_api, "api_global", return_value={"login": "owner"}), \
+                 patch.object(github_api, "api", side_effect=[current, {}, current, final_repo]), \
+                 patch.object(repo_policy, "_get_protection", side_effect=[locked, locked, final_policy]), \
+                 patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+                 patch.object(github_api, "pages", return_value=[]):
+                with self.assertRaisesRegex(ValueError, "Emergency brake not fully verified"):
+                    repo_policy.emergency_disable_merges(REPO)
+
+    def test_emergency_brake_continues_cancelling_other_requests_after_failure(self):
+        locked = {**repo_policy._expected_protection(STATUS_APP_ID), "lock_branch": {"enabled": True}}
+        current = {**repo_policy.REPOSITORY_SETTINGS, "owner": {"login": "owner"},
+                   "default_branch": "main", "permissions": {"admin": True}, "allow_auto_merge": False}
+        pending = {"number": 2, "state": "open", "auto_merge": {"enabled": True}}
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": ""}), \
+             patch.object(github_api, "api_global", return_value={"login": "owner"}), \
+             patch.object(github_api, "api", side_effect=[current, {}, current,
+                          github_api.GitHubError("first request denied"), pending, {**pending, "auto_merge": None}]), \
+             patch.object(repo_policy, "_get_protection", return_value=locked), \
+             patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+             patch.object(github_api, "pages", return_value=[{"number": 1}, {"number": 2}]), \
+             patch.object(github_api, "gh") as gh:
+            with self.assertRaisesRegex(ValueError, "first request denied"):
+                repo_policy.emergency_disable_merges(REPO)
+            gh.assert_called_once_with("pr", "merge", "2", "--disable-auto", "-R", REPO)
 
     def test_emergency_outage_brake_is_not_available_to_hosted_workflows(self):
         with patch.dict("os.environ", {"GITHUB_ACTIONS": "true"}), patch.object(github_api, "api") as api:

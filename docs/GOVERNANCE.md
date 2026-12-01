@@ -175,13 +175,25 @@ pending native merge requests without evaluating or enabling a batch. If the
 App credential, installation or trusted workflow identity is lost, the
 fallback cannot revoke an old App-authored status. The repository owner must
 immediately run `python -m scripts.governance.repo_policy --emergency-disable-merges`
-using a locally authenticated repository-admin `gh` session (or disable all
-four merge methods in Settings > General > Pull Requests). This disables
-Auto-Merge, squash, merge-commit and rebase merging, blocking both native and
-manual merges while stale statuses may remain. Keep every merge method
-disabled until the dedicated publisher is restored, its exact identity and
-current statuses are verified, and the full policy dry-run passes. Disabling
-Auto-Merge alone is not an adequate outage response. A green label, an event
+using a locally authenticated repository-owner `gh` session. GitHub requires
+at least one merge method, so the brake disables native Auto-Merge and locks
+`main` read-only under the existing exact administrator-enforced App-bound
+protection, preserving every status binding and other protection control.
+It also verifies that open PRs have no pending native merge requests. If either
+operation fails, it reports an incomplete brake; the owner must immediately
+disable Auto-Merge and enable **Lock branch** in the existing main protection
+rule without removing any other controls. An unprotected bootstrap branch
+has only an operational merge freeze, not this verified brake.
+
+Do not unlock main automatically. Restore the dedicated publisher first;
+verify its exact identity, installation scope, active workflow, the revocation
+of prior candidate authorizations, fresh App-authored blocking batch statuses
+on every open main PR head, and no pending native requests. With Auto-Merge
+still disabled, the owner may then remove only **Lock branch** from the exact
+full protection, verify the unchanged remaining policy, and run the normal
+owner policy dry-run/apply with an eligible verification PR. If any check or
+readback fails, restore the lock; enable Auto-Merge only via final policy apply.
+Disabling Auto-Merge alone is not an adequate outage response. A green label, an event
 payload or a local preview cannot replace live reconciliation.
 
 Claim expiry uses the existing
