@@ -2,14 +2,18 @@
 
 mod headless;
 
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::{error::ErrorKind, Parser};
-use zen2top_platform::core::{
-    packs::{resolve_packs_csv, resolve_preset, MetricPack},
-    HeadlessExitCode,
+use zen2top_platform::{
+    core::{
+        packs::{resolve_packs_csv, resolve_preset, MetricPack},
+        HeadlessExitCode,
+    },
+    live::{run_calibrate, run_unlock_pmc_live},
 };
 
 /// Native Windows 11 profiler for AMD Zen 2 hardware performance counters.
@@ -35,10 +39,10 @@ struct Cli {
     #[arg(last = true, requires = "launch")]
     launch_args: Vec<std::ffi::OsString>,
     /// Measure host latencies and save the calibration.
-    #[arg(long, conflicts_with = "headless")]
+    #[arg(long, conflicts_with_all = ["headless", "unlock_pmc"])]
     calibrate: bool,
     /// Prompt interactively before evicting a PMC occupant.
-    #[arg(long, conflicts_with = "headless")]
+    #[arg(long, conflicts_with_all = ["headless", "calibrate"])]
     unlock_pmc: bool,
     /// Zen 2 PMU preset slug.
     #[arg(long, value_parser = parse_preset)]
@@ -97,10 +101,16 @@ fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         return Ok(HeadlessExitCode::Ok);
     }
     if cli.calibrate {
-        anyhow::bail!("Host latency calibration is scheduled for v0.2-platform-win32-pmu.");
+        run_calibrate(
+            cli.config.as_deref(),
+            cli.json_report.as_deref(),
+            &mut io::stdout().lock(),
+        )?;
+        return Ok(HeadlessExitCode::Ok);
     }
     if cli.unlock_pmc {
-        anyhow::bail!("Interactive PMC eviction is scheduled for v0.2-platform-win32-pmu.");
+        run_unlock_pmc_live(&mut io::stdin().lock(), &mut io::stdout().lock())?;
+        return Ok(HeadlessExitCode::Ok);
     }
     if cli.headless {
         return headless::run(cli);

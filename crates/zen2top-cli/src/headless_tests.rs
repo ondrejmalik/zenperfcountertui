@@ -39,3 +39,68 @@ fn utc_timestamp_handles_leap_day_and_midnight() {
     assert_eq!(utc_timestamp(1_709_251_199), "2024-02-29T23:59:59Z");
     assert_eq!(utc_timestamp(1_709_251_200), "2024-03-01T00:00:00Z");
 }
+
+#[test]
+fn no_pmu_live_win32_snapshot_preserves_measured_window_and_zero_pmu_elapsed() {
+    let mut win32 = zen2top_platform::headless::Win32EtwSummary {
+        cpu_usr_pct: 12.5,
+        cpu_sys_pct: 4.0,
+        free_ram_pct: 55.0,
+        commit_pct: 42.0,
+        logical_cpus: Some(12),
+        ..Default::default()
+    };
+    win32.available_metrics = vec![
+        "commit_pct".into(),
+        "cpu_sys_pct".into(),
+        "cpu_usr_pct".into(),
+        "free_ram_pct".into(),
+    ];
+    let request = CaptureRequest {
+        no_pmu: true,
+        duration_sec: 2,
+        interval_sec: Some(1),
+        win32_etw: win32,
+        win32_sample_count: 2,
+        win32_window_ms: Some((1_000, 3_000)),
+        avg_c0_override_pct: Some(16.5),
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    let code = write_capture(&request, None, None, &mut output, None, 2.04).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+
+    assert_eq!(code.as_i32(), 0);
+    assert_eq!(report["meta"]["sample_count"], 2);
+    assert_eq!(report["meta"]["elapsed_sec"], 2.04);
+    assert_eq!(report["summary"]["measurement_elapsed_sec"], 0.0);
+    assert_eq!(report["win32_etw"]["free_ram_pct"], 55.0);
+    assert!(report["win32_etw"]["available_metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "free_ram_pct"));
+}
+
+#[test]
+fn early_exit_after_valid_os_sample_returns_ok_with_exited_early_flag() {
+    let request = CaptureRequest {
+        no_pmu: true,
+        duration_sec: 3,
+        interval_sec: Some(1),
+        target_pid: Some(4242),
+        target_name: Some("worker.exe".into()),
+        target_exited_early: true,
+        target_missing_or_exited: false,
+        win32_sample_count: 1,
+        win32_window_ms: Some((5_000, 6_000)),
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    let code = write_capture(&request, None, None, &mut output, None, 1.25).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+
+    assert_eq!(code.as_i32(), 0);
+    assert_eq!(report["target"]["exited_early"], true);
+    assert_eq!(report["meta"]["sample_count"], 1);
+}

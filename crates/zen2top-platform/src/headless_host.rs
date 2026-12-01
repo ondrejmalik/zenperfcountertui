@@ -29,6 +29,11 @@ impl TargetProcess {
     pub fn wait_for_exit(&self, _duration: std::time::Duration) -> anyhow::Result<bool> {
         anyhow::bail!("Process monitoring requires Windows.")
     }
+
+    pub fn is_alive(&self) -> anyhow::Result<bool> {
+        self.wait_for_exit(std::time::Duration::ZERO)
+            .map(|exited| !exited)
+    }
 }
 
 #[cfg(not(windows))]
@@ -297,6 +302,15 @@ mod windows {
     impl TargetProcess {
         pub fn wait_for_exit(&self, duration: std::time::Duration) -> anyhow::Result<bool> {
             wait_for_exit(&self.process, duration)
+        }
+
+        pub fn is_alive(&self) -> anyhow::Result<bool> {
+            self.wait_for_exit(std::time::Duration::ZERO)
+                .map(|exited| !exited)
+        }
+
+        pub(crate) fn as_raw_handle(&self) -> RawHandle {
+            self.process.as_raw_handle()
         }
     }
 

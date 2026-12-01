@@ -51,3 +51,30 @@ fn omitted_preset_preserves_configuration_and_zero_duration_is_invalid() {
     assert!(cli.preset.is_none());
     assert!(Cli::try_parse_from(["zen2top", "--headless", "--duration", "0"]).is_err());
 }
+
+#[test]
+fn cli_parses_calibrate_and_unlock_pmc_and_rejects_conflicts() {
+    let cal = Cli::try_parse_from([
+        "zen2top",
+        "--calibrate",
+        "--config",
+        "scratch.toml",
+        "--json-report",
+        "-",
+    ])
+    .expect("--calibrate should parse");
+    assert!(cal.calibrate);
+    assert_eq!(
+        cal.config.as_deref(),
+        Some(std::path::Path::new("scratch.toml"))
+    );
+    assert_eq!(cal.json_report.as_deref(), Some(std::path::Path::new("-")));
+
+    let unlock =
+        Cli::try_parse_from(["zen2top", "--unlock-pmc"]).expect("--unlock-pmc should parse");
+    assert!(unlock.unlock_pmc);
+
+    assert!(Cli::try_parse_from(["zen2top", "--calibrate", "--headless"]).is_err());
+    assert!(Cli::try_parse_from(["zen2top", "--unlock-pmc", "--headless"]).is_err());
+    assert!(Cli::try_parse_from(["zen2top", "--calibrate", "--unlock-pmc"]).is_err());
+}

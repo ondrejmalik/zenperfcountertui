@@ -217,8 +217,27 @@ def main() -> int:
         return 1
     if time.monotonic() - started < 0.9 or meta["elapsed_sec"] < 0.9:
         raise SystemExit(f"headless_e2e: system-wide capture did not wait: {meta}")
-    if meta["sample_count"] != 0 or report["summary"]["measurement_elapsed_sec"] != 0:
+    if report["summary"]["measurement_elapsed_sec"] != 0:
+        raise SystemExit("headless_e2e: no-PMU capture fabricated PMU measurement elapsed time")
+    if os.name == "nt":
+        if meta["sample_count"] < 1:
+            raise SystemExit(f"headless_e2e: Windows --no-pmu did not record measured OS intervals: {meta}")
+        avail = set(report["win32_etw"].get("available_metrics", []))
+        required_os = {"cpu_usr_pct", "cpu_sys_pct", "free_ram_pct", "commit_pct"}
+        if not required_os <= avail:
+            raise SystemExit(f"headless_e2e: missing measured Win32 metrics {required_os - avail} in {avail}")
+    elif meta["sample_count"] != 0:
         raise SystemExit("headless_e2e: unmeasured wall time was counted as telemetry")
+
+    # Verify --duration 1 --interval 2 completes 0 full intervals so unmeasured wall time is never counted.
+    rc_short, out_short, err_short = run_and_capture(
+        [str(binary), "--headless", "--no-pmu", "--duration", "1", "--interval", "2", "--json-report", "-"]
+    )
+    if rc_short != 0:
+        raise SystemExit(f"headless_e2e: short-window capture failed (rc={rc_short}): {err_short}")
+    short_report = json.loads(out_short)
+    if short_report["meta"]["sample_count"] != 0 or short_report["summary"]["measurement_elapsed_sec"] != 0:
+        raise SystemExit(f"headless_e2e: incomplete OS interval was counted as telemetry: {short_report['meta']}")
 
     headless = [str(binary), "--headless", "--no-pmu"]
     for arguments in (["--interval", "3"], ["--preset", "bogus"], ["--packs", "branches,"], ["--duration", "0"]):
@@ -293,7 +312,15 @@ def main() -> int:
         report = json.loads((scratch / "reports/capture.json").read_text(encoding="utf-8"))
         if not {"meta", "target", "summary", "win32_etw", "advisor"} <= report.keys():
             raise SystemExit(f"headless_e2e: incomplete JSON v1 report: {report.keys()}")
-        if report["meta"]["interval_sec"] != 2 or report["meta"]["sample_count"] != 0:
+        if report["meta"]["interval_sec"] != 2:
+            raise SystemExit(f"headless_e2e: unexpected capture metadata: {report['meta']}")
+        if os.name == "nt":
+            if report["meta"]["sample_count"] != 1 or report["summary"]["measurement_elapsed_sec"] != 0:
+                raise SystemExit(f"headless_e2e: expected 1 measured OS interval: {report['meta']}")
+            avail = set(report["win32_etw"].get("available_metrics", []))
+            if not {"cpu_usr_pct", "free_ram_pct", "priority_class"} <= avail:
+                raise SystemExit(f"headless_e2e: launched target missing live Win32 metrics: {avail}")
+        elif report["meta"]["sample_count"] != 0:
             raise SystemExit(f"headless_e2e: unexpected capture metadata: {report['meta']}")
         if time.monotonic() - started < 2.9 or not 1.9 <= report["meta"]["elapsed_sec"] < 3.0:
             raise SystemExit(f"headless_e2e: launch warmup and capture duration not separated: {report['meta']}")
@@ -310,7 +337,27 @@ def main() -> int:
     if rc != 2 or not json.loads(out)["target"]["exited_early"]:
         raise SystemExit(f"headless_e2e: early child exit returned {rc}: {err}")
 
-    print("headless_e2e: PASS (presets and precedence, JSON v1, invalid args, target lifecycle, Unicode lookup on Windows, output and launch aliases, unavailable baseline and profiler evidence).")
+    # Verify --calibrate persists calibrated = true into a scratch config and subsequent capture reflects it.
+    with tempfile.TemporaryDirectory(prefix="zen2top-cal-") as cal_dir:
+        cal_cfg = Path(cal_dir) / "config.toml"
+        rc, out, err = run_and_capture(
+            [str(binary), "--calibrate", "--config", str(cal_cfg), "--json-report", "-"],
+            timeout_s=30.0,
+        )
+        if rc != 0:
+            raise SystemExit(f"headless_e2e: --calibrate failed (rc={rc}): {err}")
+        cal_report = json.loads(out)
+        if cal_report.get("schema_version") != 1 or cal_report["l1"]["latency_ns"] <= 0:
+            raise SystemExit(f"headless_e2e: invalid calibration report: {cal_report}")
+        if not cal_cfg.is_file() or "calibrated = true" not in cal_cfg.read_text(encoding="utf-8"):
+            raise SystemExit("headless_e2e: --calibrate did not persist calibrated = true")
+        rc, out, err = run_and_capture(
+            headless + ["--config", str(cal_cfg), "--duration", "1", "--json-report", "-"]
+        )
+        if rc != 0 or json.loads(out)["meta"]["calibrated"] is not True:
+            raise SystemExit(f"headless_e2e: calibrated config not reflected in capture: {rc}: {err or out}")
+
+    print("headless_e2e: PASS (presets and precedence, JSON v1, live Win32 windows, calibration persistence, invalid args, target lifecycle, Unicode lookup on Windows, output and launch aliases, unavailable baseline and profiler evidence).")
     return 0
 
 
