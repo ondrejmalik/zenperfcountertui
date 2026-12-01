@@ -4,6 +4,7 @@ pub mod gpu;
 pub mod handle;
 pub mod io;
 pub mod memory;
+pub mod modules;
 pub mod privileges;
 pub mod process;
 pub mod sys_perf;
