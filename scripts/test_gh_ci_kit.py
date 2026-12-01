@@ -177,6 +177,19 @@ class AutoMergeTests(unittest.TestCase):
             auto_merge.extract_non_blocking_notes([{"body": "Verification: PASS\n- Non-blocking notes: None."}]),
             [],
         )
+        # Common LLM Markdown variants (bold, singular, heading + bullets) are all captured
+        self.assertEqual(
+            auto_merge.extract_non_blocking_notes([{"body": "Verification: PASS\n**Non-blocking note:** Add jitter test later."}]),
+            ["Add jitter test later."],
+        )
+        self.assertEqual(
+            auto_merge.extract_non_blocking_notes([{"body": "Verification: PASS\n### Non-blocking notes\n- First polish\n- Second polish\n"}]),
+            ["First polish", "Second polish"],
+        )
+        self.assertEqual(
+            auto_merge.extract_non_blocking_notes([{"body": "Verification: PASS\n- Non-blocking notes: Only this.\n- Checked: do not capture sibling.\n"}]),
+            ["Only this."],
+        )
 
         tracker = {
             "number": 102,

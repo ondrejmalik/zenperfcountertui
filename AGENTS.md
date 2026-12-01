@@ -47,5 +47,6 @@ Verification may be run by another parallel worker session **or** an isolated fr
   Verification: PASS
   Head: <full-40-char-sha>
   Session: <verifier-uuid>
+  Non-blocking notes: <none, or 1-line deferred note auto-collected into Backlog>
   ```
   `auto-merge.yml` handles branch sync and squash-merging normal PRs automatically once CI + `agent-verified` pass (protected paths pause with `needs-human`).

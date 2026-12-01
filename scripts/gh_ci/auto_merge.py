@@ -22,7 +22,9 @@ FIX_SESSION_RE = re.compile(r"(?im)^Fix\s+session:\s*`?([A-Za-z0-9_.:-]{4,80})`?
 VERIFY_VERDICT_RE = re.compile(r"(?im)^Verification:\s*(PASS|CHANGES_REQUESTED)\s*$")
 VERIFY_HEAD_RE = re.compile(r"(?im)^Head:\s*`?([0-9a-f]{40})`?\s*$")
 VERIFY_SESSION_RE = re.compile(r"(?im)^Session:\s*`?([A-Za-z0-9_.:-]{4,80})`?\s*$")
-NON_BLOCKING_RE = re.compile(r"(?im)^(?:\s*[-*]\s*)?Non-blocking notes:\s*(.*)$")
+NON_BLOCKING_RE = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s+|[-*]\s+)?(?:\*\*|__)?Non-blocking\s+notes?(?:\*\*|__)?\s*:?(?:\*\*|__)?\s*(.*)$"
+)
 EMPTY_NOTE_RE = re.compile(r"^(?:none|n/?a|-|\*|\.\.\.)\.?$", re.IGNORECASE)
 NOTES_HEADING = "## Verifier Non-Blocking Notes"
 
@@ -42,15 +44,23 @@ def extract_non_blocking_notes(comments: list[dict[str, Any]]) -> list[str]:
             m = NON_BLOCKING_RE.match(line)
             if not m:
                 continue
-            inline = m.group(1).strip()
-            if inline and not EMPTY_NOTE_RE.match(inline):
+            inline = m.group(1).strip().strip("*_").strip()
+            has_inline = bool(inline and not EMPTY_NOTE_RE.match(inline))
+            if has_inline:
                 notes.append(inline)
+            # If inline text was already on a bullet line, only grab indented sub-bullets;
+            # under a heading or empty header line, grab top-level or indented bullets.
+            bullet_re = r"^\s{2,}[-*]\s+\S" if (has_inline and re.match(r"^\s*[-*]\s+", line)) else r"^\s*[-*]\s+\S"
             for sub in lines[idx + 1:]:
-                if re.match(r"^\s{2,}[-*]\s+\S", sub):
+                if re.match(bullet_re, sub):
                     text = sub.strip().lstrip("-* ").strip()
                     if text and not EMPTY_NOTE_RE.match(text):
                         notes.append(text)
-                elif sub.strip():
+                elif not sub.strip():
+                    if notes:
+                        break
+                    continue
+                else:
                     break
         return notes
     return []
