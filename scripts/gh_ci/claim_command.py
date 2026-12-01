@@ -182,6 +182,16 @@ def handle_event(
         if (open_pr := linked_open_pr(repo, number)) is not None:
             post_reply(repo, number, f"Claim denied for `{token}`: linked open PR #{open_pr} already exists.")
             return 0
+        unmet = []
+        for dep in cfg_mod.parse_dependencies(item.get("body") or ""):
+            if dep == number:
+                continue
+            dep_item = cfg_mod.api(repo, f"issues/{dep}")
+            if dep_item and dep_item.get("state") == "open":
+                unmet.append(f"#{dep}")
+        if unmet:
+            post_reply(repo, number, f"Claim denied for `{token}`: blocked by open dependency {', '.join(unmet)}.")
+            return 0
     else:
         pr = cfg_mod.api(repo, f"pulls/{number}")
         if pr.get("draft"):

@@ -60,6 +60,8 @@ SYNC_MARKER_RE = re.compile(
     r"<!--\s*auto-merge-sync:verified_head=([0-9a-f]{40})\s+updated_head=([0-9a-f]{40})\s*-->"
 )
 TOUCH_SCOPE_HEADING_RE = re.compile(r"(?im)^#{2,3}\s*Touch Scope\b")
+DEPENDS_HEADING_RE = re.compile(r"(?im)^#{2,3}\s*Depends On\b")
+DEPENDS_INLINE_RE = re.compile(r"(?im)^(?:\*\*|-\s*)?Depends On(?:\*\*)?:\s*(.+)$")
 CLOSING_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
 
 
@@ -158,6 +160,33 @@ def parse_touch_scope(body: str) -> set[str]:
                 if "/" in norm or "." in norm:
                     paths.add(norm)
     return paths
+
+
+def parse_dependencies(body: str) -> list[int]:
+    """Parse `Depends On: #80, #84` or `### Depends On` issue references."""
+    deps: list[int] = []
+    seen: set[int] = set()
+
+    def add_from(text: str) -> None:
+        for m in re.finditer(r"#(\d+)\b", text):
+            num = int(m.group(1))
+            if num not in seen:
+                seen.add(num)
+                deps.append(num)
+
+    for m in DEPENDS_INLINE_RE.finditer(body or ""):
+        add_from(m.group(1))
+
+    in_section = False
+    for line in (body or "").splitlines():
+        if DEPENDS_HEADING_RE.match(line.strip()):
+            in_section = True
+            continue
+        if in_section:
+            if line.strip().startswith("#"):
+                break
+            add_from(line)
+    return deps
 
 
 def scopes_overlap(a: set[str], b: set[str]) -> set[str]:

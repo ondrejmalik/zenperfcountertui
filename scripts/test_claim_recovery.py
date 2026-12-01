@@ -165,6 +165,24 @@ class ClaimLeaseTests(unittest.TestCase):
         self._run(gh, 10, "🤖 Agent: /claim sess-cccc")
         self.assertIn("linked open PR #20 already exists", gh.comments[10][-1]["body"])
 
+    def test_open_dependency_blocks_claim_until_closed(self) -> None:
+        gh = FakeGitHub()
+        gh.items[12] = {
+            "number": 12,
+            "state": "open",
+            "title": "Dependent issue",
+            "body": "Touch Scope: `crates/zen2top-platform/src/other.rs`\nDepends On: #10",
+            "labels": [{"name": "ready"}, {"name": "scope:approved"}],
+        }
+        gh.comments[12] = []
+        self._run(gh, 12, "🤖 Agent: /claim sess-dep1")
+        self.assertIn("blocked by open dependency #10", gh.comments[12][-1]["body"])
+        self.assertNotIn("in-progress", cfg_mod.label_names(gh.items[12]))
+
+        gh.items[10]["state"] = "closed"
+        self._run(gh, 12, "🤖 Agent: /claim sess-dep1")
+        self.assertIn("Claim granted for `sess-dep1`", gh.comments[12][-1]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

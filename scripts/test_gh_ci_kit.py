@@ -338,6 +338,55 @@ class RoadmapAndStageAdvanceTests(unittest.TestCase):
         self.assertTrue(any(m == "PATCH" and p == "issues/80" and f == {"title": "Roadmap: v0.3-tui-live", "milestone": 3} for m, p, f in calls))
         self.assertFalse(any(m == "PATCH" and p == "issues/80" and f == {"state": "closed"} for m, p, f in calls))
 
+    def test_roadmap_marks_blocked_dependencies_and_lists_claimable_summary(self) -> None:
+        now = datetime(2026, 12, 1, 14, 0, 0, tzinfo=timezone.utc)
+        roadmap_issue = {
+            "number": 100,
+            "state": "open",
+            "title": "Roadmap: v0.2-platform-win32-pmu",
+            "body": "",
+            "labels": [{"name": "roadmap"}, {"name": "stage:active"}],
+            "milestone": {"number": 2, "title": "v0.2-platform-win32-pmu"},
+        }
+        issue_84 = {
+            "number": 84,
+            "state": "open",
+            "title": "Win32 modules",
+            "body": "Touch Scope: `crates/zen2top-platform/src/win32/modules.rs`\nDepends On: #80",
+            "labels": [{"name": "ready"}],
+        }
+        issue_87 = {
+            "number": 87,
+            "state": "open",
+            "title": "Live allocator",
+            "body": "Touch Scope: `crates/zen2top-platform/src/allocator/tier0.rs`\nDepends On: #80, #84",
+            "labels": [{"name": "ready"}],
+        }
+        patched = []
+
+        def fake_pages(repo, path):
+            if "roadmap" in path:
+                return [roadmap_issue]
+            if path == "issues?state=open&milestone=2":
+                return [roadmap_issue, issue_84, issue_87]
+            return []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            if method == "PATCH" and path == "issues/100":
+                patched.append(fields["body"])
+                return {}
+            raise AssertionError((method, path))
+
+        with patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+             patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(cfg_mod, "utc_now", return_value=now):
+            self.assertEqual(roadmap_sync.sync_roadmap(REPO, cfg_mod.load_config()), 0)
+
+        body = patched[0]
+        self.assertIn("**Claimable Right Now:** 1 implement (#84)", body)
+        self.assertIn("| #84 | Win32 modules | `crates/zen2top-platform/src/win32/modules.rs` | unclaimed |", body)
+        self.assertIn("| #87 | Live allocator | `crates/zen2top-platform/src/allocator/tier0.rs` | blocked by #84 |", body)
+
 
 if __name__ == "__main__":
     unittest.main()

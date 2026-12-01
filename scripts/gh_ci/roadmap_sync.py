@@ -42,6 +42,7 @@ def render_generated_block(
     milestone_title: str,
     gate_state: str,
     gate_ref: str,
+    claimable_summary: str,
     review_rows: list[str],
     fix_rows: list[str],
     issue_rows: list[str],
@@ -53,6 +54,7 @@ def render_generated_block(
         START_MARKER,
         f"**Active Milestone:** `{milestone_title}`",
         f"**Stage Gate:** `{gate_state}`",
+        f"**Claimable Right Now:** {claimable_summary}",
         f"**Stage Review:** {gate_ref}",
         f"**Last Sync (UTC):** `{now}`",
         "",
@@ -67,7 +69,7 @@ def render_generated_block(
         *(fix_rows or ["| *(none)* | | | |"]),
         "",
         "## 3. Ready Issues in Milestone (Priority 3)",
-        "| Issue | Title | Touch Scope | Claim |",
+        "| Issue | Title | Touch Scope | Status / Claim |",
         "|---|---|---|---|",
         *(issue_rows or ["| *(none — milestone work complete)* | | | |"]),
         "",
@@ -141,6 +143,8 @@ def sync_roadmap(repo: str, cfg: dict[str, Any] | None = None, *, dry_run: bool 
     review_rows: list[str] = []
     fix_rows: list[str] = []
     human_rows: list[str] = []
+    claimable_reviews: list[str] = []
+    claimable_fixes: list[str] = []
     active_pr_count = 0
     for pr in sorted(open_prs, key=lambda p: p["number"]):
         lbls = cfg_mod.label_names(pr)
@@ -156,20 +160,44 @@ def sync_roadmap(repo: str, cfg: dict[str, Any] | None = None, *, dry_run: bool 
             human_rows.append(f"| #{pr['number']} | {title} | `{cfg['human_review_label']}` |")
         elif cfg["changes_requested_label"] in lbls:
             status = claim_status(repo, pr, "fix", cfg)
+            if status == "unclaimed" or "reclaimable" in status:
+                claimable_fixes.append(f"#{pr['number']}")
             fix_rows.append(f"| #{pr['number']} | {title} | `{branch}` | {status} |")
         elif cfg["verified_label"] not in lbls:
             status = claim_status(repo, pr, "review", cfg)
+            if status == "unclaimed" or "reclaimable" in status:
+                claimable_reviews.append(f"#{pr['number']}")
             review_rows.append(
                 f"| #{pr['number']} | {title} | `{branch}` | {extract_author_session(pr)} | {status} |"
             )
 
+    open_issue_nums = {int(i["number"]) for i in raw_issues}
     issue_rows: list[str] = []
+    claimable_issues: list[str] = []
     for issue in sorted(work_issues, key=lambda i: i["number"]):
         num = int(issue["number"])
         title = issue["title"].replace("|", "\\|")
-        scope = ", ".join(f"`{p}`" for p in sorted(cfg_mod.parse_touch_scope(issue.get("body") or ""))) or "-"
-        status = f"open PR" if num in issues_with_pr else claim_status(repo, issue, "implement", cfg)
+        body = issue.get("body") or ""
+        scope = ", ".join(f"`{p}`" for p in sorted(cfg_mod.parse_touch_scope(body))) or "-"
+        unmet_deps = [d for d in cfg_mod.parse_dependencies(body) if d in open_issue_nums and d != num]
+        if num in issues_with_pr:
+            status = "open PR"
+        elif unmet_deps:
+            status = "blocked by " + ", ".join(f"#{d}" for d in unmet_deps)
+        else:
+            status = claim_status(repo, issue, "implement", cfg)
+            if status == "unclaimed" or "reclaimable" in status:
+                claimable_issues.append(f"#{num}")
         issue_rows.append(f"| #{num} | {title} | {scope} | {status} |")
+
+    summary_parts: list[str] = []
+    if claimable_reviews:
+        summary_parts.append(f"{len(claimable_reviews)} review ({', '.join(claimable_reviews)})")
+    if claimable_fixes:
+        summary_parts.append(f"{len(claimable_fixes)} fix ({', '.join(claimable_fixes)})")
+    if claimable_issues:
+        summary_parts.append(f"{len(claimable_issues)} implement ({', '.join(claimable_issues)})")
+    claimable_summary = "; ".join(summary_parts) if summary_parts else "none"
 
     # Upcoming pre-seeded milestones preview
     milestones = cfg_mod.pages(repo, "milestones?state=open")
@@ -232,7 +260,7 @@ def sync_roadmap(repo: str, cfg: dict[str, Any] | None = None, *, dry_run: bool 
         gate_ref = f"#{created['number']}"
 
     generated = render_generated_block(
-        ms_title, gate_state, gate_ref, review_rows, fix_rows, issue_rows, human_rows, upcoming_rows
+        ms_title, gate_state, gate_ref, claimable_summary, review_rows, fix_rows, issue_rows, human_rows, upcoming_rows
     )
     new_body = merge_body(board.get("body") or "", generated)
     if dry_run:
