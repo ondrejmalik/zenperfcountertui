@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command stage transition: close completed milestone & activate pre-seeded next stage."""
+"""One-command stage transition: close completed milestone & repurpose pinned Roadmap for next stage."""
 from __future__ import annotations
 
 import argparse
@@ -36,27 +36,20 @@ def advance_stage(
     old_ms = find_milestone(repo, from_title)
     new_ms = find_milestone(repo, to_title)
 
-    # 1. Close old Stage Review & old Roadmap issues, and close old milestone.
+    # 1. Close old Stage Review issues, locate existing pinned Roadmap to repurpose, and close old milestone.
     old_issues = [
         i for i in cfg_mod.pages(repo, f"issues?state=open&milestone={old_ms['number']}")
         if "pull_request" not in i
     ]
+    existing_roadmap: dict[str, Any] | None = None
     for issue in old_issues:
         lbls = cfg_mod.label_names(issue)
-        if cfg["stage_gate_label"] in lbls or set(cfg["roadmap_labels"]).issubset(lbls):
+        if set(cfg["roadmap_labels"]).issubset(lbls):
+            existing_roadmap = issue
+        elif cfg["stage_gate_label"] in lbls:
             print(f"{'[dry-run] ' if dry_run else ''}Closing #{issue['number']} ({issue['title']})")
             if not dry_run:
-                if "stage:active" in lbls:
-                    try:
-                        cfg_mod.api(repo, f"issues/{issue['number']}/labels/{quote('stage:active', safe='')}", method="DELETE")
-                    except RuntimeError:
-                        pass
                 cfg_mod.api(repo, f"issues/{issue['number']}", method="PATCH", fields={"state": "closed"})
-
-    if old_ms["state"] != "closed":
-        print(f"{'[dry-run] ' if dry_run else ''}Closing milestone `{from_title}` (#{old_ms['number']})")
-        if not dry_run:
-            cfg_mod.api(repo, f"milestones/{old_ms['number']}", method="PATCH", fields={"state": "closed"})
 
     # 2. Promote pre-seeded `planned` issues in next milestone -> `ready`.
     new_issues = [
@@ -79,25 +72,49 @@ def advance_stage(
                     add.append(cfg["scope_approved_label"])
                 cfg_mod.api(repo, f"issues/{issue['number']}/labels", method="POST", fields={"labels": add})
 
-    # 3. Create active Roadmap issue for the new milestone & sync it.
-    existing_rm = [
-        i for i in new_issues
-        if set(cfg["roadmap_labels"]).issubset(cfg_mod.label_names(i))
-    ]
-    if not existing_rm:
-        print(f"{'[dry-run] ' if dry_run else ''}Creating active Roadmap issue for `{to_title}`")
+    # 3. Repurpose the existing pinned Roadmap issue in-place (keeps pin & URL permanent!).
+    if existing_roadmap is not None:
+        rm_num = existing_roadmap["number"]
+        print(f"{'[dry-run] ' if dry_run else ''}Repurposing pinned Roadmap #{rm_num} -> `{to_title}`")
         if not dry_run:
             cfg_mod.api(
                 repo,
-                "issues",
-                method="POST",
-                fields={
-                    "title": f"Roadmap: {to_title}",
-                    "body": f"# Roadmap: {to_title}\n",
-                    "labels": list(cfg["roadmap_labels"]) + ["not claimable"],
-                    "milestone": new_ms["number"],
-                },
+                f"issues/{rm_num}",
+                method="PATCH",
+                fields={"title": f"Roadmap: {to_title}", "milestone": new_ms["number"]},
             )
+            cfg_mod.api(
+                repo,
+                f"issues/{rm_num}/comments",
+                method="POST",
+                fields={"body": f"Stage transition: completed `{from_title}` -> activated `{to_title}` ({promoted} issues promoted)."},
+            )
+    else:
+        existing_new_rm = [
+            i for i in new_issues
+            if set(cfg["roadmap_labels"]).issubset(cfg_mod.label_names(i))
+        ]
+        if not existing_new_rm:
+            print(f"{'[dry-run] ' if dry_run else ''}Creating active Roadmap issue for `{to_title}`")
+            if not dry_run:
+                cfg_mod.api(
+                    repo,
+                    "issues",
+                    method="POST",
+                    fields={
+                        "title": f"Roadmap: {to_title}",
+                        "body": f"# Roadmap: {to_title}\n",
+                        "labels": list(cfg["roadmap_labels"]) + ["not claimable"],
+                        "milestone": new_ms["number"],
+                    },
+                )
+
+    # 4. Close the completed milestone and refresh the repurposed Roadmap body.
+    if old_ms["state"] != "closed":
+        print(f"{'[dry-run] ' if dry_run else ''}Closing milestone `{from_title}` (#{old_ms['number']})")
+        if not dry_run:
+            cfg_mod.api(repo, f"milestones/{old_ms['number']}", method="PATCH", fields={"state": "closed"})
+
     if not dry_run:
         roadmap_sync.sync_roadmap(repo, cfg)
     print(f"stage_advance: `{from_title}` -> `{to_title}` complete (promoted {promoted} issues).")

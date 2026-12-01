@@ -17,7 +17,7 @@ This repo uses a lean, zero-cron, portable **Agent Governance Kit** configured s
    - When open `ready` issues and open PRs in the active milestone hit `0`, `roadmap-sync.yml` flips `Stage Gate` to `awaiting-human-review` (pausing workers) and opens `[Stage Review] <milestone>`.
    - Smoke-check `main` locally (`python scripts/ci.py all`).
    - If the completed stage altered paths/APIs affecting pre-seeded next-stage issues, run one short delta-reconcile prompt editing *only* the affected `planned` issues (skip if unchanged).
-   - Advance the stage with one command:
+   - Advance the stage with one command (closes the old Stage Review & milestone, promotes `planned` -> `ready`, and **repurposes the single pinned Roadmap issue in-place** so you never have to re-pin):
      ```sh
      python -m scripts.gh_ci.stage_advance --from v0.2-platform-win32-pmu --to v0.3-tui-live
      ```

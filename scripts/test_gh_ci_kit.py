@@ -265,9 +265,12 @@ class RoadmapAndStageAdvanceTests(unittest.TestCase):
             self.assertEqual(stage_advance.advance_stage(REPO, "v0.2-platform-win32-pmu", "v0.3-tui-live"), 0)
 
         self.assertTrue(any(m == "PATCH" and p == "milestones/2" and f == {"state": "closed"} for m, p, f in calls))
+        self.assertTrue(any(m == "PATCH" and p == "issues/95" and f == {"state": "closed"} for m, p, f in calls))
         self.assertTrue(any(m == "DELETE" and p == "issues/90/labels/planned" for m, p, _ in calls))
         self.assertTrue(any(m == "POST" and p == "issues/90/labels" and f == {"labels": ["ready"]} for m, p, f in calls))
-        self.assertTrue(any(m == "POST" and p == "issues" and f["title"] == "Roadmap: v0.3-tui-live" for m, p, f in calls))
+        # Pinned Roadmap #80 is repurposed in-place instead of closed & recreated
+        self.assertTrue(any(m == "PATCH" and p == "issues/80" and f == {"title": "Roadmap: v0.3-tui-live", "milestone": 3} for m, p, f in calls))
+        self.assertFalse(any(m == "PATCH" and p == "issues/80" and f == {"state": "closed"} for m, p, f in calls))
 
 
 if __name__ == "__main__":
