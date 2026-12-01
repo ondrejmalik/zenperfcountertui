@@ -262,8 +262,11 @@ class IssueLintWorkflowContractTests(unittest.TestCase):
         source = (ROOT / ".github/workflows/governance-status-publisher.yml").read_text(encoding="utf-8")
         self.assertIn("issues:\n    types: [opened, edited", source)
         self.assertIn('cron: "*/5 * * * *"', source)
-        self.assertEqual(source.count("group: agent-queue-claims"), 1)
-        self.assertIn("cancel-in-progress: false", source)
+        normal, maintenance = source.split("\n  maintenance:\n", 1)
+        for job in (normal, maintenance):
+            self.assertEqual(job.count("group: agent-queue-claims"), 1)
+            self.assertIn("cancel-in-progress: false", job)
+        self.assertLess(maintenance.index("issue_lint --reconcile"), maintenance.index("command_queue --recover"))
         retirement = source.index("Complete pending stage retirements before ClaimBot commands")
         lint = source.index("Reconcile issue triage labels from live issue state")
         queue = source.index("Recover every durable ClaimBot command")
