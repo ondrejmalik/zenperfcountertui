@@ -746,6 +746,52 @@ def goals_stage_identity(path: Path | None = None) -> tuple[str, str]:
     return title.group(1).strip(), label.group(1)
 
 
+def _bootstrap_review_number(body: str) -> int | None:
+    start, end = marker_pair("stage-review")
+    if body.count(start) != 1 or body.count(end) != 1 or body.index(start) >= body.index(end):
+        raise ValueError("Roadmap stage-review markers are missing, ambiguous or reversed")
+    region = body[body.index(start) + len(start):body.index(end)].strip()
+    match = re.fullmatch(
+        r"\*\*Human Stage Review Issue:\*\*[ \t]+"
+        r"(?:none|#([1-9][0-9]*)(?:[ \t]+\(Audit State: "
+        r"(?:awaiting-audit|awaiting-approval|invalidated|approved)\))?)",
+        region,
+    )
+    if not match:
+        raise ValueError("Roadmap stage-review field is malformed or ambiguous")
+    return int(match.group(1)) if match.group(1) else None
+
+
+def _bootstrap_stage_issues(roadmap: dict[str, Any], goal_label: str,
+                            all_issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    number = roadmap["number"]
+    boards = [item for item in all_issues if "pull_request" not in item and item.get("state") == "open"
+              and {"roadmap", "stage:active"} <= _labels(item)]
+    if (len(boards) != 1 or boards[0]["number"] != number
+            or sum(item["number"] == number for item in all_issues) != 1):
+        raise ValueError("Active Roadmap identity is missing or ambiguous in issue inventory")
+    review_number = _bootstrap_review_number(roadmap.get("body") or "")
+    inventory_body = bootstrap_markers(boards[0].get("body") or "")
+    if (stage_identity(inventory_body) != stage_identity(roadmap.get("body") or "")
+            or _bootstrap_review_number(inventory_body) != review_number
+            or milestone_number(boards[0]) != milestone_number(roadmap)):
+        raise ValueError("Active Roadmap identity or review link changed during bootstrap")
+    stage_issues = [item for item in all_issues if "pull_request" not in item
+                    and not _is_meta(item) and goal_label in _labels(item)]
+    stage_issues.append(boards[0])
+    if review_number is not None:
+        reviews = [item for item in all_issues if item["number"] == review_number]
+        if (review_number == number or len(reviews) != 1 or "pull_request" in reviews[0]
+                or reviews[0].get("state") != "open" or "stage-gate" not in _labels(reviews[0])):
+            raise ValueError("Roadmap Stage Review identity is missing, ambiguous or invalid in issue inventory")
+        stage_issues.append(reviews[0])
+    return stage_issues
+
+
+def _is_stage_pr(pr: dict[str, Any], goal_label: str, stage_numbers: set[int]) -> bool:
+    return goal_label in _labels(pr) or bool(set(linked_issue_numbers(pr.get("body") or "")) & stage_numbers)
+
+
 def bootstrap_milestone(repo: str, roadmap: dict[str, Any]) -> dict[str, Any]:
     title, goal_label = stage_identity(roadmap.get("body") or "")
     if goals_stage_identity() != (title, goal_label):
@@ -756,25 +802,29 @@ def bootstrap_milestone(repo: str, roadmap: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Multiple GitHub milestones are named {title!r}")
     if matches and matches[0].get("state") != "open":
         raise ValueError(f"Existing milestone {title!r} is closed; do not reopen automatically")
+    target_number = matches[0].get("number") if matches else None
+    if matches and (type(target_number) is not int or target_number <= 0):
+        raise ValueError("Existing milestone has an invalid number")
     roadmap_milestone = roadmap.get("milestone")
-    if roadmap_milestone and (not matches or roadmap_milestone.get("number") != matches[0]["number"]):
+    if roadmap_milestone is not None and (not matches or milestone_number(roadmap) != target_number):
         raise ValueError("Active Roadmap is already assigned to a conflicting milestone")
     all_issues = github_api.pages(repo, "issues?state=all&per_page=100")
-    stage_issues = [item for item in all_issues if "pull_request" not in item and goal_label in _labels(item)]
+    stage_issues = _bootstrap_stage_issues(roadmap, goal_label, all_issues)
     stage_numbers = {item["number"] for item in stage_issues}
-    for issue in stage_issues:
-        current = issue.get("milestone")
-        if current and (not matches or current.get("number") != matches[0]["number"]):
-            raise ValueError(f"Issue #{issue['number']} already belongs to another milestone")
-
     all_prs = github_api.pages(repo, "pulls?state=all&per_page=100")
-    for pr in all_prs:
-        linked = set(linked_issue_numbers(pr.get("body") or ""))
-        if goal_label not in _labels(pr) and not (linked & stage_numbers):
-            continue
-        current = pr.get("milestone")
-        if current and (not matches or current.get("number") != matches[0]["number"]):
-            raise ValueError(f"PR #{pr['number']} already belongs to another milestone")
+    stage_prs = [pr for pr in all_prs if _is_stage_pr(pr, goal_label, stage_numbers)]
+    stage_pr_numbers = {pr["number"] for pr in stage_prs}
+    for kind, inventory, numbers in (
+        ("Issue", [item for item in all_issues if "pull_request" not in item], stage_numbers),
+        ("PR", all_prs, stage_pr_numbers),
+    ):
+        for item in inventory:
+            current = item.get("milestone")
+            if item["number"] in numbers:
+                if current is not None and (not matches or milestone_number(item) != target_number):
+                    raise ValueError(f"{kind} #{item['number']} already belongs to another milestone")
+            elif matches and milestone_number(item) == target_number:
+                raise ValueError(f"{kind} #{item['number']} is an unexpected member of the active milestone")
 
     # Validate the entire membership set before creating a milestone or changing
     # any issue/PR assignment. A retry after a partial network failure converges.
@@ -786,14 +836,10 @@ def bootstrap_milestone(repo: str, roadmap: dict[str, Any]) -> dict[str, Any]:
     for issue in stage_issues:
         if not issue.get("milestone"):
             github_api.gh("issue", "edit", str(issue["number"]), "-R", repo, "--milestone", title)
-    for pr in all_prs:
-        linked = set(linked_issue_numbers(pr.get("body") or ""))
-        if goal_label not in _labels(pr) and not (linked & stage_numbers):
-            continue
+    for pr in stage_prs:
         if not pr.get("milestone"):
             github_api.gh("pr", "edit", str(pr["number"]), "-R", repo, "--milestone", title)
 
-    github_api.gh("issue", "edit", str(roadmap["number"]), "-R", repo, "--milestone", title)
     refreshed = github_api.api(repo, f"issues/{roadmap['number']}")
     if milestone_number(refreshed) != milestone["number"]:
         raise ValueError("Roadmap milestone assignment could not be verified")
@@ -816,8 +862,7 @@ def validate_stage_membership(repo: str, milestone: dict[str, Any], goal_label: 
         if not _is_meta(issue) and goal_label not in _labels(issue):
             raise ValueError(f"Issue #{issue['number']} in the active milestone lacks {goal_label}")
     for pr in all_prs:
-        linked = set(linked_issue_numbers(pr.get("body") or ""))
-        is_stage_pr = goal_label in _labels(pr) or bool(linked & stage_numbers)
+        is_stage_pr = _is_stage_pr(pr, goal_label, stage_numbers)
         if milestone_number(pr) == milestone["number"] and not is_stage_pr:
             raise ValueError(f"PR #{pr['number']} in the active milestone lacks stage membership evidence")
         if is_stage_pr and milestone_number(pr) != milestone["number"]:
