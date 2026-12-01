@@ -113,7 +113,7 @@ def review_comments(head: str = SHA_A, token: str = "review-token-123",
         },
     ]
     runs = [{
-        "id": 44, "workflow_id": 4321, "event": "schedule", "conclusion": "success",
+        "id": 44, "workflow_id": 4321, "run_attempt": 1, "event": "schedule", "conclusion": "success",
         "created_at": "2026-01-01T00:00:22Z", "run_started_at": "2026-01-01T00:00:23Z",
         "updated_at": "2026-01-01T00:00:29Z", "actor": {"login": "github-actions[bot]"},
         "repository": {"full_name": "owner/repo"}, "head_sha": SHA_B,
@@ -292,7 +292,13 @@ class PeerEvidenceTests(unittest.TestCase):
             "actor": {"login": "github-actions[bot]", "id": 41898282},
             "created_at": "2026-01-01T00:00:25Z",
         }]
-        mock = patch.object(github_api, "pages", return_value=timeline)
+        jobs = [{"id": 441, "run_id": 44, "run_attempt": 1, "head_sha": SHA_B,
+                 "name": "reconcile", "status": "completed", "conclusion": "success",
+                 "started_at": "2026-01-01T00:00:23Z", "completed_at": "2026-01-01T00:00:29Z",
+                 "steps": [{"name": "Recover every durable ClaimBot command", "status": "completed",
+                            "conclusion": "success", "started_at": "2026-01-01T00:00:23Z",
+                            "completed_at": "2026-01-01T00:00:28Z"}]}]
+        mock = patch.object(github_api, "pages", side_effect=lambda r, e, **kw: jobs if "/jobs?" in e else timeline)
         mock.start()
         self.addCleanup(mock.stop)
 

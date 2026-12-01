@@ -198,8 +198,8 @@ def _claim_runs(repo: str) -> list[dict[str, Any]]:
     return combined
 
 
-def _publisher_interval(repo: str, run: dict[str, Any]) -> tuple[datetime, datetime] | None:
-    """A durable command can commit before a later coordinator step fails."""
+def _publisher_run_bounds(repo: str, run: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    """Validate coordinator identity and bound candidate jobs, including older attempts."""
     repository = run.get("repository")
     actor_info = run.get("actor")
     repository_name = repository.get("full_name") if isinstance(repository, dict) else None
@@ -211,6 +211,7 @@ def _publisher_interval(repo: str, run: dict[str, Any]) -> tuple[datetime, datet
             run.get("status", "completed") != "completed" or
             type(run.get("id")) is not int or run["id"] <= 0 or
             type(run.get("workflow_id")) is not int or run["workflow_id"] <= 0 or
+            type(run.get("run_attempt")) is not int or run["run_attempt"] <= 0 or
             not isinstance(repository_name, str) or repository_name.lower() != repo.lower() or
             not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha) or
             not isinstance(actor, str) or not actor.strip() or
@@ -218,11 +219,73 @@ def _publisher_interval(repo: str, run: dict[str, Any]) -> tuple[datetime, datet
             (event not in {"pull_request_target", "workflow_run"} and run.get("head_branch") != "main")):
         return None
     try:
+        created = _time(run)
         started = _time({"created_at": run.get("run_started_at")})
         ended = _time({"created_at": run.get("updated_at")})
     except ValueError:
         return None
-    return (started, ended) if started <= ended else None
+    return (created, ended) if created <= started <= ended else None
+
+
+def _publisher_job_intervals(repo: str, run: dict[str, Any], bounds: tuple[datetime, datetime]
+                             ) -> list[tuple[datetime, datetime]]:
+    """Use actual serialized command step execution, not overlapping queued run windows.
+
+    Query every attempt because a later rerun must not erase a committed release.
+    Skipped event jobs, unrelated steps and non-owner maintenance cannot prove
+    writes. An interrupted command step may have committed the exact bot writes.
+    """
+    jobs = github_api.pages(repo, f"actions/runs/{run['id']}/jobs?filter=all&per_page=100",
+                            collection_key="jobs")
+    intervals = []
+    seen = set()
+    step_names = {"reconcile": "Recover every durable ClaimBot command",
+                  "maintenance": "Reconcile commands without authorizing any merge"}
+    completed = {"success", "failure", "cancelled", "timed_out"}
+    for job in jobs:
+        if (not isinstance(job, dict) or type(job.get("id")) is not int or job["id"] <= 0
+                or job["id"] in seen or job.get("run_id") != run["id"]
+                or job.get("head_sha") != run["head_sha"]
+                or type(job.get("run_attempt")) is not int or not 0 < job["run_attempt"] <= run["run_attempt"]):
+            raise github_api.GitHubError("Malformed or mismatched coordinator job history")
+        seen.add(job["id"])
+        name = job.get("name")
+        if name not in step_names or job.get("status") != "completed" or job.get("conclusion") not in completed:
+            continue
+        attempt = run
+        if job["run_attempt"] != run["run_attempt"]:
+            attempt = github_api.api(repo, f"actions/runs/{run['id']}/attempts/{job['run_attempt']}")
+            if (attempt.get("id") != run["id"] or attempt.get("workflow_id") != run["workflow_id"]
+                    or attempt.get("run_attempt") != job["run_attempt"] or attempt.get("head_sha") != run["head_sha"]
+                    or _publisher_run_bounds(repo, attempt) is None):
+                raise github_api.GitHubError("Historical coordinator attempt identity does not match the job")
+        attempt_bounds = _publisher_run_bounds(repo, attempt)
+        if name == "maintenance":
+            owner = repo.split("/", 1)[0].lower()
+            if (attempt.get("event") != "workflow_dispatch" or attempt.get("head_branch") != "main"
+                    or (attempt.get("actor") or {}).get("login", "").lower() != owner
+                    or (attempt.get("triggering_actor") or {}).get("login", "").lower() != owner):
+                continue
+        steps = job.get("steps")
+        if not isinstance(steps, list) or any(not isinstance(step, dict) for step in steps):
+            raise github_api.GitHubError("Coordinator job omitted command step history")
+        matches = [step for step in steps if step.get("name") == step_names[name]]
+        if len(matches) > 1:
+            raise github_api.GitHubError("Coordinator job contains ambiguous command steps")
+        if not matches or matches[0].get("status") != "completed" or matches[0].get("conclusion") not in completed:
+            continue
+        step = matches[0]
+        try:
+            job_start = _time({"created_at": job.get("started_at")})
+            job_end = _time({"created_at": job.get("completed_at")})
+            begin = _time({"created_at": step.get("started_at")})
+            end = _time({"created_at": step.get("completed_at")})
+        except ValueError:
+            continue
+        if (attempt_bounds is not None and bounds[0] <= attempt_bounds[0] <= job_start
+                <= begin <= end <= job_end <= attempt_bounds[1] <= bounds[1]):
+            intervals.append((begin, end))
+    return intervals
 
 
 def _durable_release_run(repo: str, source: dict[str, Any], comments: list[dict[str, Any]],
@@ -284,8 +347,14 @@ def _durable_release_run(repo: str, source: dict[str, Any], comments: list[dict[
             or not source_id < start["id"] < receipt["id"] or start_time < source_time):
         return None
 
-    intervals = [(run, bounds) for run in runs if (bounds := _publisher_interval(repo, run)) is not None
-                 and bounds[0] >= source_time]
+    intervals = []
+    for run in runs:
+        bounds = _publisher_run_bounds(repo, run)
+        if bounds is None or not (bounds[0] <= start_time <= removal_time <= bounds[1]
+                                  or bounds[0] <= receipt_time <= bounds[1]):
+            continue
+        intervals.extend((run, job_bounds) for job_bounds in _publisher_job_intervals(repo, run, bounds)
+                         if job_bounds[0] >= source_time)
     execution_runs = [run for run, (begin, end) in intervals if begin <= start_time <= removal_time <= end]
     receipt_runs = [run for run, (begin, end) in intervals if begin <= receipt_time <= end]
     if len(execution_runs) != 1 or len(receipt_runs) != 1:
