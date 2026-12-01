@@ -9,14 +9,21 @@ use std::{
 
 use anyhow::Context;
 use zen2top_platform::{
+    allocator::AllocatorInspector,
     core::{
         baseline::{deserialize_baseline_json, serialize_baseline_json, BaselineSnapshot},
         config::parse_config,
+        csv_parser::CsvSampleOptions,
+        packs::pack_core_pmcs,
         HeadlessExitCode,
     },
-    headless::run_no_pmu_capture_with_symbols,
+    headless::{run_headless_capture, HeadlessCaptureReport},
     headless_host::{attach_target, outputs_alias, resolve_launch_path},
-    pmu::contention::PmcContentionReport,
+    live::{
+        collect_live_pmu_session, discover_topology, discover_uprof_pcm, run_live_no_pmu_loop,
+        LivePmuLoopOutcome, LiveWin32Sampler, PollPolicy, ReplayPmuBackend, RetainedTarget,
+    },
+    pmu::{contention::PmcContentionReport, uprof::UprofBackend, PmuCoordinator},
     symbols::{SymbolResolver, TieredSymbolResolver},
     CaptureRequest,
 };
@@ -88,10 +95,12 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             .transpose()?,
         ..Default::default()
     };
-    req.config.resolve_default_packs(
+    let interval_sec = req.interval_sec.unwrap_or(1);
+    let packs = req.config.resolve_default_packs(
         (!req.preset.is_empty()).then_some(req.preset.as_str()),
         req.packs.as_deref(),
     )?;
+    let plan = pack_core_pmcs(&packs)?;
 
     let resolver = cli
         .symbols
@@ -104,11 +113,36 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             Ok::<_, anyhow::Error>(resolver)
         })
         .transpose()?;
+
+    let discovered = discover_topology();
+    req.topology = discovered.ccx_topology.clone();
+    req.smt_pairs = discovered.smt_pairs.clone();
+
+    // Never discover or initialize AMDuProfPcm in --no-pmu mode.
+    let mut live_pmu_coordinator = if !req.no_pmu {
+        let ccx_topology = discovered.ccx_topology.clone().context(
+            "Live PMU collection requires discovered Windows L3/CCX topology; use --no-pmu on unsupported hosts.",
+        )?;
+        let uprof_exe = discover_uprof_pcm()?;
+        let options = CsvSampleOptions {
+            affinity_mask: None,
+            base_mhz: req.config.base_mhz,
+            interval_sec: interval_sec as f64,
+            topology: ccx_topology,
+        };
+        let backend = UprofBackend::new(uprof_exe, &plan, options, interval_sec)?;
+        Some(PmuCoordinator::new(backend))
+    } else {
+        None
+    };
+
+    let mut retained_target: Option<RetainedTarget> = None;
     let mut attached = None;
     if let Some(target) = &cli.target {
         if let Some(process) = attach_target(target)? {
             req.target_name = Some(process.name.clone());
             req.target_pid = Some(process.pid);
+            retained_target = Some(RetainedTarget::from_attached(&process)?);
             attached = Some(process);
         } else {
             req.target_name = Some(target.clone());
@@ -119,10 +153,6 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         .launch
         .as_ref()
         .map(|exe| {
-            anyhow::ensure!(
-                req.no_pmu,
-                "Live PMU collection requires --no-pmu in this milestone."
-            );
             // Preserve argv[0] and Command's original lookup: a bare name with a
             // non-.exe extension can resolve differently if passed as an explicit path.
             let child = Command::new(exe)
@@ -136,6 +166,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             req.target_name = exe
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
+            retained_target = Some(RetainedTarget::from_child(&child)?);
             Ok::<_, anyhow::Error>(CaptureChild(child))
         })
         .transpose()?;
@@ -144,38 +175,113 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             child.wait_until(Duration::from_secs(cli.warmup.unwrap_or(0)))?;
     }
     req.timestamp_utc = utc_timestamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-    let started = Instant::now();
-    let duration = Duration::from_secs(cli.duration);
-    let capture_started = !req.target_missing_or_exited && req.no_pmu;
-    if capture_started {
-        let exited = if let Some(child) = &mut child {
-            child.wait_until(duration)?
-        } else if let Some(process) = &attached {
-            process.wait_for_exit(duration)?
-        } else {
-            thread::sleep(duration);
-            false
-        };
-        // The foundation runner has no live samples to retain after an early exit.
-        req.target_missing_or_exited = exited;
-    }
-    let elapsed_sec = if capture_started {
-        started.elapsed().as_secs_f64()
+
+    let resolver_ref = resolver.as_ref().map(|r| r as &dyn SymbolResolver);
+    let mut win32_sampler = LiveWin32Sampler::new(discovered);
+    #[cfg(windows)]
+    let allocator_inspector = (!req.target_missing_or_exited)
+        .then(|| {
+            retained_target
+                .as_ref()
+                .and_then(RetainedTarget::build_allocator_inspector)
+        })
+        .flatten();
+    #[cfg(windows)]
+    let allocator_ref: Option<&dyn AllocatorInspector> = allocator_inspector
+        .as_ref()
+        .map(|i| i as &dyn AllocatorInspector);
+    #[cfg(not(windows))]
+    let allocator_ref: Option<&dyn AllocatorInspector> = None;
+
+    let (code, mut report) = if req.target_missing_or_exited {
+        run_headless_capture::<ReplayPmuBackend>(&req, None, None, resolver_ref)?
+    } else if req.no_pmu {
+        let outcome = run_live_no_pmu_loop(
+            &mut win32_sampler,
+            retained_target.as_ref(),
+            cli.duration,
+            interval_sec,
+        )?;
+        let win32_result = win32_sampler.finalize();
+        req.win32_etw = win32_result.win32_etw;
+        req.avg_c0_override_pct = win32_result.avg_c0_override_pct;
+        req.affinity_mask = win32_result.affinity_mask;
+        req.allocator_obs = win32_result.allocator_obs;
+        req.win32_sample_count = outcome.sample_count;
+        req.win32_window_ms = outcome.window_ms;
+        req.target_missing_or_exited = outcome.target_missing_or_exited;
+        req.target_exited_early = outcome.target_exited_early;
+        // Inspect live allocator before terminating any launched child.
+        let (code, mut report) =
+            run_headless_capture::<ReplayPmuBackend>(&req, None, allocator_ref, resolver_ref)?;
+        // Preserve actual wall elapsed time while sample_count counts only completed intervals.
+        report.meta.elapsed_sec = outcome.elapsed_sec;
+        (code, report)
     } else {
-        0.0
+        let coordinator = live_pmu_coordinator
+            .as_mut()
+            .context("missing live PMU coordinator")?;
+        let outcome = collect_live_pmu_session::<_, RetainedTarget>(
+            coordinator,
+            Some(&mut win32_sampler),
+            retained_target.as_ref(),
+            None,
+            cli.duration,
+            interval_sec,
+            PollPolicy::default(),
+        )?;
+        match outcome {
+            LivePmuLoopOutcome::Contention {
+                report: contention_report,
+                ..
+            } => {
+                req.contention = Some(contention_report);
+                run_headless_capture::<ReplayPmuBackend>(&req, None, allocator_ref, resolver_ref)?
+            }
+            LivePmuLoopOutcome::Completed {
+                samples,
+                win32_sample_count,
+                win32_window_ms,
+                target_missing_or_exited,
+                target_exited_early,
+                ..
+            } => {
+                let win32_result = win32_sampler.finalize();
+                req.win32_etw = win32_result.win32_etw;
+                req.avg_c0_override_pct = win32_result.avg_c0_override_pct;
+                req.affinity_mask = win32_result.affinity_mask;
+                req.allocator_obs = win32_result.allocator_obs;
+                req.win32_sample_count = win32_sample_count;
+                req.win32_window_ms = win32_window_ms;
+                req.target_missing_or_exited = target_missing_or_exited;
+                req.target_exited_early = target_exited_early;
+                let mut replay = PmuCoordinator::new(ReplayPmuBackend::new(samples));
+                run_headless_capture(
+                    &req,
+                    (!req.target_missing_or_exited).then_some(&mut replay),
+                    allocator_ref,
+                    resolver_ref,
+                )?
+            }
+        }
     };
+
+    // Release duplicated process handles before reaping the launched child.
+    #[cfg(windows)]
+    drop(allocator_inspector);
+    drop(retained_target);
+    drop(attached);
     if let Some(child) = &mut child {
         child.stop()?;
     }
     // A launched process may have created an alias during its capture.
     validate_launch_outputs(launch_path.as_deref(), report_path, baseline_path)?;
-    write_capture(
-        &req,
+    emit_capture_report(
+        code,
+        &mut report,
         report_path,
         baseline_path,
         &mut io::stdout().lock(),
-        resolver.as_ref().map(|r| r as &dyn SymbolResolver),
-        elapsed_sec,
     )
 }
 
@@ -215,20 +321,14 @@ fn validate_outputs(
     Ok(())
 }
 
-fn write_capture(
-    req: &CaptureRequest,
+fn emit_capture_report(
+    code: HeadlessExitCode,
+    report: &mut HeadlessCaptureReport,
     report_path: Option<&Path>,
     baseline_path: Option<&Path>,
     stdout: &mut impl Write,
-    resolver: Option<&dyn SymbolResolver>,
-    elapsed_sec: f64,
 ) -> anyhow::Result<HeadlessExitCode> {
     validate_outputs(report_path, baseline_path)?;
-    let (code, mut report) = run_no_pmu_capture_with_symbols(req, resolver)?;
-    if req.no_pmu {
-        // Wall time spent observing the capture is not a count of measured samples.
-        report.meta.elapsed_sec = elapsed_sec;
-    }
     if code == HeadlessExitCode::Ok {
         if let Some(path) = baseline_path {
             let baseline = BaselineSnapshot {
@@ -260,6 +360,25 @@ fn write_capture(
         eprintln!("zen2top: {remediation}");
     }
     Ok(code)
+}
+
+#[cfg(test)]
+fn write_capture(
+    req: &CaptureRequest,
+    report_path: Option<&Path>,
+    baseline_path: Option<&Path>,
+    stdout: &mut impl Write,
+    resolver: Option<&dyn SymbolResolver>,
+    elapsed_sec: f64,
+) -> anyhow::Result<HeadlessExitCode> {
+    validate_outputs(report_path, baseline_path)?;
+    let (code, mut report) =
+        zen2top_platform::headless::run_no_pmu_capture_with_symbols(req, resolver)?;
+    if req.no_pmu {
+        // Wall time spent observing the capture is not a count of measured samples.
+        report.meta.elapsed_sec = elapsed_sec;
+    }
+    emit_capture_report(code, &mut report, report_path, baseline_path, stdout)
 }
 
 fn read(path: &Path) -> anyhow::Result<String> {
