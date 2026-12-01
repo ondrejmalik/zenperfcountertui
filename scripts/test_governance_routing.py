@@ -1,6 +1,7 @@
 """Regression coverage for Roadmap routing and real ClaimBot release evidence."""
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 from pathlib import Path
@@ -98,8 +99,8 @@ def checks():
             for index, name in enumerate(("verify", "pr-check"), 1)]
 
 
-def board():
-    return roadmap_sync.bootstrap_markers(
+def board(*, marked=True):
+    body = (
         "# Roadmap: v0.1-foundation\n"
         "**Stage Gate:** `active`\n"
         "**Stage / Goal Label:** `goal:v0.1-foundation`\n"
@@ -113,6 +114,7 @@ def board():
         "\n## 4. Completed\n\n| Issue | PR | Outcome |\n| --- | --- | --- |\n"
         "\n## 5. Waiting\n\nHuman evidence.\n"
     )
+    return roadmap_sync.bootstrap_markers(body) if marked else body
 
 
 class RoutingRegressionTests(unittest.TestCase):
@@ -287,6 +289,206 @@ class RoutingRegressionTests(unittest.TestCase):
         self.assertNotIn("#7", rows["section-1"])
         self.assertNotIn("#7", rows["section-2"])
         self.assertIn("latest ClaimBot review receipt is pending", rows["waiting-snapshot"])
+
+
+class MilestoneBootstrapTests(unittest.TestCase):
+    def setUp(self):
+        self.milestone = {"number": 3, "title": "v0.1-foundation", "state": "open"}
+        self.milestones = []
+        self.roadmap = self.item(12, "roadmap", "stage:active", "tracker",
+                                 body=board().replace("**Human Stage Review Issue:** none",
+                                                      "**Human Stage Review Issue:** #27 (Audit State: invalidated)"))
+        self.review = self.item(27, "stage-gate", "human-review")
+        self.delivery = self.item(75, GOAL, "ready")
+        self.unrelated = self.item(90, "stage-gate", "tracker", GOAL)
+        self.issues = [self.roadmap, self.review, self.delivery, self.unrelated,
+                       self.item(8, GOAL, state="closed"), self.item(91)]
+        self.prs = [
+            self.item(24, body="Part of #12", state="closed"),
+            {**self.item(68, body="Part of #27"), "draft": True},
+            self.item(76, body="Closes #75"),
+            self.item(92, body="Part of #90"),
+            self.item(93, body="Part of #91"),
+            self.item(94, GOAL),
+        ]
+        self.writes = []
+        self.fail_edit = None
+
+    @staticmethod
+    def item(number, *labels, body="", state="open"):
+        return {"number": number, "state": state, "body": body, "milestone": None,
+                "labels": [{"name": label} for label in labels]}
+
+    def bootstrap(self, roadmap=None):
+        def pages(_repo, endpoint):
+            return deepcopy({
+                "milestones?state=all&per_page=100": self.milestones,
+                "issues?state=all&per_page=100": self.issues,
+                "pulls?state=all&per_page=100": self.prs,
+            }[endpoint])
+
+        def api(_repo, endpoint, **kwargs):
+            if endpoint == "milestones":
+                self.assertEqual(kwargs, {"method": "POST", "fields": {
+                    "title": self.milestone["title"], "state": "open"}})
+                self.writes.append(("milestones", "create"))
+                self.milestones.append(deepcopy(self.milestone))
+                return deepcopy(self.milestone)
+            self.assertEqual(endpoint, "issues/12")
+            return deepcopy(self.roadmap)
+
+        def gh(kind, action, number, *args):
+            self.assertEqual(action, "edit")
+            self.assertEqual(args, ("-R", REPO, "--milestone", self.milestone["title"]))
+            key = kind, int(number)
+            if key == self.fail_edit:
+                raise github_api.GitHubError("simulated network failure")
+            self.writes.append(key)
+            items = self.issues if kind == "issue" else self.prs
+            next(item for item in items if item["number"] == int(number))["milestone"] = deepcopy(self.milestone)
+
+        with patch.object(github_api, "pages", side_effect=pages), \
+             patch.object(github_api, "api", side_effect=api), \
+             patch.object(github_api, "gh", side_effect=gh), \
+             patch.object(roadmap_sync, "goals_stage_identity", return_value=(self.milestone["title"], GOAL)):
+            return roadmap_sync.bootstrap_milestone(REPO, deepcopy(roadmap or self.roadmap))
+
+    def assert_no_writes(self, pattern):
+        with self.assertRaisesRegex(ValueError, pattern):
+            self.bootstrap()
+        self.assertEqual(self.writes, [])
+
+    def test_explicit_metadata_and_linked_prs_share_stage_membership(self):
+        # Live omission: merged #24 linked the active Roadmap #12 and draft
+        # #68 linked Stage Review #27; neither metadata issue has the goal label.
+        self.issues.append({**deepcopy(self.prs[1]), "pull_request": {}})
+        self.assertEqual(self.bootstrap(), self.milestone)
+        self.assertCountEqual(self.writes, [
+            ("milestones", "create"), ("issue", 12), ("issue", 27),
+            ("issue", 75), ("issue", 8), ("pr", 24), ("pr", 68),
+            ("pr", 76), ("pr", 94),
+        ])
+        self.assertIsNone(self.unrelated["milestone"])
+        self.assertIsNone(self.prs[3]["milestone"])
+        self.assertIsNone(self.prs[4]["milestone"])
+        roadmap_sync.validate_stage_membership(REPO, self.milestone, GOAL, self.issues, self.prs)
+        self.writes.clear()
+        self.assertEqual(self.bootstrap(), self.milestone)
+        self.assertEqual(self.writes, [])
+        for item in self.prs[:2]:
+            with self.subTest(pr=item["number"]):
+                item["milestone"] = None
+                with self.assertRaisesRegex(ValueError, "outside the active stage milestone"):
+                    roadmap_sync.validate_stage_membership(REPO, self.milestone, GOAL, self.issues, self.prs)
+                item["milestone"] = deepcopy(self.milestone)
+
+    def test_explicit_none_does_not_infer_review_from_unrelated_metadata(self):
+        self.roadmap["body"] = self.roadmap["body"].replace("#27 (Audit State: invalidated)", "none")
+        self.assertEqual(self.bootstrap(), self.milestone)
+        self.assertIn(("issue", 12), self.writes)
+        self.assertIn(("pr", 24), self.writes)
+        self.assertNotIn(("issue", 27), self.writes)
+        self.assertNotIn(("pr", 68), self.writes)
+        roadmap_sync.validate_stage_membership(REPO, self.milestone, GOAL, self.issues, self.prs)
+
+    def test_valid_review_fields_are_bounded(self):
+        for field in ("#27", "#27 (Audit State: awaiting-audit)", "#27 (Audit State: awaiting-approval)",
+                      "#27 (Audit State: invalidated)", "#27 (Audit State: approved)", "none"):
+            with self.subTest(field=field):
+                body = roadmap_sync.replace_region(board(), "stage-review", f"**Human Stage Review Issue:** {field}")
+                body += "\nHuman prose:\n**Human Stage Review Issue:** #90 (Audit State: invalidated)"
+                self.assertEqual(roadmap_sync._bootstrap_review_number(body), None if field == "none" else 27)
+
+    def test_malformed_review_metadata_fails_before_milestone_creation(self):
+        start, end = roadmap_sync.marker_pair("stage-review")
+        original = self.roadmap["body"]
+        field = "**Human Stage Review Issue:** #27 (Audit State: invalidated)"
+        for replacement in ("", "**Human Stage Review Issue:** #0", "**Human Stage Review Issue:** #01",
+                            "**Human Stage Review Issue:** #-1", "**Human Stage Review Issue:** #27 #90",
+                            "**Human Stage Review Issue:** none (Audit State: approved)",
+                            "**Human Stage Review Issue:** #27 (Audit State: unknown)",
+                            "**Human Stage Review Issue:** #27\n**Human Stage Review Issue:** #27",
+                            field + "\n<!-- zen2top-roadmap:gate:start -->"):
+            with self.subTest(replacement=replacement):
+                self.roadmap["body"] = original.replace(field, replacement)
+                self.assert_no_writes("stage-review")
+        reversed_markers = original.replace(start, "SWAP-MARKER").replace(end, start).replace("SWAP-MARKER", end)
+        for malformed in (original.replace(start, ""), original.replace(end, ""),
+                          original.replace(start, start + start), original.replace(end, end + end),
+                          reversed_markers):
+            with self.subTest(markers=malformed[:150]):
+                self.roadmap["body"] = malformed
+                self.assert_no_writes("stage-review")
+
+    def test_missing_ambiguous_and_invalid_review_identity_fails_before_writes(self):
+        original = list(self.issues)
+        for replacement in ([], [self.review, deepcopy(self.review)],
+                            [{**self.review, "state": "closed"}],
+                            [{**self.review, "pull_request": {}}],
+                            [{**self.review, "labels": [{"name": "tracker"}]}]):
+            with self.subTest(replacement=replacement):
+                self.issues = [item for item in original if item["number"] != 27] + replacement
+                self.assert_no_writes("Stage Review identity")
+        self.issues = original
+        self.roadmap["body"] = self.roadmap["body"].replace("#27 (Audit State: invalidated)", "#12")
+        self.assert_no_writes("Stage Review identity")
+
+    def test_active_roadmap_identity_must_be_unique_in_inventory(self):
+        original = list(self.issues)
+        for replacement in ([], [self.roadmap, deepcopy(self.roadmap)],
+                            [{**self.roadmap, "state": "closed"}],
+                            [self.roadmap, {**self.roadmap, "number": 95}]):
+            with self.subTest(replacement=replacement):
+                self.issues = [item for item in original if item["number"] != 12] + replacement
+                self.assert_no_writes("Active Roadmap identity")
+
+    def test_inventory_review_link_change_fails_before_writes(self):
+        snapshot = deepcopy(self.roadmap)
+        self.roadmap["body"] = self.roadmap["body"].replace("#27 (Audit State: invalidated)", "none")
+        with self.assertRaisesRegex(ValueError, "review link changed"):
+            self.bootstrap(snapshot)
+        self.assertEqual(self.writes, [])
+
+    def test_legacy_marker_migration_preserves_exact_review_membership(self):
+        self.roadmap["body"] = board(marked=False).replace("**Human Stage Review Issue:** none",
+                                                          "**Human Stage Review Issue:** #27")
+        prepared = {**self.roadmap, "body": roadmap_sync.bootstrap_markers(self.roadmap["body"])}
+        self.assertEqual(self.bootstrap(prepared), self.milestone)
+        self.assertIn(("issue", 27), self.writes)
+        self.assertIn(("pr", 68), self.writes)
+        roadmap_sync.validate_stage_membership(REPO, self.milestone, GOAL, self.issues, self.prs)
+
+    def test_review_region_nested_inside_another_managed_region_fails_closed(self):
+        _, gate_end = roadmap_sync.marker_pair("gate")
+        _, review_end = roadmap_sync.marker_pair("stage-review")
+        self.roadmap["body"] = self.roadmap["body"].replace(gate_end, "").replace(
+            review_end, review_end + "\n" + gate_end)
+        self.assert_no_writes("overlap or are nested")
+
+    def test_conflicting_or_unexpected_assignments_fail_before_any_write(self):
+        self.milestones.append(deepcopy(self.milestone))
+        for item in (self.roadmap, self.review, self.delivery, *self.prs[:3]):
+            with self.subTest(conflict=item["number"]):
+                item["milestone"] = {"number": 4}
+                self.assert_no_writes("conflicting milestone|another milestone")
+                item["milestone"] = None
+        for item in (self.unrelated, self.issues[-1], self.prs[3], self.prs[4]):
+            with self.subTest(unexpected=item["number"]):
+                item["milestone"] = deepcopy(self.milestone)
+                self.assert_no_writes("unexpected member")
+                item["milestone"] = None
+
+    def test_partial_bootstrap_retry_assigns_only_remaining_members(self):
+        self.fail_edit = ("pr", 68)
+        with self.assertRaisesRegex(github_api.GitHubError, "network failure"):
+            self.bootstrap()
+        self.assertIn(("issue", 12), self.writes)
+        self.assertIn(("pr", 24), self.writes)
+        self.writes.clear()
+        self.fail_edit = None
+        self.assertEqual(self.bootstrap(), self.milestone)
+        self.assertCountEqual(self.writes, [("pr", 68), ("pr", 76), ("pr", 94)])
+        roadmap_sync.validate_stage_membership(REPO, self.milestone, GOAL, self.issues, self.prs)
 
 
 class RetirementEvidenceTests(unittest.TestCase):
