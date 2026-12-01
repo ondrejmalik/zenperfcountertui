@@ -791,7 +791,10 @@ class RetirementTests(unittest.TestCase):
     def test_stage_gate_uses_claimbot_lock_without_nested_acquisition(self):
         root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
         source = (root / "governance-status-publisher.yml").read_text(encoding="utf-8")
+        source, maintenance = source.split("\n  maintenance:\n", 1)
         self.assertEqual(source.count("group: agent-queue-claims"), 1)
+        self.assertEqual(maintenance.count("group: agent-queue-claims"), 1)
+        self.assertNotIn("scripts.governance.stage_gate", maintenance)
         self.assertIn("cancel-in-progress: false", source)
         self.assertIn("scripts.governance.command_queue --recover", source)
         self.assertIn("scripts.governance.stage_gate --refresh", source)
@@ -799,7 +802,7 @@ class RetirementTests(unittest.TestCase):
         self.assertIn("scripts.governance.claim_expiry", source)
         self.assertIn("scripts.governance.auto_merge --refresh-batch", source)
         self.assertIn('cron: "*/5 * * * *"', source)
-        self.assertNotIn("concurrency:", source[source.index("jobs:"):])
+        self.assertEqual(source[source.index("jobs:"):].count("concurrency:"), 1)
         self.assertLess(source.index("stage_gate --recover-retirements-only"),
                         source.index("command_queue --recover"))
         self.assertLess(source.index("command_queue --recover"), source.index("claim_expiry"))

@@ -340,75 +340,78 @@ exist after deployment to main. Local regression success does not establish
 production readiness. Deploy in phases, with Native Auto-Merge disabled until
 the owner has recorded evidence for every activation prerequisite below.
 
-1. **Install the temporary bootstrap protection before merging #69.** The
-   live rollout starting point has no branch protection on `main`. From a
-   clean, trusted local checkout, authenticate the repository owner in the
-   GitHub CLI with an account that has repository Administration permission,
-   set the explicit repository name, and inspect the read-only policy preview
-   before applying anything:
+1. **Recover the initial deployment without granting merge authority.** PR #71
+   was merged before the publisher App and protection existed. The maintainer
+   explicitly abandoned all old worker requests and authorized the independently
+   reviewed #72 recovery PR and single-maintainer policy. The immutable
+   `scripts/governance/claim_cutover.json` binds the cutoff to the live #71 merge
+   SHA and timestamp. Requests at or before that timestamp are canceled, not
+   marked completed. Same-second requests must be resubmitted. Existing receipts
+   and label history are never rewritten. Commands strictly after that boundary
+   remain durable. Invalid deployment evidence stops all command processing.
+
+   Recovery code must pass independent review and exact-head CI before the
+   owner-authorized recovery squash; record the explicit one-time exception,
+   including head, review, checks and merge SHA. It is not a normal ClaimBot
+   PASS or a retroactive approval. Do not bypass an existing protection rule.
+   No other PR may merge until the final publisher-bound policy is installed.
+
+   After deploying the reviewed recovery code, keep Native Auto-Merge off and
+   confirm no pending native merge requests. Use the local emergency merge
+   brake before changing the rollout mode or disabling a previously active
+   publisher. Set the **repository** variable `GOVERNANCE_ROLLOUT_MODE` to
+   `maintenance`, enable the workflow, and explicitly dispatch it from `main`
+   with `maintenance_only: true` as the owner. Both original and rerun actors
+   must be the owner. Normal event jobs stay disabled in maintenance (and when
+   the variable is missing). The maintenance job has the same claim lock but
+   no publisher environment, secrets, status publication, stage/batch command
+   recovery or native merge operation. Inspect pending commands before each
+   dispatch and do not spawn ordinary agents yet.
+
+   To clean the explicitly abandoned closed issues, request
+   `release_abandoned_closed_claims: true` on that maintenance dispatch. It
+   only removes the fixed, reviewed manifest's exact closed reservations,
+   verifying current closure, label history, immutable canonical grant identity
+   when present, an auditable abandonment marker, and the actual bot removal.
+   Legacy labels have no grant evidence; cleanup does not create one. For open
+   items, the owner-authorized same-account `/unclaim <exact-latest-token>`
+   source comments go through the ordinary ClaimBot release path. Never post
+   a release for a live worker or change source history. Check all releases,
+   including canonical unlabeled events, before starting new claims. The closed
+   manifest is one-time maintenance data, not a reusable worker release command.
+
+2. **Prepare the verification PR and install temporary single-maintainer protection.**
+   Use maintenance dispatches to route a real new governance issue, acquire a
+   genuine implementation grant, release it after publishing the PR, and obtain
+   a distinct independent review session's exact-head PASS and release. A
+   reviewer must not have authored or fixed the head; sharing the owner GitHub
+   account does not waive session independence. Keep all merges frozen. The
+   owner records the exact-head protected-path decision when applicable.
+
+   From a clean trusted local checkout with the owner GitHub CLI identity:
 
    ```powershell
    $env:REPO = "owner/repo"
    gh auth status
    python -m scripts.governance.repo_policy
-   ```
-
-   The no-argument invocation is the read-only dry-run. It must report that
-   bootstrap protection is required and Native Auto-Merge is disabled. Before
-   installing the bootstrap policy, select an open PR targeting this repository's
-   `main` and pass its number to `--verify-pr`; the setup independently fetches
-   that exact PR head and requires successful `verify` and `pr-check` runs from
-   the shared Actions App. The same read-only preflight requires the PR base SHA
-   to equal current `main`, reads `.github/CODEOWNERS` from that exact base
-   commit, and checks the complete changed-file inventory, including both
-   sides of renames and copies. It also reads all repository collaborators and
-   requires at least one non-author human write collaborator for the approving
-   review and at least one non-author write-enabled individual CODEOWNER for
-   every protected changed path. A general writer who is not a matching
-   CODEOWNER does not satisfy the CODEOWNER requirement. Missing or malformed
-   files, collaborator permissions, CODEOWNERS rules, unresolved team owners,
-   stale base/main or changed PR identity stop bootstrap before workflow-
-   permission or branch-protection writes. The early Auto-Merge disable remains
-   a safety brake if Native Auto-Merge was enabled. For example:
-
-   ```powershell
    python -m scripts.governance.repo_policy --apply --verify-pr <exact-open-PR>
    ```
 
-   This first apply deliberately does not require a configured publisher.
-   Because `main` is currently unprotected, it installs only the narrow,
-   temporary bootstrap policy and verifies the result:
-
-   - Strict required checks: `verify` and `pr-check`, both bound to the
-     shared GitHub Actions App and proven to exist successfully on the exact
-     verification PR head before installation.
-   - One approving review and a required CODEOWNER review; stale approvals
-     are dismissed.
-   - Admin enforcement, no force pushes, no branch deletion and required
-     conversation resolution.
-   - No bypass allowances or push restrictions.
-
-   The PR author is excluded from reviewer eligibility: an author cannot
-   approve their own PR. If the current CODEOWNERS file names only the verify
-   PR author, bootstrap must fail closed. Add a second trusted collaborator
-   with repository write access and include that login in the relevant base
-   `.github/CODEOWNERS` rules first. The preparatory CODEOWNERS PR must be
-   authored by that second collaborator so the existing owner can provide the
-   independent CODEOWNER approval; merge it before retrying bootstrap.
-
-   If Native Auto-Merge is enabled, this bootstrap path disables it and
-   verifies that it remains **false**. It does not install the dedicated
-   App-bound contexts, enable Auto-Merge, or apply the final squash-only
-   repository settings. If active rulesets or unexpected existing protection
-   are present, stop for manual reconciliation; do not layer or overwrite
-   them. Do not proceed until the exact bootstrap protection is confirmed.
-
-2. **Have an eligible non-author CODEOWNER review and merge the governance implementation PR for issue #69 (currently PR #71) under bootstrap protection.**
-   A different write-enabled CODEOWNER supplies the required CODEOWNER
-   approval; the PR author cannot approve their own PR. The repository owner
-   personally completes the merge after both trusted Actions checks pass. Use the
-   protected maintainer procedure; do not bypass the bootstrap review or
-   required checks. Native Auto-Merge is still disabled.
+   The first invocation is read-only. The first apply on unprotected main
+   verifies the current-base non-draft PR, exact successful Actions `verify`
+   and `pr-check`, independent peer PASS/release and protected-path disposition.
+   It refuses active rulesets, unexpected protection or protected branches,
+   and requires main to be the default and sole protected branch after apply.
+   Temporary protection requires PRs (review configuration present with zero
+   required approving reviews), strict Actions-bound checks, enforced admins,
+   conversation resolution, no force push/deletion and no bypass allowances.
+   CODEOWNERS remains the trusted protected-path definition, not a mandatory
+   native approval. GitHub does not permit an author to approve their own PR;
+   the shared-account model instead uses independently validated ClaimBot
+   sessions and the owner's explicit exact-head decisions. Auto-Merge remains
+   disabled. The bootstrap policy alone is not a full merge gate; the owner
+   must keep every merge frozen until the final dedicated-App contexts are
+   installed and verified.
 
 3. **Create and install the dedicated status App.** After PR #71 is merged
    to `main`, create a dedicated GitHub App and install it on this repository
@@ -452,7 +455,9 @@ the owner has recorded evidence for every activation prerequisite below.
    metadata. The status token is scoped
    to this repository and can publish commit statuses only.
 
-5. **Bootstrap and prove the publisher from the deployed orchestrator.** Keep
+5. **Bootstrap and prove the publisher from the deployed orchestrator.** After
+   the dedicated App is configured and the temporary protection verified, set
+   the repository variable `GOVERNANCE_ROLLOUT_MODE` to `active`. Keep
    `statuses: write` out of the workflow's `GITHUB_TOKEN` permissions
    block; it deliberately does not grant that permission. The publisher
    uses `GITHUB_TOKEN` for repository reconciliation APIs, the dedicated
@@ -533,9 +538,11 @@ the owner has recorded evidence for every activation prerequisite below.
    `protected-path-review` and `stage-batch-authorization` are bound to
    the dedicated App. It preserves strict checks, admin enforcement,
    conversation resolution, no force pushes and no branch deletion. The
-   final policy retains the required one approving review and CODEOWNER
-   approval; the additional trusted status contexts do not replace either
-   review requirement. It verifies the complete branch
+   final single-maintainer policy retains the required PR review configuration
+   with zero native approvals and no CODEOWNER approval requirement. The
+   dedicated App-bound batch gate independently validates the released
+   exact-head peer PASS, implementation release, owner disposition, candidate
+   and authorization; native self-approval is neither possible nor required. It verifies the complete branch
    protection and repository merge settings with Auto-Merge still disabled,
    rechecks the publisher key and exact PR evidence, and enables Native
    Auto-Merge as its **last policy write**. Any failed prerequisite leaves

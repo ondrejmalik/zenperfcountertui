@@ -12,7 +12,7 @@ from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.governance import auto_merge, github_api, protected_path_review as protected, repo_policy
+from scripts.governance import auto_merge, github_api, pr_evidence, protected_path_review as protected, repo_policy
 
 REPO = "owner/repo"
 HEAD = "a" * 40
@@ -750,37 +750,43 @@ class TrustedProducerTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_final_enablement_requires_active_coordinator_not_maintenance_or_disabled(self):
+        active = {"name": "GOVERNANCE_ROLLOUT_MODE", "value": "active"}
+        workflow = {"path": ".github/workflows/governance-status-publisher.yml", "state": "active"}
+        with patch.object(github_api, "api", side_effect=[active, workflow]):
+            repo_policy._require_active_coordinator(REPO)
+        for mode, current in (({**active, "value": "maintenance"}, workflow),
+                              (active, {**workflow, "state": "disabled_manually"}),
+                              ({}, workflow)):
+            with self.subTest(mode=mode, workflow=current), patch.object(github_api, "api", side_effect=[mode, current]):
+                with self.assertRaisesRegex(ValueError, "active rollout mode"):
+                    repo_policy._require_active_coordinator(REPO)
+
     def _bootstrap_pr(self, *, author="owner", base_sha=BASE, changed_files=1):
         return {
             "number": 1, "state": "open", "draft": False,
             "user": {"login": author}, "changed_files": changed_files,
             "head": {"sha": HEAD},
             "base": {"ref": "main", "sha": base_sha, "repo": {"full_name": REPO}},
-        }
-
-    def _collaborator(self, login, user_id, *, kind="User", push=False, maintain=False, admin=False):
-        return {
-            "id": user_id, "login": login, "type": kind,
-            "permissions": {"push": push, "maintain": maintain, "admin": admin},
+            "body": "Implementation session: implement-token",
+            "labels": [{"name": "agent-verified"}],
         }
 
     def _run_bootstrap_contexts(self, *, pr_value=None, fresh_pr=None,
-                                codeowners="/scripts/ @owner @reviewer\n",
-                                files=None, collaborators=None, main_shas=None, runs=None):
+                                codeowners="/scripts/ @owner\n", files=None,
+                                main_shas=None, runs=None, peer=True, comments=None):
         pr_value = pr_value or self._bootstrap_pr()
         fresh_pr = fresh_pr or pr_value
         files = files if files is not None else [{"filename": "scripts/entry.py", "status": "modified"}]
-        collaborators = collaborators if collaborators is not None else [
-            self._collaborator("owner", 1, push=True),
-            self._collaborator("reviewer", 2, push=True),
-        ]
-        runs = runs or {
+        comments = comments if comments is not None else [comment(f"/approve-protected-path {HEAD}")]
+        runs = runs if runs is not None else {
             name: {"head_sha": HEAD, "app": {"id": github_api.GITHUB_ACTIONS_APP_ID},
                    "status": "completed", "conclusion": "success"}
             for name in ("verify", "pr-check")
         }
-        pr_reads = iter((pr_value, fresh_pr))
-        main_reads = iter(main_shas or (BASE, BASE, BASE))
+        # Real protected-path evaluation re-reads both the PR and trusted main.
+        pr_reads = iter((pr_value, pr_value, pr_value, fresh_pr))
+        main_reads = iter(main_shas or (BASE, BASE, BASE, BASE))
 
         def api(_repo, endpoint, **_kwargs):
             if endpoint == "pulls/1":
@@ -792,22 +798,28 @@ class PolicyTests(unittest.TestCase):
         def pages(_repo, endpoint, **_kwargs):
             if endpoint == "pulls/1/files?per_page=100":
                 return files
-            if endpoint == "collaborators?affiliation=all&per_page=100":
-                return collaborators
+            if endpoint == f"commits/{HEAD}/statuses?per_page=100":
+                return []
             raise AssertionError(endpoint)
 
+        # The real verifier is tested with ClaimBot lifecycle fixtures elsewhere.
+        # This fixture represents a separate review session on the same account.
+        evidence = pr_evidence.PeerEvidence(HEAD, "review-token", "owner", "PASS", 1, 2, 3) if peer else None
         with patch.object(github_api, "api", side_effect=api), \
              patch.object(github_api, "pages", side_effect=pages), \
+             patch.object(github_api, "comment_pages", return_value=comments), \
              patch.object(protected, "_current_codeowners", return_value=codeowners), \
              patch.object(github_api, "check_runs", return_value=list(runs.values())), \
-             patch.object(github_api, "latest_check_results", return_value=runs):
+             patch.object(github_api, "latest_check_results", return_value=runs), \
+             patch.object(pr_evidence, "peer_verification", return_value=evidence):
             return repo_policy._check_bootstrap_contexts(REPO, 1)
 
-    def test_bootstrap_contexts_require_current_exact_head_actions_checks(self):
+    def test_bootstrap_accepts_same_account_independent_session_without_collaborator_lookup(self):
         ok, detail = self._run_bootstrap_contexts()
-        self.assertTrue(ok)
-        self.assertIn("non-author", detail)
+        self.assertTrue(ok, detail)
+        self.assertIn("independent peer PASS/release", detail)
 
+    def test_bootstrap_requires_current_exact_head_actions_checks(self):
         runs = {
             name: {"head_sha": HEAD, "app": {"id": github_api.GITHUB_ACTIONS_APP_ID},
                    "status": "completed", "conclusion": "success"}
@@ -821,7 +833,38 @@ class PolicyTests(unittest.TestCase):
         ):
             with self.subTest(invalid=invalid):
                 ok, _ = self._run_bootstrap_contexts(runs=invalid)
-            self.assertFalse(ok)
+                self.assertFalse(ok)
+
+    def test_bootstrap_requires_released_exact_head_peer_pass_even_for_unprotected_paths(self):
+        for filename in ("scripts/entry.py", "README.md"):
+            with self.subTest(filename=filename):
+                ok, detail = self._run_bootstrap_contexts(
+                    peer=False, files=[{"filename": filename, "status": "modified"}],
+                )
+                self.assertFalse(ok)
+                self.assertIn("independent peer PASS and ClaimBot release", detail)
+
+    def test_bootstrap_requires_owner_disposition_for_protected_paths_and_renames(self):
+        for files in (
+            [{"filename": "scripts/entry.py", "status": "modified"}],
+            [{"filename": "README.md", "previous_filename": "scripts/entry.py", "status": "renamed"}],
+        ):
+            with self.subTest(files=files):
+                for comments in ([], [comment(f"/approve-protected-path {BASE}")],
+                                 [comment(f"/approve-protected-path {HEAD}", updated=T2)],
+                                 [comment(f"/approve-protected-path {HEAD}"),
+                                  comment(f"/revoke-protected-path {HEAD}", created=T2)]):
+                    ok, detail = self._run_bootstrap_contexts(files=files, comments=comments)
+                    self.assertFalse(ok)
+                    self.assertIn("protected-path disposition", detail)
+                ok, detail = self._run_bootstrap_contexts(files=files)
+                self.assertTrue(ok, detail)
+
+    def test_bootstrap_unprotected_paths_need_no_owner_disposition(self):
+        ok, detail = self._run_bootstrap_contexts(
+            files=[{"filename": "README.md", "status": "modified"}], comments=[],
+        )
+        self.assertTrue(ok, detail)
 
     def test_bootstrap_context_validation_rejects_changed_pr_snapshot(self):
         original = self._bootstrap_pr()
@@ -829,150 +872,43 @@ class PolicyTests(unittest.TestCase):
             {**original, "head": {"sha": BASE}},
             {**original, "user": {"login": "different-author"}},
             {**original, "changed_files": 2},
+            {**original, "body": "Implementation session: review-token"},
+            {**original, "labels": [{"name": "fix-in-progress"}]},
         ):
             with self.subTest(changed=changed):
                 ok, detail = self._run_bootstrap_contexts(pr_value=original, fresh_pr=changed)
                 self.assertFalse(ok)
-                self.assertIn("changed while checking reviewers", detail)
+                self.assertIn("changed while checking evidence", detail)
 
-    def test_bootstrap_reviewer_preflight_rechecks_main_before_and_after_pr_snapshot(self):
-        for main_shas in ((BASE, HEAD, BASE), (BASE, BASE, HEAD)):
+    def test_bootstrap_rechecks_main_before_and_after_pr_snapshot(self):
+        for main_shas in ((BASE, BASE, HEAD, BASE), (BASE, BASE, BASE, HEAD)):
             with self.subTest(main_shas=main_shas):
                 ok, detail = self._run_bootstrap_contexts(main_shas=main_shas)
                 self.assertFalse(ok)
-                self.assertIn("main advanced", detail)
+                self.assertIn("changed" if main_shas[2] == HEAD else "advanced", detail)
 
-    def test_bootstrap_reviewer_preflight_rejects_author_as_only_write_codeowner(self):
-        ok, detail = self._run_bootstrap_contexts(
-            codeowners="/scripts/ @owner\n",
-            collaborators=[self._collaborator("owner", 1, push=True)],
-        )
+    def test_bootstrap_evidence_fails_closed_on_malformed_codeowners_and_stale_base(self):
+        ok, detail = self._run_bootstrap_contexts(codeowners="/scripts/ @owner\nmalformed\n")
         self.assertFalse(ok)
-        self.assertIn("no non-author human collaborator", detail)
-
-    def test_bootstrap_reviewer_preflight_accepts_second_non_author_write_codeowner(self):
-        ok, detail = self._run_bootstrap_contexts(
-            codeowners="/scripts/ @owner @reviewer\n",
-            collaborators=[self._collaborator("owner", 1, push=True),
-                           self._collaborator("reviewer", 2, maintain=True)],
-        )
-        self.assertTrue(ok)
-        self.assertIn("eligible non-author CODEOWNER", detail)
-
-    def test_bootstrap_reviewer_preflight_rejects_non_owner_writer_and_read_only_codeowner(self):
-        cases = (
-            (
-                "/scripts/ @owner\n",
-                [self._collaborator("owner", 1, push=True),
-                 self._collaborator("writer", 2, push=True)],
-            ),
-            (
-                "/scripts/ @owner @reviewer\n",
-                [self._collaborator("owner", 1, push=True),
-                 self._collaborator("reviewer", 2),
-                 self._collaborator("writer", 3, push=True)],
-            ),
-        )
-        for codeowners, collaborators in cases:
-            with self.subTest(codeowners=codeowners):
-                ok, detail = self._run_bootstrap_contexts(
-                    codeowners=codeowners, collaborators=collaborators,
-                )
-                self.assertFalse(ok)
-                self.assertIn("no non-author write-enabled individual CODEOWNER", detail)
-
-    def test_bootstrap_reviewer_preflight_checks_every_protected_path_and_rename_source(self):
-        cases = (
-            (
-                "/scripts/ @reviewer\n/docs/ @owner\n",
-                [{"filename": "scripts/a.py", "status": "modified"},
-                 {"filename": "docs/a.md", "status": "modified"}],
-                [self._collaborator("owner", 1, push=True),
-                 self._collaborator("reviewer", 2, push=True)],
-            ),
-            (
-                "/scripts/ @owner\n",
-                [{"filename": "README.md", "previous_filename": "scripts/a.py", "status": "renamed"}],
-                [self._collaborator("owner", 1, push=True),
-                 self._collaborator("writer", 2, push=True)],
-            ),
-        )
-        for codeowners, files, collaborators in cases:
-            with self.subTest(files=files):
-                pr_value = self._bootstrap_pr(changed_files=len(files))
-                ok, detail = self._run_bootstrap_contexts(
-                    pr_value=pr_value, codeowners=codeowners, files=files,
-                    collaborators=collaborators,
-                )
-                self.assertFalse(ok)
-                self.assertIn("no non-author write-enabled individual CODEOWNER", detail)
-
-    def test_bootstrap_reviewer_preflight_requires_non_author_writer_even_without_protected_paths(self):
-        ok, detail = self._run_bootstrap_contexts(
-            codeowners="/scripts/ @owner\n",
-            files=[{"filename": "README.md", "status": "modified"}],
-            collaborators=[self._collaborator("owner", 1, push=True)],
-        )
-        self.assertFalse(ok)
-        self.assertIn("no non-author human collaborator", detail)
-
-    def test_bootstrap_reviewer_preflight_fails_closed_on_team_malformed_data_and_api_errors(self):
-        for codeowners, collaborators in (
-            ("/scripts/ @org/team\n", [self._collaborator("owner", 1, push=True),
-                                        self._collaborator("writer", 2, push=True)]),
-            ("/scripts/ @owner\n", [self._collaborator("owner", 1, push=True),
-                                     {"id": 2, "login": "reviewer", "type": "User"}]),
-            ("/scripts/ @owner\nmalformed\n", [self._collaborator("owner", 1, push=True),
-                                                self._collaborator("writer", 2, push=True)]),
-        ):
-            with self.subTest(codeowners=codeowners, collaborators=collaborators):
-                ok, _ = self._run_bootstrap_contexts(codeowners=codeowners, collaborators=collaborators)
-                self.assertFalse(ok)
-
-        pr_value = self._bootstrap_pr(base_sha=HEAD)
-        ok, detail = self._run_bootstrap_contexts(pr_value=pr_value)
+        self.assertIn("Malformed CODEOWNERS", detail)
+        ok, detail = self._run_bootstrap_contexts(pr_value=self._bootstrap_pr(base_sha=HEAD))
         self.assertFalse(ok)
         self.assertIn("base SHA is stale", detail)
-
-        pr_value = self._bootstrap_pr(changed_files=3000)
-        ok, detail = self._run_bootstrap_contexts(pr_value=pr_value)
+        ok, detail = self._run_bootstrap_contexts(pr_value=self._bootstrap_pr(changed_files=3000))
         self.assertFalse(ok)
         self.assertIn("below 3,000", detail)
 
-        with patch.object(github_api, "api", side_effect=lambda _repo, endpoint, **_kwargs:
-                          self._bootstrap_pr() if endpoint == "pulls/1" else {"object": {"sha": BASE}}), \
-             patch.object(github_api, "pages", side_effect=[
-                 [{"filename": "scripts/entry.py", "status": "modified"}],
-                 github_api.GitHubError("collaborators unavailable"),
-             ]), \
-             patch.object(protected, "_current_codeowners", return_value="/scripts/ @owner\n"), \
-             patch.object(github_api, "check_runs", return_value=[
-                 {"name": name, "head_sha": HEAD, "app": {"id": github_api.GITHUB_ACTIONS_APP_ID},
-                  "status": "completed", "conclusion": "success"}
-                 for name in ("verify", "pr-check")
-             ]), \
-             patch.object(github_api, "latest_check_results", return_value={
-                 name: {"head_sha": HEAD, "app": {"id": github_api.GITHUB_ACTIONS_APP_ID},
-                        "status": "completed", "conclusion": "success"}
-                 for name in ("verify", "pr-check")
-             }):
-            ok, detail = repo_policy._check_bootstrap_contexts(REPO, 1)
+    def test_bootstrap_rejects_incomplete_file_inventory(self):
+        ok, detail = self._run_bootstrap_contexts(files=[{"filename": "scripts/entry.py"}])
         self.assertFalse(ok)
-        self.assertIn("collaborators unavailable", detail)
-
-    def test_bootstrap_reviewer_preflight_rejects_incomplete_file_inventory(self):
-        ok, detail = self._run_bootstrap_contexts(
-            files=[{"filename": "scripts/entry.py"}],
-        )
-        self.assertFalse(ok)
-        self.assertIn("recognized file status", detail)
-
+        self.assertIn("status is missing or unrecognized", detail)
         ok, detail = self._run_bootstrap_contexts(
             files=[{"filename": "scripts/entry.py", "status": "modified"},
                    {"filename": "README.md", "status": "modified"}],
         )
         self.assertFalse(ok)
-        self.assertIn("incomplete", detail)
+        self.assertIn("exact PR file count", detail)
+
 
     def test_emergency_outage_brake_disables_auto_and_all_manual_merge_methods(self):
         current = {
@@ -1009,6 +945,12 @@ class PolicyTests(unittest.TestCase):
         self.assertIs(payload["allow_force_pushes"], False)
         self.assertIs(payload["allow_deletions"], False)
         self.assertIs(payload["required_conversation_resolution"], True)
+        self.assertEqual(payload["required_pull_request_reviews"], {
+            "required_approving_review_count": 0,
+            "dismiss_stale_reviews": True,
+            "require_code_owner_reviews": False,
+            "require_last_push_approval": False,
+        })
         self.assertEqual(payload["required_status_checks"]["contexts"], [])
         checks = {row["context"]: row["app_id"] for row in payload["required_status_checks"]["checks"]}
         self.assertEqual(checks, {
@@ -1040,16 +982,43 @@ class PolicyTests(unittest.TestCase):
             **policy["required_pull_request_reviews"], "bypass_pull_request_allowances": {"apps": [{"slug": "bad"}]}}}))
         self.assertFalse(repo_policy._settings_match({**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": 1}))
 
-    def test_bootstrap_policy_is_exact_and_requires_one_codeowner_review(self):
+    def test_protection_match_refuses_unknown_or_additional_enabled_controls(self):
+        policy = repo_policy._bootstrap_protection()
+        # GitHub includes URLs and disabled optional controls in GET responses.
+        actual = {
+            **policy, "url": "https://api.github.com/protection",
+            "required_linear_history": {"enabled": False},
+            "required_signatures": {"enabled": False, "url": "https://api.github.com/signatures"},
+            "block_creations": {"enabled": False},
+        }
+        self.assertTrue(repo_policy._bootstrap_protection_match(actual))
+        for key in ("required_linear_history", "required_signatures", "block_creations",
+                    "future_protection"):
+            with self.subTest(key=key):
+                self.assertFalse(repo_policy._bootstrap_protection_match({
+                    **actual, key: {"enabled": True},
+                }))
+        self.assertFalse(repo_policy._bootstrap_protection_match({
+            **actual, "required_pull_request_reviews": {
+                **actual["required_pull_request_reviews"],
+                "dismissal_restrictions": {"users": [{"login": "owner"}]},
+            },
+        }))
+
+    def test_bootstrap_policy_requires_prs_without_native_approvals(self):
         policy = repo_policy._bootstrap_protection()
         self.assertTrue(repo_policy._bootstrap_protection_match(policy))
         reviews = policy["required_pull_request_reviews"]
-        self.assertEqual(reviews["required_approving_review_count"], 1)
-        self.assertIs(reviews["require_code_owner_reviews"], True)
-        self.assertFalse(repo_policy._bootstrap_protection_match({
-            **policy,
-            "required_pull_request_reviews": {**reviews, "required_approving_review_count": 0},
-        }))
+        self.assertEqual(reviews["required_approving_review_count"], 0)
+        self.assertIs(reviews["require_code_owner_reviews"], False)
+        for invalid in (
+            None, {}, {**reviews, "required_approving_review_count": False},
+            {**reviews, "required_approving_review_count": 1},
+            {**reviews, "require_code_owner_reviews": True},
+        ):
+            self.assertFalse(repo_policy._bootstrap_protection_match({
+                **policy, "required_pull_request_reviews": invalid,
+            }))
         checks = policy["required_status_checks"]
         self.assertFalse(repo_policy._bootstrap_protection_match({
             **policy,
@@ -1061,14 +1030,14 @@ class PolicyTests(unittest.TestCase):
     def test_final_policy_is_not_weaker_than_bootstrap_review_requirements(self):
         bootstrap_reviews = repo_policy._bootstrap_protection()["required_pull_request_reviews"]
         final_reviews = repo_policy._expected_protection(STATUS_APP_ID)["required_pull_request_reviews"]
-        self.assertEqual(final_reviews["required_approving_review_count"], 1)
-        self.assertIs(final_reviews["require_code_owner_reviews"], True)
+        self.assertEqual(final_reviews["required_approving_review_count"], 0)
+        self.assertIs(final_reviews["require_code_owner_reviews"], False)
         self.assertTrue(repo_policy._review_requirements_at_least_as_strict(
             final_reviews, bootstrap_reviews))
         self.assertFalse(repo_policy._review_requirements_at_least_as_strict(
-            {**final_reviews, "required_approving_review_count": 0}, bootstrap_reviews))
+            final_reviews, {**bootstrap_reviews, "required_approving_review_count": 1}))
         self.assertFalse(repo_policy._review_requirements_at_least_as_strict(
-            {**final_reviews, "require_code_owner_reviews": False}, bootstrap_reviews))
+            final_reviews, {**bootstrap_reviews, "require_code_owner_reviews": True}))
         self.assertFalse(repo_policy._review_requirements_at_least_as_strict(
             {**final_reviews, "dismiss_stale_reviews": False}, bootstrap_reviews))
 
@@ -1079,8 +1048,7 @@ class PolicyTests(unittest.TestCase):
         weaker_expected = repo_policy._expected_protection(STATUS_APP_ID)
         weaker_expected["required_pull_request_reviews"] = {
             **weaker_expected["required_pull_request_reviews"],
-            "required_approving_review_count": 0,
-            "require_code_owner_reviews": False,
+            "dismiss_stale_reviews": False,
         }
         with patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}), \
              patch.object(github_api, "api", return_value=repo_data) as api, \
@@ -1095,6 +1063,31 @@ class PolicyTests(unittest.TestCase):
                 repo_policy.configure(REPO, apply=True, verify_pr=1)
         self.assertFalse(any(call.kwargs.get("method") == "PUT" for call in api.call_args_list))
 
+    def test_apply_refuses_legacy_or_unknown_existing_protection(self):
+        repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": False, "default_branch": "main",
+                     "permissions": {"admin": True}}
+        bootstrap = repo_policy._bootstrap_protection()
+        for protection in (
+            {**bootstrap, "required_pull_request_reviews": {
+                **bootstrap["required_pull_request_reviews"],
+                "required_approving_review_count": 1,
+                "require_code_owner_reviews": True,
+            }},
+            {**bootstrap, "required_linear_history": {"enabled": True}},
+        ):
+            with self.subTest(protection=protection), \
+                 patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}), \
+                 patch.object(github_api, "api", return_value=repo_data) as api, \
+                 patch.object(github_api, "configured_producer_session", return_value=(PRODUCER, "app-read-token")), \
+                 patch.object(repo_policy, "trusted_producer_ready", return_value=True), \
+                 patch.object(repo_policy, "_get_workflow_permissions", return_value=repo_policy.ACTIONS_WORKFLOW_POLICY), \
+                 patch.object(repo_policy, "_get_protection", return_value=protection), \
+                 patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+                 patch.object(repo_policy, "_check_contexts", return_value=(True, "observed")):
+                with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+                    repo_policy.configure(REPO, apply=True, verify_pr=1)
+                self.assertFalse(any(call.kwargs.get("method") in {"PUT", "PATCH"} for call in api.call_args_list))
+
     def test_unprotected_main_bootstrap_keeps_auto_merge_disabled(self):
         repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": True, "default_branch": "main",
                      "permissions": {"admin": True}}
@@ -1105,17 +1098,58 @@ class PolicyTests(unittest.TestCase):
              patch.object(repo_policy, "_active_rulesets", return_value=[]), \
              patch.object(repo_policy, "_get_workflow_permissions", return_value=repo_policy.ACTIONS_WORKFLOW_POLICY), \
              patch.object(repo_policy, "_get_protection",
-                          side_effect=[None, repo_policy._bootstrap_protection()]), \
+                          side_effect=[None, None, repo_policy._bootstrap_protection()]), \
+             patch.object(github_api, "pages", side_effect=[
+                 [{"name": "main", "protected": False}],
+                 [{"name": "main", "protected": True}],
+             ]), \
              patch.object(repo_policy, "_check_bootstrap_contexts",
-                          return_value=(True, "verify and pr-check observed; non-author write CODEOWNER @reviewer eligible")):
+                          return_value=(True, "verify and pr-check observed; independent peer PASS/release")):
             result = repo_policy.configure(REPO, apply=True, verify_pr=1)
         self.assertTrue(result["bootstrap_applied"])
         self.assertIs(result["native_auto_merge_enabled"], False)
-        self.assertIn("non-author write CODEOWNER", result["bootstrap_verification"])
+        self.assertIn("independent peer PASS/release", result["bootstrap_verification"])
+        self.assertIn("Freeze all merges", result["next_step"])
         writes = [call for call in api.call_args_list if call.kwargs.get("method")]
         self.assertEqual([call.kwargs["method"] for call in writes], ["PATCH", "PUT"])
         self.assertEqual(writes[0].kwargs["body"], {"allow_auto_merge": False})
         self.assertEqual(writes[1].kwargs["body"], repo_policy._bootstrap_protection_payload())
+
+    def test_bootstrap_refuses_other_protected_branches_and_malformed_inventory(self):
+        repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": False, "default_branch": "main",
+                     "permissions": {"admin": True}}
+        for branches in (
+            [{"name": "main", "protected": False}, {"name": "other", "protected": True}],
+            [{"name": "main", "protected": False}, {"name": "main", "protected": False}],
+            [{"name": "main", "protected": 0}],
+            [],
+        ):
+            with self.subTest(branches=branches), \
+                 patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}), \
+                 patch.object(github_api, "api", return_value=repo_data) as api, \
+                 patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+                 patch.object(repo_policy, "_get_protection", return_value=None), \
+                 patch.object(github_api, "pages", return_value=branches), \
+                 patch.object(repo_policy, "_check_bootstrap_contexts", return_value=(True, "observed")), \
+                 patch.object(repo_policy, "_ensure_workflow_permissions") as ensure:
+                with self.assertRaises(ValueError):
+                    repo_policy.configure(REPO, apply=True, verify_pr=1)
+                ensure.assert_not_called()
+                self.assertFalse(any(call.kwargs.get("method") in {"PUT", "PATCH"} for call in api.call_args_list))
+
+    def test_bootstrap_refuses_to_overwrite_protection_created_during_preflight(self):
+        repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": False, "default_branch": "main",
+                     "permissions": {"admin": True}}
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}), \
+             patch.object(github_api, "api", return_value=repo_data) as api, \
+             patch.object(repo_policy, "_active_rulesets", return_value=[]), \
+             patch.object(repo_policy, "_get_protection", side_effect=[None, repo_policy._bootstrap_protection()]), \
+             patch.object(github_api, "pages", return_value=[{"name": "main", "protected": False}]), \
+             patch.object(repo_policy, "_check_bootstrap_contexts", return_value=(True, "observed")), \
+             patch.object(repo_policy, "_get_workflow_permissions", return_value=repo_policy.ACTIONS_WORKFLOW_POLICY):
+            with self.assertRaisesRegex(ValueError, "Protection changed during bootstrap"):
+                repo_policy.configure(REPO, apply=True, verify_pr=1)
+        self.assertFalse(any(call.kwargs.get("method") in {"PUT", "PATCH"} for call in api.call_args_list))
 
     def test_unprotected_main_bootstrap_requires_context_evidence_before_any_write(self):
         repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": False, "default_branch": "main",
@@ -1132,7 +1166,7 @@ class PolicyTests(unittest.TestCase):
                     repo_policy.configure(REPO, apply=True, verify_pr=1)
         self.assertFalse(any(call.kwargs.get("method") in {"PUT", "PATCH"} for call in api.call_args_list))
 
-    def test_unprotected_main_bootstrap_rejects_author_only_codeowner_before_any_policy_write(self):
+    def test_unprotected_main_bootstrap_rejects_missing_peer_evidence_before_any_policy_write(self):
         repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": False, "default_branch": "main",
                      "permissions": {"admin": True}}
         with patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}), \
@@ -1141,14 +1175,14 @@ class PolicyTests(unittest.TestCase):
              patch.object(repo_policy, "_get_workflow_permissions", return_value=repo_policy.ACTIONS_WORKFLOW_POLICY), \
              patch.object(repo_policy, "_get_protection", return_value=None), \
              patch.object(repo_policy, "_check_bootstrap_contexts",
-                          return_value=(False, "no non-author human collaborator or eligible CODEOWNER")), \
+                          return_value=(False, "missing independent peer PASS/release")), \
              patch.object(repo_policy, "_ensure_workflow_permissions") as ensure:
-            with self.assertRaisesRegex(ValueError, "no non-author human collaborator"):
+            with self.assertRaisesRegex(ValueError, "missing independent peer PASS/release"):
                 repo_policy.configure(REPO, apply=True, verify_pr=1)
         ensure.assert_not_called()
         self.assertFalse(any(call.kwargs.get("method") in {"PUT", "PATCH"} for call in api.call_args_list))
 
-    def test_bootstrap_reviewer_failure_keeps_early_auto_merge_brake_but_performs_no_other_write(self):
+    def test_bootstrap_peer_failure_keeps_early_auto_merge_brake_but_performs_no_other_write(self):
         repo_data = {**repo_policy.REPOSITORY_SETTINGS, "allow_auto_merge": True, "default_branch": "main",
                      "permissions": {"admin": True}}
         disabled = {**repo_data, "allow_auto_merge": False}
@@ -1159,9 +1193,9 @@ class PolicyTests(unittest.TestCase):
              patch.object(repo_policy, "_active_rulesets", return_value=[]), \
              patch.object(repo_policy, "_get_protection", return_value=None), \
              patch.object(repo_policy, "_check_bootstrap_contexts",
-                          return_value=(False, "no non-author human collaborator or eligible CODEOWNER")), \
+                          return_value=(False, "missing independent peer PASS/release")), \
              patch.object(repo_policy, "_ensure_workflow_permissions") as ensure:
-            with self.assertRaisesRegex(ValueError, "no non-author human collaborator or eligible CODEOWNER"):
+            with self.assertRaisesRegex(ValueError, "missing independent peer PASS/release"):
                 repo_policy.configure(REPO, apply=True, verify_pr=1)
 
         ensure.assert_not_called()
@@ -1212,7 +1246,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_untrusted_or_successful_batch_status_blocks_setup(self):
         status = {"created_at": T1, "creator": {"login": BOT_LOGIN, "id": BOT_ID}}
-        checks = [{"name": name, "id": index, "app": {"id": 15368}, "status": "completed", "conclusion": "success"}
+        checks = [{"name": name, "id": index, "head_sha": HEAD, "app": {"id": 15368}, "status": "completed", "conclusion": "success"}
                   for index, name in enumerate(("verify", "pr-check"), 1)]
         for batch in ({**status, "state": "success"},
                       {**status, "state": "failure", "creator": {"login": "wrong[bot]", "id": BOT_ID}}):
@@ -1230,15 +1264,36 @@ class PolicyTests(unittest.TestCase):
             {**status, "context": "protected-path-review", "state": "success"},
             {**status, "context": "stage-batch-authorization", "state": "failure"},
         ]
-        checks = [{"name": name, "id": index, "app": {"id": github_api.GITHUB_ACTIONS_APP_ID},
+        checks = [{"name": name, "id": index, "head_sha": HEAD, "app": {"id": github_api.GITHUB_ACTIONS_APP_ID},
                    "status": "completed", "conclusion": "success"}
                   for index, name in enumerate(("verify", "pr-check"), 1)]
         with patch.object(github_api, "configured_producer_identity", return_value=PRODUCER), \
              patch.object(github_api, "api", side_effect=[pr(), pr()]), \
              patch.object(github_api, "check_runs", return_value=checks), \
              patch.object(github_api, "pages", return_value=rows), \
-             patch.object(protected, "evaluate", return_value=(True, [], "clear")):
+             patch.object(protected, "evaluate", return_value=(True, [], "clear")), \
+             patch.object(pr_evidence, "peer_verification", return_value=pr_evidence.PeerEvidence(
+                 HEAD, "review-token", "owner", "PASS", 1, 2, 3)):
             self.assertTrue(repo_policy._check_contexts(REPO, 1)[0])
+
+    def test_final_setup_requires_independent_peer_even_with_both_trusted_statuses(self):
+        status = {"created_at": T1, "creator": {"login": BOT_LOGIN, "id": BOT_ID}}
+        rows = [
+            {**status, "context": "protected-path-review", "state": "success"},
+            {**status, "context": "stage-batch-authorization", "state": "failure"},
+        ]
+        checks = [{"name": name, "id": index, "head_sha": HEAD, "app": {"id": github_api.GITHUB_ACTIONS_APP_ID},
+                   "status": "completed", "conclusion": "success"}
+                  for index, name in enumerate(("verify", "pr-check"), 1)]
+        with patch.object(github_api, "configured_producer_identity", return_value=PRODUCER), \
+             patch.object(github_api, "api", return_value=pr()), \
+             patch.object(github_api, "check_runs", return_value=checks), \
+             patch.object(github_api, "pages", return_value=rows), \
+             patch.object(protected, "evaluate", return_value=(True, [], "clear")), \
+             patch.object(pr_evidence, "peer_verification", return_value=None):
+            ok, detail = repo_policy._check_contexts(REPO, 1)
+        self.assertFalse(ok)
+        self.assertIn("independent peer PASS and ClaimBot release", detail)
 
 
 class ProtectedPathTests(unittest.TestCase):

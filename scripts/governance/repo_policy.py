@@ -9,7 +9,7 @@ import re
 import sys
 from typing import Any
 
-from scripts.governance import github_api, protected_path_review
+from scripts.governance import github_api, pr_evidence, protected_path_review
 
 REQUIRED_CONTEXTS = ("verify", "pr-check", "protected-path-review", "stage-batch-authorization")
 TRUSTED_APP_ID = github_api.GITHUB_ACTIONS_APP_ID
@@ -33,12 +33,13 @@ BRANCH_PROTECTION = {
         "checks": [{"context": name, "app_id": TRUSTED_APP_ID} for name in REQUIRED_CONTEXTS],
     },
     "enforce_admins": {"enabled": True},
-    # PR-controlled workflow YAML can otherwise redefine Actions-App checks;
-    # require a CODEOWNER approval for protected .github/ and scripts/ changes.
+    # Keep the pull-request requirement enabled with zero native approvals.
+    # The isolated status App enforces independent peer evidence and owner
+    # decisions; native CODEOWNER approval cannot work for a sole maintainer.
     "required_pull_request_reviews": {
-        "required_approving_review_count": 1,
+        "required_approving_review_count": 0,
         "dismiss_stale_reviews": True,
-        "require_code_owner_reviews": True,
+        "require_code_owner_reviews": False,
         "require_last_push_approval": False,
     },
     "restrictions": None,
@@ -71,17 +72,11 @@ def _protection_payload(status_app_id: int) -> dict[str, Any]:
 
 
 def _bootstrap_protection() -> dict[str, Any]:
-    """Temporary pre-App policy: only Actions CI plus one CODEOWNER approval."""
+    """Temporary PR/CI policy during the owner's operational merge freeze."""
     expected = {**BRANCH_PROTECTION}
     expected["required_status_checks"] = {
         "strict": True,
         "checks": [{"context": name, "app_id": TRUSTED_APP_ID} for name in ("verify", "pr-check")],
-    }
-    expected["required_pull_request_reviews"] = {
-        "required_approving_review_count": 1,
-        "dismiss_stale_reviews": True,
-        "require_code_owner_reviews": True,
-        "require_last_push_approval": False,
     }
     return expected
 
@@ -172,7 +167,7 @@ def _check_contexts(repo: str, pr_number: int, *,
         return False, "required check contexts have not all been observed: " + ", ".join(missing)
     for name in ("verify", "pr-check"):
         run = latest[name]
-        if ((run.get("app") or {}).get("id") != TRUSTED_APP_ID or run.get("status") != "completed" or
+        if (run.get("head_sha") != head or (run.get("app") or {}).get("id") != TRUSTED_APP_ID or run.get("status") != "completed" or
                 run.get("conclusion") != "success"):
             return False, f"verification PR exact-head check {name} is not successful"
     if not github_api.is_trusted_producer_status(statuses["protected-path-review"], repo, identity=producer):
@@ -186,15 +181,17 @@ def _check_contexts(repo: str, pr_number: int, *,
     passed, _, detail = protected_path_review.evaluate(repo, pr, producer_identity=producer)
     if not passed:
         return False, f"verification PR protected-path disposition changed: {detail}"
+    if pr_evidence.peer_verification(repo, pr) is None:
+        return False, "verification PR lacks exact-head independent peer PASS and ClaimBot release"
     fresh = github_api.api(repo, f"pulls/{pr_number}")
-    if (fresh.get("number") != pr_number or fresh.get("state") != "open" or fresh.get("draft") is not False or
-            fresh.get("head") != pr.get("head") or fresh.get("base") != pr.get("base")):
-        return False, "verification PR head or base changed while checking required contexts"
-    return True, f"all required contexts observed on PR #{pr_number} exact head {head}"
+    if (_bootstrap_pr_snapshot(fresh) != _bootstrap_pr_snapshot(pr)
+            or fresh.get("head") != pr.get("head") or fresh.get("base") != pr.get("base")):
+        return False, "verification PR identity or evidence metadata changed while checking required contexts"
+    return True, f"all required contexts and independent peer PASS/release verified on PR #{pr_number} exact head {head}"
 
 
 def _check_bootstrap_contexts(repo: str, pr_number: int) -> tuple[bool, str]:
-    """Prove exact-head CI and an eligible non-author reviewer before bootstrap protection."""
+    """Prove exact-head CI, released peer PASS and owner disposition before bootstrap."""
     pr = github_api.api(repo, f"pulls/{pr_number}")
     base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
     head_info = pr.get("head") if isinstance(pr.get("head"), dict) else {}
@@ -207,8 +204,9 @@ def _check_bootstrap_contexts(repo: str, pr_number: int) -> tuple[bool, str]:
             or (base_repo.get("full_name") or "").lower() != repo.lower()
             or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
             or not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
-            or not isinstance(author, str) or not author or author.strip() != author):
-        return False, "bootstrap verification PR must be open, non-draft, target this repository's main, and have exact head/base and author identities"
+            or not isinstance(author, str) or not author or author.strip() != author
+            or type(pr.get("changed_files")) is not int or not 0 < pr["changed_files"] < 3000):
+        return False, "bootstrap verification PR must be open, non-draft, target this repository's main, and have exact head/base, author and changed-file count below 3,000"
     latest = github_api.latest_check_results(github_api.check_runs(repo, head))
     for name in ("verify", "pr-check"):
         run = latest.get(name)
@@ -217,23 +215,30 @@ def _check_bootstrap_contexts(repo: str, pr_number: int) -> tuple[bool, str]:
                 or run.get("status") != "completed" or run.get("conclusion") != "success"):
             return False, f"bootstrap required context {name} is missing or not successful on exact PR head {head}"
 
-    reviewers_ok, reviewers_detail = _check_bootstrap_reviewers(repo, pr)
-    if not reviewers_ok:
-        return False, reviewers_detail
-
-    fresh = github_api.api(repo, f"pulls/{pr_number}")
-    if _bootstrap_pr_snapshot(fresh) != _bootstrap_pr_snapshot(pr):
-        return False, "bootstrap verification PR head, base, author or changed-file count changed while checking reviewers"
-    if _bootstrap_main_sha(repo) != base_sha:
-        return False, "main advanced while checking bootstrap reviewers; retry with a PR based on current main"
-    return True, f"bootstrap verify and pr-check contexts plus non-author reviewer eligibility exist on PR #{pr_number} exact head {head}: {reviewers_detail}"
+    try:
+        if _bootstrap_main_sha(repo) != base_sha:
+            return False, "verification PR base SHA is stale; it must equal current main before bootstrap"
+        protected_ok, _, protected_detail = protected_path_review.evaluate(repo, pr)
+        if not protected_ok:
+            return False, f"bootstrap protected-path disposition is not ready: {protected_detail}"
+        if pr_evidence.peer_verification(repo, pr) is None:
+            return False, "bootstrap verification PR lacks exact-head independent peer PASS and ClaimBot release"
+        fresh = github_api.api(repo, f"pulls/{pr_number}")
+        if _bootstrap_pr_snapshot(fresh) != _bootstrap_pr_snapshot(pr):
+            return False, "bootstrap verification PR identity or evidence metadata changed while checking evidence"
+        if _bootstrap_main_sha(repo) != base_sha:
+            return False, "main advanced while checking bootstrap evidence; retry with a PR based on current main"
+        return True, (f"bootstrap verify and pr-check contexts, independent peer PASS/release and "
+                      f"protected-path disposition exist on PR #{pr_number} exact head {head}")
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, github_api.GitHubError) as error:
+        return False, f"bootstrap evidence preflight could not verify peer or protected-path disposition: {error}"
 
 
 def _bootstrap_main_sha(repo: str) -> str:
     value = github_api.api(repo, "git/ref/heads/main")
     sha = (value.get("object") or {}).get("sha")
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise ValueError("GitHub did not return an exact current main SHA for bootstrap reviewer validation")
+        raise ValueError("GitHub did not return an exact current main SHA for bootstrap evidence validation")
     return sha
 
 
@@ -245,100 +250,8 @@ def _bootstrap_pr_snapshot(pr: dict[str, Any]) -> tuple[Any, ...]:
     return (
         pr.get("number"), pr.get("state"), pr.get("draft"), head.get("sha"),
         base.get("ref"), base.get("sha"), base_repo.get("full_name"),
-        user.get("login"), pr.get("changed_files"),
+        user.get("login"), pr.get("changed_files"), pr.get("body"), pr.get("labels"),
     )
-
-
-def _check_bootstrap_reviewers(repo: str, pr: dict[str, Any]) -> tuple[bool, str]:
-    """Require a non-author writer and an eligible individual CODEOWNER for every protected path."""
-    try:
-        number = pr["number"]
-        author = pr["user"]["login"]
-        base_sha = pr["base"]["sha"]
-        changed_files = pr["changed_files"]
-        if (type(number) is not int or not isinstance(author, str) or not author or author.strip() != author
-                or not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
-                or type(changed_files) is not int or not 0 < changed_files < 3000):
-            return False, "bootstrap reviewer preflight requires exact PR author/base and a complete changed-file count below 3,000"
-
-        main_sha = _bootstrap_main_sha(repo)
-        if base_sha != main_sha:
-            return False, "verification PR base SHA is stale; it must equal current main before bootstrap"
-
-        codeowners_text = protected_path_review._current_codeowners(repo, base_sha)
-        files = github_api.pages(repo, f"pulls/{number}/files?per_page=100")
-        if not isinstance(files, list) or not files or len(files) >= 3000 or len(files) != changed_files:
-            return False, "GitHub changed-file list is incomplete or exceeds the 3,000-file cap"
-
-        paths: list[str] = []
-        seen: set[str] = set()
-        for item in files:
-            if not isinstance(item, dict):
-                return False, "GitHub changed-file list contains a malformed entry"
-            filename = item.get("filename")
-            status = item.get("status")
-            if not protected_path_review._valid_path(filename) or filename in seen:
-                return False, "GitHub changed-file list contains an invalid or duplicate path"
-            if status not in {"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"}:
-                return False, "GitHub changed-file list omitted a recognized file status"
-            seen.add(filename)
-            paths.append(filename)
-            previous = item.get("previous_filename")
-            if status in {"renamed", "copied"} and previous is None:
-                return False, "GitHub rename/copy omitted its original filename"
-            if previous is not None:
-                if not protected_path_review._valid_path(previous):
-                    return False, "GitHub rename/copy original filename is malformed"
-                paths.append(previous)
-
-        owners_by_path = protected_path_review.owners_for_paths(paths, codeowners_text)
-        collaborators = github_api.pages(repo, "collaborators?affiliation=all&per_page=100")
-        if not isinstance(collaborators, list):
-            return False, "GitHub collaborator response is malformed"
-        seen_logins: set[str] = set()
-        write_users: set[str] = set()
-        for collaborator in collaborators:
-            if not isinstance(collaborator, dict):
-                return False, "GitHub collaborator response contains a malformed entry"
-            login = collaborator.get("login")
-            user_id = collaborator.get("id")
-            kind = collaborator.get("type")
-            permissions = collaborator.get("permissions")
-            if (not isinstance(login, str) or not login or login.strip() != login
-                    or type(user_id) is not int or user_id <= 0 or kind not in {"User", "Bot"}
-                    or not isinstance(permissions, dict)
-                    or any(type(permissions.get(key)) is not bool for key in ("push", "maintain", "admin"))):
-                return False, "GitHub collaborator identity or write permissions are malformed/incomplete"
-            normalized = login.lower()
-            if normalized in seen_logins:
-                return False, "GitHub collaborator response contains duplicate login identities"
-            seen_logins.add(normalized)
-            if kind == "User" and normalized != author.lower() and any(
-                permissions[key] is True for key in ("push", "maintain", "admin")
-            ):
-                write_users.add(normalized)
-
-        if not write_users:
-            return False, "no non-author human collaborator has repository write access to approve the bootstrap PR"
-
-        protected = {path: owners for path, owners in owners_by_path.items() if owners}
-        for path, owners in protected.items():
-            eligible = [owner[1:].lower() for owner in owners
-                        if owner.startswith("@") and "/" not in owner[1:]
-                        and owner[1:].lower() in write_users]
-            if not eligible:
-                return False, (
-                    f"protected path {path} has no non-author write-enabled individual CODEOWNER; "
-                    "add a trusted write collaborator to base CODEOWNERS before bootstrap"
-                )
-
-        if _bootstrap_main_sha(repo) != main_sha:
-            return False, "main advanced during bootstrap reviewer eligibility checks"
-        detail = (f"{len(write_users)} non-author write collaborator(s); "
-                  f"{len(protected)} protected changed path(s) have eligible non-author CODEOWNER(s)")
-        return True, detail
-    except (ValueError, KeyError, TypeError, AttributeError, github_api.GitHubError) as error:
-        return False, f"bootstrap reviewer preflight could not verify CODEOWNERS, changed files or collaborators: {error}"
 
 
 def _settings_match(repo_data: dict[str, Any]) -> bool:
@@ -377,15 +290,26 @@ def _ensure_workflow_permissions(repo: str, token: str | None, *, apply: bool) -
 def _protection_matches(actual: dict[str, Any], expected_policy: dict[str, Any]) -> bool:
     if not isinstance(actual, dict):
         return False
+    # A PUT replaces classic protection. Do not silently drop controls outside
+    # our policy, including stricter rules installed by the owner.
+    optional_controls = {"required_linear_history", "required_signatures", "block_creations"}
+    if set(actual) - set(expected_policy) - optional_controls - {"url"}:
+        return False
+    for key in optional_controls & actual.keys():
+        control = actual[key]
+        if (not isinstance(control, dict) or control.get("enabled") is not False
+                or set(control) - {"enabled", "url"}):
+            return False
     checks = actual.get("required_status_checks") or {}
     expected_checks = expected_policy["required_status_checks"]
-    if not isinstance(checks, dict) or checks.get("strict") is not True:
+    if (not isinstance(checks, dict) or checks.get("strict") is not True
+            or set(checks) - {"strict", "checks", "contexts", "url", "contexts_url"}):
         return False
     actual_checks = checks.get("checks")
     expected_checks_list = expected_checks.get("checks") or []
     if not isinstance(actual_checks, list) or any(
         not isinstance(item, dict) or not isinstance(item.get("context"), str) or
-        type(item.get("app_id")) is not int for item in actual_checks
+        type(item.get("app_id")) is not int or set(item) - {"context", "app_id"} for item in actual_checks
     ):
         return False
     normalized_actual = sorted(
@@ -402,7 +326,7 @@ def _protection_matches(actual: dict[str, Any], expected_policy: dict[str, Any])
                 "allow_fork_syncing"):
         expected = expected_policy[key]
         current = actual.get(key)
-        if isinstance(current, dict):
+        if isinstance(current, dict) and not set(current) - {"enabled", "url"}:
             current_value = current.get("enabled")
         else:
             return False
@@ -416,11 +340,16 @@ def _protection_matches(actual: dict[str, Any], expected_policy: dict[str, Any])
         current = reviews.get(key)
         if type(current) is not type(value) or current != value:
             return False
-    bypass = reviews.get("bypass_pull_request_allowances", {})
-    if not isinstance(bypass, dict) or any(
-        not isinstance(bypass.get(key, []), list) or bypass.get(key, []) for key in ("users", "teams", "apps")
-    ) or set(bypass) - {"users", "teams", "apps", "url", "users_url", "teams_url", "apps_url"}:
+    review_metadata = {"url", "bypass_pull_request_allowances", "dismissal_restrictions"}
+    if set(reviews) - set(expected_reviews) - review_metadata:
         return False
+    for key in ("bypass_pull_request_allowances", "dismissal_restrictions"):
+        allowances = reviews.get(key, {})
+        if not isinstance(allowances, dict) or any(
+            not isinstance(allowances.get(kind, []), list) or allowances.get(kind, [])
+            for kind in ("users", "teams", "apps")
+        ) or set(allowances) - {"users", "teams", "apps", "url", "users_url", "teams_url", "apps_url"}:
+            return False
     if actual.get("restrictions") is not None:
         return False
     return True
@@ -495,6 +424,21 @@ def _disable_auto_merge(repo: str) -> None:
         ) from error
 
 
+def _require_protected_branches(repo: str, expected: set[str], token: str | None) -> None:
+    """Prove main is the only branch that can receive protected environment secrets."""
+    branches = github_api.pages(repo, "branches?per_page=100", token=token)
+    if not isinstance(branches, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("name"), str)
+        or not item["name"] or type(item.get("protected")) is not bool for item in branches
+    ):
+        raise ValueError("Malformed repository branch inventory; refusing bootstrap")
+    names = [item["name"] for item in branches]
+    if "main" not in names or len(names) != len(set(names)):
+        raise ValueError("Repository branch inventory is incomplete or ambiguous")
+    if {item["name"] for item in branches if item["protected"]} != expected:
+        raise ValueError("Unexpected protected branches; main must be the sole protected deployment branch after bootstrap")
+
+
 def emergency_disable_merges(repo: str) -> dict[str, bool]:
     """Owner-operated outage brake; needs local repo admin, never an Actions secret."""
     if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
@@ -518,6 +462,16 @@ def emergency_disable_merges(repo: str) -> dict[str, bool]:
         raise ValueError("Emergency merge brake did not converge; disable every merge method in repository settings")
     print(json.dumps({"emergency_merge_brake": "enabled", "settings": disabled}, indent=2, sort_keys=True))
     return disabled
+
+
+def _require_active_coordinator(repo: str) -> None:
+    """Local owner preflight: stale publisher statuses are not activation proof."""
+    mode = github_api.api(repo, "actions/variables/GOVERNANCE_ROLLOUT_MODE")
+    workflow = github_api.api(repo, "actions/workflows/governance-status-publisher.yml")
+    if (mode.get("name") != "GOVERNANCE_ROLLOUT_MODE" or mode.get("value") != "active"
+            or workflow.get("path") != ".github/workflows/governance-status-publisher.yml"
+            or workflow.get("state") != "active"):
+        raise ValueError("Full policy requires the enabled coordinator in active rollout mode")
 
 
 def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -> dict[str, Any]:
@@ -561,34 +515,37 @@ def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -
     protection = _get_protection(repo, producer_read_token)
     if protection is None and apply:
         # One-way bootstrap for the current unprotected main: keep Native
-        # Auto-Merge off and require Actions CI plus an independent CODEOWNER
-        # approval before any dedicated App status is trusted.
+        # Auto-Merge off. The owner must freeze all merges until the dedicated
+        # App-bound final protection is verified.
         if verify_pr is None:
             raise ValueError(
-                "Bootstrap requires --verify-pr for an open PR proving the exact-head verify and pr-check contexts"
+                "Bootstrap requires --verify-pr for an open PR proving exact-head CI, independent peer PASS/release and protected-path disposition"
             )
         if repo_data.get("default_branch") != "main":
             raise ValueError("Bootstrap requires main to be the repository default branch")
         contexts_ok, contexts_detail = _check_bootstrap_contexts(repo, verify_pr)
         if not contexts_ok:
             raise ValueError(f"Bootstrap required contexts are not ready: {contexts_detail}")
-        # Reviewer eligibility is a read-only preflight. Do not write even the
-        # Actions token policy until the verify PR can receive the required
-        # non-author approval and CODEOWNER review.
+        _require_protected_branches(repo, set(), producer_read_token)
+        # Complete the independent review and protected-path evidence preflight
+        # before any policy write, apart from the early Auto-Merge brake.
         workflow_permissions = _ensure_workflow_permissions(repo, producer_read_token, apply=apply)
         if repo_data["allow_auto_merge"]:
             _disable_auto_merge(repo)
+        if _active_rulesets(repo, producer_read_token) or _get_protection(repo, producer_read_token) is not None:
+            raise ValueError("Protection changed during bootstrap; refusing to overwrite it")
         github_api.api(repo, "branches/main/protection", method="PUT",
                        body=_bootstrap_protection_payload())
         bootstrapped = _get_protection(repo, producer_read_token)
         if not _bootstrap_protection_match(bootstrapped):
             raise ValueError("Exact temporary main bootstrap protection could not be verified")
+        _require_protected_branches(repo, {"main"}, producer_read_token)
         result = {
             "bootstrap_applied": True,
             "bootstrap_policy": _bootstrap_protection_payload(),
             "native_auto_merge_enabled": False,
             "bootstrap_verification": contexts_detail,
-            "next_step": "Configure the dedicated publisher environment/App, run the publisher on main, then upgrade this exact bootstrap policy.",
+            "next_step": "Freeze all merges. Configure the dedicated publisher environment/App, run the publisher on main, then upgrade this exact bootstrap policy.",
         }
         print(json.dumps(result, indent=2, sort_keys=True))
         return result
@@ -657,6 +614,7 @@ def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -
             raise ValueError(
                 "Full policy upgrade would weaken existing bootstrap review requirements; refusing to update main protection"
             )
+    _require_active_coordinator(repo)
     if (_settings_match(repo_data) and protection
             and _protection_match(protection, producer_identity["app_id"])):
         result["already_configured"] = True
@@ -687,8 +645,10 @@ def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -
             or not _protection_match(_get_protection(repo, producer_read_token), producer_identity["app_id"])
             or not _check_contexts(repo, verify_pr)[0]):
         raise ValueError("Protection, producer isolation or verification contexts changed before enablement")
+    _require_active_coordinator(repo)
     try:
         github_api.api(repo, "", method="PATCH", body={"allow_auto_merge": True})
+        _require_active_coordinator(repo)
         if (not _settings_match(github_api.api(repo, ""))
                 or not _protection_match(_get_protection(repo, producer_read_token), producer_identity["app_id"])
                 or _active_rulesets(repo, producer_read_token)

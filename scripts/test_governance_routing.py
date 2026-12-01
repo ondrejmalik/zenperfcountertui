@@ -40,10 +40,21 @@ def grant(role, token, seconds):
 
 
 def release_run(seconds, run_id=41):
-    return {"id": run_id, "workflow_id": 4321, "event": "schedule", "conclusion": "success",
+    return {"id": run_id, "workflow_id": 4321, "run_attempt": 1, "event": "schedule", "conclusion": "success",
             "path": ".github/workflows/governance-status-publisher.yml", "head_branch": "main",
             "repository": {"full_name": REPO}, "head_sha": HEAD, "actor": BOT,
             "created_at": stamp(seconds), "run_started_at": stamp(seconds + 1), "updated_at": stamp(seconds + 5)}
+
+
+def command_job(run, *, name="reconcile", begin=None, end=None, conclusion="success", attempt=1):
+    begin = begin or run["run_started_at"]
+    end = end or run["updated_at"]
+    return {"id": run["id"] * 10 + attempt, "run_id": run["id"], "run_attempt": attempt,
+            "head_sha": run["head_sha"], "name": name, "status": "completed", "conclusion": conclusion,
+            "started_at": begin, "completed_at": end,
+            "steps": [{"name": ("Recover every durable ClaimBot command" if name == "reconcile"
+                                else "Reconcile commands without authorizing any merge"),
+                       "status": "completed", "conclusion": conclusion, "started_at": begin, "completed_at": end}]}
 
 
 def processed(seconds, source):
@@ -140,6 +151,9 @@ class RoutingRegressionTests(unittest.TestCase):
                 return runs
             if endpoint.startswith("actions/workflows/claim-command.yml/runs"):
                 return []
+            if "/jobs?" in endpoint:
+                run_id = int(endpoint.split("/")[2])
+                return [command_job(run) for run in runs if run["id"] == run_id]
             raise AssertionError(endpoint)
 
         def reconcile():
@@ -371,6 +385,68 @@ class RetirementEvidenceTests(unittest.TestCase):
 
 
 class ReceiptRegressionTests(unittest.TestCase):
+    def setUp(self):
+        def pages(_repo, endpoint, **_kwargs):
+            if "/jobs?" not in endpoint:
+                raise AssertionError(endpoint)
+            run_id = int(endpoint.split("/")[2])
+            return [command_job(release_run(13 if run_id == 41 else 31, run_id))]
+        mock = patch.object(github_api, "pages", side_effect=pages)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_overlapping_run_windows_only_actual_command_steps_prove_release(self):
+        current = pr("needs-review")
+        source = comment(12, "/unclaim review-session-123")
+        comments = [grant("review", "review-session-123", 10),
+                    comment(11, f"🤖 Agent: Peer Verifier\nVerification: PASS\nHead: {HEAD}\nSession: review-session-123"),
+                    source, started(14, source), processed(16, source)]
+        runs = [release_run(13), {**release_run(13, 42), "updated_at": stamp(40)},
+                {**release_run(13, 99), "updated_at": stamp(40)}]
+        jobs = {41: [command_job(runs[0], begin=stamp(14), end=stamp(17))],
+                42: [command_job(runs[1], begin=stamp(30), end=stamp(35))],
+                99: [command_job(runs[2], conclusion="skipped")]}
+        def verify():
+            with patch.object(github_api, "pages", side_effect=lambda r, e, **kw: jobs[int(e.split("/")[2])]):
+                return pr_evidence.peer_verification(REPO, current, comments=comments, claim_runs=runs,
+                                                     claim_timeline=[removal("review", 15)])
+        self.assertEqual(verify().release_run_id, 41)
+        jobs[42] = [command_job(runs[1], begin=stamp(14), end=stamp(17))]
+        self.assertIsNone(verify())  # genuinely ambiguous executed jobs
+        jobs[42] = [command_job(runs[1], begin=stamp(30), end=stamp(35))]
+        jobs[41][0]["steps"][0]["conclusion"] = "skipped"
+        self.assertIsNone(verify())
+        jobs[41] = [command_job(runs[0], begin=stamp(14), end=stamp(17), name="maintenance")]
+        self.assertIsNone(verify())  # maintenance cannot be a scheduled run
+        runs[0].update(event="workflow_dispatch", actor={"login": "owner"}, triggering_actor={"login": "owner"})
+        self.assertEqual(verify().release_run_id, 41)
+        runs[0]["triggering_actor"] = {"login": "other"}
+        self.assertIsNone(verify())
+
+    def test_historical_attempt_and_mismatched_job_metadata(self):
+        original = {**release_run(13), "event": "workflow_dispatch",
+                    "actor": {"login": "owner"}, "triggering_actor": {"login": "owner"}}
+        latest = {**original, "run_attempt": 2, "run_started_at": stamp(30),
+                  "updated_at": stamp(40), "triggering_actor": {"login": "other"}}
+        job = command_job(original, begin=stamp(14), end=stamp(17), name="maintenance")
+        bounds = pr_evidence._publisher_run_bounds(REPO, latest)
+        with patch.object(github_api, "pages", return_value=[job]), \
+             patch.object(github_api, "api", return_value=original) as api:
+            self.assertEqual(len(pr_evidence._publisher_job_intervals(REPO, latest, bounds)), 1)
+            api.assert_called_once_with(REPO, f"actions/runs/{latest['id']}/attempts/1")
+        for invalid in ({**job, "run_id": 0}, {**job, "head_sha": BASE},
+                        {**job, "run_attempt": 3}):
+            with self.subTest(job=invalid), patch.object(github_api, "pages", return_value=[invalid]):
+                with self.assertRaises(github_api.GitHubError):
+                    pr_evidence._publisher_job_intervals(REPO, latest, bounds)
+        with patch.object(github_api, "pages", return_value=[job]), \
+             patch.object(github_api, "api", return_value={**original, "head_sha": BASE}):
+            with self.assertRaises(github_api.GitHubError):
+                pr_evidence._publisher_job_intervals(REPO, latest, bounds)
+        with patch.object(github_api, "pages", side_effect=github_api.GitHubError("unavailable")):
+            with self.assertRaises(github_api.GitHubError):
+                pr_evidence._publisher_job_intervals(REPO, latest, bounds)
+
     def test_successful_workflow_without_bot_label_removal_is_not_release(self):
         current = pr("needs-review")
         comments = [
