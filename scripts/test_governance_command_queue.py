@@ -681,6 +681,27 @@ class DurableClaimCommandQueueTests(unittest.TestCase):
         self.assertEqual(started, datetime(2026, 11, 30, tzinfo=timezone.utc))
         api.assert_called_once_with("owner/repo", "actions/runs/123")
 
+    def test_review_merge_ref_cannot_recover_commands_but_main_relay_can(self):
+        environment = {
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/governance-status-publisher.yml@refs/heads/main",
+            "GITHUB_RUN_ID": "123",
+        }
+        run = {"id": 123, "workflow_id": 4321, "path": ".github/workflows/governance-status-publisher.yml",
+               "status": "in_progress", "repository": {"full_name": "owner/repo"},
+               "head_sha": "a" * 40, "event": "workflow_run", "run_started_at": "2026-11-30T00:00:00Z"}
+        with patch.dict("os.environ", environment, clear=False), \
+             patch.object(github_api, "api", return_value=run):
+            self.assertEqual(command_queue._current_run_start("owner/repo"), datetime(2026, 11, 30, tzinfo=timezone.utc))
+            for event in ("pull_request_review", "pull_request_review_comment"):
+                with self.subTest(event=event):
+                    run["event"] = event
+                    with self.assertRaisesRegex(github_api.GitHubError, "trusted main-branch coordinator"):
+                        command_queue._current_run_start("owner/repo")
+                    with patch.dict("os.environ", {"GITHUB_REF": "refs/pull/71/merge"}):
+                        with self.assertRaisesRegex(github_api.GitHubError, "consolidated publisher"):
+                            command_queue._current_run_start("owner/repo")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -298,6 +298,37 @@ class PeerEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence.token, "review-token-123")
         self.assertEqual(evidence.release_run_id, 44)
 
+    def test_durable_release_is_bound_to_source_not_coordinator_trigger_actor(self):
+        for event in ("issue_comment", "workflow_run"):
+            with self.subTest(event=event):
+                pr, comments, runs = review_comments()
+                runs[0].update(event=event, actor={"login": "another-maintainer"})
+                evidence = pr_evidence.peer_verification("owner/repo", pr, comments=comments, claim_runs=runs)
+                self.assertIsNotNone(evidence)
+                self.assertEqual(evidence.release_comment_id, 3)
+                self.assertEqual(evidence.release_run_id, 44)
+                comments[2]["user"] = {"login": "another-maintainer"}
+                self.assertIsNone(pr_evidence.peer_verification("owner/repo", pr, comments=comments, claim_runs=runs))
+
+    def test_direct_review_events_and_off_main_dispatch_cannot_prove_durable_release(self):
+        for event, branch in (("pull_request_review", "feature"),
+                              ("pull_request_review_comment", "feature"),
+                              ("workflow_dispatch", "feature"),
+                              ("push", "feature")):
+            with self.subTest(event=event):
+                pr, comments, runs = review_comments()
+                runs[0].update(event=event, head_branch=branch)
+                self.assertIsNone(pr_evidence.peer_verification("owner/repo", pr, comments=comments, claim_runs=runs))
+
+    def test_legacy_direct_claimbot_release_still_requires_claimant_as_actor(self):
+        pr, comments, runs = review_comments()
+        comments.pop()  # Legacy runs do not emit a durable queue receipt.
+        runs[0].update(path=pr_evidence.LEGACY_CLAIM_WORKFLOW, event="issue_comment",
+                       display_title=pr["title"], actor={"login": "reviewer"})
+        self.assertIsNotNone(pr_evidence.peer_verification("owner/repo", pr, comments=comments, claim_runs=runs))
+        runs[0]["actor"] = {"login": "another-maintainer"}
+        self.assertIsNone(pr_evidence.peer_verification("owner/repo", pr, comments=comments, claim_runs=runs))
+
     def test_changed_head_or_same_implementation_token_is_rejected(self):
         pr, comments, runs = review_comments()
         pr["head"]["sha"] = SHA_B
@@ -1005,11 +1036,32 @@ class WorkflowContractTests(unittest.TestCase):
         write_permission = re.compile(r"(?m)^\s+(?:contents|issues|pull-requests|checks|statuses|actions|administration):\s*write\s*$")
         for workflow in workflows.glob("*.yml"):
             source = workflow.read_text(encoding="utf-8")
-            if re.search(r"(?m)^\s*pull_request:\s*$", source) and write_permission.search(source):
+            if re.search(r"(?m)^\s*pull_request(?:_review(?:_comment)?)?:\s*$", source) and write_permission.search(source):
                 self.fail(f"{workflow.name} executes PR-controlled workflow YAML with a write permission")
             if re.search(r"(?m)^\s*pull_request_target:", source) and write_permission.search(source):
                 self.assertIn("ref: main", source, workflow.name)
                 self.assertIn("persist-credentials: false", source, workflow.name)
+
+    def test_review_event_signal_only_wakes_main_coordinator(self):
+        workflows = ROOT / ".github/workflows"
+        signal = (workflows / "governance-review-signal.yml").read_text(encoding="utf-8")
+        publisher = (workflows / "governance-status-publisher.yml").read_text(encoding="utf-8")
+        self.assertIn("name: Governance review event signal", signal)
+        self.assertIn("pull_request_review:\n    types: [submitted, edited, dismissed]", signal)
+        self.assertIn("pull_request_review_comment:\n    types: [created, edited, deleted]", signal)
+        self.assertRegex(signal, r"(?m)^permissions: \{\}$")
+        self.assertEqual(re.findall(r"(?m)^\s*- run: (.+)$", signal), ['"true"'])
+        self.assertNotRegex(signal, r"(?m)^\s*(?:-\s+)?(?:uses|environment|env|permissions|with|outputs):\s*[^\n]*\S(?<!\{\})$")
+        self.assertNotIn("${{", signal)
+        self.assertNotRegex(publisher, r"(?m)^\s*pull_request_review(?:_comment)?:\s*$")
+        self.assertIn("workflows: [checks, pr-check, Governance review event signal]", publisher)
+        self.assertIn("types: [completed]", publisher)
+        self.assertIn("github.ref == 'refs/heads/main' &&", publisher)
+        self.assertIn("github.workflow_ref == format('{0}/.github/workflows/governance-status-publisher.yml@refs/heads/main', github.repository) &&", publisher)
+        self.assertIn("(github.event_name != 'workflow_dispatch' ||", publisher)
+        self.assertIn("(github.actor == github.repository_owner && github.triggering_actor == github.repository_owner))", publisher)
+        self.assertNotIn("github.event.workflow_run.", publisher)
+        self.assertNotIn("download-artifact", publisher)
 
     def test_release_build_is_read_only_and_trusted_publisher_never_executes_artifacts(self):
         workflows = ROOT / ".github" / "workflows"

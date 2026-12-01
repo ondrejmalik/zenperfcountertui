@@ -6,10 +6,6 @@ on:
   pull_request_target:
     types: [opened, edited, closed, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
     branches: [main]
-  pull_request_review:
-    types: [submitted, edited, dismissed]
-  pull_request_review_comment:
-    types: [created, edited, deleted]
   issue_comment:
     types: [created, edited, deleted]
   milestone:
@@ -17,7 +13,9 @@ on:
   push:
     branches: [main]
   workflow_run:
-    workflows: [checks, pr-check]
+    # Review events run on PR merge refs. Their unprivileged signal workflow
+    # wakes this default-branch coordinator without passing executable data.
+    workflows: [checks, pr-check, Governance review event signal]
     types: [completed]
   schedule:
     # Every surviving run drains the durable command log and reconciles live
@@ -49,9 +47,11 @@ concurrency:
 jobs:
   reconcile:
     if: >-
-      github.event_name != 'workflow_dispatch' ||
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == format('{0}/.github/workflows/governance-status-publisher.yml@refs/heads/main', github.repository) &&
+      (github.event_name != 'workflow_dispatch' ||
       inputs.bootstrap_current_stage != true ||
-      (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner)
+      (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: governance-status-publisher

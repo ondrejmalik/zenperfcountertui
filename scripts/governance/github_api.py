@@ -19,6 +19,11 @@ GITHUB_ACTIONS_APP_ID = 15368
 GITHUB_ACTIONS_BOT_LOGIN = "github-actions[bot]"
 GITHUB_ACTIONS_BOT_ID = 41898282
 
+PUBLISHER_RUN_EVENTS = frozenset({
+    "issue_comment", "schedule", "workflow_dispatch", "workflow_run", "push",
+    "issues", "pull_request_target", "milestone",
+})
+
 # These names are deliberately fixed: readiness must be proven from the
 # dedicated environment's live metadata, never from a caller-supplied flag.
 STATUS_PUBLISHER_ENVIRONMENT = "governance-status-publisher"

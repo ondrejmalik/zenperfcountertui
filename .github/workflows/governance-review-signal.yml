@@ -1,0 +1,19 @@
+name: Governance review event signal
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+# This workflow can run from a PR merge ref. Its completion is only a wake-up
+# signal; the trusted coordinator re-fetches live state and consumes no data
+# from this workflow. Never check out code or grant permissions here.
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: "true"

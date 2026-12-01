@@ -82,12 +82,17 @@ governance coordinator and the only publisher of governance commit-status
 contexts. It handles `issues` opened/edited/closed/reopened/labeled/unlabeled/
 milestoned/demilestoned; `pull_request_target`
 opened/edited/closed/reopened/synchronize/ready_for_review/converted_to_draft/
-labeled/unlabeled; review submitted/edited/dismissed; review-comment and
-issue-comment created/edited/deleted; milestone created/edited/closed/opened/
-deleted; pushes to `main`; completion of the `checks` and `pr-check`
-workflows; manual dispatch; and the five-minute schedule `*/5 * * * *`.
-Every trigger
-enters the same Actions concurrency group, `agent-queue-claims`, with
+labeled/unlabeled; issue-comment created/edited/deleted; milestone created/
+edited/closed/opened/deleted; pushes to `main`; completion of the `checks`,
+`pr-check`, and `Governance review event signal` workflows; manual dispatch;
+and the five-minute schedule `*/5 * * * *`.
+Review submitted/edited/dismissed and review-comment created/edited/deleted
+events run on PR merge refs. The separate `governance-review-signal.yml`
+workflow has no permissions, checkout, secrets, or artifacts. Its completion
+wakes the default-branch publisher through `workflow_run`. The publisher job
+requires the exact main ref and main workflow definition, and never consumes
+relay outputs or executes PR code. Every coordinator trigger enters the same
+Actions concurrency group, `agent-queue-claims`, with
 `cancel-in-progress: false`.
 
 GitHub concurrency allows one running and one pending run; a later event may
@@ -98,6 +103,10 @@ then reconciles current live state. A command created after the current run
 started is left for a later event or scheduled drain. The scheduled run repeats
 this recovery every five minutes, including after a superseded or interrupted
 run. Never assume that Actions events are delivered as a FIFO command queue.
+For durable release evidence, the source comment, digest, bot receipt, and
+bot label removal identify the release; the coordinator's triggering actor
+may differ from the claimant. Historical direct ClaimBot runs retain their
+actor-binding requirement.
 
 Treat command comments as append-only records: post the recognized command as
 the complete comment body and never edit or delete it. The recovery scan

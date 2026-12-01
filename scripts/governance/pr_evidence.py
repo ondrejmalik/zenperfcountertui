@@ -264,8 +264,9 @@ def _release_evidence(repo: str, pr: dict[str, Any], comments: list[dict[str, An
                         not release_time <= run_created <= release_time + timedelta(minutes=2)):
                     continue
             else:
-                # A queue receipt binds this exact source comment to the
-                # successful coordinator run, including scheduled recovery.
+                # The durable queue can drain a command on another actor's
+                # event. Bind the release to its source and bot receipt, not
+                # the unrelated actor who woke the coordinator.
                 repository = run.get("repository")
                 actor_info = run.get("actor")
                 repository_name = repository.get("full_name") if isinstance(repository, dict) else None
@@ -276,12 +277,9 @@ def _release_evidence(repo: str, pr: dict[str, Any], comments: list[dict[str, An
                         type(run.get("workflow_id")) is not int or
                         not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha) or
                         not isinstance(actor, str) or not actor.strip() or
-                        (run.get("event") == "issue_comment" and actor.lower() != claim.actor.lower()) or
-                        run.get("event") not in {
-                            "issue_comment", "schedule", "workflow_dispatch", "workflow_run", "push",
-                            "issues", "pull_request_target", "pull_request_review",
-                            "pull_request_review_comment", "milestone",
-                        }):
+                        run.get("event") not in github_api.PUBLISHER_RUN_EVENTS or
+                        (run.get("event") not in {"pull_request_target", "workflow_run"} and
+                         run.get("head_branch") != "main")):
                     continue
                 try:
                     receipt_time = _time(queue_receipts[0])

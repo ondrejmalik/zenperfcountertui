@@ -245,15 +245,11 @@ def _current_run_start(repo: str) -> datetime | None:
     run = github_api.api(repo, f"actions/runs/{int(run_id)}")
     repository = run.get("repository") if isinstance(run.get("repository"), dict) else {}
     head_sha = run.get("head_sha")
-    allowed_events = {
-        "issue_comment", "schedule", "workflow_dispatch", "workflow_run", "push", "issues",
-        "pull_request_target", "pull_request_review", "pull_request_review_comment", "milestone",
-    }
     if (run.get("id") != int(run_id) or run.get("path") != ".github/workflows/governance-status-publisher.yml"
             or type(run.get("workflow_id")) is not int or run.get("status") != "in_progress"
             or repository.get("full_name", "").lower() != repo.lower()
             or not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
-            or run.get("event") not in allowed_events):
+            or run.get("event") not in github_api.PUBLISHER_RUN_EVENTS):
         raise github_api.GitHubError("Current workflow run does not match the trusted main-branch coordinator")
     return _time(run.get("run_started_at"))
 

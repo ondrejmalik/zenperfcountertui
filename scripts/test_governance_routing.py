@@ -119,7 +119,9 @@ class RoutingRegressionTests(unittest.TestCase):
             comment(3, "/unclaim fix-session-123"),
         ]
         comments.append(processed(7, comments[-1]))
-        runs = [release_run(4)]
+        # A later comment from another maintainer wakes the durable queue.
+        # Its release of the original fix command still restores review routing.
+        runs = [{**release_run(4), "event": "issue_comment", "actor": {"login": "another-maintainer"}}]
         timeline = [removal("fix", 6)]
 
         def pages(_repo, endpoint, **_kwargs):
@@ -157,7 +159,7 @@ class RoutingRegressionTests(unittest.TestCase):
                 comment(12, "/unclaim review-session-123"),
             ])
             comments.append(processed(16, comments[-1]))
-            runs.append(release_run(13, 42))
+            runs.append({**release_run(13, 42), "event": "workflow_run"})
             timeline.append(removal("review", 15))
             result = reconcile()
             self.assertFalse(claim_command.queue_contains(result, "review", "7"))
