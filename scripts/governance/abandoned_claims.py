@@ -129,6 +129,26 @@ def recover(repo: str, entries: list[dict[str, Any]]) -> None:
         print(f"abandoned-claims: released historical closed issue #{number}")
 
 
+def _require_disabled_auto_merge(repo: str) -> None:
+    settings = github_api.api(repo, "")
+    if "allow_auto_merge" in settings:
+        if settings["allow_auto_merge"] is not False:
+            raise ValueError("Maintenance requires disabled Auto-Merge")
+        return
+    # Restricted installation tokens can omit repository settings from REST.
+    # Query the equivalent GraphQL field with the SAME read-only credential.
+    # Missing, inaccessible or contradictory data never means disabled.
+    owner, name = repo.split("/", 1)
+    query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){nameWithOwner autoMergeAllowed}}"
+    result = json.loads(github_api.gh("api", "graphql", "-f", f"query={query}",
+                                      "-f", f"owner={owner}", "-f", f"name={name}"))
+    data = result.get("data") if isinstance(result, dict) and not result.get("errors") else None
+    repository = data.get("repository") if isinstance(data, dict) else None
+    if (not isinstance(repository, dict) or repository.get("nameWithOwner") != repo
+            or repository.get("autoMergeAllowed") is not False):
+        raise ValueError("Maintenance cannot prove Auto-Merge is disabled")
+
+
 def preflight(repo: str) -> None:
     if command_queue._current_run_start(repo) is None:
         raise ValueError("Maintenance requires the trusted hosted coordinator")
@@ -138,9 +158,7 @@ def preflight(repo: str) -> None:
             or (run.get("actor") or {}).get("login", "").lower() != owner
             or (run.get("triggering_actor") or {}).get("login", "").lower() != owner):
         raise ValueError("Maintenance requires owner dispatch and owner rerun")
-    settings = github_api.api(repo, "")
-    if settings.get("allow_auto_merge") is not False:
-        raise ValueError("Maintenance requires disabled Auto-Merge")
+    _require_disabled_auto_merge(repo)
     for pr in github_api.pages(repo, "pulls?state=open&per_page=100"):
         number = pr.get("number")
         if type(number) is not int or number <= 0:

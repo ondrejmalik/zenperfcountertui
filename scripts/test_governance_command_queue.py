@@ -202,6 +202,32 @@ class ClosedAbandonmentTests(unittest.TestCase):
             self.run_recovery([self.entry, {**self.entry, "number": 3}])
         self.assertEqual(self.writes, [])
 
+    def test_maintenance_reads_exact_graphql_setting_if_rest_omits_it(self):
+        valid = {"data": {"repository": {"nameWithOwner": self.repo, "autoMergeAllowed": False}}}
+        with patch.object(github_api, "api", return_value={}), \
+             patch.object(github_api, "gh", return_value=json.dumps(valid)) as gh:
+            abandoned_claims._require_disabled_auto_merge(self.repo)
+            self.assertIn("owner=owner", gh.call_args.args)
+            self.assertIn("name=repo", gh.call_args.args)
+        for invalid in ({}, {"errors": [{"message": "denied"}], **valid},
+                        {"data": {"repository": None}},
+                        {"data": {"repository": {"nameWithOwner": "other/repo", "autoMergeAllowed": False}}},
+                        {"data": {"repository": {"nameWithOwner": self.repo, "autoMergeAllowed": True}}},
+                        {"data": {"repository": {"nameWithOwner": self.repo, "autoMergeAllowed": 0}}}):
+            with self.subTest(result=invalid), patch.object(github_api, "api", return_value={}), \
+                 patch.object(github_api, "gh", return_value=json.dumps(invalid)):
+                with self.assertRaises(ValueError):
+                    abandoned_claims._require_disabled_auto_merge(self.repo)
+        with patch.object(github_api, "api", return_value={"allow_auto_merge": True}), \
+             patch.object(github_api, "gh") as gh:
+            with self.assertRaises(ValueError):
+                abandoned_claims._require_disabled_auto_merge(self.repo)
+            gh.assert_not_called()
+        with patch.object(github_api, "api", return_value={}), \
+             patch.object(github_api, "gh", side_effect=github_api.GitHubError("denied")):
+            with self.assertRaises(github_api.GitHubError):
+                abandoned_claims._require_disabled_auto_merge(self.repo)
+
     def test_maintenance_rejects_nonowner_or_pending_native_merge(self):
         owner_run = {"event": "workflow_dispatch", "actor": {"login": "owner"}, "triggering_actor": {"login": "owner"}}
         for run, settings, pr in (({**owner_run, "event": "schedule"}, {"allow_auto_merge": False}, None),
