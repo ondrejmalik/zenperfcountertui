@@ -1269,24 +1269,24 @@ def _retire_item(repo: str, roadmap: dict[str, Any], number: int, sha: str, comm
     github_api.gh("issue", "close", str(number), "-R", repo)
 
 
-def _recover_retirements(repo: str, roadmap: dict[str, Any], *, fail_on_pending: bool = False) -> None:
-    """Replay the latest original retirement command per issue, oldest first."""
+def pending_retirements(repo: str, roadmap: dict[str, Any], *, target_number: int | None = None
+                        ) -> list[tuple[tuple[datetime, int], int, str, int, dict[str, Any]]]:
+    """Discover outstanding owner decisions on their actual stage issues."""
     milestone = roadmap.get("milestone")
     if not isinstance(milestone, dict) or milestone.get("state") != "open":
         raise ValueError("Active Roadmap must be assigned to one open GitHub milestone")
     goal_label = stage_identity(roadmap.get("body") or "")[1]
     pending = []
     for issue in github_api.pages(repo, f"issues?state=all&milestone={milestone['number']}&per_page=100"):
+        if target_number is not None and issue["number"] != target_number:
+            continue
         names = github_api.labels(issue)
         if ("pull_request" in issue or milestone_number(issue) != milestone["number"]
                 or names & META_LABELS or goal_label not in names):
             continue
         number = issue["number"]
         comments = github_api.comment_pages(repo, number)
-        commands = [(c, RETIREMENT_RE.fullmatch((c.get("body") or "").strip()))
-                    for c in comments if auto_merge.owner_command(repo, c)]
-        latest = max((pair for pair in commands if pair[1] is not None),
-                     key=lambda pair: auto_merge.comment_order(pair[0]), default=None)
+        latest = _live_owner_command(repo, number, RETIREMENT_RE, comments=comments)
         if latest is None:
             continue
         command, match = latest
@@ -1297,8 +1297,13 @@ def _recover_retirements(repo: str, roadmap: dict[str, Any], *, fail_on_pending:
                 and _retirement_receipt(comments, number, sha, command)):
             continue
         pending.append((auto_merge.comment_order(command), number, sha, command["id"], command))
+    return pending
+
+
+def _recover_retirements(repo: str, roadmap: dict[str, Any], *, fail_on_pending: bool = False) -> None:
+    """Replay the latest original retirement command per issue, oldest first."""
     failures = []
-    for retirement_order, number, sha, command_id, command in sorted(pending):
+    for retirement_order, number, sha, command_id, command in sorted(pending_retirements(repo, roadmap)):
         from scripts.governance import command_queue
         try:
             queued_commands = command_queue.pending_commands(repo)

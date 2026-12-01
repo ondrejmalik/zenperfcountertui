@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import patch
 
-from scripts.governance import command_queue, github_api
+from scripts.governance import command_queue, github_api, stage_gate
 
 
 def comment(comment_id: int, body: str, *, login: str = "agent", association: str = "COLLABORATOR",
@@ -555,57 +555,75 @@ class DurableClaimCommandQueueTests(unittest.TestCase):
         api.assert_not_called()
 
     def test_owner_retirement_barrier_blocks_later_claims_but_not_earlier_claims_or_releases(self):
-        retirement = comment(20, "/retire-stage-item #1 " + "a" * 40, login="owner", association="OWNER")
-        barrier = command_queue.auto_merge.comment_order(retirement)
+        roadmap, target = self.retirement_stage()
+        sha = "a" * 40
+        comments = {12: [], 1: [
+            comment(10, "/claim token-before-retirement"),
+            comment(15, "/unclaim token-before-retirement"),
+            comment(20, f"/retire-stage-item #1 {sha}", login="owner", association="OWNER"),
+            comment(30, "/claim token-after-retirement"),
+            comment(40, "/unclaim token-release-after-retirement"),
+        ]}
 
-        def replay(source, *, expected_count):
-            match = command_queue.claim_command.COMMAND.fullmatch(source["body"])
-            queued = [(command_queue._time(source["created_at"]), source["id"], 1,
-                       source, [source], match)]
-            with patch.object(command_queue, "pending_commands", return_value=queued), \
-                 patch.object(command_queue, "_current_run_start", return_value=None), \
-                 patch.object(github_api, "comment_pages", return_value=[source]), \
-                 patch.object(command_queue, "_pending_retirement_barriers", return_value={1: barrier}), \
-                 patch.object(command_queue, "_terminal_reply", return_value=False), \
-                 patch.object(command_queue, "_claim_reservation_allows", return_value=True), \
-                 patch.object(command_queue, "_write_started_marker") as started_marker, \
-                 patch.object(command_queue, "_invoke") as invoke, \
-                 patch.object(github_api, "api", return_value={}):
-                self.assertEqual(command_queue.recover("owner/repo"), expected_count)
-            return started_marker, invoke
+        def pages(_repo, endpoint):
+            if endpoint == "issues?state=open&per_page=100":
+                return [roadmap, target]
+            if endpoint == "issues?state=all&milestone=3&per_page=100":
+                return [roadmap, target]
+            raise AssertionError(endpoint)
 
-        after = comment(30, "/claim token-after-retirement")
-        started_marker, invoke = replay(after, expected_count=0)
-        started_marker.assert_not_called()
-        invoke.assert_not_called()
+        def api(_repo, endpoint, *, method, fields):
+            self.assertEqual((endpoint, method), ("issues/1/comments", "POST"))
+            comments[1].append(bot_comment(100 + len(comments[1]), fields["body"]))
+            return {}
 
-        before = comment(10, "/claim token-before-retirement")
-        started_marker, invoke = replay(before, expected_count=1)
-        started_marker.assert_called_once()
-        invoke.assert_called_once()
+        with patch.object(command_queue, "_pending_retirement_barriers", new=self.pending_retirement_barriers_impl), \
+             patch.object(github_api, "pages", side_effect=pages), \
+             patch.object(github_api, "comment_pages", side_effect=lambda _, number: list(comments[number])), \
+             patch.object(github_api, "api", side_effect=api), \
+             patch.object(command_queue, "_current_run_start", return_value=None), \
+             patch.object(command_queue, "_invoke") as invoke, \
+             patch.object(stage_gate, "_retire_item") as retire:
+            stage_gate.recover_retirements_only("owner/repo")
+            retire.assert_not_called()
+            self.assertEqual(command_queue.recover("owner/repo"), 3)
+            self.assertEqual([call.args[2]["id"] for call in invoke.call_args_list], [10, 15, 40])
+            self.assertEqual([entry[1] for entry in command_queue.pending_commands("owner/repo")], [30])
+            stage_gate.recover_retirements_only("owner/repo")
+            retire.assert_called_once_with("owner/repo", roadmap, 1, sha, 20)
 
-        release = comment(40, "/unclaim token-release-after-retirement")
-        started_marker, invoke = replay(release, expected_count=1)
-        started_marker.assert_called_once()
-        invoke.assert_called_once()
+    @staticmethod
+    def retirement_stage():
+        milestone = {"number": 3, "state": "open"}
+        roadmap = {
+            "number": 12, "state": "open", "milestone": milestone,
+            "labels": [{"name": "roadmap"}, {"name": "stage:active"}],
+            "body": "# Roadmap: v0.1-foundation\n**Stage / Goal Label:** goal:v0.1-foundation",
+        }
+        target = {"number": 1, "state": "open", "milestone": milestone,
+                  "labels": [{"name": "goal:v0.1-foundation"}]}
+        return roadmap, target
 
     def test_pending_retirement_barriers_use_latest_exact_owner_command(self):
-        roadmap = {
-            "number": 12, "state": "open",
-            "labels": [{"name": "roadmap"}, {"name": "stage:active"}],
-        }
+        roadmap, target = self.retirement_stage()
         earlier = comment(20, "/retire-stage-item #1 " + "a" * 40, login="owner", association="OWNER")
         latest = comment(30, "/retire-stage-item #1 " + "b" * 40, login="owner", association="OWNER")
         unrelated = comment(40, "/retire-stage-item #2 " + "c" * 40, login="owner", association="OWNER")
+        wrong_target = comment(50, "/retire-stage-item #1 " + "d" * 40, login="owner", association="OWNER")
+        unauthorized = comment(60, "/retire-stage-item #1 " + "e" * 40)
+        edited = comment(70, "/retire-stage-item #1 " + "f" * 40, login="owner", association="OWNER")
+        edited["updated_at"] = comment(71, "")["created_at"]
+        other = {**target, "number": 2}
+        off_stage = {**target, "number": 3, "milestone": {"number": 99}}
+        comments = {12: [unrelated], 1: [earlier, latest, unauthorized, edited], 2: [wrong_target], 3: []}
         with patch.object(command_queue, "_pending_retirement_barriers", new=self.pending_retirement_barriers_impl), \
-             patch.object(github_api, "pages", return_value=[roadmap]), \
-             patch.object(github_api, "comment_pages", return_value=[earlier, latest, unrelated]), \
-             patch.object(command_queue.auto_merge, "owner_command", return_value=True):
+             patch.object(github_api, "pages", return_value=[roadmap, target, other, off_stage]), \
+             patch.object(github_api, "comment_pages", side_effect=lambda _, number: comments[number]) as scan:
             barriers = command_queue._pending_retirement_barriers("owner/repo")
         self.assertEqual(barriers, {
             1: command_queue.auto_merge.comment_order(latest),
-            2: command_queue.auto_merge.comment_order(unrelated),
         })
+        self.assertEqual([call.args[1] for call in scan.call_args_list], [1, 2])
 
     def test_edited_or_untrusted_comments_are_not_commands(self):
         now = datetime(2026, 11, 30, tzinfo=timezone.utc)

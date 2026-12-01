@@ -36,7 +36,6 @@ TERMINAL_REPLIES = {
     "expire-claim": {"Expiration denied"},
 }
 CLAIM_ROLES = {"claim": "implement", "claim-review": "review", "claim-fix": "fix"}
-RETIREMENT_COMMAND = re.compile(r"(?im)^\s*/retire-stage-item\s+#?(\d+)\s+([0-9a-f]{40})\s*$")
 
 
 def _time(value: Any) -> datetime:
@@ -330,23 +329,13 @@ def _claim_reservation_allows(repo: str, number: int, comments: list[dict[str, A
     return True
 
 
-def _pending_retirement_barriers(repo: str) -> dict[int, tuple]:
-    """Return the latest live owner retirement command order for each open item."""
-    issues = github_api.pages(repo, "issues?state=open&per_page=100")
-    roadmaps = [issue for issue in issues if {"roadmap", "stage:active"} <= github_api.labels(issue)]
-    if len(roadmaps) != 1:
-        raise github_api.GitHubError(f"Expected exactly one open active Roadmap before ClaimBot drain; found {len(roadmaps)}")
-    roadmap = roadmaps[0]
-    barriers: dict[int, tuple] = {}
-    for comment in github_api.comment_pages(repo, roadmap["number"]):
-        match = RETIREMENT_COMMAND.fullmatch((comment.get("body") or "").strip())
-        if match is None or not auto_merge.owner_command(repo, comment):
-            continue
-        number = int(match[1])
-        order = auto_merge.comment_order(comment)
-        if number not in barriers or order > barriers[number]:
-            barriers[number] = order
-    return barriers
+def _pending_retirement_barriers(repo: str, target_number: int | None = None) -> dict[int, tuple]:
+    """Use the same target-issue decisions and stage membership as retirement recovery."""
+    from scripts.governance import stage_gate
+
+    return {number: order for order, number, *_ in stage_gate.pending_retirements(
+        repo, stage_gate.active_roadmap(repo), target_number=target_number,
+    )}
 
 
 def recover(repo: str, *, mode: str | None = None) -> int:
@@ -374,7 +363,7 @@ def recover(repo: str, *, mode: str | None = None) -> int:
             pass
         else:
             if command in CLAIM_ROLES:
-                retirement_order = _pending_retirement_barriers(repo).get(number)
+                retirement_order = _pending_retirement_barriers(repo, number).get(number)
                 if retirement_order is not None and auto_merge.comment_order(comment) > retirement_order:
                     print(f"command-queue: #{number} {command} {token} deferred by an earlier owner retirement command")
                     continue
@@ -395,7 +384,7 @@ def recover(repo: str, *, mode: str | None = None) -> int:
                 continue
             if not _terminal_reply(comments, comment, token, command):
                 if command in CLAIM_ROLES:
-                    retirement_order = _pending_retirement_barriers(repo).get(number)
+                    retirement_order = _pending_retirement_barriers(repo, number).get(number)
                     if retirement_order is not None and auto_merge.comment_order(comment) > retirement_order:
                         print(f"command-queue: #{number} {command} {token} deferred by an earlier owner retirement command")
                         continue
