@@ -151,7 +151,13 @@ class ClosedAbandonmentTests(unittest.TestCase):
             raise AssertionError(method)
 
     def run_recovery(self, entries=None):
+        def gh(*args):
+            self.assertEqual(args[:3], ("api", "--method", "DELETE"))
+            self.assertTrue(args[3].startswith(f"repos/{self.repo}/"))
+            self.api(self.repo, args[3].removeprefix(f"repos/{self.repo}/"), method="DELETE")
+            return json.dumps([{"name": "ready"}])
         with patch.object(github_api, "api", side_effect=self.api), \
+             patch.object(github_api, "gh", side_effect=gh), \
              patch.object(github_api, "comment_pages", side_effect=lambda *a: list(self.comments)), \
              patch.object(github_api, "pages", side_effect=lambda *a, **k: list(self.events)):
             abandoned_claims.recover(self.repo, entries or [self.entry])

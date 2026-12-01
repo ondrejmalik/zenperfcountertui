@@ -123,7 +123,11 @@ def recover(repo: str, entries: list[dict[str, Any]]) -> None:
             if not claim_command.release_if_unchanged(repo, str(number), "implement", receipt):
                 raise ValueError(f"Closed item #{number} exact ClaimBot release failed")
         else:
-            github_api.api(repo, f"issues/{number}/labels/{quote(entry['label'], safe='')}", method="DELETE")
+            # GitHub's remove-label endpoint returns the remaining label array,
+            # not an object. Ignore that response and verify the actual timeline
+            # and label state below, exactly as for canonical ClaimBot releases.
+            github_api.gh("api", "--method", "DELETE",
+                          f"repos/{repo}/issues/{number}/labels/{quote(entry['label'], safe='')}")
         if _snapshot(repo, entry)[0] != "released":
             raise ValueError(f"Closed item #{number} release could not be verified")
         print(f"abandoned-claims: released historical closed issue #{number}")
