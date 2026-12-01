@@ -11,9 +11,11 @@ from urllib.parse import quote
 
 if __package__:
     from . import config as cfg_mod
+    from . import roadmap_sync
 else:
     sys.path.insert(0, os.path.dirname(__file__))
     import config as cfg_mod  # type: ignore
+    import roadmap_sync  # type: ignore
 
 IMPL_SESSION_RE = re.compile(r"(?im)^(?:Implementation\s+)?Session:\s*`?([A-Za-z0-9_.:-]{4,80})`?")
 FIX_SESSION_RE = re.compile(r"(?im)^Fix\s+session:\s*`?([A-Za-z0-9_.:-]{4,80})`?")
@@ -195,6 +197,21 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
 
     if not dry_run:
         cfg_mod.gh("pr", "merge", str(pr_num), "-R", repo, "--squash", "--delete-branch")
+        # GITHUB_TOKEN merges suppress cascading workflow triggers and can skip auto-closing linked issues.
+        for m in cfg_mod.CLOSING_ISSUE_RE.finditer(pr.get("body") or ""):
+            issue_num = int(m.group(1))
+            try:
+                linked = cfg_mod.api(repo, f"issues/{issue_num}")
+                if linked and linked.get("state") == "open" and "pull_request" not in linked:
+                    cfg_mod.api(
+                        repo,
+                        f"issues/{issue_num}",
+                        method="PATCH",
+                        fields={"state": "closed", "state_reason": "completed"},
+                    )
+            except RuntimeError:
+                pass
+        roadmap_sync.sync_roadmap(repo, cfg)
     return "merged"
 
 

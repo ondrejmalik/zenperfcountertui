@@ -121,9 +121,16 @@ class AutoMergeTests(unittest.TestCase):
         pr = self._base_pr()
         merged_cmds = []
 
+        closed_issues = []
+
         def fake_api(repo, path, *, method="GET", fields=None):
             if path == "pulls/42":
                 return pr
+            if path == "issues/10" and method == "GET":
+                return {"number": 10, "state": "open"}
+            if path == "issues/10" and method == "PATCH":
+                closed_issues.append(fields)
+                return {}
             if path.startswith("commits/"):
                 return {"check_runs": [
                     {"id": 1, "name": "verify", "status": "completed", "conclusion": "success"},
@@ -142,10 +149,13 @@ class AutoMergeTests(unittest.TestCase):
 
         with patch.object(cfg_mod, "api", side_effect=fake_api), \
              patch.object(cfg_mod, "pages", side_effect=fake_pages), \
-             patch.object(cfg_mod, "gh", side_effect=lambda *a, **kw: merged_cmds.append(a) or ""):
+             patch.object(cfg_mod, "gh", side_effect=lambda *a, **kw: merged_cmds.append(a) or ""), \
+             patch.object(auto_merge.roadmap_sync, "sync_roadmap", return_value=0) as mock_sync:
             outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
         self.assertEqual(outcome, "merged")
         self.assertEqual(merged_cmds[0], ("pr", "merge", "42", "-R", REPO, "--squash", "--delete-branch"))
+        self.assertEqual(closed_issues, [{"state": "closed", "state_reason": "completed"}])
+        mock_sync.assert_called_once()
 
 
 class IssueLintAndQuarantineTests(unittest.TestCase):
