@@ -1,6 +1,79 @@
-//! Empirical Layer 1 allocator classification and `rminject` eligibility (`AGENTS.md` §3.5, §5.2).
+//! Empirical allocator classification, read-only inspection, and `rminject` eligibility.
 
 use serde::{Deserialize, Serialize};
+use std::io;
+
+pub mod generic;
+pub mod tier0;
+
+#[cfg(windows)]
+pub use generic::LiveAllocatorInspector;
+
+/// A bounded reader of target memory; successful reads must fill the entire buffer.
+pub(crate) trait MemoryReader {
+    fn read_exact_at(&self, address: usize, output: &mut [u8]) -> io::Result<()>;
+}
+
+/// Raw CodeView RSDS identity bytes and age, as stored in the PE debug record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeViewIdentity {
+    pub guid: [u8; 16],
+    pub age: u32,
+}
+
+/// Identity of a mapped PE image, read from that image rather than its path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageIdentity {
+    pub machine: u16,
+    pub timestamp: u32,
+    pub image_size: u32,
+    pub codeview: Option<CodeViewIdentity>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PeSection {
+    pub rva: u32,
+    pub size: u32,
+    pub characteristics: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MappedImage {
+    pub base: usize,
+    pub identity: ImageIdentity,
+    pub sections: Vec<PeSection>,
+}
+
+impl MappedImage {
+    pub(crate) fn checked_address(&self, rva: u32, len: usize) -> io::Result<usize> {
+        let rva = rva as usize;
+        let end = rva
+            .checked_add(len)
+            .filter(|&end| len != 0 && end <= self.identity.image_size as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PE range outside image"))?;
+        self.base
+            .checked_add(end)
+            .and_then(|_| self.base.checked_add(rva))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PE address overflow"))
+    }
+
+    pub(crate) fn section_for_range(&self, rva: u32, len: usize) -> Option<&PeSection> {
+        self.checked_address(rva, len).ok()?;
+        let end = (rva as usize).checked_add(len)?;
+        let mut found = None;
+        for section in &self.sections {
+            let start = section.rva as usize;
+            let section_end = start.checked_add(section.size as usize)?;
+            if (rva as usize) < section_end && end > start {
+                if found.is_some() || rva < section.rva || end > section_end {
+                    return None;
+                }
+                found = Some(section);
+            }
+        }
+        found
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AllocatorKind {
@@ -98,6 +171,26 @@ pub struct AllocatorReport {
     pub detection_method: String,
     pub matched_module: Option<String>,
     pub rminject_eligibility: RminjectEligibility,
+    /// Present only when a live inspection was requested. Existing Layer 1 JSON is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveInspection>,
+}
+
+/// Availability of live evidence; successful classification is not proof of internal metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiveInspectionStatus {
+    Complete,
+    Partial,
+    AccessDenied,
+    TargetUnavailable,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveInspection {
+    pub status: LiveInspectionStatus,
+    pub reason: Option<String>,
+    pub tier0: Option<tier0::Tier0Inspection>,
 }
 
 pub trait AllocatorInspector: Send + Sync {
@@ -213,8 +306,29 @@ fn detect_kind(o: &AllocatorObservation) -> Hit {
 
 /// Classifies target allocator and `rminject` eligibility strictly from observed OS/PE telemetry.
 pub fn classify_layer1(obs: &AllocatorObservation) -> AllocatorReport {
+    classify_hit(obs, detect_kind(obs))
+}
+
+/// Classify a mimalloc module after independent, build-specific signature verification.
+#[cfg(windows)]
+pub(crate) fn classify_verified_mimalloc(
+    obs: &AllocatorObservation,
+    name: &str,
+) -> AllocatorReport {
+    classify_hit(
+        obs,
+        (
+            AllocatorKind::Mimalloc,
+            Some(format!("mimalloc ({name})")),
+            "Verified Tier0 mimalloc v2 build signature",
+            Some(name.to_owned()),
+        ),
+    )
+}
+
+fn classify_hit(obs: &AllocatorObservation, hit: Hit) -> AllocatorReport {
     use {AllocatorKind::*, RminjectMode::*, RminjectState::*};
-    let (kind, detected_label, detection_method, matched_module) = detect_kind(obs);
+    let (kind, detected_label, detection_method, matched_module) = hit;
     let label = detected_label.unwrap_or_else(|| kind.generic_label().into());
     let ram_observed = obs.total_ram_gib.is_finite()
         && obs.total_ram_gib > 0.0
@@ -307,5 +421,60 @@ pub fn classify_layer1(obs: &AllocatorObservation) -> AllocatorReport {
         detection_method: detection_method.into(),
         matched_module,
         rminject_eligibility: eligibility,
+        live: None,
+    }
+}
+
+#[cfg(test)]
+mod live_contract_tests {
+    use super::*;
+
+    #[test]
+    fn image_ranges_reject_overflow_cross_section_and_ambiguity() {
+        let mut image = MappedImage {
+            base: 0x10000,
+            identity: ImageIdentity {
+                machine: 0x8664,
+                timestamp: 1,
+                image_size: 0x3000,
+                codeview: None,
+            },
+            sections: vec![PeSection {
+                rva: 0x1000,
+                size: 0x1000,
+                characteristics: 0x6000_0000,
+            }],
+        };
+        assert_eq!(image.checked_address(0x1000, 0x1000).unwrap(), 0x11000);
+        assert!(image.checked_address(0x3000, 1).is_err());
+        assert!(image.checked_address(1, usize::MAX).is_err());
+        assert!(image.checked_address(1, 0).is_err());
+        assert_eq!(
+            image
+                .section_for_range(0x1000, 0x1000)
+                .unwrap()
+                .characteristics,
+            0x6000_0000
+        );
+        assert!(image.section_for_range(0x1fff, 2).is_none());
+        image.sections.push(PeSection {
+            rva: 0x1f00,
+            size: 0x200,
+            characteristics: 0xc000_0000,
+        });
+        assert!(image.section_for_range(0x1e00, 0x200).is_none());
+        image.base = usize::MAX - 0x1000;
+        assert!(image.checked_address(0x1000, 1).is_err());
+    }
+
+    #[test]
+    fn legacy_allocator_report_serializes_without_live_fields() {
+        let report = classify_layer1(&AllocatorObservation::default());
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json.get("live").is_none());
+        assert_eq!(
+            serde_json::from_value::<AllocatorReport>(json).unwrap(),
+            report
+        );
     }
 }
