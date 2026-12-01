@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Unit tests for the portable Governance Kit (roadmap_sync, auto_merge, issue_lint, stage_advance)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.gh_ci import auto_merge, config as cfg_mod, issue_lint, roadmap_sync, stage_advance  # noqa: E402
+
+REPO = "owner/repo"
+HEAD = "a" * 40
+NEW_HEAD = "b" * 40
+
+
+class AutoMergeTests(unittest.TestCase):
+    def _base_pr(self, **overrides):
+        pr = {
+            "number": 42,
+            "state": "open",
+            "draft": False,
+            "title": "feature(platform): add Win32 topology",
+            "body": "## Summary\nCloses #10\nSession: impl-1111\nGoal: G-07\n",
+            "labels": [{"name": "agent-verified"}],
+            "head": {"sha": HEAD, "ref": "feat/issue-10-topology"},
+            "base": {"ref": "main"},
+            "mergeable": True,
+            "mergeable_state": "clean",
+        }
+        pr.update(overrides)
+        return pr
+
+    def _pass_comment(self, head: str = HEAD, session: str = "verif-2222"):
+        return {
+            "user": {"login": "owner"},
+            "body": (
+                "🤖 Agent: Peer Verifier | Gemini via CLI: looks good.\n"
+                "Verification: PASS\n"
+                f"Head: {head}\n"
+                f"Session: {session}\n"
+            ),
+        }
+
+    def test_self_verification_is_rejected(self) -> None:
+        ok, msg = auto_merge.check_independent_pass(
+            "Session: same-uuid", [self._pass_comment(session="same-uuid")], HEAD
+        )
+        self.assertFalse(ok)
+        self.assertIn("self-verification rejected", msg)
+
+    def test_independent_pass_and_clean_sync_marker_accepted(self) -> None:
+        comments = [
+            self._pass_comment(head=HEAD, session="verif-2222"),
+            {
+                "user": {"login": "github-actions[bot]"},
+                "body": f"Updated.\n<!-- auto-merge-sync:verified_head={HEAD} updated_head={NEW_HEAD} -->",
+            },
+        ]
+        ok, _ = auto_merge.check_independent_pass("Session: impl-1111", comments, NEW_HEAD)
+        self.assertTrue(ok)
+
+    def test_protected_path_pauses_with_needs_human(self) -> None:
+        pr = self._base_pr()
+        calls = []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            calls.append((method, path, fields))
+            if path == "pulls/42":
+                return pr
+            return {}
+
+        with patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(cfg_mod, "pages", return_value=[{"filename": ".github/workflows/ci.yml"}]):
+            outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
+        self.assertTrue(outcome.startswith("paused:protected"))
+        self.assertTrue(any(m == "POST" and p == "issues/42/labels" and fields == {"labels": ["needs-human"]} for m, p, fields in calls))
+
+    def test_behind_main_updates_branch_and_records_sync_marker(self) -> None:
+        pr = self._base_pr(mergeable_state="behind")
+        refreshed = self._base_pr(head={"sha": NEW_HEAD, "ref": "feat/issue-10-topology"}, mergeable_state="clean")
+        pull_calls = [pr, refreshed]
+        posted = []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            if method == "GET" and path == "pulls/42":
+                return pull_calls.pop(0)
+            if path.startswith("commits/"):
+                return {"check_runs": [
+                    {"id": 1, "name": "verify", "status": "completed", "conclusion": "success"},
+                    {"id": 2, "name": "pr-check", "status": "completed", "conclusion": "success"},
+                ]}
+            if path.startswith("compare/"):
+                return {"behind_by": 2}
+            if method == "PUT" and path == "pulls/42/update-branch":
+                return {"message": "Updating"}
+            if method == "POST" and path == "issues/42/comments":
+                posted.append(fields["body"])
+                return {}
+            raise AssertionError((method, path))
+
+        def fake_pages(repo, path):
+            if path == "pulls/42/files":
+                return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
+            if path == "issues/42/comments":
+                return [self._pass_comment()]
+            return []
+
+        with patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(cfg_mod, "pages", side_effect=fake_pages):
+            outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
+        self.assertEqual(outcome, "updated:behind-main")
+        self.assertTrue(any(f"verified_head={HEAD} updated_head={NEW_HEAD}" in b for b in posted))
+
+    def test_happy_path_merges_clean_verified_pr(self) -> None:
+        pr = self._base_pr()
+        merged_cmds = []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            if path == "pulls/42":
+                return pr
+            if path.startswith("commits/"):
+                return {"check_runs": [
+                    {"id": 1, "name": "verify", "status": "completed", "conclusion": "success"},
+                    {"id": 2, "name": "pr-check", "status": "completed", "conclusion": "success"},
+                ]}
+            if path.startswith("compare/"):
+                return {"behind_by": 0}
+            raise AssertionError((method, path))
+
+        def fake_pages(repo, path):
+            if path == "pulls/42/files":
+                return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
+            if path == "issues/42/comments":
+                return [self._pass_comment()]
+            return []
+
+        with patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+             patch.object(cfg_mod, "gh", side_effect=lambda *a, **kw: merged_cmds.append(a) or ""):
+            outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
+        self.assertEqual(outcome, "merged")
+        self.assertEqual(merged_cmds[0], ("pr", "merge", "42", "-R", REPO, "--squash", "--delete-branch"))
+
+
+class IssueLintAndQuarantineTests(unittest.TestCase):
+    def test_unapproved_issue_quarantined_to_backlog(self) -> None:
+        issue = {
+            "number": 99,
+            "state": "open",
+            "title": "nice-to-have edge case",
+            "body": "Maybe add extra check",
+            "labels": [{"name": "ready"}, {"name": "bug"}],
+            "milestone": {"number": 2, "title": "v0.2-platform-win32-pmu"},
+        }
+        actions = []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            actions.append((method, path, fields))
+            return issue if method == "GET" else {}
+
+        with patch.object(cfg_mod, "api", side_effect=fake_api):
+            res = issue_lint.lint_issue(REPO, 99, cfg_mod.load_config())
+        self.assertEqual(res, "quarantined:backlog")
+        self.assertTrue(any(m == "POST" and p == "issues/99/labels" and fields == {"labels": ["backlog"]} for m, p, fields in actions))
+        self.assertTrue(any(m == "DELETE" and p == "issues/99/labels/ready" for m, p, _ in actions))
+        self.assertTrue(any(m == "PATCH" and p == "issues/99" and fields == {"milestone": None} for m, p, fields in actions))
+
+    def test_approved_issue_with_touch_scope_passes(self) -> None:
+        issue = {
+            "number": 100,
+            "state": "open",
+            "title": "feature(platform): topology",
+            "body": "Touch Scope: `crates/zen2top-platform/src/win32/topology.rs`",
+            "labels": [{"name": "ready"}, {"name": "scope:approved"}],
+            "milestone": {"number": 2, "title": "v0.2-platform-win32-pmu"},
+        }
+        with patch.object(cfg_mod, "api", return_value=issue):
+            self.assertEqual(issue_lint.lint_issue(REPO, 100, cfg_mod.load_config()), "ok")
+
+
+class RoadmapAndStageAdvanceTests(unittest.TestCase):
+    def test_roadmap_preserves_human_notes_flags_expired_and_opens_stage_gate(self) -> None:
+        now = datetime(2026, 12, 1, 14, 0, 0, tzinfo=timezone.utc)
+        roadmap_issue = {
+            "number": 80,
+            "state": "open",
+            "title": "Roadmap: v0.2-platform-win32-pmu",
+            "body": "Human note kept intact.",
+            "labels": [{"name": "roadmap"}, {"name": "stage:active"}],
+            "milestone": {"number": 2, "title": "v0.2-platform-win32-pmu"},
+        }
+        created_issues = []
+        patched_bodies = []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            if method == "POST" and path == "issues":
+                created_issues.append(fields)
+                return {"number": 95}
+            if method == "PATCH" and path == "issues/80":
+                patched_bodies.append(fields["body"])
+                return {}
+            raise AssertionError((method, path))
+
+        def fake_pages(repo, path):
+            if "roadmap" in path:
+                return [roadmap_issue]
+            if path == "issues?state=open&milestone=2":
+                return [roadmap_issue]  # 0 open work issues -> stage complete!
+            if path == "pulls?state=open":
+                return []
+            if path == "milestones?state=open":
+                return [
+                    {"number": 2, "title": "v0.2-platform-win32-pmu"},
+                    {"number": 3, "title": "v0.3-tui-live"},
+                ]
+            if path == "issues?state=open&milestone=3":
+                return [{"number": 90, "title": "TUI shell", "labels": [{"name": "planned"}]}]
+            return []
+
+        with patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+             patch.object(cfg_mod, "utc_now", return_value=now):
+            self.assertEqual(roadmap_sync.sync_roadmap(REPO, cfg_mod.load_config()), 0)
+
+        self.assertEqual(len(created_issues), 1)
+        self.assertEqual(created_issues[0]["title"], "[Stage Review] v0.2-platform-win32-pmu")
+        self.assertIn("stage_advance --from v0.2-platform-win32-pmu --to v0.3-tui-live", created_issues[0]["body"])
+        self.assertIn("Human note kept intact.", patched_bodies[0])
+        self.assertIn("**Stage Gate:** `awaiting-human-review`", patched_bodies[0])
+        self.assertIn("| `v0.3-tui-live` | 1 planned |", patched_bodies[0])
+
+    def test_stage_advance_promotes_planned_to_ready(self) -> None:
+        calls = []
+
+        def fake_pages(repo, path):
+            if path == "milestones?state=all":
+                return [
+                    {"number": 2, "title": "v0.2-platform-win32-pmu", "state": "open"},
+                    {"number": 3, "title": "v0.3-tui-live", "state": "open"},
+                ]
+            if path == "issues?state=open&milestone=2":
+                return [
+                    {"number": 80, "title": "Roadmap: v0.2", "labels": [{"name": "roadmap"}, {"name": "stage:active"}]},
+                    {"number": 95, "title": "[Stage Review] v0.2", "labels": [{"name": "stage-gate"}]},
+                ]
+            if path == "issues?state=open&milestone=3":
+                return [
+                    {"number": 90, "title": "TUI shell", "labels": [{"name": "planned"}, {"name": "scope:approved"}]},
+                ]
+            return []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            calls.append((method, path, fields))
+            return {"number": 99}
+
+        with patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+             patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(roadmap_sync, "sync_roadmap", return_value=0):
+            self.assertEqual(stage_advance.advance_stage(REPO, "v0.2-platform-win32-pmu", "v0.3-tui-live"), 0)
+
+        self.assertTrue(any(m == "PATCH" and p == "milestones/2" and f == {"state": "closed"} for m, p, f in calls))
+        self.assertTrue(any(m == "DELETE" and p == "issues/90/labels/planned" for m, p, _ in calls))
+        self.assertTrue(any(m == "POST" and p == "issues/90/labels" and f == {"labels": ["ready"]} for m, p, f in calls))
+        self.assertTrue(any(m == "POST" and p == "issues" and f["title"] == "Roadmap: v0.3-tui-live" for m, p, f in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

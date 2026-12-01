@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync kind labels using the trusted base-branch policy."""
+"""Sync kind labels from PR title prefix (e.g. `feature(platform): ...`) or checkboxes."""
 from __future__ import annotations
 
 import json
@@ -9,12 +9,30 @@ import subprocess
 import sys
 
 KIND_LABELS = ("bug", "feature", "perf", "parity", "tooling", "docs")
+TITLE_PREFIX_MAP = {
+    "feat": "feature",
+    "feature": "feature",
+    "fix": "bug",
+    "bug": "bug",
+    "perf": "perf",
+    "parity": "parity",
+    "tooling": "tooling",
+    "ci": "tooling",
+    "docs": "docs",
+}
+TITLE_RE = re.compile(r"^\s*([a-z]+)(?:\([^)]+\))?\s*:", re.IGNORECASE)
 CHECKED_RE = re.compile(r"^\s*-\s*\[[xX]\]\s*([a-z]+)\s*:", re.MULTILINE)
 
 
-def parse_checked_kinds(body: str) -> list[str]:
+def parse_checked_kinds(body: str, title: str = "") -> list[str]:
     found = [m.group(1).lower() for m in CHECKED_RE.finditer(body or "")]
-    return [k for k in found if k in KIND_LABELS]
+    kinds = [k for k in found if k in KIND_LABELS]
+    if not kinds and title:
+        if m := TITLE_RE.match(title):
+            mapped = TITLE_PREFIX_MAP.get(m.group(1).lower())
+            if mapped:
+                kinds.append(mapped)
+    return kinds
 
 
 def main() -> int:
@@ -33,7 +51,7 @@ def main() -> int:
     if (pr["head"]["sha"], pr["base"]["sha"]) != (head, base):
         print(f"pr_labels: PR #{pr_num} advanced. A newer run will handle it.")
         return 0
-    selected = set(parse_checked_kinds(pr["body"] or ""))
+    selected = set(parse_checked_kinds(pr.get("body") or "", pr.get("title") or ""))
     managed = set(KIND_LABELS) | {"size/large"}
     existing = {label["name"] for label in pr["labels"]} & managed
     edits = []

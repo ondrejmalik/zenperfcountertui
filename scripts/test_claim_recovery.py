@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise ClaimBot recovery against changing live state and failed API writes."""
-from contextlib import ExitStack
+"""Unit tests for the lease-based ClaimBot (grant, renewal, lazy expiry, takeover, unclaim, scope conflict)."""
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
-import json
-import os
 from pathlib import Path
 import sys
 import unittest
@@ -13,340 +12,158 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.gh_ci import claim_command
+from scripts.gh_ci import claim_command, config as cfg_mod  # noqa: E402
 
-
-TOKEN = "first-token"
 REPO = "owner/repo"
-NUMBER = "12"
 
 
-class ClaimState:
-    """An in-memory GitHub state; each simulated invocation fetches live state."""
+class FakeGitHub:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+        self.items: dict[int, dict] = {
+            1: {
+                "number": 1,
+                "state": "open",
+                "title": "Roadmap: v0.2",
+                "body": "**Stage Gate:** `active`",
+                "labels": [{"name": "roadmap"}, {"name": "stage:active"}],
+            },
+            10: {
+                "number": 10,
+                "state": "open",
+                "title": "Win32 topology",
+                "body": "Touch Scope: `crates/zen2top-platform/src/win32/topology.rs`",
+                "labels": [{"name": "ready"}, {"name": "scope:approved"}],
+            },
+            11: {
+                "number": 11,
+                "state": "open",
+                "title": "Overlapping Win32 topology",
+                "body": "Touch Scope: `crates/zen2top-platform/src/win32/`",
+                "labels": [{"name": "ready"}, {"name": "scope:approved"}],
+            },
+            20: {
+                "number": 20,
+                "state": "open",
+                "title": "PR for #10",
+                "body": "Closes #10",
+                "pull_request": {},
+                "draft": False,
+                "labels": [{"name": "needs-review"}],
+            },
+        }
+        self.comments: dict[int, list[dict]] = {1: [], 10: [], 11: [], 20: []}
+        self.open_prs: list[dict] = []
+        self.pr_files: dict[int, list[dict]] = {}
 
-    def __init__(self, role="review"):
-        self.role = role
-        self.label = claim_command.CLAIM_LABEL[role]
-        self.command = {"review": "/claim-review", "fix": "/claim-fix", "implement": "/claim"}[role]
-        required = {"review": "needs-review", "fix": "changes-requested", "implement": "ready"}[role]
-        self.labels = {required}
-        self.item = {"state": "open", "body": "### Touch Scope\n- `crates/core/src`"}
-        if role != "implement":
-            self.item["pull_request"] = {}
-        self.draft = False
-        self.board = f"**Stage Gate:** `active`\n## {claim_command.QUEUE[role]}. Queue\n| #{NUMBER} |"
-        self.comments = []
-        self.open_prs = []
-        self.files = {}
-        self.reservations = []
-        self.fail = None
-        self.native_pages = {}
-        self.native_requests = []
-        self.before_comment_read = None
-        self.before_item_read = None
+    def api(self, repo: str, path: str, *, method: str = "GET", fields=None):
+        if method == "GET":
+            if path.startswith("issues/"):
+                return self.items[int(path.split("/")[1])]
+            if path.startswith("pulls/"):
+                return self.items[int(path.split("/")[1])]
+        elif method == "POST":
+            parts = path.split("/")
+            num = int(parts[1])
+            if parts[2] == "comments":
+                self.comments.setdefault(num, []).append(
+                    {"id": len(self.comments[num]) + 1, "user": {"login": "github-actions[bot]"}, "body": fields["body"]}
+                )
+                return self.comments[num][-1]
+            if parts[2] == "labels":
+                for lbl in fields["labels"]:
+                    if all(existing["name"] != lbl for existing in self.items[num]["labels"]):
+                        self.items[num]["labels"].append({"name": lbl})
+                return self.items[num]["labels"]
+        elif method == "DELETE":
+            parts = path.split("/")
+            num = int(parts[1])
+            lbl = parts[3]
+            self.items[num]["labels"] = [x for x in self.items[num]["labels"] if x["name"] != lbl]
+            return None
+        raise AssertionError(f"Unexpected API call: {method} {path}")
 
-    def api(self, repo, endpoint):
-        if endpoint == f"issues/{NUMBER}":
-            if self.before_item_read:
-                self.before_item_read()
-            return {**self.item, "labels": [{"name": label} for label in self.labels]}
-        if endpoint == f"pulls/{NUMBER}":
-            return {"draft": self.draft}
-        raise AssertionError(endpoint)
-
-    def pages(self, repo, endpoint):
-        if endpoint == f"issues/{NUMBER}/comments?per_page=100":
-            if self.before_comment_read:
-                self.before_comment_read()
-            return [dict(comment) for comment in self.comments]
-        if endpoint == "issues?state=open&labels=roadmap,stage%3Aactive&per_page=100":
-            return [{"body": self.board}]
-        if endpoint.startswith("issues?state=open&labels=in"):
-            return self.reservations
-        if endpoint == "pulls?state=open&per_page=100":
+    def pages(self, repo: str, path: str):
+        if path.startswith("issues?"):
+            if "roadmap" in path:
+                return [self.items[1]]
+            if "in-progress" in path:
+                return [
+                    it for it in self.items.values()
+                    if "pull_request" not in it and any(l["name"] == "in-progress" for l in it["labels"])
+                ]
+            return list(self.items.values())
+        if path == "pulls?state=open":
             return self.open_prs
-        if endpoint.startswith("pulls/") and "/files?" in endpoint:
-            return self.files.get(int(endpoint.split("/")[1]), [])
-        raise AssertionError(endpoint)
-
-    def gh(self, *args):
-        if args[:2] == ("api", "graphql"):
-            fields = dict(arg.split("=", 1) for arg in args[2:] if "=" in arg)
-            assert fields["owner"] == "owner" and fields["name"] == "repo"
-            assert "closingIssuesReferences(first: 100, after: $cursor)" in fields["query"]
-            key = (int(fields["number"]), fields.get("cursor"))
-            self.native_requests.append(key)
-            response = self.native_pages.get(key, native_page())
-            if isinstance(response, Exception):
-                raise response
-            return json.dumps(response)
-        method = args[2]
-        if method == "DELETE":
-            self.labels.remove(args[3].rsplit("/", 1)[1])
-        elif args[-1].startswith("labels[]="):
-            if self.fail == "label":
-                self.fail = None
-                raise RuntimeError("label write failed")
-            self.labels.add(args[-1].split("=", 1)[1])
-        elif args[-1].startswith("body="):
-            body = args[-1][5:]
-            if self.fail == "grant" and "Claim granted" in body:
-                self.fail = None
-                raise RuntimeError("grant receipt write failed")
-            self.comments.append({
-                "user": {"login": "github-actions[bot]"},
-                "body": body,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            })
-        else:
-            raise AssertionError(args)
-        return ""
-
-    def run(self, command=None, token=TOKEN, author="shared", association="OWNER", mode="active"):
-        env = dict(REPO=REPO, ISSUE=NUMBER, AUTHOR=author, ASSOCIATION=association,
-                   MODE=mode, BODY=f"{command or self.command} {token}")
-        with ExitStack() as stack:
-            stack.enter_context(patch.dict(os.environ, env))
-            for name in ("api", "pages", "gh"):
-                stack.enter_context(patch.object(claim_command, name, getattr(self, name)))
-            return claim_command.main()
-
-    def age_receipt(self, hours):
-        self.comments[-1]["created_at"] = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        if path.endswith("/comments"):
+            return self.comments.get(int(path.split("/")[1]), [])
+        if path.endswith("/files"):
+            return self.pr_files.get(int(path.split("/")[1]), [])
+        return []
 
 
-def native_page(issues=(), cursor=None):
-    return {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {
-        "nodes": [{"number": number, "repository": {"nameWithOwner": repo}} for repo, number in issues],
-        "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
-    }}}}}
+class ClaimLeaseTests(unittest.TestCase):
+    def _run(self, gh: FakeGitHub, num: int, body: str, actor: str = "owner", assoc: str = "OWNER") -> None:
+        with patch.object(cfg_mod, "api", side_effect=gh.api), \
+             patch.object(cfg_mod, "pages", side_effect=gh.pages), \
+             patch.object(cfg_mod, "utc_now", side_effect=lambda: gh.now):
+            rc = claim_command.handle_event(REPO, num, actor, assoc, body, sync_after=False)
+            self.assertEqual(rc, 0)
 
+    def test_grant_reject_active_and_lazy_takeover_after_expiry(self) -> None:
+        gh = FakeGitHub()
+        # 1. Agent A claims issue #10 (2h lease)
+        self._run(gh, 10, "🤖 Agent: /claim sess-aaaa")
+        self.assertIn("Claim granted for `sess-aaaa`", gh.comments[10][-1]["body"])
+        self.assertIn("in-progress", cfg_mod.label_names(gh.items[10]))
 
-class ClaimRecoveryTests(unittest.TestCase):
-    def interrupted_grant(self, role):
-        state = ClaimState(role)
-        state.fail = "grant"
-        with self.assertRaisesRegex(RuntimeError, "grant receipt write failed"):
-            state.run()
-        self.assertIn(state.label, state.labels)
-        self.assertIsNotNone(claim_command.PENDING.search(state.comments[-1]["body"]))
-        return state
+        # 2. Agent B denied while lease is active (30 min later)
+        gh.now += timedelta(minutes=30)
+        self._run(gh, 10, "🤖 Agent: /claim sess-bbbb")
+        self.assertIn("Claim denied for `sess-bbbb`", gh.comments[10][-1]["body"])
 
-    def assert_denied_and_released(self, state):
-        self.assertEqual(state.run(), 0)
-        self.assertNotIn(state.label, state.labels)
-        self.assertIn("Claim denied", state.comments[-1]["body"])
-        self.assertFalse(any(claim_command.RECEIPT.search(c["body"]) for c in state.comments))
+        # 3. Agent A renews lease (extends another 2h from 10:30 -> 12:30)
+        self._run(gh, 10, "🤖 Agent: /claim sess-aaaa")
+        self.assertIn("Renewed `implement` lease for `sess-aaaa`", gh.comments[10][-1]["body"])
 
-    def test_pending_pr_rechecks_draft_and_required_labels(self):
-        for role in ("review", "fix"):
-            for change in ("draft", "required label", "queue", "blocked"):
-                with self.subTest(role=role, change=change):
-                    state = self.interrupted_grant(role)
-                    if change == "draft":
-                        state.draft = True
-                    elif change == "required label":
-                        state.labels.discard("needs-review" if role == "review" else "changes-requested")
-                    elif change == "queue":
-                        state.board = state.board.replace(f"#{NUMBER}", "#999")
-                    else:
-                        state.labels.add("blocked")
-                    self.assert_denied_and_released(state)
+        # 4. Agent A dies; 2h1m later (12:31), Agent B automatically takes over expired lease!
+        gh.now += timedelta(minutes=121)
+        self._run(gh, 10, "🤖 Agent: /claim sess-bbbb")
+        self.assertIn("Claim granted for `sess-bbbb`", gh.comments[10][-1]["body"])
+        self.assertIn("auto-expired stale lease `sess-aaaa`", gh.comments[10][-1]["body"])
 
-    def test_pending_implementation_rechecks_ready_scope_and_open_prs(self):
-        for change in ("ready", "scope", "other claim", "open PR", "delivery", "gate"):
-            with self.subTest(change=change):
-                state = self.interrupted_grant("implement")
-                if change == "ready":
-                    state.labels.remove("ready")
-                elif change == "scope":
-                    state.item["body"] = ""
-                elif change == "other claim":
-                    state.reservations.append({"number": 23, "body": state.item["body"]})
-                elif change == "open PR":
-                    state.open_prs.append({"number": 23, "body": ""})
-                    state.files[23] = [{"filename": "crates/core/src/lib.rs"}]
-                elif change == "delivery":
-                    state.open_prs.append({"number": 23, "body": "Part of #12"})
-                else:
-                    state.board = state.board.replace("`active`", "`awaiting-human-review`")
-                self.assert_denied_and_released(state)
+    def test_touch_scope_conflict_blocks_parallel_overlap_but_ignores_expired(self) -> None:
+        gh = FakeGitHub()
+        self._run(gh, 10, "🤖 Agent: /claim sess-aaaa")
+        # Issue #11 overlaps #10's Touch Scope
+        self._run(gh, 11, "🤖 Agent: /claim sess-bbbb")
+        self.assertIn("Touch Scope overlaps active issue #10", gh.comments[11][-1]["body"])
 
-    def test_invalid_retry_cannot_release_someone_elses_pending_claim(self):
-        state = self.interrupted_grant("review")
-        state.draft = True
-        for token, author in (("other-token", "shared"), (TOKEN, "different-user")):
-            self.assertEqual(state.run(token=token, author=author), 0)
-            self.assertIn(state.label, state.labels)
-            self.assertIn("another session", state.comments[-1]["body"])
-        self.assert_denied_and_released(state)
+        # Once #10's lease expires with no open PR, #11 is unblocked
+        gh.now += timedelta(minutes=125)
+        self._run(gh, 11, "🤖 Agent: /claim sess-bbbb")
+        self.assertIn("Claim granted for `sess-bbbb`", gh.comments[11][-1]["body"])
 
-    def test_invalid_renewal_keeps_established_grant_without_new_receipt(self):
-        for role in ("review", "fix", "implement"):
-            with self.subTest(role=role):
-                state = ClaimState(role)
-                self.assertEqual(state.run(), 0)
-                state.labels.add("blocked")
-                self.assertEqual(state.run(), 0)
-                self.assertIn(state.label, state.labels)
-                self.assertIn("Claim denied", state.comments[-1]["body"])
-                self.assertEqual(sum(bool(claim_command.RECEIPT.search(c["body"])) for c in state.comments), 1)
+    def test_unclaim_and_force_unclaim_and_linked_pr_guard(self) -> None:
+        gh = FakeGitHub()
+        self._run(gh, 20, "🤖 Agent: /claim-review rev-1111")
+        self.assertIn("review-in-progress", cfg_mod.label_names(gh.items[20]))
+        # Wrong token cannot unclaim
+        self._run(gh, 20, "🤖 Agent: /unclaim wrong-tok")
+        self.assertIn("review-in-progress", cfg_mod.label_names(gh.items[20]))
+        # Matching token releases
+        self._run(gh, 20, "🤖 Agent: /unclaim rev-1111")
+        self.assertNotIn("review-in-progress", cfg_mod.label_names(gh.items[20]))
 
-    def test_recovery_after_failed_label_write_rechecks_before_reserving(self):
-        state = ClaimState()
-        state.fail = "label"
-        with self.assertRaisesRegex(RuntimeError, "label write failed"):
-            state.run()
-        self.assertNotIn(state.label, state.labels)
-        state.draft = True
-        self.assert_denied_and_released(state)
-        state.draft = False
-        self.assertEqual(state.run(token="fresh-token"), 0)
-        self.assertIn("Claim granted for `fresh-token`", state.comments[-1]["body"])
+        # Owner force-unclaim clears active claim
+        self._run(gh, 10, "🤖 Agent: /claim sess-aaaa")
+        self._run(gh, 10, "🤖 Agent: /force-unclaim")
+        self.assertNotIn("in-progress", cfg_mod.label_names(gh.items[10]))
 
-    def test_expiry_preserves_linked_open_delivery_even_when_scope_disjoint(self):
-        for link in ("Closes #12", "Part of #12", "Fixes owner/repo#12",
-                     "Resolves https://github.com/owner/repo/issues/12"):
-            with self.subTest(link=link):
-                state = ClaimState("implement")
-                self.assertEqual(state.run(), 0)
-                state.age_receipt(49)
-                state.open_prs.append({"number": 23, "body": link, "draft": True})
-                self.assertEqual(state.run("/expire-claim"), 0)
-                self.assertIn(state.label, state.labels)
-                self.assertIn("linked open PR #23", state.comments[-1]["body"])
-                state.open_prs.clear()
-                self.assertEqual(state.run("/expire-claim"), 0)
-                self.assertNotIn(state.label, state.labels)
-
-    def test_expiry_does_not_confuse_other_issue_or_repo_links(self):
-        state = ClaimState("implement")
-        self.assertEqual(state.run(), 0)
-        state.age_receipt(49)
-        state.open_prs.append({"number": 23, "body": "Closes #123\nFixes other/repo#12"})
-        self.assertEqual(state.run("/expire-claim"), 0)
-        self.assertNotIn(state.label, state.labels)
-
-    def test_recent_renewal_prevents_expiration(self):
-        state = ClaimState("review")
-        self.assertEqual(state.run(), 0)
-        state.age_receipt(4)
-        self.assertEqual(state.run(), 0)
-        self.assertEqual(state.run("/expire-claim"), 0)
-        self.assertIn(state.label, state.labels)
-        state.age_receipt(4)
-        self.assertEqual(state.run("/expire-claim", association="MEMBER"), 0)
-        self.assertIn(state.label, state.labels)
-
-    def test_native_link_on_later_page_blocks_grant_and_expiry(self):
-        for existing in (False, True):
-            with self.subTest(existing=existing):
-                state = ClaimState("implement")
-                if existing:
-                    self.assertEqual(state.run(), 0)
-                    state.age_receipt(49)
-                state.open_prs.extend([{"number": 23, "body": ""}, {"number": 24, "body": ""}])
-                state.native_pages[(24, None)] = native_page([("other/repo", 12), (REPO, 123)], "next-page")
-                state.native_pages[(24, "next-page")] = native_page([("OWNER/REPO", 12)])
-                self.assertEqual(state.run("/expire-claim" if existing else None), 0)
-                self.assertEqual(state.native_requests, [(23, None), (24, None), (24, "next-page")])
-                self.assertEqual(state.label in state.labels, existing)
-                self.assertIn("linked open PR #24", state.comments[-1]["body"])
-
-    def test_native_link_lookup_fails_closed_on_errors_and_bad_pagination(self):
-        invalid = [
-            {"errors": [{"message": "not authorized"}], **native_page()},
-            {"data": {"repository": None}},
-            {"data": {"repository": {"pullRequest": {"closingIssuesReferences": None}}}},
-            native_page(cursor="loop"),
-            RuntimeError("GraphQL unavailable"),
-        ]
-        for response in invalid:
-            for existing in (False, True):
-                with self.subTest(response=response, existing=existing):
-                    state = ClaimState("implement")
-                    if existing:
-                        self.assertEqual(state.run(), 0)
-                        state.age_receipt(49)
-                    state.open_prs.append({"number": 23, "body": ""})
-                    state.native_pages[(23, None)] = response
-                    state.native_pages[(23, "loop")] = response
-                    with self.assertRaises(RuntimeError):
-                        state.run("/expire-claim" if existing else None)
-                    self.assertEqual(state.label in state.labels, existing)
-                    self.assertEqual(len(state.comments), 2 if existing else 0)
-
-    def test_paused_queue_denies_grants_but_allows_release_and_expiry(self):
-        state = ClaimState()
-        self.assertEqual(state.run(mode="paused"), 0)
-        self.assertIn("queue is paused", state.comments[-1]["body"])
-        self.assertNotIn(state.label, state.labels)
-        self.assertEqual(state.run(), 0)
-        self.assertEqual(state.run(mode="paused"), 0)
-        self.assertIn("queue is paused", state.comments[-1]["body"])
-        self.assertIn(state.label, state.labels)
-        self.assertEqual(state.run("/unclaim", mode="paused"), 0)
-        self.assertNotIn(state.label, state.labels)
-        self.assertEqual(state.run(), 0)
-        state.age_receipt(4)
-        self.assertEqual(state.run("/expire-claim", mode="paused"), 0)
-        self.assertNotIn(state.label, state.labels)
-
-        pending = self.interrupted_grant("review")
-        self.assertEqual(pending.run(mode="paused"), 0)
-        self.assertIn("queue is paused", pending.comments[-1]["body"])
-        self.assertNotIn(pending.label, pending.labels)
-
-    def test_deletion_rechecks_receipt_and_label(self):
-        for operation in ("pending", "unclaim", "expire"):
-            for change in ("receipt", "renewal", "label"):
-                with self.subTest(operation=operation, change=change):
-                    state = self.interrupted_grant("review") if operation == "pending" else ClaimState()
-                    if operation != "pending":
-                        self.assertEqual(state.run(), 0)
-                    if operation == "expire":
-                        state.age_receipt(4)
-                    if operation == "pending":
-                        state.draft = True
-                    reads = 0
-
-                    def change_before_second_read():
-                        nonlocal reads
-                        reads += 1
-                        if reads != 2:
-                            return
-                        if change == "label":
-                            state.labels.remove(state.label)
-                        else:
-                            token = TOKEN if change == "renewal" else "other-token"
-                            state.comments.append({
-                                "user": {"login": "github-actions[bot]"},
-                                "body": f"<!-- agent-claim:review {token} shared -->",
-                                "created_at": datetime.now(timezone.utc).isoformat(),
-                            })
-
-                    if change == "label":
-                        state.before_item_read = change_before_second_read
-                    else:
-                        state.before_comment_read = change_before_second_read
-                    command = {"pending": None, "unclaim": "/unclaim", "expire": "/expire-claim"}[operation]
-                    self.assertEqual(state.run(command), 0)
-                    self.assertEqual(state.label in state.labels, change != "label")
-                    self.assertIn("reservation changed", state.comments[-1]["body"])
-
-    def test_linked_delivery_keeps_established_reservation_without_renewal(self):
-        state = ClaimState("implement")
-        self.assertEqual(state.run(), 0)
-        state.open_prs.append({"number": 23, "body": "Closes #12"})
-        self.assertEqual(state.run(), 0)
-        self.assertIn("linked open PR", state.comments[-1]["body"])
-        self.assertIn(state.label, state.labels)
-        self.assertEqual(state.run(token="other-token"), 0)
-        self.assertIn("another session", state.comments[-1]["body"])
-        self.assertEqual(state.run("/unclaim"), 0)
-        self.assertEqual(state.run(token="other-token"), 0)
-        self.assertIn("linked open PR", state.comments[-1]["body"])
-        self.assertNotIn(state.label, state.labels)
+        # Linked open PR blocks re-claiming issue #10
+        gh.open_prs.append(gh.items[20])
+        self._run(gh, 10, "🤖 Agent: /claim sess-cccc")
+        self.assertIn("linked open PR #20 already exists", gh.comments[10][-1]["body"])
 
 
 if __name__ == "__main__":

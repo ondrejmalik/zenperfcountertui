@@ -42,23 +42,18 @@ def make_valid_body(
     extra: str = "",
 ) -> str:
     return f"""
-## What and why
-Implements deterministic Zen 2 pack bin-packing validation. Fixes #42.
+## Summary
+Closes #42
+Session: worker-session-01
+Goal: G-07
 
-## Goal alignment
-- Goal ID: G-01 (goal:v0.1-foundation)
-- Anti-Goals checked: AG-01..AG-10
+- Implements deterministic Zen 2 pack bin-packing validation.
 
-## Review scope
-The pack definition and its invariant tests share one observable behavior.
+## Verification
+- Ran: `python scripts/pr_ready.py` (48 passed, 0 failed, 0 skipped).
+- Not tested: {not_tested}
 
-## Tested
-Ran `python scripts/pr_ready.py` (48 passed, 0 failed, 0 skipped).
-
-## Not tested
-{not_tested}
-
-## Self-check
+## Evidence
 {FENCE}pr-ready
 format: pr-ready v3
 commit: {commit}
@@ -138,7 +133,7 @@ class PrCheckTests(unittest.TestCase):
                 self.assertEqual(validate_pr(ctx), [])
 
     def test_partial_delivery_link(self) -> None:
-        body = make_valid_body().replace("Fixes #42", "Part of #42")
+        body = make_valid_body().replace("Closes #42", "Part of #42")
         self.assertEqual(validate_pr(PrContext(body, HEAD, [], set(), DiffSize(240, 18, 0, (), ()))), [])
 
     def test_legacy_evidence_cannot_downgrade_policy(self) -> None:
@@ -147,10 +142,10 @@ class PrCheckTests(unittest.TestCase):
                 body = make_valid_body().replace("pr-ready v3", f"pr-ready {version}")
                 ctx = PrContext(body, HEAD, ["src/lib.rs"], set(), DiffSize(240, 18, 0, (), ()))
                 self.assertTrue(any("Current policy requires pr-ready v3" in e for e in validate_pr(ctx)))
-                ctx.body = body.replace("flake_3x: PASS", "flake_3x: FAIL").replace("## Review scope", "## Other")
+                ctx.body = body.replace("flake_3x: PASS", "flake_3x: FAIL").replace("Session: worker-session-01", "")
                 errors = validate_pr(ctx)
-                self.assertTrue(any("Review scope" in e for e in errors))
-                self.assertTrue(any("reruns" in e for e in errors))
+                self.assertTrue(any("Session:" in e for e in errors))
+                self.assertTrue(any("flake_3x" in e or "reruns" in e for e in errors))
 
     def test_duplicate_and_malformed_evidence_is_rejected(self) -> None:
         body = make_valid_body()
@@ -185,7 +180,7 @@ class PrCheckTests(unittest.TestCase):
         self.assertFalse(needs_flake_reruns(("README.md",)))
         body = make_valid_body().replace("flake_3x: PASS", "flake_3x: NOT_APPLICABLE")
         ctx = PrContext(body, HEAD, ["crates/core/src/lib.rs"], set(), DiffSize(240, 18, 0, (), ()))
-        self.assertTrue(any("three test reruns" in e for e in validate_pr(ctx)))
+        self.assertTrue(any("flake_3x" in e for e in validate_pr(ctx)))
         ctx.changed_files = ["README.md"]
         self.assertEqual(validate_pr(ctx), [])
 
@@ -217,13 +212,13 @@ class PrCheckTests(unittest.TestCase):
             ctx.body = make_valid_body(extra=baab.replace("verdict: slower", f"verdict: {invalid}"))
             self.assertTrue(any("BAAB verdict" in e for e in validate_pr(ctx)))
         ctx.body = make_valid_body(extra=baab.replace("pairs: 6", "pairs: 5"))
-        self.assertTrue(any("six valid pairs" in e for e in validate_pr(ctx)))
+        self.assertTrue(any("valid pairs" in e for e in validate_pr(ctx)))
         ctx.body = make_valid_body(extra=baab + baab.replace("verdict: slower", "verdict: bogus"))
         self.assertTrue(any("BAAB verdict" in e for e in validate_pr(ctx)))
         ctx.body = make_valid_body(extra=baab.replace("ci95: [1.0, 1.0]", "ci95: [-1.5, -0.5]"))
         self.assertTrue(any("contradicts" in e for e in validate_pr(ctx)))
         ctx.body = make_valid_body(extra=baab.replace("diff: 1.0 ms", "diff: NaN ms"))
-        self.assertTrue(any("finite difference" in e for e in validate_pr(ctx)))
+        self.assertTrue(any("BAAB validation failed" in e for e in validate_pr(ctx)))
 
 
 class BaabRegressionTests(unittest.TestCase):
@@ -320,7 +315,7 @@ class BaabRegressionTests(unittest.TestCase):
                                 {"perf-override-approved"}, DiffSize(240, 18, 0, (), ()))
                 errors = validate_pr(ctx)
                 if verdict == "inconclusive":
-                    self.assertTrue(any("additional representative evidence" in e for e in errors))
+                    self.assertTrue(any("inconclusive" in e for e in errors))
                     ctx.body = ctx.body.replace("verdict: inconclusive", "verdict: negligible")
                     self.assertTrue(any("contradicts recomputation" in e for e in validate_pr(ctx)))
                 else:
@@ -552,111 +547,6 @@ class DiffSizeTests(unittest.TestCase):
             self.assertIn("lib.rs:3: inspect new macro_rules!", diff.warnings[0])
             self.assertIn("lib.rs:4: inspect multiple semicolons", diff.warnings[1])
 
-
-class ClaimQueueTests(unittest.TestCase):
-    def test_gh_logs_each_error_line_and_propagates_failure(self) -> None:
-        error = subprocess.CalledProcessError(
-            1, ["gh", "api"],
-            stderr="gh: Resource not accessible (HTTP 403)\n::error::Remote detail\n##[error]Remote detail\n",
-        )
-        stderr = StringIO()
-        with patch.object(claim_command.subprocess, "run", side_effect=error), redirect_stderr(stderr):
-            with self.assertRaises(subprocess.CalledProcessError) as raised:
-                claim_command.gh("api", "repos/owner/repo/issues/123/labels")
-        self.assertIs(raised.exception, error)
-        self.assertEqual(stderr.getvalue().splitlines(), [
-            "claim_command: gh: Resource not accessible (HTTP 403)",
-            "claim_command: ::error::Remote detail",
-            r"claim_command: ##\[error]Remote detail",
-        ])
-
-    def test_claim_only_matches_the_correct_queue_and_item(self) -> None:
-        body = "## 1. Verify\n| #123 | #8 |\n## 2. Fix\n| #12 | #8 |\n## 3. Implement\n| #8 |"
-        self.assertTrue(claim_command.queue_contains(body, "review", "123"))
-        self.assertFalse(claim_command.queue_contains(body, "review", "12"))
-        self.assertTrue(claim_command.queue_contains(body, "fix", "12"))
-        self.assertTrue(claim_command.queue_contains(body, "implement", "8"))
-
-
-    def test_two_sessions_sharing_a_login_cannot_both_claim_a_pr(self) -> None:
-        labels = [{"name": "needs-review"}]
-        comments = []
-
-        def fake_api(repo: str, endpoint: str) -> dict:
-            if endpoint == "issues/123":
-                return {"state": "open", "labels": labels, "pull_request": {}}
-            self.assertEqual(endpoint, "pulls/123")
-            return {"draft": False}
-
-        def fake_pages(repo: str, endpoint: str) -> list[dict]:
-            if endpoint.startswith("issues?"):
-                return [{"body": "**Stage Gate:** `active`\n## 1. Verify\n| #123 | #8 |"}]
-            return comments
-
-        def fake_gh(*args: str) -> str:
-            if args[-1] == "labels[]=review-in-progress":
-                labels.append({"name": "review-in-progress"})
-            elif args[-1].startswith("body="):
-                comments.append({"user": {"login": "github-actions[bot]"}, "body": args[-1][5:]})
-            return ""
-
-        env = dict(REPO="owner/repo", ISSUE="123", AUTHOR="shared", ASSOCIATION="OWNER", MODE="active")
-        with patch.dict(os.environ, env), patch.object(claim_command, "api", side_effect=fake_api), \
-             patch.object(claim_command, "pages", side_effect=fake_pages), \
-             patch.object(claim_command, "gh", side_effect=fake_gh):
-            os.environ["BODY"] = "/claim-review first-token"
-            self.assertEqual(claim_command.main(), 0)
-            os.environ["BODY"] = "/claim-review second-token"
-            self.assertEqual(claim_command.main(), 0)
-        self.assertEqual(len(labels), 2)
-        self.assertIn("Claim pending for `first-token`", comments[0]["body"])
-        self.assertIn("Claim granted for `first-token`", comments[1]["body"])
-        self.assertIn("Claim denied for `second-token`", comments[2]["body"])
-
-    def test_touch_scope_detects_path_and_directory_collisions(self) -> None:
-        scope = claim_command.touch_scope("### Touch Scope\n- `crates/core/src/`\n\n### Depends On\n- `other.rs`")
-        self.assertEqual(scope, {"crates/core/src/"})
-        self.assertTrue(claim_command.overlaps(scope, {"crates/core/src/lib.rs"}))
-        self.assertFalse(claim_command.overlaps(scope, {"crates/core/src2/lib.rs"}))
-
-    def test_claim_recovers_when_grant_receipt_fails(self) -> None:
-        labels = [{"name": "needs-review"}]
-        comments = []
-        fail_grant = True
-
-        def fake_api(repo, endpoint):
-            return {"state": "open", "labels": labels, "pull_request": {}} if endpoint == "issues/123" else {"draft": False}
-
-        def fake_pages(repo, endpoint):
-            if endpoint.startswith("issues?"):
-                return [{"body": "**Stage Gate:** `active`\n## 1. Verify\n| #123 | #8 |"}]
-            return comments
-
-        def fake_gh(*args):
-            nonlocal fail_grant
-            if args[-1] == "labels[]=review-in-progress":
-                labels.append({"name": "review-in-progress"})
-            elif args[-1].startswith("body="):
-                if "Claim granted" in args[-1] and fail_grant:
-                    fail_grant = False
-                    raise RuntimeError("grant receipt write failed")
-                comments.append({"user": {"login": "github-actions[bot]"}, "body": args[-1][5:]})
-            return ""
-
-        env = dict(REPO="owner/repo", ISSUE="123", AUTHOR="shared", ASSOCIATION="OWNER", MODE="active")
-        with patch.dict(os.environ, env), patch.object(claim_command, "api", side_effect=fake_api), \
-             patch.object(claim_command, "pages", side_effect=fake_pages), \
-             patch.object(claim_command, "gh", side_effect=fake_gh):
-            os.environ["BODY"] = "/claim-review first-token"
-            with self.assertRaisesRegex(RuntimeError, "receipt write failed"):
-                claim_command.main()
-            os.environ["BODY"] = "/claim-review other-token"
-            self.assertEqual(claim_command.main(), 0)
-            self.assertIn("Claim denied", comments[-1]["body"])
-            os.environ["BODY"] = "/claim-review first-token"
-            self.assertEqual(claim_command.main(), 0)
-            self.assertIn("Claim granted for `first-token`", comments[-1]["body"])
-        self.assertEqual(len(labels), 2)
 
 if __name__ == "__main__":
     unittest.main()

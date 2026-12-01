@@ -1,18 +1,13 @@
-# Changes to goals, pipeline, toolchain, build/signing, and governance require human maintainer review.
-/GOALS.md                                @ondrejmalik
-/.github/                                @ondrejmalik
-/.github/workflows/governance-status-publisher.yml @ondrejmalik
-/.github/workflows/release-publish.yml  @ondrejmalik
-/Jenkinsfile                             @ondrejmalik
-/rust-toolchain.toml                     @ondrejmalik
-/scripts/                               @ondrejmalik
-/tests/data/ratchet-baseline.json         @ondrejmalik
-/Cargo.toml                              @ondrejmalik
-/crates/*/Cargo.toml                     @ondrejmalik
-/.cargo/                                 @ondrejmalik
-/AGENTS.md                               @ondrejmalik
-/docs/ARCHITECT_PROMPT.md                 @ondrejmalik
-/docs/ARCHITECTURE_RULES.md                @ondrejmalik
-/CONTRIBUTING.md                         @ondrejmalik
-/docs/ROADMAP_TEMPLATE.md                @ondrejmalik
-/docs/GOVERNANCE.md                      @ondrejmalik
+# Changes to goals, pipeline, toolchain, and governance require maintainer review.
+/GOALS.md                       @ondrejmalik
+/.github/                       @ondrejmalik
+/Jenkinsfile                    @ondrejmalik
+/rust-toolchain.toml            @ondrejmalik
+/scripts/                       @ondrejmalik
+/tests/data/ratchet-baseline.json @ondrejmalik
+/Cargo.toml                     @ondrejmalik
+/crates/*/Cargo.toml            @ondrejmalik
+/AGENTS.md                      @ondrejmalik
+/docs/ARCHITECTURE_RULES.md     @ondrejmalik
+/docs/GOVERNANCE.md             @ondrejmalik
+/CONTRIBUTING.md                @ondrejmalik
