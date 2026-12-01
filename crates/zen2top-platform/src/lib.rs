@@ -7,6 +7,7 @@
 pub use zen2top_core as core;
 
 pub mod allocator;
+pub mod calibrate;
 pub mod headless;
 pub mod headless_host;
 pub mod pmu;
