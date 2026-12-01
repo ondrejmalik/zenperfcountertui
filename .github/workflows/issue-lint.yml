@@ -1,42 +1,16 @@
-name: issue-lint
+name: issue-lint (retired)
 
+# Retained only as a reusable-workflow tombstone for historical references.
+# Live issue lint is serialized by governance-status-publisher.yml.
 on:
-  issues:
-    types: [opened, edited, reopened]
+  workflow_call:
 
 permissions:
-  issues: write
+  contents: read
 
 jobs:
-  validate-issue:
+  retired:
+    if: false
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
-      - name: Validate structured acceptance criteria and goal reference
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          ISSUE_NUM: ${{ github.event.issue.number }}
-          BODY: ${{ github.event.issue.body }}
-          LABELS_JSON: ${{ toJson(github.event.issue.labels) }}
-        run: |
-          python3 - <<'PY'
-          import json, os, re, subprocess
-          labels = {l["name"] for l in json.loads(os.environ.get("LABELS_JSON") or "[]")}
-          if labels & {"roadmap", "stage-gate", "tracker", "proposal", "not claimable"}:
-              print("issue-lint: skipping meta/tracker/proposal issue.")
-              raise SystemExit(0)
-          body = os.environ.get("BODY") or ""
-          issue = os.environ["ISSUE_NUM"]
-          repo = os.environ["REPO"]
-          has_goal = bool(re.search(r"\bG-\d+\b", body))
-          has_criteria = bool(re.search(r"- \[ \]", body)) or ("Expected:" in body and "Actual:" in body)
-          if has_goal and has_criteria:
-              subprocess.run(["gh", "issue", "edit", issue, "-R", repo, "--remove-label", "needs-triage"], check=False)
-          else:
-              subprocess.run(["gh", "issue", "edit", issue, "-R", repo, "--add-label", "needs-triage", "--remove-label", "ready"], check=False)
-              subprocess.run([
-                  "gh", "issue", "comment", issue, "-R", repo, "--body",
-                  "🤖 Agent: IssueLint | Missing a `G-*` Goal ID from `GOALS.md` or verifiable acceptance criteria (`- [ ]` / Expected vs Actual). Kept in `needs-triage`."
-              ], check=False)
-          PY
+      - run: echo "Issue lint is processed by governance-status-publisher.yml."
