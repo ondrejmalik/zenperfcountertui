@@ -1,6 +1,7 @@
 //! PMU backend abstractions, coordinated burst execution, and PMC contention handling.
 
 pub mod contention;
+pub mod uprof;
 
 use serde::{Deserialize, Serialize};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -48,6 +49,10 @@ pub trait PmuBackend: Send {
     fn pause(&mut self) -> anyhow::Result<()>;
     fn resume(&mut self) -> anyhow::Result<()>;
     fn is_running(&self) -> bool;
+    /// Returns the next completed sample, or `None` when collection has ended.
+    /// A native backend may wait for a bounded capture to complete; call this
+    /// on the telemetry worker, never on the UI event loop. Sample timestamps
+    /// describe observed capture windows and need not be contiguous.
     fn poll_sample(&mut self) -> anyhow::Result<Option<PmuSample>>;
 }
 

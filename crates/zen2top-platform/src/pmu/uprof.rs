@@ -1,0 +1,1421 @@
+//! Direct AMD uProf PCM collection using bounded, completed time-series reports.
+
+use super::{PmuBackend, PmuSample};
+use crate::core::{
+    csv_parser::{parse_report_core_csv, parse_report_l3_csv, CsvSampleOptions},
+    packs::{pack_core_pmcs, PackPlan, FREE_BASE_L3_EVENTS},
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+#[cfg(windows)]
+use std::fmt;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fmt::Write as _,
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const REPORT_LIMIT: u64 = 1024 * 1024;
+const LOG_LIMIT: u64 = 64 * 1024;
+const POLL_DELAY: Duration = Duration::from_millis(10);
+const REPORT_GRACE: Duration = Duration::from_secs(10);
+const STOP_GRACE: Duration = Duration::from_secs(2);
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+/// A busy diagnostic, with the original live discovery evidence retained.
+#[cfg(windows)]
+pub struct UprofContentionError {
+    contention: super::contention::LivePmcContention,
+}
+
+#[cfg(windows)]
+impl UprofContentionError {
+    pub fn report(&self) -> &super::contention::PmcContentionReport {
+        self.contention.report()
+    }
+
+    pub fn contention(&self) -> &super::contention::LivePmcContention {
+        &self.contention
+    }
+}
+
+#[cfg(windows)]
+impl fmt::Debug for UprofContentionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UprofContentionError")
+            .field("report", self.report())
+            .finish()
+    }
+}
+
+#[cfg(windows)]
+impl fmt::Display for UprofContentionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AMDuProfPcm reports busy PMC hardware: {}. {}",
+            self.report().summary,
+            self.report().remediation
+        )
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for UprofContentionError {}
+
+/// Live PCM backend. The installed uProf 6.0 collector produces per-CPU
+/// time-series CSV reports on completion; no live-flush behavior is assumed.
+/// Each sample comes from a separate, directly owned, bounded child process.
+/// The collector can emit short leading/trailing rows; a longer capture lets
+/// us retain a complete interval demonstrated by adjacent sample timestamps.
+pub struct UprofBackend {
+    executable: PathBuf,
+    config: CollectorConfig,
+    options: CsvSampleOptions,
+    interval_sec: u64,
+    active: bool,
+    run: Option<OwnedRun>,
+    clock_origin: Instant,
+    epoch_ms: u64,
+}
+
+impl UprofBackend {
+    /// The caller supplies real topology and base clock; the selected plan is
+    /// repacked canonically so mutable public plan fields cannot inject INI text.
+    pub fn new(
+        executable: PathBuf,
+        plan: &PackPlan,
+        mut options: CsvSampleOptions,
+        interval_sec: u64,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(interval_sec, 1 | 2 | 5),
+            "PCM interval must be 1, 2 or 5 seconds"
+        );
+        ensure!(
+            options.base_mhz.is_finite() && options.base_mhz > 0.0,
+            "PCM requires a positive finite base clock"
+        );
+        ensure!(
+            options.topology.cpu_ids().next().is_some(),
+            "PCM requires explicit CPU topology"
+        );
+        // Validate every collected CPU, not just the downstream affinity selection.
+        options.affinity_mask = None;
+        options.interval_sec = interval_sec as f64;
+        let config = configs(plan)?;
+        let epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock before Unix epoch")?
+            .as_millis()
+            .try_into()
+            .context("system clock exceeds u64 milliseconds")?;
+        Ok(Self {
+            executable,
+            config,
+            options,
+            interval_sec,
+            active: false,
+            run: None,
+            clock_origin: Instant::now(),
+            epoch_ms,
+        })
+    }
+
+    /// Apply the user's interactive decision to the exact original discovery,
+    /// then try to resume PCM collection. Headless never evicts or retries.
+    /// Further busy results permit bounded acquisition retries only, without
+    /// any additional eviction. Call on the PMU worker, not the UI thread.
+    #[cfg(windows)]
+    pub fn resume_after_confirmed_eviction(
+        &mut self,
+        error: &UprofContentionError,
+        prompt: &super::contention::EvictionPromptState,
+        headless: bool,
+    ) -> Result<(super::contention::EvictionDecision, Option<PmuSample>)> {
+        use super::contention::EvictionDecision;
+        if headless {
+            return Ok((EvictionDecision::HeadlessExitContention, None));
+        }
+        ensure!(
+            !self.is_running(),
+            "stop the PCM backend before resolving contention"
+        );
+        let decision = error.contention().apply_confirmed(prompt, false)?;
+        if decision != EvictionDecision::ConfirmedEvict {
+            return Ok((decision, None));
+        }
+        self.stop()?;
+        let sample = retry_busy(
+            || {
+                self.start()?;
+                self.poll_sample()?.context("PCM resume yielded no sample")
+            },
+            |error| error.downcast_ref::<UprofContentionError>().is_some(),
+            thread::sleep,
+        )?;
+        Ok((decision, Some(sample)))
+    }
+
+    fn launch(&mut self) -> Result<()> {
+        ensure!(self.run.is_none(), "previous PCM child still owned");
+        let dir = RunDirectory::create()?;
+        fs::write(dir.0.join("core.ini"), &self.config.core).context("write PCM core config")?;
+        fs::write(dir.0.join("l3.ini"), &self.config.l3).context("write PCM L3 config")?;
+        let executable = if self.executable.components().count() > 1 {
+            fs::canonicalize(&self.executable)
+                .map_err(|error| spawn_error(&self.executable, error))?
+        } else {
+            self.executable.clone()
+        };
+        let mut command = Command::new(executable);
+        command.args(cli_args(self.interval_sec)?);
+        self.run = Some(OwnedRun::spawn(
+            command,
+            dir,
+            collection_duration(self.interval_sec),
+        )?);
+        Ok(())
+    }
+
+    fn collect(&mut self) -> Result<PmuSample> {
+        if self.run.is_none() {
+            self.launch()?;
+        }
+        let run = self.run.as_mut().context("missing PCM child")?;
+        let status = run.wait_until_deadline()?;
+        // Timestamp the observation of child exit, before potentially expensive
+        // file parsing. The PCM report does not expose a subsecond absolute
+        // timestamp; this is the completion observation, not a driver timestamp.
+        let completed = Instant::now();
+        let diagnostic = run.diagnostic()?;
+        if !status.success() || busy_diagnostic(&diagnostic) || access_diagnostic(&diagnostic) {
+            return Err(collection_error(status, &diagnostic));
+        }
+        ensure!(
+            completed.duration_since(run.started) >= Duration::from_secs(self.interval_sec),
+            "PCM child exited before the requested sampling interval"
+        );
+        let report = read_reports(&run.dir.0, &self.options, self.interval_sec, &self.config)?;
+        // The last reported row may be a partial interval after the selected
+        // full row. Preserve this offset instead of dating the selected row
+        // at the end of the later interval.
+        let sample_end = completed
+            .checked_sub(Duration::from_millis(report.tail_ms))
+            .context("PCM relative timestamp exceeds completion clock")?;
+        ensure!(
+            sample_end
+                .checked_duration_since(run.started)
+                .is_some_and(|elapsed| elapsed >= Duration::from_secs(self.interval_sec)),
+            "PCM sample precedes its requested sampling window"
+        );
+        // Measure the real completion clock. Between independent runs there may
+        // be gaps; never synthesize contiguous hardware measurements.
+        let elapsed = u64::try_from(sample_end.duration_since(self.clock_origin).as_millis())
+            .context("PCM clock exceeds u64 milliseconds")?;
+        let timestamp_ms = self
+            .epoch_ms
+            .checked_add(elapsed)
+            .context("PCM clock overflow")?;
+        self.stop_completed_run()?;
+        Ok(PmuSample {
+            timestamp_ms,
+            raw_csv_core: Some(report.core_csv),
+            raw_csv_l3: Some(report.l3_csv),
+            interval_sec: self.interval_sec,
+        })
+    }
+
+    fn stop_completed_run(&mut self) -> Result<()> {
+        if let Some(run) = &mut self.run {
+            run.terminate()?;
+            run.dir.remove()?;
+        }
+        self.run.take();
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn retry_busy<T>(
+    mut acquire: impl FnMut() -> Result<T>,
+    is_busy: impl Fn(&anyhow::Error) -> bool,
+    mut delay: impl FnMut(Duration),
+) -> Result<T> {
+    for millis in [100, 250] {
+        delay(Duration::from_millis(millis));
+        match acquire() {
+            Err(error) if is_busy(&error) => continue,
+            result => return result,
+        }
+    }
+    delay(Duration::from_millis(500));
+    acquire()
+}
+
+impl PmuBackend for UprofBackend {
+    fn start(&mut self) -> Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        self.stop()?;
+        self.launch()?;
+        self.active = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.active = false;
+        // Keep the original child on cleanup error; a later stop/drop may retry.
+        self.stop_completed_run()
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        self.stop()
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        self.start()
+    }
+
+    fn is_running(&self) -> bool {
+        self.active || self.run.as_ref().is_some_and(|run| !run.exited)
+    }
+
+    fn poll_sample(&mut self) -> Result<Option<PmuSample>> {
+        if !self.active {
+            return Ok(None);
+        }
+        match self.collect() {
+            Ok(sample) => Ok(Some(sample)),
+            Err(error) => {
+                if let Err(cleanup) = self.stop() {
+                    return Err(error.context(format!("PCM cleanup also failed: {cleanup:#}")));
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for UprofBackend {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+// CLI verified against the uProf 6.0 preflight session: collect --config
+// core=...,l3=... -d 3 -I 1000 -T --drop-first-sample 0 --drop-last-sample 0 -P 0 -O ...
+// Use relative INI paths inside the owned working directory to avoid ambiguities
+// with spaces or commas in the parent directory.
+fn cli_args(interval_sec: u64) -> Result<Vec<OsString>> {
+    ensure!(
+        matches!(interval_sec, 1 | 2 | 5),
+        "unsupported PCM interval"
+    );
+    Ok([
+        "collect".into(),
+        "--config".into(),
+        "core=./core.ini,l3=./l3.ini".into(),
+        "-d".into(),
+        collection_duration(interval_sec).to_string().into(),
+        "-I".into(),
+        (interval_sec * 1000).to_string().into(),
+        "-T".into(),
+        "--drop-first-sample".into(),
+        "0".into(),
+        "--drop-last-sample".into(),
+        "0".into(),
+        "-P".into(),
+        "0".into(),
+        "-O".into(),
+        ".".into(),
+    ]
+    .into())
+}
+
+fn collection_duration(interval_sec: u64) -> u64 {
+    // Keep leading and trailing rows to measure the duration of subsequent
+    // rows. A single nominal-duration run can consist entirely of partials.
+    // Two intervals plus one second permit at least one interior full row.
+    2 * interval_sec + 1
+}
+
+fn config_metric(metric: &str) -> Result<&str> {
+    let (_, rest) = metric.split_once('/').context("missing PMC domain")?;
+    let (name, _) = rest.split_once("=(").context("missing PMC event code")?;
+    Ok(name)
+}
+
+struct CollectorConfig {
+    core: String,
+    l3: String,
+    core_counters: BTreeSet<String>,
+    l3_counters: BTreeSet<String>,
+}
+
+fn configs(plan: &PackPlan) -> Result<CollectorConfig> {
+    let plan = pack_core_pmcs(&plan.selected_packs)?;
+    let mut groups = Vec::new();
+    let mut metrics = vec![
+        (
+            "inst".to_owned(),
+            "0xfffffffc".to_owned(),
+            "core_group1".to_owned(),
+        ),
+        (
+            "aperf".to_owned(),
+            "0xfffffffe".to_owned(),
+            "core_group1".to_owned(),
+        ),
+        (
+            "mperf".to_owned(),
+            "0xfffffffd".to_owned(),
+            "core_group1".to_owned(),
+        ),
+    ];
+    let mut seen = BTreeSet::new();
+    for bin in &plan.bins {
+        let group = format!("core_group{}", bin.group);
+        let mut codes: Vec<_> = bin
+            .events
+            .iter()
+            .map(|event| event.hex_code.as_str())
+            .collect();
+        codes.resize(6, "0x0");
+        groups.push((group.clone(), codes.join(", ")));
+        for event in &bin.events {
+            let name = config_metric(&event.metric)?;
+            if seen.insert(name) {
+                metrics.push((name.to_owned(), event.hex_code.clone(), group.clone()));
+            }
+        }
+    }
+    let core = render_config("zen2top raw counters", &groups, &metrics);
+
+    let mut l3_codes = Vec::new();
+    let mut l3_metrics = Vec::new();
+    for event in FREE_BASE_L3_EVENTS {
+        let name = config_metric(event)?;
+        let code = event
+            .split_once("=(")
+            .and_then(|(_, value)| value.strip_suffix(')'))
+            .context("invalid L3 event")?;
+        l3_codes.push(code);
+        l3_metrics.push((name.to_owned(), code.to_owned(), "l3_group".to_owned()));
+    }
+    l3_codes.resize(6, "0x0");
+    let l3 = render_config(
+        "zen2top L3 raw counters",
+        &[("l3_group".to_owned(), l3_codes.join(", "))],
+        &l3_metrics,
+    );
+    Ok(CollectorConfig {
+        core,
+        l3,
+        core_counters: metrics.into_iter().map(|(name, _, _)| name).collect(),
+        l3_counters: l3_metrics.into_iter().map(|(name, _, _)| name).collect(),
+    })
+}
+
+fn render_config(
+    section: &str,
+    groups: &[(String, String)],
+    metrics: &[(String, String, String)],
+) -> String {
+    let mut out = format!("Arch, ZN\nSection, {section}\n");
+    for (group, codes) in groups {
+        let _ = writeln!(out, "{codes}, {group}");
+    }
+    for (name, code, group) in metrics {
+        let _ = writeln!(out, "Value, v_{name}, {group}, {code}");
+    }
+    for (name, _, _) in metrics {
+        let _ = writeln!(out, "Formula, {name}, {name}, v_{name}");
+    }
+    out
+}
+
+struct RunDirectory(PathBuf, bool);
+
+impl RunDirectory {
+    fn create() -> Result<Self> {
+        let temp =
+            std::path::absolute(std::env::temp_dir()).context("resolve PCM temporary directory")?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock before Unix epoch")?
+            .as_nanos();
+        for _ in 0..64 {
+            let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+            let name = format!("zen2top-pcm-{}-{nonce}-{sequence}", std::process::id());
+            let path = temp.join(name);
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path, false)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error).context("create PCM temporary directory"),
+            }
+        }
+        bail!("could not reserve unique PCM temporary directory")
+    }
+
+    fn remove(&mut self) -> Result<()> {
+        if self.1 {
+            return Ok(());
+        }
+        match fs::remove_dir_all(&self.0) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("remove owned PCM temporary directory"),
+        }
+        self.1 = true;
+        Ok(())
+    }
+}
+
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+struct OwnedRun {
+    child: Child,
+    dir: RunDirectory,
+    started: Instant,
+    deadline: Instant,
+    exited: bool,
+}
+
+impl OwnedRun {
+    fn spawn(mut command: Command, dir: RunDirectory, interval_sec: u64) -> Result<Self> {
+        let log = File::create(dir.0.join("collector.log")).context("create PCM diagnostic log")?;
+        command
+            .current_dir(&dir.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(
+                log.try_clone().context("clone PCM log handle")?,
+            ))
+            .stderr(Stdio::from(log));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(interval_sec) + REPORT_GRACE;
+        let child = command
+            .spawn()
+            .map_err(|error| spawn_error(Path::new(command.get_program()), error))?;
+        Ok(Self {
+            child,
+            dir,
+            started,
+            deadline,
+            exited: false,
+        })
+    }
+
+    fn wait_until_deadline(&mut self) -> Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.child.try_wait().context("check PCM child status")? {
+                self.exited = true;
+                return Ok(status);
+            }
+            ensure!(
+                Instant::now() < self.deadline,
+                "AMDuProfPcm timed out waiting for a completed report"
+            );
+            thread::sleep(POLL_DELAY);
+        }
+    }
+
+    fn terminate(&mut self) -> Result<()> {
+        if self.exited {
+            return Ok(());
+        }
+        if self
+            .child
+            .try_wait()
+            .context("check PCM child before termination")?
+            .is_none()
+        {
+            // std::process::Child owns the exact Windows process handle. Never
+            // reopen a PID or kill a process based on its name.
+            if let Err(error) = self.child.kill() {
+                if self
+                    .child
+                    .try_wait()
+                    .context("check PCM child after termination failure")?
+                    .is_none()
+                {
+                    return Err(error).context("terminate owned PCM child");
+                }
+            }
+        }
+        let deadline = Instant::now() + STOP_GRACE;
+        loop {
+            if self
+                .child
+                .try_wait()
+                .context("reap owned PCM child")?
+                .is_some()
+            {
+                self.exited = true;
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out terminating the owned PCM child"
+            );
+            thread::sleep(POLL_DELAY);
+        }
+    }
+
+    fn diagnostic(&self) -> Result<String> {
+        let mut file =
+            File::open(self.dir.0.join("collector.log")).context("open PCM diagnostic log")?;
+        let size = file.metadata()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(LOG_LIMIT)))?;
+        let mut bytes = Vec::new();
+        file.take(LOG_LIMIT).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+impl Drop for OwnedRun {
+    fn drop(&mut self) {
+        let _ = self.terminate();
+    }
+}
+
+fn spawn_error(executable: &Path, error: io::Error) -> anyhow::Error {
+    let detail = match (error.kind(), error.raw_os_error()) {
+        (io::ErrorKind::NotFound, _) => "Install AMD uProf or specify the AMDuProfPcm.exe path",
+        (io::ErrorKind::PermissionDenied, _) | (_, Some(740)) => {
+            "Check AMD uProf driver access and run with the required privileges"
+        }
+        _ => "Check the AMD uProf installation and executable path",
+    };
+    anyhow::Error::new(error).context(format!(
+        "Cannot launch {}. {detail}; --no-pmu is available",
+        executable.display()
+    ))
+}
+
+fn busy_diagnostic(log: &str) -> bool {
+    let log = log.to_ascii_lowercase();
+    log.contains("resource busy")
+        || log.contains("device or resource busy")
+        || log.contains("pmc busy")
+        || log.contains("pmu busy")
+        || log.contains("pmc is busy")
+        || log.contains("pmu is busy")
+        || log.contains("hardware counters are in use")
+        || log.contains("performance counters are in use")
+        || log.contains("performance counters are already in use")
+        || log.contains("pmc is already in use")
+        || log.contains("pmu is already in use")
+        || log.contains("another instance of amduprofpcm")
+        || log.contains("the profiler is already in use")
+        // The installed uProf 6.0 collector emits this pair when starting
+        // fails after successful configuration. With no workload or PID
+        // argument, its alternate explanation (target exited) cannot apply.
+        || (log.contains("failed to start the profile run")
+            && log.contains("counters are not already claimed by another profiler"))
+}
+
+fn access_diagnostic(log: &str) -> bool {
+    let log = log.to_ascii_lowercase();
+    log.contains("access is denied")
+        || log.contains("access denied")
+        || log.contains("permission denied")
+        || log.contains("requires administrator privileges")
+        || log.contains("insufficient privileges")
+        || log.contains("insufficient system privileges")
+}
+
+fn collection_error(status: ExitStatus, diagnostic: &str) -> anyhow::Error {
+    if access_diagnostic(diagnostic) || status.code() == Some(5) {
+        return anyhow!("AMDuProfPcm access denied ({status}); check driver access and required privileges or use --no-pmu: {}", diagnostic.trim());
+    }
+    if busy_diagnostic(diagnostic) {
+        #[cfg(windows)]
+        return anyhow::Error::new(UprofContentionError {
+            contention: super::contention::LivePmcContention::discover(),
+        })
+        .context(format!("AMDuProfPcm ({status}): {}", diagnostic.trim()));
+        #[cfg(not(windows))]
+        return anyhow!(
+            "AMDuProfPcm reports busy PMC hardware ({status}): {}",
+            diagnostic.trim()
+        );
+    }
+    anyhow!("AMDuProfPcm collection failed ({status}); verify the driver, executable and config or use --no-pmu: {}", diagnostic.trim())
+}
+
+fn bounded_text(path: &Path) -> Result<String> {
+    let mut contents = String::new();
+    File::open(path)
+        .with_context(|| format!("open PCM report {}", path.display()))?
+        .take(REPORT_LIMIT + 1)
+        .read_to_string(&mut contents)
+        .with_context(|| format!("read PCM report {}", path.display()))?;
+    ensure!(
+        contents.len() as u64 <= REPORT_LIMIT,
+        "PCM report exceeds size limit"
+    );
+    Ok(contents)
+}
+
+/// The driver rounds its log period to a sampling quantum (e.g. 1000 -> 1008 ms).
+/// Accept only observed timestamp deltas near that period. This accommodates
+/// timestamp quantization and modest scheduling jitter, never short partials.
+fn interval_tolerance(interval_ms: u64) -> u64 {
+    (interval_ms / 100).max(32)
+}
+
+const DEVICE_ALIGNMENT_MS: u64 = 32;
+
+struct DeviceRows {
+    timestamps: Vec<u64>,
+    values: Vec<String>,
+}
+
+struct DeviceReport<'a> {
+    header: &'a str,
+    rows: DeviceRows,
+}
+
+/// Extract only time-series data, never MIN/MAX/AVERAGE summary values.
+/// A row at relative time zero has no prior timestamp and may be partial.
+fn device_report(report: &str) -> Result<DeviceReport<'_>> {
+    let mut lines = report
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let header = lines
+        .find(|line| line.starts_with("Relative Time(ms),"))
+        .context("PCM report missing time-series header")?;
+    let (section, columns) = header
+        .strip_prefix("Relative Time(ms),")
+        .and_then(|rest| rest.split_once(','))
+        .context("PCM report missing counter columns")?;
+    ensure!(
+        section.starts_with("Section:") && !columns.is_empty(),
+        "invalid PCM time-series header"
+    );
+    let mut timestamps: Vec<u64> = Vec::new();
+    let mut values_by_row = Vec::new();
+    for row in lines {
+        let (timestamp, remainder) = row
+            .split_once(',')
+            .context("PCM sample missing timestamp")?;
+        let (section, values) = remainder
+            .split_once(',')
+            .context("PCM sample missing counters")?;
+        ensure!(
+            section.is_empty() && !values.is_empty(),
+            "invalid PCM time-series row"
+        );
+        let timestamp: u64 = timestamp
+            .parse()
+            .context("invalid PCM relative timestamp")?;
+        if let Some(&previous) = timestamps.last() {
+            let delta = timestamp
+                .checked_sub(previous)
+                .context("PCM timestamps run backwards")?;
+            ensure!(delta > 0, "duplicate PCM relative timestamp");
+        } else {
+            ensure!(timestamp == 0, "PCM report missing relative time origin");
+        }
+        timestamps.push(timestamp);
+        values_by_row.push(values.to_owned());
+    }
+    ensure!(
+        timestamps.len() >= 2,
+        "PCM report has no complete interval evidence"
+    );
+    Ok(DeviceReport {
+        header: columns,
+        rows: DeviceRows {
+            timestamps,
+            values: values_by_row,
+        },
+    })
+}
+
+#[derive(Default)]
+struct SampleRows {
+    header: Option<String>,
+    rows: BTreeMap<usize, DeviceRows>,
+}
+
+impl SampleRows {
+    fn add(&mut self, id: usize, report: &str) -> Result<()> {
+        let report = device_report(report)?;
+        ensure!(
+            self.header
+                .as_deref()
+                .is_none_or(|old| old == report.header),
+            "PCM report counter columns differ"
+        );
+        self.header.get_or_insert_with(|| report.header.to_owned());
+        ensure!(
+            self.rows.insert(id, report.rows).is_none(),
+            "duplicate PCM report identity {id}"
+        );
+        Ok(())
+    }
+
+    fn csv(&self, identity: &str, selected: usize) -> Result<String> {
+        let header = self.header.as_deref().context("no PCM report rows")?;
+        let mut csv = format!("{identity},{header}\n");
+        for (id, rows) in &self.rows {
+            let values = rows
+                .values
+                .get(selected)
+                .context("PCM report missing selected row")?;
+            let _ = writeln!(csv, "{id},{values}");
+        }
+        Ok(csv)
+    }
+
+    fn validate_counters(&self, expected: &BTreeSet<String>) -> Result<()> {
+        let header = self
+            .header
+            .as_deref()
+            .context("missing PCM counter header")?;
+        let names: Vec<_> = header.split(',').map(str::trim).collect();
+        let actual: BTreeSet<_> = names.iter().copied().collect();
+        ensure!(actual.len() == names.len(), "duplicate PCM report counter");
+        let expected: BTreeSet<_> = expected.iter().map(String::as_str).collect();
+        ensure!(
+            actual == expected,
+            "PCM report counter coverage differs from configured plan (missing: {:?}; extra: {:?})",
+            expected.difference(&actual).collect::<Vec<_>>(),
+            actual.difference(&expected).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+}
+
+/// Match a single row index across all CPU and CCX reports. Allow at most
+/// two 16 ms driver sampling quanta of timestamp skew between devices.
+/// Select the interval with the smallest worst-case duration error; an
+/// independently selected row per device could combine different samples.
+fn shared_interval(
+    devices: &[&DeviceRows],
+    interval_ms: u64,
+    duration_ms: u64,
+) -> Result<(usize, u64)> {
+    let first = devices.first().context("PCM report has no devices")?;
+    let count = first.timestamps.len();
+    for rows in devices {
+        ensure!(
+            rows.timestamps.len() == count,
+            "PCM report row counts differ: expected {count}, found {}",
+            rows.timestamps.len()
+        );
+        ensure!(
+            rows.timestamps.last().copied().unwrap_or_default() <= duration_ms + 1000,
+            "PCM report timestamps exceed bounded collection duration"
+        );
+    }
+    let mut ends = Vec::with_capacity(count);
+    for index in 0..count {
+        let earliest = devices
+            .iter()
+            .map(|rows| rows.timestamps[index])
+            .min()
+            .context("PCM report has no timestamp")?;
+        let latest = devices
+            .iter()
+            .map(|rows| rows.timestamps[index])
+            .max()
+            .context("PCM report has no timestamp")?;
+        ensure!(latest - earliest <= DEVICE_ALIGNMENT_MS,
+            "PCM report timestamps differ at row {index}: {earliest}..{latest} ms (maximum skew {DEVICE_ALIGNMENT_MS} ms)");
+        ends.push(latest);
+    }
+    let mut best = None;
+    for index in 1..count {
+        let worst = devices
+            .iter()
+            .map(|rows| {
+                let delta = rows.timestamps[index] - rows.timestamps[index - 1];
+                delta.abs_diff(interval_ms)
+            })
+            .max()
+            .context("PCM report has no interval")?;
+        if worst <= interval_tolerance(interval_ms)
+            && best.is_none_or(|(difference, _)| worst <= difference)
+        {
+            best = Some((worst, index));
+        }
+    }
+    let (_, selected) =
+        best.context("PCM reports contain no shared full interval; refusing partial counts")?;
+    let tail_ms = ends[count - 1] - ends[selected];
+    Ok((selected, tail_ms))
+}
+
+struct ReportSample {
+    core_csv: String,
+    l3_csv: String,
+    tail_ms: u64,
+}
+
+fn read_reports(
+    directory: &Path,
+    options: &CsvSampleOptions,
+    interval_sec: u64,
+    config: &CollectorConfig,
+) -> Result<ReportSample> {
+    let mut report_directory = None;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("AMDuProfPcm-Timeseries_")
+        {
+            ensure!(
+                report_directory.replace(entry.path()).is_none(),
+                "ambiguous PCM output directories"
+            );
+        }
+    }
+    let directory = report_directory
+        .context("AMDuProfPcm produced no time-series report; verify driver access and config")?;
+    let session: serde_json::Value =
+        serde_json::from_str(&bounded_text(&directory.join("session.ses"))?)
+            .context("invalid PCM session metadata")?;
+    let profile = &session["profile"];
+    let interval_ms = profile["log_interval_ms"]
+        .as_u64()
+        .context("PCM session missing actual log interval")?;
+    let nominal_ms = interval_sec * 1000;
+    ensure!(
+        interval_ms.abs_diff(nominal_ms) <= interval_tolerance(nominal_ms),
+        "PCM driver log interval differs from requested interval"
+    );
+    ensure!(
+        profile["duration"].as_u64() == Some(collection_duration(interval_sec)),
+        "PCM session duration differs from requested duration"
+    );
+    ensure!(
+        profile["scale_mux_counts"].as_bool() == Some(true),
+        "PCM session did not scale multiplexed counts"
+    );
+    let mut core = SampleRows::default();
+    let mut l3 = SampleRows::default();
+    let expected_cpus: BTreeSet<_> = options.topology.cpu_ids().collect();
+    let expected_ccxs: BTreeSet<_> = expected_cpus
+        .iter()
+        .filter_map(|&cpu| options.topology.ccx_for_cpu(cpu))
+        .collect();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some((is_core, suffix)) = name
+            .strip_prefix("report_core_cpu_")
+            .map(|suffix| (true, suffix))
+            .or_else(|| {
+                name.strip_prefix("report_l3_cpu_")
+                    .map(|suffix| (false, suffix))
+            })
+        else {
+            continue;
+        };
+        let Some(id) = suffix.strip_suffix(".csv") else {
+            continue;
+        };
+        ensure!(
+            entry.file_type()?.is_file(),
+            "PCM report is not a regular file"
+        );
+        let cpu: usize = id.parse().context("invalid PCM report CPU identity")?;
+        let ccx = options
+            .topology
+            .ccx_for_cpu(cpu)
+            .context("PCM report CPU absent from supplied topology")?;
+        let report = bounded_text(&entry.path())?;
+        if is_core {
+            core.add(cpu, &report)?;
+        } else {
+            l3.add(ccx, &report)?;
+        }
+    }
+    ensure!(
+        core.rows.keys().copied().eq(expected_cpus),
+        "PCM report missing logical CPU coverage"
+    );
+    ensure!(
+        l3.rows.keys().copied().eq(expected_ccxs),
+        "PCM report missing CCX coverage"
+    );
+    core.validate_counters(&config.core_counters)?;
+    l3.validate_counters(&config.l3_counters)?;
+    let devices: Vec<_> = core.rows.values().chain(l3.rows.values()).collect();
+    let (selected, tail_ms) = shared_interval(
+        &devices,
+        interval_ms,
+        collection_duration(interval_sec) * 1000,
+    )?;
+    let core_csv = core.csv("cpu", selected)?;
+    let l3_csv = l3.csv("ccx", selected)?;
+    let parsed = parse_report_core_csv(&core_csv, options).context("validate PCM core CSV")?;
+    parse_report_l3_csv(&l3_csv, parsed.total.eff_ghz).context("validate PCM L3 CSV")?;
+    Ok(ReportSample {
+        core_csv,
+        l3_csv,
+        tail_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{csv_parser::CcxTopology, packs::MetricPack};
+
+    fn options(interval: u64) -> CsvSampleOptions {
+        CsvSampleOptions {
+            affinity_mask: None,
+            base_mhz: 3800.0,
+            interval_sec: interval as f64,
+            topology: CcxTopology::from_cpu_ccx_pairs(&[(0, 7), (1, 7), (3, 9)]),
+        }
+    }
+
+    fn backend(executable: PathBuf, interval: u64) -> UprofBackend {
+        UprofBackend::new(
+            executable,
+            &pack_core_pmcs(&[MetricPack::Branches]).unwrap(),
+            options(interval),
+            interval,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cli_is_direct_bounded_and_never_resets_hardware() {
+        for interval in [1, 2, 5] {
+            let args = cli_args(interval).unwrap();
+            let expected: Vec<OsString> = [
+                "collect".to_owned(),
+                "--config".to_owned(),
+                "core=./core.ini,l3=./l3.ini".to_owned(),
+                "-d".to_owned(),
+                (interval * 2 + 1).to_string(),
+                "-I".to_owned(),
+                (interval * 1000).to_string(),
+                "-T".to_owned(),
+                "--drop-first-sample".to_owned(),
+                "0".to_owned(),
+                "--drop-last-sample".to_owned(),
+                "0".to_owned(),
+                "-P".to_owned(),
+                "0".to_owned(),
+                "-O".to_owned(),
+                ".".to_owned(),
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+            assert_eq!(args, expected);
+        }
+        assert!(cli_args(0).is_err());
+        assert!(cli_args(3).is_err());
+    }
+
+    #[test]
+    fn config_keeps_fixed_msrs_and_canonical_mux_groups() {
+        let plan = pack_core_pmcs(&MetricPack::ALL).unwrap();
+        let config = configs(&plan).unwrap();
+        let core = config.core;
+        let l3 = config.l3;
+        for bin in &plan.bins {
+            let group = format!("core_group{}", bin.group);
+            let line = core
+                .lines()
+                .find(|line| line.ends_with(&format!(", {group}")))
+                .unwrap();
+            assert_eq!(line.split(", ").count(), 7);
+            for event in &bin.events {
+                assert!(line.contains(&event.hex_code));
+            }
+        }
+        assert!(core.contains("Value, v_inst, core_group1, 0xfffffffc"));
+        assert!(core.contains("Value, v_aperf, core_group1, 0xfffffffe"));
+        assert!(core.contains("Value, v_mperf, core_group1, 0xfffffffd"));
+        assert!(core.contains("Formula, branch_miss, branch_miss, v_branch_miss"));
+        assert!(l3.contains("0xFF0F00000040FF04"));
+        assert!(l3.contains("Formula, l3_mtype, l3_mtype, v_l3_mtype"));
+    }
+
+    fn core_report(timestamps: &[u64]) -> String {
+        let mut csv = String::from(
+            "AMDuProfPcm Version,6.0.1520.0 (Public)\r\n\
+             System Name:,fixture\r\n\
+             STATISTICS,Section:zen2top raw counters,inst,aperf,mperf,branches,branch_miss\r\n\
+             MIN,,1,2,3,4,0\r\n\
+             MAX,,999,999,999,999,999\r\n\
+             AVERAGE,,1,2,3,4,0\r\n\r\n\
+             Relative Time(ms),Section:zen2top raw counters,inst,aperf,mperf,branches,branch_miss\r\n",
+        );
+        for (index, time) in timestamps.iter().enumerate() {
+            let _ = write!(
+                csv,
+                "{time},,{},{},{},{},1\r\n",
+                100 + index,
+                200 + index,
+                300 + index,
+                400 + index
+            );
+        }
+        csv
+    }
+
+    fn l3_report(timestamps: &[u64]) -> String {
+        let mut csv = String::from(
+            "AMDuProfPcm Version,6.0.1520.0 (Public)\n\
+             Relative Time(ms),Section:zen2top L3 raw counters,l3_access,l3_miss,l3_lat,l3_mtype\n",
+        );
+        for (index, time) in timestamps.iter().enumerate() {
+            let _ = writeln!(csv, "{time},,{},2,300,10", 50 + index);
+        }
+        csv
+    }
+
+    fn write_fixture(parent: &Path, interval: u64, driver_ms: u64, timestamps: &[u64]) -> PathBuf {
+        let dir = parent.join("AMDuProfPcm-Timeseries_fixture");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("session.ses"),
+            serde_json::json!({
+                "profile": {
+                    "duration": collection_duration(interval),
+                    "log_interval_ms": driver_ms,
+                    "scale_mux_counts": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for cpu in [0, 1, 3] {
+            fs::write(
+                dir.join(format!("report_core_cpu_{cpu}.csv")),
+                core_report(timestamps),
+            )
+            .unwrap();
+        }
+        for cpu in [0, 3] {
+            fs::write(
+                dir.join(format!("report_l3_cpu_{cpu}.csv")),
+                l3_report(timestamps),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn fixture_config() -> CollectorConfig {
+        configs(&pack_core_pmcs(&[MetricPack::Branches]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn completed_csv_stream_selects_full_intervals_and_preserves_cpu_identity() {
+        // Relative timestamps from real uProf 6.0 smoke runs, with synthetic counts.
+        for (interval, driver_ms, timestamps, selected, tail_ms) in [
+            (1, 1008, vec![0, 1008, 2016, 3010], 2, 994),
+            (2, 2000, vec![0, 2002, 3522], 1, 1520),
+            (5, 5008, vec![0, 5009, 6470], 1, 1461),
+        ] {
+            let dir = RunDirectory::create().unwrap();
+            write_fixture(&dir.0, interval, driver_ms, &timestamps);
+            let result =
+                read_reports(&dir.0, &options(interval), interval, &fixture_config()).unwrap();
+            assert_eq!(result.tail_ms, tail_ms);
+            let core = parse_report_core_csv(&result.core_csv, &options(interval)).unwrap();
+            assert_eq!(
+                core.per_cpu
+                    .iter()
+                    .map(|row| row.cpu_id)
+                    .collect::<Vec<_>>(),
+                vec![0, 1, 3]
+            );
+            assert_eq!(core.total.counters.inst, 3.0 * (100 + selected) as f64);
+            let l3 = parse_report_l3_csv(&result.l3_csv, core.total.eff_ghz).unwrap();
+            assert_eq!(
+                l3.per_ccx.iter().map(|row| row.ccx_id).collect::<Vec<_>>(),
+                vec![7, 9]
+            );
+            assert_eq!(l3.total.l3_access, 2.0 * (50 + selected) as f64);
+        }
+    }
+
+    #[test]
+    fn rejects_partial_mismatched_and_incomplete_reports() {
+        for times in [vec![0], vec![0, 1008, 1008], vec![0, 1008, 2]] {
+            assert!(device_report(&core_report(&times)).is_err());
+        }
+        let short_report = core_report(&[0, 727]);
+        let partial = device_report(&short_report).unwrap();
+        assert!(shared_interval(&[&partial.rows], 1008, 3000).is_err());
+        let dir = RunDirectory::create().unwrap();
+        let fixture = write_fixture(&dir.0, 1, 1008, &[0, 1008]);
+        fs::write(fixture.join("report_l3_cpu_3.csv"), l3_report(&[0, 1009])).unwrap();
+        assert!(read_reports(&dir.0, &options(1), 1, &fixture_config()).is_ok());
+        fs::write(fixture.join("report_l3_cpu_3.csv"), l3_report(&[0, 1041])).unwrap();
+        assert!(read_reports(&dir.0, &options(1), 1, &fixture_config()).is_err());
+        fs::write(fixture.join("report_l3_cpu_3.csv"), l3_report(&[0, 1008])).unwrap();
+        fs::remove_file(fixture.join("report_core_cpu_1.csv")).unwrap();
+        assert!(read_reports(&dir.0, &options(1), 1, &fixture_config()).is_err());
+        fs::write(
+            fixture.join("report_core_cpu_1.csv"),
+            core_report(&[0, 1008]).replace("101,201", "invalid,201"),
+        )
+        .unwrap();
+        assert!(read_reports(&dir.0, &options(1), 1, &fixture_config()).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_or_extra_configured_counters() {
+        let dir = RunDirectory::create().unwrap();
+        let fixture = write_fixture(&dir.0, 1, 1008, &[0, 1008]);
+        let config = fixture_config();
+        let all_packs = configs(&pack_core_pmcs(&MetricPack::ALL).unwrap()).unwrap();
+        assert!(read_reports(&dir.0, &options(1), 1, &all_packs).is_err());
+        for cpu in [0, 3] {
+            fs::write(
+                fixture.join(format!("report_l3_cpu_{cpu}.csv")),
+                l3_report(&[0, 1008])
+                    .replace(",l3_mtype", "")
+                    .replace(",300,10", ",300"),
+            )
+            .unwrap();
+        }
+        assert!(read_reports(&dir.0, &options(1), 1, &config).is_err());
+        for cpu in [0, 3] {
+            fs::write(
+                fixture.join(format!("report_l3_cpu_{cpu}.csv")),
+                l3_report(&[0, 1008]),
+            )
+            .unwrap();
+        }
+        for cpu in [0, 1, 3] {
+            fs::write(
+                fixture.join(format!("report_core_cpu_{cpu}.csv")),
+                core_report(&[0, 1008]).replace(",branch_miss", ",branch_miss,branch_miss"),
+            )
+            .unwrap();
+        }
+        assert!(read_reports(&dir.0, &options(1), 1, &config).is_err());
+    }
+
+    #[test]
+    fn missing_executable_fails_cleanly_with_remediation() {
+        let dir = RunDirectory::create().unwrap();
+        let mut backend = backend(dir.0.join("missing-AMDuProfPcm.exe"), 1);
+        let error = backend.start().unwrap_err().to_string();
+        assert!(error.contains("Install AMD uProf"));
+        assert!(error.contains("--no-pmu"));
+        assert!(!backend.is_running());
+        assert!(backend.run.is_none());
+        assert!(backend.poll_sample().unwrap().is_none());
+        backend.stop().unwrap();
+        let denied = spawn_error(
+            Path::new("AMDuProfPcm.exe"),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        );
+        assert!(denied.to_string().contains("required privileges"));
+    }
+
+    #[test]
+    fn actual_collector_failure_messages_are_classified() {
+        let startup = "Failed to start the profile run. Configuration succeeded, so check that the counters are not already claimed by another profiler and that the target is still alive.";
+        assert!(busy_diagnostic(startup));
+        assert!(busy_diagnostic("ERROR: PMC is already in use"));
+        assert!(!busy_diagnostic("Failed to load configuration"));
+        assert!(!busy_diagnostic("SMT contention"));
+        assert!(access_diagnostic("Insufficient system privileges."));
+        assert!(access_diagnostic("Access is denied."));
+        assert!(!access_diagnostic("administrator privileges not required"));
+    }
+
+    #[test]
+    fn retry_is_bounded_and_only_for_busy_errors() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = retry_busy(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(anyhow!("busy"))
+                } else {
+                    Ok(7)
+                }
+            },
+            |error| error.to_string() == "busy",
+            |delay| delays.push(delay.as_millis()),
+        )
+        .unwrap();
+        assert_eq!(result, 7);
+        assert_eq!(attempts, 3);
+        assert_eq!(delays, vec![100, 250, 500]);
+        let mut attempts = 0;
+        assert!(retry_busy::<()>(
+            || {
+                attempts += 1;
+                Err(anyhow!("denied"))
+            },
+            |error| error.to_string() == "busy",
+            |_| {},
+        )
+        .is_err());
+        assert_eq!(attempts, 1);
+        let mut attempts = 0;
+        assert!(retry_busy::<()>(
+            || {
+                attempts += 1;
+                Err(anyhow!("busy"))
+            },
+            |_| true,
+            |_| {},
+        )
+        .is_err());
+        assert_eq!(attempts, 3);
+    }
+
+    // Only the directly spawned copy of this test binary gets the fixture
+    // environment variable. The normal test harness never sleeps or writes.
+    #[test]
+    fn fixture_child() {
+        let Ok(mode) = std::env::var("ZEN2TOP_PCM_FIXTURE_MODE") else {
+            return;
+        };
+        let cwd = std::env::current_dir().unwrap();
+        fs::write(cwd.join("ready"), "").unwrap();
+        match mode.as_str() {
+            "hold" => thread::sleep(Duration::from_secs(30)),
+            "success" => {
+                write_fixture(&cwd, 1, 1008, &[0, 1008]);
+                thread::sleep(Duration::from_millis(1100));
+            }
+            "invalid" => thread::sleep(Duration::from_millis(1100)),
+            _ => panic!("unknown fixture mode"),
+        }
+    }
+
+    fn attach_fixture(backend: &mut UprofBackend, mode: &str) -> PathBuf {
+        let dir = RunDirectory::create().unwrap();
+        let path = dir.0.clone();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "pmu::uprof::tests::fixture_child", "--nocapture"]);
+        command.env("ZEN2TOP_PCM_FIXTURE_MODE", mode);
+        backend.run = Some(OwnedRun::spawn(command, dir, collection_duration(1)).unwrap());
+        backend.active = true;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.join("ready").exists() {
+            assert!(Instant::now() < deadline, "fixture did not start");
+            thread::sleep(POLL_DELAY);
+        }
+        path
+    }
+
+    #[test]
+    fn poll_success_reaps_child_and_removes_reports() {
+        let mut backend = backend(PathBuf::from("unused-fixture"), 1);
+        let dir = attach_fixture(&mut backend, "success");
+        let sample = backend.poll_sample().unwrap().unwrap();
+        assert_eq!(sample.interval_sec, 1);
+        assert!(sample.raw_csv_core.unwrap().contains("0,101,201,301,401,1"));
+        assert!(sample.raw_csv_l3.unwrap().contains("7,51,2,300,10"));
+        assert!(backend.is_running());
+        assert!(backend.run.is_none());
+        assert!(!dir.exists());
+        backend.stop().unwrap();
+        assert!(!backend.is_running());
+    }
+
+    #[cfg(windows)]
+    fn retained_handle(backend: &UprofBackend) -> std::os::windows::io::OwnedHandle {
+        use std::os::windows::io::AsHandle;
+        backend
+            .run
+            .as_ref()
+            .unwrap()
+            .child
+            .as_handle()
+            .try_clone_to_owned()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn assert_process_signaled(handle: &std::os::windows::io::OwnedHandle, expected: bool) {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        // SAFETY: ABI of the kernel32 wait API for a borrowed process handle.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: RawHandle, timeout: u32) -> u32;
+        }
+        // SAFETY: The separately owned process handle remains valid throughout
+        // this non-blocking wait; it refers to the same process even after exit.
+        let status = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) };
+        assert_eq!(status, if expected { 0 } else { 258 });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pause_drop_and_timeout_terminate_exact_owned_child() {
+        for mode in ["pause", "drop", "timeout"] {
+            let mut backend = backend(PathBuf::from("unused-fixture"), 1);
+            let dir = attach_fixture(&mut backend, "hold");
+            let handle = retained_handle(&backend);
+            assert_process_signaled(&handle, false);
+            match mode {
+                "pause" => {
+                    backend.pause().unwrap();
+                    assert!(!backend.is_running());
+                    assert!(backend.poll_sample().unwrap().is_none());
+                }
+                "timeout" => {
+                    backend.run.as_mut().unwrap().deadline = Instant::now();
+                    assert!(backend
+                        .poll_sample()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("timed out"));
+                    assert!(!backend.is_running());
+                }
+                "drop" => {}
+                _ => unreachable!(),
+            }
+            drop(backend);
+            assert_process_signaled(&handle, true);
+            assert!(!dir.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_report_error_reaps_exact_owned_child() {
+        let mut backend = backend(PathBuf::from("unused-fixture"), 1);
+        let dir = attach_fixture(&mut backend, "invalid");
+        let handle = retained_handle(&backend);
+        assert_process_signaled(&handle, false);
+        assert!(backend.poll_sample().is_err());
+        assert!(!backend.is_running());
+        assert_process_signaled(&handle, true);
+        assert!(!dir.exists());
+    }
+}
