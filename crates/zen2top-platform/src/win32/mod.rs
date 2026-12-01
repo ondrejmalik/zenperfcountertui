@@ -2,8 +2,11 @@
 
 pub mod gpu;
 pub mod handle;
+pub mod io;
+pub mod memory;
 pub mod privileges;
 pub mod process;
 pub mod sys_perf;
 pub mod threads;
 pub mod topology;
+pub mod va_map;
