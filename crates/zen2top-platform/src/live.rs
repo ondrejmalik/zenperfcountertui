@@ -950,6 +950,18 @@ pub fn collect_live_pmu_session<B: PmuBackend, M: TargetMonitor>(
     let mut last_timestamp: Option<u64> = None;
     let mut elapsed_ms = 0u64;
     let mut os_intervals = 0u64;
+    let max_os_intervals = (duration_sec / interval_sec).max(1);
+    let os_interval_dur = Duration::from_secs(interval_sec);
+    let empty_poll_budget = if policy.empty_poll_delay.is_zero() {
+        policy.max_consecutive_empty_polls
+    } else {
+        // Scale live poll budget so bounded multi-interval PMU runs (e.g. -d 17)
+        // never hit a fixed 5-second empty-poll timeout before producing samples.
+        let wait_secs = duration_sec.saturating_add(interval_sec).saturating_add(20);
+        let delay_ms = policy.empty_poll_delay.as_millis().max(1);
+        let scaled = ((u128::from(wait_secs) * 1000) / delay_ms) as usize;
+        policy.max_consecutive_empty_polls.max(scaled)
+    };
     let mut empty_polls = 0usize;
     let mut target_missing_or_exited = false;
     let mut target_exited_early = false;
@@ -1002,14 +1014,23 @@ pub fn collect_live_pmu_session<B: PmuBackend, M: TargetMonitor>(
                     last_timestamp = Some(sample.timestamp_ms);
                     elapsed_ms = span;
 
-                    if let Some(os) = sampler.as_deref_mut() {
-                        let os_elapsed = last_os_tick.elapsed();
-                        last_os_tick = Instant::now();
-                        if os.sample_interval(target_handle, os_elapsed) {
-                            os_intervals += 1;
-                            if os_intervals == 1 {
-                                if let Some(handle) = target_handle {
-                                    os.snapshot_va_map(handle);
+                    // For synchronous/mock backends (zero poll delay) that emit samples faster
+                    // than real time, sample OS on each received sample; for live backends,
+                    // concurrent periodic ticks already advance OS sampling once per interval.
+                    if os_intervals < max_os_intervals
+                        && (policy.empty_poll_delay.is_zero()
+                            || os_intervals == 0
+                            || last_os_tick.elapsed() >= os_interval_dur)
+                    {
+                        if let Some(os) = sampler.as_deref_mut() {
+                            let os_elapsed = last_os_tick.elapsed();
+                            last_os_tick = Instant::now();
+                            if os.sample_interval(target_handle, os_elapsed) {
+                                os_intervals += 1;
+                                if os_intervals == 1 {
+                                    if let Some(handle) = target_handle {
+                                        os.snapshot_va_map(handle);
+                                    }
                                 }
                             }
                         }
@@ -1027,8 +1048,25 @@ pub fn collect_live_pmu_session<B: PmuBackend, M: TargetMonitor>(
                         // Definitive EOF from backend.
                         break;
                     }
+                    // Sample live Win32 OS telemetry concurrently on real interval ticks
+                    // while AMDuProfPcm collects the bounded hardware capture.
+                    if os_intervals < max_os_intervals && last_os_tick.elapsed() >= os_interval_dur
+                    {
+                        if let Some(os) = sampler.as_deref_mut() {
+                            let os_elapsed = last_os_tick.elapsed();
+                            last_os_tick = Instant::now();
+                            if os.sample_interval(target_handle, os_elapsed) {
+                                os_intervals += 1;
+                                if os_intervals == 1 {
+                                    if let Some(handle) = target_handle {
+                                        os.snapshot_va_map(handle);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     empty_polls += 1;
-                    if empty_polls > policy.max_consecutive_empty_polls {
+                    if empty_polls > empty_poll_budget {
                         break;
                     }
                     if !policy.empty_poll_delay.is_zero() {
@@ -1290,6 +1328,7 @@ where
     if state.report().occupants.is_empty() {
         writeln!(output, "Occupants: none")?;
     } else {
+        let evictable = state.evictable_occupants();
         writeln!(output, "Occupants:")?;
         for (idx, occ) in state.report().occupants.iter().enumerate() {
             let kind = match occ.kind {
@@ -1297,10 +1336,7 @@ where
                 PmcOccupantKind::CompetingProcess => "Competing Process",
                 PmcOccupantKind::UnknownProtectedHolder => "Unknown / Protected Holder",
             };
-            let eligible = state
-                .evictable_occupants()
-                .iter()
-                .any(|cand| std::ptr::eq(*cand, occ));
+            let eligible = evictable.iter().any(|cand| std::ptr::eq(*cand, occ));
             let status = if eligible {
                 "evictable".to_owned()
             } else {

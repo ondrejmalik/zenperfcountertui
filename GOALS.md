@@ -2,23 +2,22 @@
 
 > Every PR must advance an active Goal (`G-*`) and never violate an Anti-Goal (`AG-*`). Changes to `GOALS.md` pause for human merge (`needs-human`). Full technical spec: [docs/ARCHITECTURE_RULES.md](docs/ARCHITECTURE_RULES.md).
 
-## Active Milestone: `v0.2-platform-win32-pmu`
+## Active Milestone: `v0.3-tui-live`
 
-- **Exit Criteria:** All `G-07`..`G-13` merged, `python scripts/ci.py all` green, and `--headless` / `--calibrate` / `--no-pmu` live Win32 + AMDuProfPcm pipeline working end-to-end.
-- **Active Label:** `goal:v0.2-platform-win32-pmu`
+- **Exit Criteria:** All `G-14`..`G-19` merged, `python scripts/ci.py all` green, and the 7-tab borderless `ratatui` TUI (KPIs, 2-line CPI stack, Braille plots, IFEO manager, Advisor quick-jump, Threads/Affinity sandbox, interactive modals) working live with zero `AG-06` clutter violations.
+- **Active Label:** `goal:v0.3-tui-live`
 
-### Active Goals (`G-07`..`G-13`)
-- **`G-07` — Win32 RAII Core, Topology & Process Attach (`platform`):** `SafeHandle`, CCX/SMT CPU topology, process enumeration/attach (`win32/{handle,topology,process}.rs`).
-- **`G-08` — Win32 Threads, Affinity, Memory, VA Map & Disk I/O (`platform`):** Per-thread CPU/priority/EcoQoS/affinity, working-set/PDH hard faults, 2 MiB VA map, Disk I/O, `SeLockMemoryPrivilege`.
-- **`G-09` — Win32 GPU 3D, DPC/IRQ & IFEO Modules (`platform`):** Vendor-agnostic `D3DKMT` GPU 3D utilization, per-CPU DPC/IRQ, loaded modules + HKLM `LargePageDLLs` IFEO reader/writer.
-- **`G-10` — Live `AMDuProfPcm.exe` Worker & PMC Contention (`platform`):** Real AMDuProfPcm runner, ETW/handle PMC occupant discovery, critical-OS blocklist, confirmed eviction.
-- **`G-11` — Host Latency Calibrator (`platform`):** `--calibrate` L1/L2/L3/DRAM pointer-chase + random branch mispredict microbenchmark.
-- **`G-12` — Live Allocator Inspection (`platform`):** `tier0.dll` mimalloc v2 reader + generic / `rminject` allocator detection.
-- **`G-13` — Live Pipeline Wiring (`platform`, `product`):** Wire live Win32 telemetry, AMDuProfPcm, `--calibrate`, and `--unlock-pmc` into `zen2top-cli`.
+### Active Goals (`G-14`..`G-19`)
+- **`G-14` — TUI Shell, Terminal RAII Guard & Non-Blocking Loop (`product`):** Add `ratatui`/`crossterm`, wire `zen2top-cli/src/main.rs`, panic-safe terminal restore, <=2 top / 1 bottom chrome lines (`AG-06`), 7-tab navigation, and live snapshot channel (`#89`).
+- **`G-15` — Tab 1 Overview (`product`):** KPIs (`IPC`, `Ret %`, `Inst/s`, `Cyc/s`, `Eff GHz`), 2-line Exclusive CPI Stack, Braille plots, and toggleable CCX/SMT strip (`c`, default OFF) (`#90`).
+- **`G-16` — Tab 2 Cache & Memory + Tab 3 TLB & IFEO Manager (`product`):** Active-pack-only cache metrics (zero `--` padding walls) and confirmed HKLM `LargePageDLLs`/`UseLargePages` toggle (`#91`).
+- **`G-17` — Tab 4 Memory/Allocator + Tab 5 Evidence-Gated Advisor (`product`):** Layer 1 VA map, read-only Layer 2 allocator/Tier0 heatmap, human-readable Advisor verdict + `Proof:` + Verified Healthy strip + `Enter` quick-jump (`#92`).
+- **`G-18` — Tab 6 Threads/Frames/Affinity Sandbox + Tab 7 Profiler Shell (`platform`, `product`):** Per-thread table (`start_address`/`GetThreadDescription`), SMT `⇄` flagging, live affinity presets + `R` revert, and Tab 7 shell ready for `v0.4` (`#93`).
+- **`G-19` — Interactive Modals (`product`):** Process picker (`p`), PMU pack/preset picker (`m`), A/B baselines (`b`), Default-No PMC contention warning modal, and `?` help/glossary (`#94`).
 
 ## Completed & Pre-Seeded Milestones
 - **Completed:** `v0.1-foundation` (`G-01`..`G-06`: Zen 2 PMU packs, bin-packer, CSV/CPI stack, A/B baselines, pure Advisor engine, platform traits, headless CLI JSON v1).
-- **Pre-Seeded (`planned`):** `v0.3-tui-live` (7-tab borderless `ratatui` TUI, Braille plots, modals, CCX strip).
+- **Completed:** `v0.2-platform-win32-pmu` (`G-07`..`G-13`: Win32 RAII/topology/process/threads/memory/VA-map/IO/GPU/DPC/IFEO, live `AMDuProfPcm.exe` + PMC contention discovery/eviction, `--calibrate`, live read-only allocator inspection, live headless pipeline).
 - **Pre-Seeded (`planned`):** `v0.4-etw-profiler-hil` (DXGI Present ETW, On/Off-CPU ETW profiler, 4-tier x64 `SymbolResolver`, on-demand IBS burst, HIL verification).
 
 ## Non-Goals (`NG-*`)

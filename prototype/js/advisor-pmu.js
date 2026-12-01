@@ -101,9 +101,7 @@
         let dtlbAction = `Switch heap to a 2 MiB large-page allocator (e.g. mimalloc with MIMALLOC_RESERVE_HUGE_OS_PAGES or VirtualAlloc MEM_LARGE_PAGES in custom code).`;
         if (rminjectEligibility) {
           if (rminjectEligible) {
-            dtlbAction = rminjectEligibility.recommendedMode === 'large' && rminjectEligibility.recommendedHugeGiB > 0
-              ? `Detected ${rminjectEligibility.linkageLabel}. Press 'i' for non-destructive rminject run --inject --large --env MIMALLOC_RESERVE_HUGE_OS_PAGES=${rminjectEligibility.recommendedHugeGiB} (auto-sized from Peak WS), or jump to Tab 4 (Enter).`
-              : `Detected ${rminjectEligibility.linkageLabel}. Press 'i' for non-destructive rminject run --inject (standard low-RAM mode; --large locked out: ${rminjectEligibility.warnings.join('; ')}).`;
+            dtlbAction = `Detected ${rminjectEligibility.linkageLabel} (read-only compatibility check; injection/relaunch is out of scope per NG-05). Inspect VA map on Tab 4 (Enter) or link a 2 MiB large-page allocator at build time.`;
           } else {
             dtlbAction = `${dtlbAction} ${rminjectEligibility.blockOrSkipReason}`;
           }
@@ -353,9 +351,7 @@
           : `Pool and reuse large heap buffers instead of repeatedly allocating/freeing virtual ranges (or test a pooling allocator like mimalloc).`;
         if (rminjectEligibility) {
           if (rminjectEligible) {
-            pfAction = rminjectEligibility.recommendedMode === 'large' && rminjectEligibility.recommendedHugeGiB > 0
-              ? `Detected ${rminjectEligibility.linkageLabel}. Press 'i' for non-destructive rminject run --inject --large --env MIMALLOC_RESERVE_HUGE_OS_PAGES=${rminjectEligibility.recommendedHugeGiB} to pool CRT/HeapAlloc traffic and cut VirtualAlloc commit churn.`
-              : `Detected ${rminjectEligibility.linkageLabel}. Press 'i' for non-destructive rminject run --inject (standard low-RAM mode; --large locked out: ${rminjectEligibility.warnings.join('; ')}) to pool CRT allocations.`;
+            pfAction = `Detected ${rminjectEligibility.linkageLabel} (read-only compatibility check; injection/relaunch is out of scope per NG-05). Pool large allocations or link a pooling allocator at build time.`;
           } else if (!proc.arenas || rminjectEligibility.state === 'BLOCKED_GUARDRAIL' || rminjectEligibility.state === 'GC_VIRTUALALLOC' || rminjectEligibility.state === 'CUSTOM_ALLOCATOR') {
             pfAction = `${pfAction} ${rminjectEligibility.blockOrSkipReason}`;
           }

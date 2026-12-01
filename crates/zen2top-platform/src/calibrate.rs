@@ -403,6 +403,113 @@ pub fn generate_branch_patterns(len: usize, seed: u64) -> anyhow::Result<(Vec<u8
     Ok((predictable, unpredictable))
 }
 
+/// Generate a TLB-clean cyclic ring over `0..node_count` partitioned into
+/// contiguous `window_nodes` blocks (each Sattolo-shuffled internally and chained
+/// into one full cycle). For L3 calibration (8 MiB = 2,048 4 KiB pages), a 2 MiB
+/// window (512 pages) exceeds 512 KiB L2 by 4x while staying comfortably within
+/// Zen 2's 2,048-entry 4-way L2 dTLB so page-table walks do not inflate L3 hit latency.
+pub fn generate_windowed_chase_ring(
+    node_count: usize,
+    window_nodes: usize,
+    seed: u64,
+) -> anyhow::Result<Vec<u32>> {
+    ensure!(node_count >= 1, "node_count must be at least 1");
+    ensure!(window_nodes >= 1, "window_nodes must be at least 1");
+    if node_count <= window_nodes {
+        return generate_pointer_chase_ring(node_count, seed);
+    }
+    let _ = u32::try_from(node_count)
+        .map_err(|_| anyhow::anyhow!("node_count ({node_count}) exceeds u32::MAX"))?;
+
+    let mut ring = vec![0u32; node_count];
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    let mut w_idx = 0u64;
+    while start < node_count {
+        let len = (node_count - start).min(window_nodes);
+        let sub =
+            generate_pointer_chase_ring(len, seed ^ w_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15))?;
+        for (offset, next) in sub.into_iter().enumerate() {
+            ring[start + offset] = (start + next as usize) as u32;
+        }
+        windows.push((start, len));
+        start += len;
+        w_idx += 1;
+    }
+
+    // Splice consecutive single-cycle windows into one full Hamiltonian cycle.
+    // For each window i, find the node pointing back to window_start[i] and
+    // redirect it to window_start[(i + 1) % num_windows].
+    let num_windows = windows.len();
+    for i in 0..num_windows {
+        let (w_start, w_len) = windows[i];
+        let next_start = windows[(i + 1) % num_windows].0 as u32;
+        let tail = (w_start..w_start + w_len)
+            .find(|&idx| ring[idx] == w_start as u32)
+            .ok_or_else(|| anyhow::anyhow!("window sub-cycle missing return edge"))?;
+        ring[tail] = next_start;
+    }
+
+    Ok(ring)
+}
+
+#[cfg(windows)]
+mod affinity {
+    use std::os::windows::io::RawHandle;
+
+    // SAFETY: These declarations match the documented kernel32 Win32 ABI.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> RawHandle;
+        fn GetCurrentThread() -> RawHandle;
+        fn GetProcessAffinityMask(
+            process: RawHandle,
+            process_mask: *mut usize,
+            system_mask: *mut usize,
+        ) -> i32;
+        fn SetThreadAffinityMask(thread: RawHandle, mask: usize) -> usize;
+    }
+
+    /// Temporarily pins the current thread to one logical CPU for calibration
+    /// and restores its prior affinity mask on drop. Degrades silently if denied.
+    pub(super) struct CorePinGuard {
+        previous_mask: Option<usize>,
+    }
+
+    impl CorePinGuard {
+        pub(super) fn pin_single_core() -> Self {
+            let mut process_mask = 0usize;
+            let mut system_mask = 0usize;
+            // SAFETY: GetCurrentProcess returns a valid pseudo-handle; output pointers are writable.
+            let ok = unsafe {
+                GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask)
+            };
+            if ok == 0 || process_mask == 0 {
+                return Self {
+                    previous_mask: None,
+                };
+            }
+            let single_cpu = 1usize << process_mask.trailing_zeros();
+            // SAFETY: GetCurrentThread returns a valid pseudo-handle; single_cpu is a valid bit in process_mask.
+            let prev = unsafe { SetThreadAffinityMask(GetCurrentThread(), single_cpu) };
+            Self {
+                previous_mask: (prev != 0).then_some(prev),
+            }
+        }
+    }
+
+    impl Drop for CorePinGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.previous_mask {
+                // SAFETY: Restoring the exact non-zero mask previously returned by SetThreadAffinityMask.
+                unsafe {
+                    SetThreadAffinityMask(GetCurrentThread(), prev);
+                }
+            }
+        }
+    }
+}
+
 /// Run the default host latency and branch misprediction calibration benchmark.
 pub fn run_calibration() -> anyhow::Result<CalibrationReport> {
     run_calibration_with_config(&CalibrationConfig::default())
@@ -414,6 +521,9 @@ pub fn run_calibration_with_config(
 ) -> anyhow::Result<CalibrationReport> {
     config.validate()?;
     let started = Instant::now();
+
+    #[cfg(windows)]
+    let _core_pin = affinity::CorePinGuard::pin_single_core();
 
     // Active warmup spin so the OS scheduler wakes the core and settles frequency.
     warmup_core();
@@ -469,6 +579,10 @@ fn warmup_core() {
     black_box(acc);
 }
 
+/// 1 MiB window (256 × 4 KiB pages) for TLB-clean L3 latency calibration:
+/// 2x larger than Zen 2's 512 KiB L2, yet only 12.5% of Zen 2's 2,048-entry L2 dTLB.
+const L3_TLB_CLEAN_WINDOW_NODES: usize = (1024 * 1024) / CACHE_LINE_BYTES;
+
 #[inline(never)]
 fn chase_pointer_ring(nodes: &[ChaseNode], start: usize, steps: usize) -> usize {
     let mut idx = start;
@@ -492,7 +606,11 @@ fn chase_pointer_ring(nodes: &[ChaseNode], start: usize, steps: usize) -> usize 
 
 fn measure_tier(cfg: &TierConfig, seed: u64) -> anyhow::Result<TierLatencyResult> {
     let node_count = cfg.working_set_bytes / CACHE_LINE_BYTES;
-    let ring = generate_pointer_chase_ring(node_count, seed)?;
+    let ring = if cfg.tier == MemoryTier::L3 {
+        generate_windowed_chase_ring(node_count, L3_TLB_CLEAN_WINDOW_NODES, seed)?
+    } else {
+        generate_pointer_chase_ring(node_count, seed)?
+    };
     let nodes: Vec<ChaseNode> = ring.into_iter().map(ChaseNode::new).collect();
     let actual_bytes = nodes.len() * CACHE_LINE_BYTES;
 
@@ -529,11 +647,11 @@ fn run_branch_passes(pattern: &[u8], passes: usize) -> u64 {
     let mut acc: u64 = 1;
     for _ in 0..passes {
         for &flag in pattern {
-            // `black_box` on both arms prevents LLVM from flattening the branch into a cmov.
-            if black_box(flag) != 0 {
-                acc = black_box(acc.wrapping_add(3));
-            } else {
-                acc = black_box(acc.wrapping_add(1));
+            // Opaque call/barrier only inside the taken branch prevents LLVM from
+            // flattening the branch into a cmov without serializing every iteration.
+            if flag != 0 {
+                acc = acc.wrapping_add(1);
+                black_box(&mut acc);
             }
         }
     }
@@ -648,6 +766,28 @@ mod tests {
                 "ring must visit all {count} nodes"
             );
         }
+    }
+
+    #[test]
+    fn windowed_chase_ring_is_single_full_cycle_across_all_windows() {
+        for &(count, window) in &[(16usize, 4usize), (100, 32), (256, 64), (17, 5), (32, 64)] {
+            let ring = generate_windowed_chase_ring(count, window, DEFAULT_SEED).unwrap();
+            assert_eq!(ring.len(), count);
+            let mut visited = vec![false; count];
+            let mut idx = 0usize;
+            for step in 0..count {
+                assert!(
+                    !visited[idx],
+                    "node {idx} visited twice at step {step} (count={count}, window={window})"
+                );
+                visited[idx] = true;
+                idx = ring[idx] as usize;
+            }
+            assert_eq!(idx, 0);
+            assert!(visited.into_iter().all(|v| v));
+        }
+        assert!(generate_windowed_chase_ring(0, 4, DEFAULT_SEED).is_err());
+        assert!(generate_windowed_chase_ring(8, 0, DEFAULT_SEED).is_err());
     }
 
     #[test]

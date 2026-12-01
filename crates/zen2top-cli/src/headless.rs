@@ -130,7 +130,8 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             interval_sec: interval_sec as f64,
             topology: ccx_topology,
         };
-        let backend = UprofBackend::new(uprof_exe, &plan, options, interval_sec)?;
+        let backend = UprofBackend::new(uprof_exe, &plan, options, interval_sec)?
+            .with_capture_duration(req.duration_sec);
         Some(PmuCoordinator::new(backend))
     } else {
         None

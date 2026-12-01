@@ -1074,16 +1074,11 @@
       win32Profile: makeWin32Profile({ availPhysPct: 50.0, seLockMemoryPrivilege: 'Present' })
     };
     const eCapped = classifyAllocatorEligibility(hugePeakProc, null, { totalRamGiB: 32 });
-    const cmdLarge = buildRminjectCommand(chatterino, { mode: 'large', hugeGiB: 3, followChildren: true }, eChat);
-    const cmdStd = buildRminjectCommand(chatterino, { mode: 'large', hugeGiB: 3 }, eNoPriv);
     check(
-      'rminject_guardrail_clamps_and_non_destructive_cmd',
+      'rminject_guardrail_clamps_read_only',
       eNoPriv.state === 'ELIGIBLE' && eNoPriv.recommendedMode === 'standard' && eNoPriv.recommendedHugeGiB === 0 &&
       eLowRam.state === 'ELIGIBLE' && eLowRam.recommendedMode === 'standard' && eLowRam.recommendedHugeGiB === 0 &&
-      eCapped.maxSafeGiB === 7 && eCapped.recommendedHugeGiB === 7 &&
-      cmdLarge === 'rminject run --inject --large --env MIMALLOC_RESERVE_HUGE_OS_PAGES=3 --follow-children -- chatterino.exe' &&
-      cmdStd === 'rminject run --inject --env MIMALLOC_ALLOW_LARGE_OS_PAGES=0 -- chatterino.exe' &&
-      !cmdLarge.includes(' patch') && !cmdStd.includes(' patch'),
+      eCapped.maxSafeGiB === 7 && eCapped.recommendedHugeGiB === 7,
       `noPriv=${eNoPriv.recommendedMode}/${eNoPriv.recommendedHugeGiB}, lowRam=${eLowRam.recommendedMode}/${eLowRam.recommendedHugeGiB}, cap=${eCapped.recommendedHugeGiB}/${eCapped.maxSafeGiB}`
     );
 
@@ -1135,12 +1130,13 @@
       'rminject_advisor_enrichment_and_suppression',
       Boolean(fChatDtlb) && fChatDtlb.rminjectEligible === true &&
       fChatDtlb.rminjectEligibility.recommendedHugeGiB === 3 &&
-      fChatDtlb.action.includes('MIMALLOC_RESERVE_HUGE_OS_PAGES=3') &&
+      fChatDtlb.action.includes('read-only compatibility check') &&
+      !fChatDtlb.action.includes('rminject') &&
       fChatDtlb.estGain.kind === 'numeric' &&
       Boolean(fChatPf) && fChatPf.rminjectEligible === true &&
+      !fChatPf.action.includes('rminject') &&
       Boolean(fChatNoPrivDtlb) && fChatNoPrivDtlb.rminjectEligible === true &&
       fChatNoPrivDtlb.rminjectEligibility.recommendedHugeGiB === 0 &&
-      fChatNoPrivDtlb.action.includes('standard low-RAM mode') &&
       Boolean(fChromeDtlb) && fChromeDtlb.rminjectEligible === false &&
       fChromeDtlb.rminjectEligibility.state === 'CUSTOM_ALLOCATOR' &&
       fChromeDtlb.action.includes('PartitionAlloc') &&
