@@ -481,7 +481,7 @@ def configured_producer_session(repo: str) -> tuple[dict[str, Any], str]:
     repository_data = api(repo, "", token=read_token)
     if repository_data.get("default_branch") != "main":
         raise GitHubError("Repository default branch is not main")
-    environment = api(repo, f"actions/environments/{STATUS_PUBLISHER_ENVIRONMENT}", token=read_token)
+    environment = api(repo, f"environments/{STATUS_PUBLISHER_ENVIRONMENT}", token=read_token)
     if (environment.get("name") != STATUS_PUBLISHER_ENVIRONMENT
             or not isinstance(environment.get("protection_rules"), list)
             or any(not isinstance(rule, dict) for rule in environment["protection_rules"])):
@@ -497,7 +497,7 @@ def configured_producer_session(repo: str) -> tuple[dict[str, Any], str]:
             or branch_policy.get("custom_branch_policies") is not False):
         raise GitHubError("Publisher environment must allow protected branches only")
     # GET /repos/{owner}/{repo}/branches returns a raw JSON array, unlike
-    # collection endpoints such as actions/environments/*/secrets. Passing a
+    # collection endpoints such as environments/*/secrets. Passing a
     # collection_key here rejects GitHub's real response shape and makes the
     # dedicated publisher permanently fail readiness.
     branches = pages(repo, "branches?per_page=100", token=read_token)
@@ -510,14 +510,14 @@ def configured_producer_session(repo: str) -> tuple[dict[str, Any], str]:
     if protected_branches != ["main"]:
         raise GitHubError("Publisher environment requires main to be the only protected deployment branch")
     secrets = pages(
-        repo, f"actions/environments/{STATUS_PUBLISHER_ENVIRONMENT}/secrets?per_page=100",
+        repo, f"environments/{STATUS_PUBLISHER_ENVIRONMENT}/secrets?per_page=100",
         collection_key="secrets", token=read_token,
     )
     if (any(not isinstance(item.get("name"), str) for item in secrets) or len(secrets) != 1
             or {item["name"] for item in secrets} != {STATUS_PUBLISHER_PRIVATE_KEY}):
         raise GitHubError("Publisher environment must contain exactly the dedicated private-key secret")
     variables = pages(
-        repo, f"actions/environments/{STATUS_PUBLISHER_ENVIRONMENT}/variables?per_page=100",
+        repo, f"environments/{STATUS_PUBLISHER_ENVIRONMENT}/variables?per_page=100",
         collection_key="variables", token=read_token,
     )
     if (any(not isinstance(item.get("name"), str) or not isinstance(item.get("value"), str)

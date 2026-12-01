@@ -403,6 +403,20 @@ class TrustedProducerTests(unittest.TestCase):
             identity, token = github_api.configured_producer_session(REPO)
         self.assertEqual(identity, PRODUCER)
         self.assertEqual(token, "full-installation-token")
+        # GitHub's environment REST endpoints are rooted at /repos/owner/repo/
+        # environments, NOT /actions/environments. Check the actual paths and
+        # collection shapes rather than just the order of mocked responses.
+        self.assertEqual([call.args for call in privileged_api.call_args_list], [
+            (REPO, ""), (REPO, "environments/governance-status-publisher"),
+            (REPO, "branches/main/protection"),
+        ])
+        self.assertEqual([call.args for call in privileged_pages.call_args_list], [
+            (REPO, "branches?per_page=100"),
+            (REPO, "environments/governance-status-publisher/secrets?per_page=100"),
+            (REPO, "environments/governance-status-publisher/variables?per_page=100"),
+        ])
+        self.assertEqual([call.kwargs.get("collection_key") for call in privileged_pages.call_args_list],
+                         [None, "secrets", "variables"])
         self.assertTrue(all(call.kwargs.get("token") == token for call in privileged_api.call_args_list))
         self.assertTrue(all(call.kwargs.get("token") == token for call in privileged_pages.call_args_list))
 
