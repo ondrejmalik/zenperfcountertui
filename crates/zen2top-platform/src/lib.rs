@@ -12,6 +12,8 @@ pub mod headless;
 pub mod headless_host;
 pub mod pmu;
 pub mod symbols;
+#[cfg(windows)]
+pub mod win32;
 
 pub use headless::{
     run_headless_capture, run_no_pmu_capture, CaptureRequest, HeadlessCaptureReport,
