@@ -27,6 +27,9 @@ ELIGIBLE_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 COMMAND_PROCESSED_RE = re.compile(
     r"<!-- governance-command-processed: source=(\d+) digest=([0-9a-f]{64}) -->"
 )
+COMMAND_STARTED_RE = re.compile(
+    r"<!-- governance-command-started: source=(\d+) digest=([0-9a-f]{64}) command=([a-z-]+) -->"
+)
 LEGACY_CLAIM_WORKFLOW = ".github/workflows/claim-command.yml"
 GOVERNANCE_WORKFLOW = ".github/workflows/governance-status-publisher.yml"
 
@@ -195,6 +198,101 @@ def _claim_runs(repo: str) -> list[dict[str, Any]]:
     return combined
 
 
+def _publisher_interval(repo: str, run: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    """A durable command can commit before a later coordinator step fails."""
+    repository = run.get("repository")
+    actor_info = run.get("actor")
+    repository_name = repository.get("full_name") if isinstance(repository, dict) else None
+    actor = actor_info.get("login") if isinstance(actor_info, dict) else None
+    head_sha = run.get("head_sha")
+    event = run.get("event")
+    if (run.get("path") != GOVERNANCE_WORKFLOW or
+            run.get("conclusion") not in {"success", "failure", "cancelled", "timed_out"} or
+            run.get("status", "completed") != "completed" or
+            type(run.get("id")) is not int or run["id"] <= 0 or
+            type(run.get("workflow_id")) is not int or run["workflow_id"] <= 0 or
+            not isinstance(repository_name, str) or repository_name.lower() != repo.lower() or
+            not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha) or
+            not isinstance(actor, str) or not actor.strip() or
+            event not in github_api.PUBLISHER_RUN_EVENTS or
+            (event not in {"pull_request_target", "workflow_run"} and run.get("head_branch") != "main")):
+        return None
+    try:
+        started = _time({"created_at": run.get("run_started_at")})
+        ended = _time({"created_at": run.get("updated_at")})
+    except ValueError:
+        return None
+    return (started, ended) if started <= ended else None
+
+
+def _durable_release_run(repo: str, source: dict[str, Any], comments: list[dict[str, Any]],
+                         runs: list[dict[str, Any]], timeline: list[dict[str, Any]],
+                         claim: ClaimEvidence, role: str) -> dict[str, Any] | None:
+    """Bind execution and completion separately to the same immutable command.
+
+    An interrupted run may remove a label before the retry writes its processed
+    marker. A later unrelated step may fail after both writes. Neither invalidates
+    the committed release, but an unattributed label removal proves nothing.
+    """
+    source_time = _time(source)
+    source_id = source.get("id")
+    if type(source_id) is not int or source_id <= 0:
+        return None
+    identity = (str(source_id), hashlib.sha256(source["body"].encode("utf-8")).hexdigest())
+    bot_comments = [c for c in comments
+                    if (c.get("user") or {}).get("login") == github_api.GITHUB_ACTIONS_BOT_LOGIN
+                    and (c.get("user") or {}).get("id") == github_api.GITHUB_ACTIONS_BOT_ID
+                    and c.get("updated_at") == c.get("created_at")]
+    receipts = [c for c in bot_comments if COMMAND_PROCESSED_RE.findall(c.get("body") or "") == [identity]]
+    if len(receipts) != 1:
+        return None
+    receipt = receipts[0]
+    receipt_time = _time(receipt)
+    if type(receipt.get("id")) is not int or receipt["id"] <= source_id or receipt_time < source_time:
+        return None
+
+    # A release must explain the latest role transition, not just some earlier
+    # bot removal. Reject ambiguous timestamps and manual removals.
+    transitions = [e for e in timeline if e.get("event") in {"labeled", "unlabeled"}
+                   and (e.get("label") or {}).get("name") == f"{role}-in-progress"
+                   and _time(e) >= claim.granted_at]
+    if not transitions:
+        return None
+    removal_time = max(map(_time, transitions))
+    latest = [e for e in transitions if _time(e) == removal_time]
+    if len(latest) != 1 or not source_time <= removal_time <= receipt_time:
+        return None
+    removal = latest[0]
+    actor = removal.get("actor") or {}
+    if (removal.get("event") != "unlabeled" or actor.get("login") != github_api.GITHUB_ACTIONS_BOT_LOGIN
+            or actor.get("id") != github_api.GITHUB_ACTIONS_BOT_ID):
+        return None
+
+    # The nearest prior command start on this item must be this exact unclaim.
+    # Another command's start, or indistinguishable timestamps, is ambiguous.
+    starts = [(c, markers[0]) for c in bot_comments
+              if len(markers := COMMAND_STARTED_RE.findall(c.get("body") or "")) == 1
+              and _time(c) <= removal_time]
+    if not starts:
+        return None
+    start_time = max(_time(c) for c, _ in starts)
+    latest_starts = [(c, marker) for c, marker in starts if _time(c) == start_time]
+    if len(latest_starts) != 1:
+        return None
+    start, marker = latest_starts[0]
+    if (marker != (*identity, "unclaim") or type(start.get("id")) is not int
+            or not source_id < start["id"] < receipt["id"] or start_time < source_time):
+        return None
+
+    intervals = [(run, bounds) for run in runs if (bounds := _publisher_interval(repo, run)) is not None
+                 and bounds[0] >= source_time]
+    execution_runs = [run for run, (begin, end) in intervals if begin <= start_time <= removal_time <= end]
+    receipt_runs = [run for run, (begin, end) in intervals if begin <= receipt_time <= end]
+    if len(execution_runs) != 1 or len(receipt_runs) != 1:
+        return None
+    return receipt_runs[0]
+
+
 def _release_evidence(repo: str, pr: dict[str, Any], comments: list[dict[str, Any]],
                       claim: ClaimEvidence, after: datetime, role: str,
                       claim_runs: list[dict[str, Any]] | None,
@@ -222,22 +320,14 @@ def _release_evidence(repo: str, pr: dict[str, Any], comments: list[dict[str, An
         next_time = ordered[index + 1][0] if index + 1 < len(ordered) else None
         if next_time == release_time:
             return None
-        body = release_comment.get("body") or ""
-        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
         source_id = release_comment.get("id")
         if type(source_id) is not int or source_id <= 0:
             continue
-        marker = f"<!-- governance-command-processed: source={source_id} digest={digest} -->"
-        queue_receipts = [comment for comment in comments
-                          if isinstance(comment.get("user"), dict)
-                          and comment["user"].get("login") == github_api.GITHUB_ACTIONS_BOT_LOGIN
-                          and comment["user"].get("id") == github_api.GITHUB_ACTIONS_BOT_ID
-                          and comment.get("updated_at") == comment.get("created_at")
-                          and marker in (comment.get("body") or "")]
+        durable = _durable_release_run(repo, release_comment, comments, runs, timeline, claim, role)
+        if durable is not None:
+            matching.append((release_comment, durable))
         for run in runs:
-            path = run.get("path")
-            legacy = path == LEGACY_CLAIM_WORKFLOW
-            if (not (legacy or path == GOVERNANCE_WORKFLOW) or run.get("conclusion") != "success" or
+            if (run.get("path") != LEGACY_CLAIM_WORKFLOW or run.get("conclusion") != "success" or
                     type(run.get("id")) is not int):
                 continue
             try:
@@ -249,44 +339,18 @@ def _release_evidence(repo: str, pr: dict[str, Any], comments: list[dict[str, An
                 continue
             if next_time is not None and started >= next_time:
                 continue
-            if legacy:
-                # Preserve exact historical ClaimBot evidence from before the
-                # durable queue migration; do not reinterpret its contract.
-                actor = (run.get("actor") or {}).get("login")
-                try:
-                    run_created = _time(run)
-                except ValueError:
-                    continue
-                if (run.get("event") != "issue_comment" or
-                        run.get("head_branch") != "main" or
-                        run.get("display_title") != pr.get("title") or
-                        not isinstance(actor, str) or actor.lower() != claim.actor.lower() or
-                        not release_time <= run_created <= release_time + timedelta(minutes=2)):
-                    continue
-            else:
-                # The durable queue can drain a command on another actor's
-                # event. Bind the release to its source and bot receipt, not
-                # the unrelated actor who woke the coordinator.
-                repository = run.get("repository")
-                actor_info = run.get("actor")
-                repository_name = repository.get("full_name") if isinstance(repository, dict) else None
-                actor = actor_info.get("login") if isinstance(actor_info, dict) else None
-                head_sha = run.get("head_sha")
-                if (len(queue_receipts) != 1 or
-                        not isinstance(repository_name, str) or repository_name.lower() != repo.lower() or
-                        type(run.get("workflow_id")) is not int or
-                        not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha) or
-                        not isinstance(actor, str) or not actor.strip() or
-                        run.get("event") not in github_api.PUBLISHER_RUN_EVENTS or
-                        (run.get("event") not in {"pull_request_target", "workflow_run"} and
-                         run.get("head_branch") != "main")):
-                    continue
-                try:
-                    receipt_time = _time(queue_receipts[0])
-                except ValueError:
-                    continue
-                if not started <= receipt_time <= ended:
-                    continue
+            # Preserve the historical direct ClaimBot actor/run contract.
+            actor = (run.get("actor") or {}).get("login")
+            try:
+                run_created = _time(run)
+            except ValueError:
+                continue
+            if (run.get("event") != "issue_comment" or
+                    run.get("head_branch") != "main" or
+                    run.get("display_title") != pr.get("title") or
+                    not isinstance(actor, str) or actor.lower() != claim.actor.lower() or
+                    not release_time <= run_created <= release_time + timedelta(minutes=2)):
+                continue
             # The existing ClaimBot does not post a positive unclaim receipt.
             # A successful run by itself is insufficient (denials also exit 0).
             # Require the actual bot removal on this item's own timeline.
@@ -304,8 +368,6 @@ def _release_evidence(repo: str, pr: dict[str, Any], comments: list[dict[str, An
                 except ValueError:
                     continue
                 if not started <= removal_time <= ended:
-                    continue
-                if not legacy and removal_time > receipt_time:
                     continue
                 removals.append(event)
             if len(removals) == 1:

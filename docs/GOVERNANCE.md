@@ -103,10 +103,14 @@ then reconciles current live state. A command created after the current run
 started is left for a later event or scheduled drain. The scheduled run repeats
 this recovery every five minutes, including after a superseded or interrupted
 run. Never assume that Actions events are delivered as a FIFO command queue.
-For durable release evidence, the source comment, digest, bot receipt, and
-bot label removal identify the release; the coordinator's triggering actor
-may differ from the claimant. Historical direct ClaimBot runs retain their
-actor-binding requirement.
+For durable release evidence, bind the latest role label removal to the
+exact immutable source's unambiguous bot start marker in a trusted coordinator
+run. Bind the processed marker for that same source and digest to its own
+trusted run. These can be different runs after an interruption; a later
+coordinator-step failure cannot erase an already committed release. The
+triggering actor may differ from the claimant. Missing or ambiguous start,
+removal, processed or run evidence fails closed. Historical direct ClaimBot
+runs retain their same-successful-run and actor-binding requirements.
 
 Treat command comments as append-only records: post the recognized command as
 the complete comment body and never edit or delete it. The recovery scan

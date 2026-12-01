@@ -100,7 +100,13 @@ def review_comments(head: str = SHA_A, token: str = "review-token-123",
             "body": f"🤖 Agent: /unclaim {token}",
         },
         {
-            "id": 4, "created_at": "2026-01-01T00:00:25Z", "updated_at": "2026-01-01T00:00:25Z",
+            "id": 4, "created_at": "2026-01-01T00:00:24Z", "updated_at": "2026-01-01T00:00:24Z",
+            "user": {"login": "github-actions[bot]", "id": 41898282},
+            "body": (f"<!-- governance-command-started: source=3 digest="
+                     f"{hashlib.sha256(f'🤖 Agent: /unclaim {token}'.encode()).hexdigest()} command=unclaim -->"),
+        },
+        {
+            "id": 5, "created_at": "2026-01-01T00:00:25Z", "updated_at": "2026-01-01T00:00:25Z",
             "user": {"login": "github-actions[bot]", "id": 41898282},
             "body": ("ClaimBot command comment #3 processed.\n\n"
                      f"<!-- governance-command-processed: source=3 digest={hashlib.sha256(f'🤖 Agent: /unclaim {token}'.encode()).hexdigest()} -->"),
@@ -322,7 +328,7 @@ class PeerEvidenceTests(unittest.TestCase):
 
     def test_legacy_direct_claimbot_release_still_requires_claimant_as_actor(self):
         pr, comments, runs = review_comments()
-        comments.pop()  # Legacy runs do not emit a durable queue receipt.
+        del comments[3:]  # Legacy runs do not emit durable queue markers.
         runs[0].update(path=pr_evidence.LEGACY_CLAIM_WORKFLOW, event="issue_comment",
                        display_title=pr["title"], actor={"login": "reviewer"})
         self.assertIsNotNone(pr_evidence.peer_verification("owner/repo", pr, comments=comments, claim_runs=runs))

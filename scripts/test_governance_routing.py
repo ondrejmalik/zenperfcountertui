@@ -51,6 +51,13 @@ def processed(seconds, source):
     return comment(seconds, f"<!-- governance-command-processed: source={source['id']} digest={digest} -->", bot=True)
 
 
+def started(seconds, source):
+    digest = hashlib.sha256(source["body"].encode("utf-8")).hexdigest()
+    command = claim_command.COMMAND.fullmatch(source["body"])[1]
+    return comment(seconds, f"<!-- governance-command-started: source={source['id']} digest={digest} command={command} -->",
+                   bot=True)
+
+
 def removal(role, seconds, *, bot=True):
     return {"event": "unlabeled", "label": {"name": f"{role}-in-progress"},
             "actor": BOT if bot else ACTOR, "created_at": stamp(seconds)}
@@ -118,7 +125,7 @@ class RoutingRegressionTests(unittest.TestCase):
             comment(2, f"🤖 Agent: Fix Worker\nFix session: fix-session-123\nHead: {HEAD}"),
             comment(3, "/unclaim fix-session-123"),
         ]
-        comments.append(processed(7, comments[-1]))
+        comments.extend([started(5, comments[-1]), processed(7, comments[-1])])
         # A later comment from another maintainer wakes the durable queue.
         # Its release of the original fix command still restores review routing.
         runs = [{**release_run(4), "event": "issue_comment", "actor": {"login": "another-maintainer"}}]
@@ -158,7 +165,7 @@ class RoutingRegressionTests(unittest.TestCase):
                 comment(11, f"🤖 Agent: Peer Verifier\nVerification: CHANGES_REQUESTED\nHead: {HEAD}\nSession: review-session-123"),
                 comment(12, "/unclaim review-session-123"),
             ])
-            comments.append(processed(16, comments[-1]))
+            comments.extend([started(14, comments[-1]), processed(16, comments[-1])])
             runs.append({**release_run(13, 42), "event": "workflow_run"})
             timeline.append(removal("review", 15))
             result = reconcile()
@@ -371,7 +378,7 @@ class ReceiptRegressionTests(unittest.TestCase):
             comment(11, f"🤖 Agent: Peer Verifier\nVerification: PASS\nHead: {HEAD}\nSession: review-session-123"),
             comment(12, "/unclaim review-session-123"),
         ]
-        comments.append(processed(16, comments[-1]))
+        comments.extend([started(14, comments[-1]), processed(16, comments[-1])])
         runs = [release_run(13)]
         for timeline in ([], [removal("review", 15, bot=False)], [removal("review", 30)]):
             self.assertIsNone(pr_evidence.peer_verification(
@@ -390,7 +397,8 @@ class ReceiptRegressionTests(unittest.TestCase):
             comment(12, "/unclaim review-session-123"),
             comment(30, "/unclaim review-session-123"),
         ]
-        comments.extend([processed(16, comments[-2]), processed(35, comments[-1])])
+        comments.extend([started(14, comments[-2]), processed(16, comments[-2]),
+                         started(32, comments[-1]), processed(35, comments[-1])])
         runs = [release_run(13), release_run(31, 42)]
         timeline = [removal("review", 33)]
         evidence = pr_evidence.peer_verification(REPO, current, comments=comments,
@@ -399,6 +407,66 @@ class ReceiptRegressionTests(unittest.TestCase):
         comments.append(grant("fix", "fix-session-123", 40))
         self.assertIsNone(pr_evidence.peer_verification(
             REPO, current, comments=comments, claim_runs=runs, claim_timeline=timeline))
+
+    def test_interrupted_release_recovers_across_runs_for_review_and_fix(self):
+        for role in ("review", "fix"):
+            with self.subTest(role=role):
+                current = pr("needs-review")
+                token = f"{role}-session-123"
+                completion = (f"🤖 Agent: Peer Verifier\nVerification: PASS\nHead: {HEAD}\nSession: {token}"
+                              if role == "review" else f"🤖 Agent: Fix Worker\nFix session: {token}\nHead: {HEAD}")
+                source = comment(12, f"/unclaim {token}")
+                original = [grant(role, token, 10), comment(11, completion), source, started(14, source)]
+                verify = pr_evidence.peer_verification if role == "review" else pr_evidence.fix_completion
+                failed = {**release_run(13), "conclusion": "failure"}
+                recovery = release_run(31, 42)
+                timeline = [removal(role, 15)]
+                # The release occurred in a failed run; retry writes the receipt.
+                comments = original + [started(32, source), processed(35, source)]
+                evidence = verify(REPO, current, comments=comments, claim_runs=[failed, recovery], claim_timeline=timeline)
+                self.assertIsNotNone(evidence)
+                self.assertEqual(evidence.release_run_id, 42)
+                # A subsequent unrelated coordinator failure cannot erase a committed receipt.
+                comments = original + [processed(16, source)]
+                evidence = verify(REPO, current, comments=comments, claim_runs=[failed], claim_timeline=timeline)
+                self.assertIsNotNone(evidence)
+                self.assertEqual(evidence.release_run_id, 41)
+                # Recovery itself may also fail after the processed marker commits.
+                comments = original + [started(32, source), processed(35, source)]
+                self.assertIsNotNone(verify(REPO, current, comments=comments,
+                    claim_runs=[failed, {**recovery, "conclusion": "cancelled"}], claim_timeline=timeline))
+
+    def test_interrupted_release_requires_unambiguous_source_and_run_provenance(self):
+        current = pr("needs-review")
+        source = comment(12, "/unclaim review-session-123")
+        original = [grant("review", "review-session-123", 10),
+                    comment(11, f"🤖 Agent: Peer Verifier\nVerification: PASS\nHead: {HEAD}\nSession: review-session-123"),
+                    source]
+        start = started(14, source)
+        receipt = processed(35, source)
+        retry = started(32, source)
+        failed = {**release_run(13), "conclusion": "failure"}
+        recovery = release_run(31, 42)
+        runs = [failed, recovery]
+        timeline = [removal("review", 15)]
+        competing = comment(13, "/unclaim another-token-123")
+        bad_start = started(14, competing)
+        for label, comments, history, events in (
+            ("missing start", original + [retry, receipt], runs, timeline),
+            ("missing receipt", original + [start, retry], runs, timeline),
+            ("wrong digest", original + [started(14, {**source, "body": "/unclaim wrong-token-123"}), retry, receipt], runs, timeline),
+            ("competing start", original + [start, bad_start, retry, receipt], runs, timeline),
+            ("edited start", original + [{**start, "updated_at": stamp(16)}, retry, receipt], runs, timeline),
+            ("foreign execution run", original + [start, retry, receipt], [{**failed, "repository": {"full_name": "other/repo"}}, recovery], timeline),
+            ("direct review receipt run", original + [start, retry, receipt], [failed, {**recovery, "event": "pull_request_review"}], timeline),
+            ("ambiguous receipt run", original + [start, retry, receipt], runs + [{**recovery, "id": 99}], timeline),
+            ("manual removal", original + [start, retry, receipt], runs, [removal("review", 15, bot=False)]),
+            ("later relabel", original + [start, retry, receipt], runs, timeline + [{**removal("review", 36), "event": "labeled"}]),
+            ("removal after receipt", original + [start, retry, receipt], runs, [removal("review", 36)]),
+        ):
+            with self.subTest(label=label):
+                self.assertIsNone(pr_evidence.peer_verification(REPO, current, comments=comments,
+                    claim_runs=history, claim_timeline=events))
 
     def test_expiry_does_not_invoke_claimbot_if_same_token_receipt_changed(self):
         item = {"number": 7, "state": "open", "labels": [{"name": "review-in-progress"}]}
