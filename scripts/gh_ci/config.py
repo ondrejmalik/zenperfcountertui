@@ -62,7 +62,7 @@ SYNC_MARKER_RE = re.compile(
 TOUCH_SCOPE_HEADING_RE = re.compile(r"(?im)^#{2,3}\s*Touch Scope\b")
 DEPENDS_HEADING_RE = re.compile(r"(?im)^#{2,3}\s*Depends On\b")
 DEPENDS_INLINE_RE = re.compile(r"(?im)^(?:\*\*|-\s*)?Depends On(?:\*\*)?:\s*(.+)$")
-CLOSING_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
+CLOSING_ISSUE_RE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)\b")
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:

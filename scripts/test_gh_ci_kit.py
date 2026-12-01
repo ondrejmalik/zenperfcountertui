@@ -156,6 +156,44 @@ class AutoMergeTests(unittest.TestCase):
         self.assertEqual(merged_cmds[0], ("pr", "merge", "42", "-R", REPO, "--squash", "--delete-branch"))
         self.assertEqual(closed_issues, [{"state": "closed", "state_reason": "completed"}])
         mock_sync.assert_called_once()
+        _, kwargs = mock_sync.call_args
+        self.assertEqual(kwargs.get("exclude_issues"), {10})
+        self.assertEqual(kwargs.get("exclude_prs"), {42})
+
+    def test_merge_excludes_already_closed_linked_issue_for_stale_list_sync(self) -> None:
+        pr = self._base_pr(body="## Summary\nCloses: #10\nSession: impl-1111\n")
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            if path == "pulls/42":
+                return pr
+            if path == "issues/10" and method == "GET":
+                return {"number": 10, "state": "closed"}
+            if path.startswith("commits/"):
+                return {"check_runs": [
+                    {"id": 1, "name": "verify", "status": "completed", "conclusion": "success"},
+                    {"id": 2, "name": "pr-check", "status": "completed", "conclusion": "success"},
+                ]}
+            if path.startswith("compare/"):
+                return {"behind_by": 0}
+            raise AssertionError((method, path))
+
+        def fake_pages(repo, path):
+            if path == "pulls/42/files":
+                return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
+            if path == "issues/42/comments":
+                return [self._pass_comment()]
+            return []
+
+        with patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+             patch.object(cfg_mod, "gh", return_value=""), \
+             patch.object(auto_merge.roadmap_sync, "sync_roadmap", return_value=0) as mock_sync:
+            outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
+        self.assertEqual(outcome, "merged")
+        mock_sync.assert_called_once()
+        _, kwargs = mock_sync.call_args
+        self.assertEqual(kwargs.get("exclude_issues"), {10})
+        self.assertEqual(kwargs.get("exclude_prs"), {42})
 
     def test_non_blocking_notes_collected_into_single_backlog_tracker(self) -> None:
         comments = [
@@ -386,6 +424,82 @@ class RoadmapAndStageAdvanceTests(unittest.TestCase):
         self.assertIn("**Claimable Right Now:** 1 implement (#84)", body)
         self.assertIn("| #84 | Win32 modules | `crates/zen2top-platform/src/win32/modules.rs` | unclaimed |", body)
         self.assertIn("| #87 | Live allocator | `crates/zen2top-platform/src/allocator/tier0.rs` | blocked by #84 |", body)
+
+    def test_roadmap_excludes_just_closed_issues_and_merged_prs_despite_stale_list_api(self) -> None:
+        now = datetime(2026, 12, 1, 11, 53, 0, tzinfo=timezone.utc)
+        roadmap_issue = {
+            "number": 100,
+            "state": "open",
+            "title": "Roadmap: v0.2-platform-win32-pmu",
+            "body": "",
+            "labels": [{"name": "roadmap"}, {"name": "stage:active"}],
+            "milestone": {"number": 2, "title": "v0.2-platform-win32-pmu"},
+        }
+        stale_issue_85 = {
+            "number": 85,
+            "state": "open",
+            "title": "Live AMDuProfPcm PMU worker",
+            "body": "Touch Scope: `crates/zen2top-platform/src/pmu/uprof.rs`",
+            "labels": [{"name": "ready"}],
+        }
+        issue_87 = {
+            "number": 87,
+            "state": "open",
+            "title": "Live allocator",
+            "body": "Touch Scope: `crates/zen2top-platform/src/allocator/tier0.rs`",
+            "labels": [{"name": "ready"}],
+        }
+        issue_88 = {
+            "number": 88,
+            "state": "open",
+            "title": "CLI wiring",
+            "body": "Touch Scope: `crates/zen2top-cli/src/main.rs`\nDepends On: #85, #87",
+            "labels": [{"name": "ready"}],
+        }
+        stale_pr_108 = {
+            "number": 108,
+            "draft": False,
+            "title": "feat(platform): live AMD uProf PMU backend",
+            "body": "Closes #85\nSession: impl-1111",
+            "head": {"ref": "feat/issue-85-uprof"},
+            "labels": [{"name": "needs-review"}],
+            "milestone": {"number": 2, "title": "v0.2-platform-win32-pmu"},
+        }
+        patched = []
+
+        def fake_pages(repo, path):
+            if "roadmap" in path:
+                return [roadmap_issue]
+            if path == "issues?state=open&milestone=2":
+                return [roadmap_issue, stale_issue_85, issue_87, issue_88]
+            if path == "pulls?state=open":
+                return [stale_pr_108]
+            return []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            if method == "PATCH" and path == "issues/100":
+                patched.append(fields["body"])
+                return {}
+            raise AssertionError((method, path))
+
+        with patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+             patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(cfg_mod, "utc_now", return_value=now):
+            self.assertEqual(
+                roadmap_sync.sync_roadmap(
+                    REPO,
+                    cfg_mod.load_config(),
+                    exclude_issues={85},
+                    exclude_prs={108},
+                ),
+                0,
+            )
+
+        body = patched[0]
+        self.assertNotIn("#85", body)
+        self.assertNotIn("#108", body)
+        self.assertIn("**Claimable Right Now:** 1 implement (#87)", body)
+        self.assertIn("| #88 | CLI wiring | `crates/zen2top-cli/src/main.rs` | blocked by #87 |", body)
 
 
 if __name__ == "__main__":

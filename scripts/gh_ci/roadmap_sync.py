@@ -95,8 +95,17 @@ def merge_body(existing: str, generated: str) -> str:
     return f"{generated}\n\n{prefix}\n" if prefix else f"{generated}\n"
 
 
-def sync_roadmap(repo: str, cfg: dict[str, Any] | None = None, *, dry_run: bool = False) -> int:
+def sync_roadmap(
+    repo: str,
+    cfg: dict[str, Any] | None = None,
+    *,
+    dry_run: bool = False,
+    exclude_issues: set[int] | None = None,
+    exclude_prs: set[int] | None = None,
+) -> int:
     cfg = cfg or cfg_mod.load_config()
+    excluded_issues = set(exclude_issues or ())
+    excluded_prs = set(exclude_prs or ())
     labels_q = quote(",".join(cfg["roadmap_labels"]), safe=",")
     boards = [
         i for i in cfg_mod.pages(repo, f"issues?state=open&labels={labels_q}")
@@ -123,9 +132,12 @@ def sync_roadmap(repo: str, cfg: dict[str, Any] | None = None, *, dry_run: bool 
     }
     raw_issues = [
         i for i in cfg_mod.pages(repo, f"issues?state=open&milestone={ms_num}")
-        if "pull_request" not in i
+        if "pull_request" not in i and int(i["number"]) not in excluded_issues
     ]
-    open_prs = [p for p in cfg_mod.pages(repo, "pulls?state=open") if not p.get("draft")]
+    open_prs = [
+        p for p in cfg_mod.pages(repo, "pulls?state=open")
+        if not p.get("draft") and int(p["number"]) not in excluded_prs
+    ]
 
     # Map linked issues so issues with an open PR aren't listed as claimable
     issues_with_pr: set[int] = set()

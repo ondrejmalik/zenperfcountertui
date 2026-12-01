@@ -286,21 +286,31 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
     if not dry_run:
         cfg_mod.gh("pr", "merge", str(pr_num), "-R", repo, "--squash", "--delete-branch")
         # GITHUB_TOKEN merges suppress cascading workflow triggers and can skip auto-closing linked issues.
+        closed_issues: set[int] = set()
         for m in cfg_mod.CLOSING_ISSUE_RE.finditer(pr.get("body") or ""):
             issue_num = int(m.group(1))
+            if issue_num in closed_issues:
+                continue
             try:
                 linked = cfg_mod.api(repo, f"issues/{issue_num}")
-                if linked and linked.get("state") == "open" and "pull_request" not in linked:
-                    cfg_mod.api(
-                        repo,
-                        f"issues/{issue_num}",
-                        method="PATCH",
-                        fields={"state": "closed", "state_reason": "completed"},
-                    )
+                if linked and "pull_request" not in linked:
+                    if linked.get("state") == "open":
+                        cfg_mod.api(
+                            repo,
+                            f"issues/{issue_num}",
+                            method="PATCH",
+                            fields={"state": "closed", "state_reason": "completed"},
+                        )
+                    closed_issues.add(issue_num)
             except RuntimeError:
                 pass
         append_backlog_notes(repo, pr_num, pr.get("body") or "", extract_non_blocking_notes(comments), cfg)
-        roadmap_sync.sync_roadmap(repo, cfg)
+        roadmap_sync.sync_roadmap(
+            repo,
+            cfg,
+            exclude_issues=closed_issues,
+            exclude_prs={pr_num},
+        )
     return "merged"
 
 
