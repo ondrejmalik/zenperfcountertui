@@ -981,8 +981,11 @@ class AutoMergeTests(unittest.TestCase):
 class WorkflowContractTests(unittest.TestCase):
     def test_event_workflows_serialize_without_cancelling_active_reconciliation(self):
         source = (ROOT / ".github/workflows/governance-status-publisher.yml").read_text(encoding="utf-8")
-        self.assertEqual(source.count("group: agent-queue-claims"), 1)
-        self.assertIn("cancel-in-progress: false", source)
+        # Both mutually exclusive jobs share the same lock. Skipped event
+        # jobs cannot replace a queued owner maintenance job.
+        self.assertEqual(source.count("group: agent-queue-claims"), 2)
+        self.assertEqual(source.count("cancel-in-progress: false"), 2)
+        self.assertNotRegex(source, r"(?m)^concurrency:")
         self.assertIn("persist-credentials: false", source)
         self.assertIn('cron: "*/5 * * * *"', source)
         for module in ("command_queue", "claim_expiry", "stage_gate", "roadmap_sync",
@@ -1141,6 +1144,23 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("inputs.bootstrap_current_stage != true", source)
         self.assertIn("github.actor == github.repository_owner", source)
         self.assertIn("github.triggering_actor == github.repository_owner", source)
+
+    def test_owner_maintenance_is_default_off_and_cannot_publish_or_authorize_merges(self):
+        source = (ROOT / ".github/workflows/governance-status-publisher.yml").read_text(encoding="utf-8")
+        normal, maintenance = source.split("\n  maintenance:\n", 1)
+        self.assertIn("vars.GOVERNANCE_ROLLOUT_MODE == 'active'", normal)
+        self.assertIn("inputs.maintenance_only != true && inputs.release_abandoned_closed_claims != true", normal)
+        self.assertIn("vars.GOVERNANCE_ROLLOUT_MODE == 'maintenance'", maintenance)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.maintenance_only == true", maintenance)
+        self.assertIn("github.actor == github.repository_owner && github.triggering_actor == github.repository_owner", maintenance)
+        self.assertNotIn("environment:", maintenance)
+        self.assertNotIn("secrets.", maintenance)
+        self.assertNotIn("scripts.governance.auto_merge", maintenance)
+        self.assertNotIn("scripts.governance.protected_path_review", maintenance)
+        self.assertNotIn("scripts.governance.stage_gate", maintenance)
+        self.assertNotIn("actions: write", maintenance)
+        self.assertIn("if: inputs.release_abandoned_closed_claims == true", maintenance)
+        self.assertLess(maintenance.index("abandoned_claims --preflight"), maintenance.index("command_queue --recover"))
 
     def test_required_governance_suite_is_part_of_ci_hygiene(self):
         source = (ROOT / "scripts" / "ci.py").read_text(encoding="utf-8")

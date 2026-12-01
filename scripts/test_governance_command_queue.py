@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.governance import command_queue, github_api, stage_gate
+from scripts.governance import abandoned_claims, command_queue, github_api, stage_gate
 
 
 def comment(comment_id: int, body: str, *, login: str = "agent", association: str = "COLLABORATOR",
@@ -39,12 +42,224 @@ def processed(source: dict, comment_id: int) -> dict:
     return bot_comment(comment_id, f"ClaimBot command comment #{source['id']} processed.\n\n{marker}")
 
 
+class DeploymentCutoverTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = "owner/repo"
+        self.record = {"repository": self.repo, "deployment_pr": 71,
+                       "merge_sha": "a" * 40, "merged_at": "2026-12-01T06:52:05Z"}
+        self.pr = {"number": 71, "state": "closed", "merged": True,
+                   "merge_commit_sha": self.record["merge_sha"], "merged_at": self.record["merged_at"],
+                   "base": {"ref": "main", "repo": {"full_name": self.repo}}}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "claim_cutover.json"
+        self.path.write_text(json.dumps(self.record), encoding="utf-8")
+        record_patch = patch.object(command_queue, "CUTOVER_RECORD", self.path)
+        record_patch.start()
+        self.addCleanup(record_patch.stop)
+
+    def test_exact_record_matches_live_deployment(self):
+        with patch.object(github_api, "api", return_value=self.pr) as api:
+            self.assertEqual(command_queue._legacy_cutover(self.repo),
+                             datetime(2026, 12, 1, 6, 52, 5, tzinfo=timezone.utc))
+        api.assert_called_once_with(self.repo, "pulls/71")
+
+    def assert_recovery_blocked(self, *, pr=None, api_error=None, expect_api=True):
+        with patch.object(command_queue, "_current_run_start", return_value=None), \
+             patch.object(github_api, "api", return_value=pr, side_effect=api_error) as api, \
+             patch.object(github_api, "pages") as pages, \
+             patch.object(github_api, "comment_pages") as comments, \
+             patch.object(command_queue, "_invoke") as invoke, \
+             patch.object(command_queue, "_write_started_marker") as marker:
+            with self.assertRaises(github_api.GitHubError):
+                command_queue.recover(self.repo)
+            if expect_api:
+                api.assert_called_once_with(self.repo, "pulls/71")
+            else:
+                api.assert_not_called()
+            pages.assert_not_called()
+            comments.assert_not_called()
+            invoke.assert_not_called()
+            marker.assert_not_called()
+
+    def test_missing_and_malformed_records_block_before_api_or_queue(self):
+        self.path.unlink()
+        self.assert_recovery_blocked(expect_api=False)
+        for value in ("not json", "[]", "{}", json.dumps({**self.record, "repository": "other/repo"}),
+                      json.dumps({**self.record, "deployment_pr": True}),
+                      json.dumps({**self.record, "merge_sha": "a" * 39}),
+                      json.dumps({**self.record, "merged_at": "2026-12-01"}),
+                      json.dumps({**self.record, "merged_at": "2026-99-01T06:52:05Z"})):
+            with self.subTest(value=value):
+                self.path.write_text(value, encoding="utf-8")
+                self.assert_recovery_blocked(expect_api=False)
+
+    def test_incorrect_deployment_evidence_blocks_queue_and_mutations(self):
+        for pr in ({**self.pr, "merged": False}, {**self.pr, "state": "open"},
+                   {**self.pr, "number": 72}, {**self.pr, "merge_commit_sha": "b" * 40},
+                   {**self.pr, "merged_at": "2026-12-01T06:52:06Z"},
+                   {**self.pr, "base": {"ref": "dev", "repo": {"full_name": self.repo}}},
+                   {**self.pr, "base": {"ref": "main", "repo": {"full_name": "other/repo"}}},
+                   {**self.pr, "base": []}, {**self.pr, "base": {"ref": "main", "repo": {"full_name": 1}}},
+                   None):
+            with self.subTest(pr=pr):
+                self.assert_recovery_blocked(pr=pr)
+        self.assert_recovery_blocked(api_error=github_api.GitHubError("API unavailable"))
+
+    def test_cli_rejects_recovery_outside_actions(self):
+        with patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}), \
+             patch("sys.argv", ["command_queue", "--recover"]), \
+             patch.object(command_queue, "recover") as recover, \
+             patch.object(github_api, "api") as api, \
+             patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as result:
+                command_queue.main()
+            self.assertEqual(result.exception.code, 2)
+        recover.assert_not_called()
+        api.assert_not_called()
+
+
+class ClosedAbandonmentTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = "owner/repo"
+        self.entry = {"number": 2, "label": "in progress", "label_event": 100,
+                      "closed_at": "2026-11-30T00:02:00Z", "grant": None}
+        self.item = {"number": 2, "state": "closed", "closed_at": self.entry["closed_at"],
+                     "labels": [{"name": self.entry["label"]}]}
+        self.comments = []
+        self.events = [self.event(100, "labeled")]
+        self.writes = []
+
+    def event(self, event_id, kind, *, actor="github-actions[bot]"):
+        return {"id": event_id, "event": kind, "label": {"name": self.entry["label"]},
+                "created_at": (datetime(2026, 11, 30, tzinfo=timezone.utc) + timedelta(seconds=event_id)).isoformat(),
+                "actor": {"login": actor, "id": github_api.GITHUB_ACTIONS_BOT_ID if actor == "github-actions[bot]" else 99}}
+
+    def release(self):
+        self.item["labels"] = []
+        self.events.append(self.event(300, "unlabeled"))
+
+    def api(self, _repo, endpoint, *, method="GET", fields=None):
+        if method == "GET":
+            return self.item.copy()
+        self.writes.append((method, endpoint))
+        if method == "POST":
+            self.comments.append(bot_comment(200, fields["body"]))
+        elif method == "DELETE":
+            self.release()
+        else:
+            raise AssertionError(method)
+
+    def run_recovery(self, entries=None):
+        with patch.object(github_api, "api", side_effect=self.api), \
+             patch.object(github_api, "comment_pages", side_effect=lambda *a: list(self.comments)), \
+             patch.object(github_api, "pages", side_effect=lambda *a, **k: list(self.events)):
+            abandoned_claims.recover(self.repo, entries or [self.entry])
+
+    def test_exact_closed_legacy_abandonment_is_audited_and_idempotent(self):
+        self.run_recovery()
+        self.assertEqual(self.writes, [("POST", "issues/2/comments"), ("DELETE", "issues/2/labels/in%20progress")])
+        self.assertIn("cleanup, not implementation, review", self.comments[0]["body"])
+        self.run_recovery()
+        self.assertEqual(len(self.writes), 2)
+
+    def test_reopened_or_changed_label_or_unproved_removal_is_not_modified(self):
+        for mutation in ("reopened", "reclosed", "new-label-event", "missing-label", "new-grant"):
+            with self.subTest(mutation=mutation):
+                self.setUp()
+                if mutation == "reopened":
+                    self.item["state"] = "open"
+                elif mutation == "reclosed":
+                    self.item["closed_at"] = "2026-11-30T00:03:00Z"
+                elif mutation == "new-label-event":
+                    self.events.extend([self.event(101, "unlabeled"), self.event(102, "labeled")])
+                elif mutation == "missing-label":
+                    self.release()
+                else:
+                    self.comments.append(bot_comment(150, "<!-- agent-claim:implement token-new owner -->"))
+                with self.assertRaises(ValueError):
+                    self.run_recovery()
+                self.assertEqual(self.writes, [])
+
+    def test_canonical_closed_grant_matches_exact_identity_and_uses_claimbot_release(self):
+        self.entry["label"] = "in-progress"
+        self.item["labels"] = [{"name": "in-progress"}]
+        self.events = [self.event(100, "labeled")]
+        grant = bot_comment(101, "<!-- agent-claim:implement token-closed owner -->")
+        self.entry["grant"] = {"id": 101, "token": "token-closed", "actor": "owner", "created_at": grant["created_at"]}
+        self.comments = [grant]
+        receipt = (grant, command_queue.claim_command.RECEIPT.search(grant["body"]))
+        with patch.object(command_queue.claim_command, "latest_claim", return_value=receipt), \
+             patch.object(command_queue.claim_command, "release_if_unchanged", side_effect=lambda *a: self.release() or True) as release:
+            self.run_recovery()
+            release.assert_called_once_with(self.repo, "2", "implement", receipt)
+            self.run_recovery()
+            self.assertEqual(release.call_count, 1)
+        self.assertEqual(self.writes, [("POST", "issues/2/comments")])
+
+    def test_all_entries_preflight_before_first_write(self):
+        with self.assertRaises(ValueError):
+            self.run_recovery([self.entry, {**self.entry, "number": 3}])
+        self.assertEqual(self.writes, [])
+
+    def test_maintenance_rejects_nonowner_or_pending_native_merge(self):
+        owner_run = {"event": "workflow_dispatch", "actor": {"login": "owner"}, "triggering_actor": {"login": "owner"}}
+        for run, settings, pr in (({**owner_run, "event": "schedule"}, {"allow_auto_merge": False}, None),
+                                  ({**owner_run, "triggering_actor": {"login": "agent"}}, {"allow_auto_merge": False}, None),
+                                  (owner_run, {"allow_auto_merge": True}, None),
+                                  (owner_run, {"allow_auto_merge": False}, {"number": 3, "state": "open", "auto_merge": {}})):
+            with self.subTest(run=run, settings=settings, pr=pr), \
+                 patch.dict("os.environ", {"GITHUB_RUN_ID": "123"}), \
+                 patch.object(command_queue, "_current_run_start", return_value=datetime.now(timezone.utc)), \
+                 patch.object(github_api, "api", side_effect=lambda r, e: run if e.startswith("actions/") else settings if not e else pr), \
+                 patch.object(github_api, "pages", return_value=[{"number": 3}] if pr else []), \
+                 patch.object(command_queue, "_legacy_cutover") as cutover:
+                with self.assertRaises(ValueError):
+                    abandoned_claims.preflight(self.repo)
+                cutover.assert_not_called()
+
+
 class DurableClaimCommandQueueTests(unittest.TestCase):
     def setUp(self):
+        self.cutover = patch.object(command_queue, "_legacy_cutover", return_value=datetime(2026, 11, 29, tzinfo=timezone.utc))
+        self.cutover.start()
+        self.addCleanup(self.cutover.stop)
         self.pending_retirement_barriers_impl = command_queue._pending_retirement_barriers
         self.retirement_barriers = patch.object(command_queue, "_pending_retirement_barriers", return_value={})
         self.retirement_barriers.start()
         self.addCleanup(self.retirement_barriers.stop)
+
+    def test_abandoned_pre_cutover_claims_denials_and_release_are_never_replayed(self):
+        boundary = datetime(2026, 12, 1, 6, 52, 5, tzinfo=timezone.utc)
+        command_queue._legacy_cutover.return_value = boundary
+        old_grant = comment(10, "/claim token-oldgrant", created=boundary-timedelta(days=1))
+        old_fix = comment(20, "/claim-fix token-oldfix", created=boundary-timedelta(hours=2))
+        old_release = comment(30, "/unclaim token-oldgrant", created=boundary-timedelta(hours=1))
+        ambiguous = comment(40, "/claim-review token-boundary", created=boundary)
+        new = comment(50, "/claim-review token-fresh", created=boundary+timedelta(seconds=1))
+        comments = [old_grant, old_fix, old_release, ambiguous, new]
+        with patch.object(github_api, "pages", return_value=[{"number": 1, "state": "open"}]), \
+             patch.object(github_api, "comment_pages", return_value=comments), \
+             patch.object(command_queue, "_invoke") as invoke, \
+             patch.object(github_api, "api") as api, \
+             patch.object(command_queue, "_current_run_start", return_value=boundary+timedelta(minutes=5)):
+            self.assertEqual(command_queue.recover("owner/repo"), 1)
+            self.assertEqual(invoke.call_args.args[2]["id"], 50)
+            self.assertEqual(invoke.call_count, 1)
+            self.assertEqual(api.call_count, 2)
+            self.assertTrue(all("source=50" in call.kwargs["fields"]["body"] for call in api.call_args_list))
+        # A later scheduled run still must not resurrect old denied requests.
+        with patch.object(github_api, "pages", return_value=[{"number": 1, "state": "open"}]), \
+             patch.object(github_api, "comment_pages", return_value=comments+[processed(new, 60)]):
+            self.assertEqual(command_queue.pending_commands("owner/repo"), [])
+
+    def test_cutover_after_run_start_fails_before_queue_scan(self):
+        boundary = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        command_queue._legacy_cutover.return_value = boundary
+        with patch.object(github_api, "pages") as pages:
+            with self.assertRaises(github_api.GitHubError):
+                command_queue.pending_commands("owner/repo", run_started_at=boundary-timedelta(seconds=1))
+        pages.assert_not_called()
 
     def test_burst_is_replayed_in_global_comment_order_and_marked_exactly_once(self):
         first = comment(10, "/claim token-first")

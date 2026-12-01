@@ -464,6 +464,16 @@ def emergency_disable_merges(repo: str) -> dict[str, bool]:
     return disabled
 
 
+def _require_active_coordinator(repo: str) -> None:
+    """Local owner preflight: stale publisher statuses are not activation proof."""
+    mode = github_api.api(repo, "actions/variables/GOVERNANCE_ROLLOUT_MODE")
+    workflow = github_api.api(repo, "actions/workflows/governance-status-publisher.yml")
+    if (mode.get("name") != "GOVERNANCE_ROLLOUT_MODE" or mode.get("value") != "active"
+            or workflow.get("path") != ".github/workflows/governance-status-publisher.yml"
+            or workflow.get("state") != "active"):
+        raise ValueError("Full policy requires the enabled coordinator in active rollout mode")
+
+
 def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -> dict[str, Any]:
     # Hosted workflows must not receive repository-wide Administration secrets.
     if apply and os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
@@ -604,6 +614,7 @@ def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -
             raise ValueError(
                 "Full policy upgrade would weaken existing bootstrap review requirements; refusing to update main protection"
             )
+    _require_active_coordinator(repo)
     if (_settings_match(repo_data) and protection
             and _protection_match(protection, producer_identity["app_id"])):
         result["already_configured"] = True
@@ -634,8 +645,10 @@ def configure(repo: str, *, apply: bool = False, verify_pr: int | None = None) -
             or not _protection_match(_get_protection(repo, producer_read_token), producer_identity["app_id"])
             or not _check_contexts(repo, verify_pr)[0]):
         raise ValueError("Protection, producer isolation or verification contexts changed before enablement")
+    _require_active_coordinator(repo)
     try:
         github_api.api(repo, "", method="PATCH", body={"allow_auto_merge": True})
+        _require_active_coordinator(repo)
         if (not _settings_match(github_api.api(repo, ""))
                 or not _protection_match(_get_protection(repo, producer_read_token), producer_identity["app_id"])
                 or _active_rulesets(repo, producer_read_token)

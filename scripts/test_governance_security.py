@@ -750,6 +750,18 @@ class TrustedProducerTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_final_enablement_requires_active_coordinator_not_maintenance_or_disabled(self):
+        active = {"name": "GOVERNANCE_ROLLOUT_MODE", "value": "active"}
+        workflow = {"path": ".github/workflows/governance-status-publisher.yml", "state": "active"}
+        with patch.object(github_api, "api", side_effect=[active, workflow]):
+            repo_policy._require_active_coordinator(REPO)
+        for mode, current in (({**active, "value": "maintenance"}, workflow),
+                              (active, {**workflow, "state": "disabled_manually"}),
+                              ({}, workflow)):
+            with self.subTest(mode=mode, workflow=current), patch.object(github_api, "api", side_effect=[mode, current]):
+                with self.assertRaisesRegex(ValueError, "active rollout mode"):
+                    repo_policy._require_active_coordinator(REPO)
+
     def _bootstrap_pr(self, *, author="owner", base_sha=BASE, changed_files=1):
         return {
             "number": 1, "state": "open", "draft": False,

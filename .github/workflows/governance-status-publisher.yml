@@ -28,6 +28,16 @@ on:
         required: false
         default: false
         type: boolean
+      maintenance_only:
+        description: "Owner-only bootstrap/recovery: reconcile claims and Roadmap, never publish or authorize a merge"
+        required: false
+        default: false
+        type: boolean
+      release_abandoned_closed_claims:
+        description: "Apply the reviewed one-time closed-item abandonment manifest during maintenance"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -37,13 +47,6 @@ permissions:
   statuses: read
   actions: write
 
-# One coordinator owns every mutable governance transition. GitHub retains
-# only one pending run; the durable comment log plus scheduled full-state
-# reconciliation makes replacement loss-aware instead of assuming FIFO.
-concurrency:
-  group: agent-queue-claims
-  cancel-in-progress: false
-
 jobs:
   reconcile:
     if: >-
@@ -51,7 +54,11 @@ jobs:
       github.workflow_ref == format('{0}/.github/workflows/governance-status-publisher.yml@refs/heads/main', github.repository) &&
       (github.event_name != 'workflow_dispatch' ||
       inputs.bootstrap_current_stage != true ||
-      (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner))
+      (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner)) &&
+      vars.GOVERNANCE_ROLLOUT_MODE == 'active' && inputs.maintenance_only != true && inputs.release_abandoned_closed_claims != true
+    concurrency:
+      group: agent-queue-claims
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: governance-status-publisher
@@ -144,3 +151,52 @@ jobs:
             exit "$auto_merge_status"
           fi
           exit "$protected_path_status"
+
+  # Same trusted workflow and lock, but no publisher environment, secrets,
+  # status publication, owner-stage recovery or merge operation. Skipped event
+  # jobs do not occupy the lock or replace a pending maintenance dispatch.
+  maintenance:
+    if: >-
+      vars.GOVERNANCE_ROLLOUT_MODE == 'maintenance' && github.event_name == 'workflow_dispatch' && inputs.maintenance_only == true &&
+      github.ref == 'refs/heads/main' &&
+      github.workflow_ref == format('{0}/.github/workflows/governance-status-publisher.yml@refs/heads/main', github.repository) &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    concurrency:
+      group: agent-queue-claims
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify the owner maintenance and merge freeze boundary
+        run: python -m scripts.governance.abandoned_claims --preflight
+      - name: Release only reviewed abandoned closed reservations
+        if: inputs.release_abandoned_closed_claims == true
+        run: python -m scripts.governance.abandoned_claims
+      - name: Reconcile issue triage
+        run: python -m scripts.governance.issue_lint --reconcile
+      - name: Reconcile commands without authorizing any merge
+        env:
+          MODE: active
+        run: |
+          if grep -iqE '^\s*paused\s*$' .github/council.txt .github/trusted-reviewers.txt; then export MODE=paused; fi
+          python -m scripts.governance.command_queue --recover
+      - name: Reconcile Roadmap without processing stage or batch approvals
+        run: python -m scripts.governance.roadmap_sync

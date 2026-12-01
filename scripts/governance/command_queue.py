@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,7 @@ TERMINAL_REPLIES = {
     "expire-claim": {"Expiration denied"},
 }
 CLAIM_ROLES = {"claim": "implement", "claim-review": "review", "claim-fix": "fix"}
+CUTOVER_RECORD = Path(__file__).with_name("claim_cutover.json")
 
 
 def _time(value: Any) -> datetime:
@@ -52,6 +54,40 @@ def _time(value: Any) -> datetime:
 
 def _digest(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _legacy_cutover(repo: str) -> datetime:
+    """Prove the reviewed, repository-specific boundary with the live merged PR.
+
+    The maintainer abandoned all requests from the retired workflow era. This
+    is cancellation of old requests, NOT proof they completed. Their original
+    grants, denials, release evidence and any live reservation remain intact.
+    Never derive a moving boundary from the current run, an environment input,
+    a comment, or the latest claim. New commands must survive delayed runs.
+    """
+    try:
+        record = json.loads(CUTOVER_RECORD.read_text(encoding="utf-8"))
+        if (not isinstance(record, dict)
+                or set(record) != {"repository", "deployment_pr", "merge_sha", "merged_at"}
+                or record["repository"].lower() != repo.lower()
+                or type(record["deployment_pr"]) is not int or record["deployment_pr"] <= 0
+                or not re.fullmatch(r"[0-9a-f]{40}", record["merge_sha"])
+                or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", record["merged_at"])):
+            raise ValueError("invalid or mismatched legacy ClaimBot cutover record")
+        cutoff = _time(record["merged_at"])
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+        raise github_api.GitHubError(f"ClaimBot cutover record cannot be verified: {error}") from error
+    pr = github_api.api(repo, f"pulls/{record['deployment_pr']}")
+    base = pr.get("base") if isinstance(pr, dict) else None
+    base_repo = base.get("repo") if isinstance(base, dict) else None
+    if (not isinstance(pr, dict) or not isinstance(base, dict) or not isinstance(base_repo, dict)
+            or pr.get("number") != record["deployment_pr"] or pr.get("state") != "closed"
+            or pr.get("merged") is not True or pr.get("merge_commit_sha") != record["merge_sha"]
+            or pr.get("merged_at") != record["merged_at"] or base.get("ref") != "main"
+            or not isinstance(base_repo.get("full_name"), str)
+            or base_repo["full_name"].lower() != repo.lower()):
+        raise github_api.GitHubError("ClaimBot cutover deployment PR does not match the reviewed record")
+    return cutoff
 
 
 def _processed(comments: list[dict[str, Any]], comment_id: int, digest: str) -> bool:
@@ -163,7 +199,10 @@ def _write_started_marker(repo: str, number: int, source: dict[str, Any], comman
 def pending_commands(repo: str, *, run_started_at: datetime | None = None) -> list[
     tuple[datetime, int, int, dict[str, Any], list[dict[str, Any]], re.Match[str]]
 ]:
-    """Return unprocessed, unedited ClaimBot commands in deterministic order."""
+    """Return unprocessed, unedited post-cutover commands in deterministic order."""
+    cutoff = _legacy_cutover(repo)
+    if run_started_at is not None and cutoff > run_started_at:
+        raise github_api.GitHubError("ClaimBot cutover is later than the current workflow run")
     items = github_api.pages(repo, "issues?state=open&per_page=100")
     pending = []
     for item in items:
@@ -194,6 +233,12 @@ def pending_commands(repo: str, *, run_started_at: datetime | None = None) -> li
             if _processed(comments, comment_id, digest):
                 continue
             created = _time(comment.get("created_at"))
+            # Requests at/before the reviewed deployment boundary were
+            # abandoned by the maintainer. A same-second request has ambiguous
+            # ordering and must be submitted afresh. Do not mark them processed,
+            # infer a release, or invoke ClaimBot even if they now look eligible.
+            if created <= cutoff:
+                continue
             # A run that began before a new comment was posted must not claim
             # that it processed that command. Leave it for the next event or
             # scheduled drain so peer evidence can bind to the exact run.
@@ -420,6 +465,8 @@ def main() -> int:
     args = parser.parse_args()
     if not args.recover:
         parser.error("--recover is required; event payloads are not the durable source of truth")
+    if os.environ.get("GITHUB_ACTIONS", "").lower() != "true":
+        parser.error("command recovery may mutate state only from the trusted hosted coordinator")
     try:
         count = recover(github_api.repository())
     except (ValueError, KeyError, OSError, github_api.GitHubError) as error:
