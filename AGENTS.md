@@ -25,6 +25,7 @@
 ## 2. Implementation & Concise PRs
 
 - Branch from `origin/main` as `feat/issue-<id>-<slug>`. Edit **only** your Touch Scope. Never edit `HANDOFF.md` directly.
+- If you create a temporary `git worktree`, remove it (`git worktree remove --force <path> && git worktree prune`) before finishing so stale worktrees never accumulate on disk.
 - Keep idiomatic, `rustfmt`-clean Rust with targeted tests for the issue's acceptance criteria.
 - Run `python scripts/ci.py all`, commit cleanly, then run `python scripts/pr_ready.py --base origin/main`.
 - Open PR using the 4-section [PR template](.github/pull_request_template.md) (`Closes #N`, `Session: <uuid>`, `Goal: G-XX`, `Not tested:`, `pr-ready` block, 1-line `AI use`). Keep PR text short and factual. Label `needs-review` + active `goal:*` label.
@@ -39,7 +40,8 @@ Verification may be run by another parallel worker session **or** an isolated fr
   1. Failing build, clippy, or tests (`scripts/ci.py all`).
   2. Missing or broken explicit acceptance criterion from the issue body.
   3. Real crash, undocumented/unsound `unsafe`, data loss, Anti-Goal violation, or out-of-scope edits.
-- **No Scope Ballooning:** NEVER open new GitHub issues during a sprint and NEVER block a PR on nice-to-haves, micro-edge-cases, or tooling ideas. Put optional notes as a 1-line bullet under `Non-blocking notes` and **PASS** the PR.
+- **No Scope Ballooning:** NEVER open new GitHub issues during a sprint and NEVER block a PR on nice-to-haves, micro-edge-cases, or tooling ideas. Log obvious non-blocking polish/allocation/perf nits (e.g. avoidable per-item heap allocations in loops) as a 1-line bullet under `Non-blocking notes:` (auto-collected into the pinned Backlog tracker) and **PASS** the PR.
+- Remove any temporary verification `git worktree` before finishing.
 - **1-Round Fix Cap:** On re-review after `CHANGES_REQUESTED`, check only that the previously listed P0 fixes landed; do not invent new findings on unchanged code.
 - Post a concise review comment and flip `needs-review` -> `agent-verified` (or `changes-requested`), then `/unclaim <verifier-uuid>`:
   ```text
