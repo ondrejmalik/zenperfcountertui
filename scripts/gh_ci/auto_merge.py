@@ -22,6 +22,84 @@ FIX_SESSION_RE = re.compile(r"(?im)^Fix\s+session:\s*`?([A-Za-z0-9_.:-]{4,80})`?
 VERIFY_VERDICT_RE = re.compile(r"(?im)^Verification:\s*(PASS|CHANGES_REQUESTED)\s*$")
 VERIFY_HEAD_RE = re.compile(r"(?im)^Head:\s*`?([0-9a-f]{40})`?\s*$")
 VERIFY_SESSION_RE = re.compile(r"(?im)^Session:\s*`?([A-Za-z0-9_.:-]{4,80})`?\s*$")
+NON_BLOCKING_RE = re.compile(r"(?im)^(?:\s*[-*]\s*)?Non-blocking notes:\s*(.*)$")
+EMPTY_NOTE_RE = re.compile(r"^(?:none|n/?a|-|\*|\.\.\.)\.?$", re.IGNORECASE)
+NOTES_HEADING = "## Verifier Non-Blocking Notes"
+
+
+def extract_non_blocking_notes(comments: list[dict[str, Any]]) -> list[str]:
+    """Extract non-empty Non-blocking notes from the latest Verification: PASS comment."""
+    for comment in reversed(comments):
+        body = comment.get("body") or ""
+        verdict = VERIFY_VERDICT_RE.search(body)
+        if not verdict:
+            continue
+        if verdict.group(1).upper() != "PASS":
+            return []
+        notes: list[str] = []
+        lines = body.splitlines()
+        for idx, line in enumerate(lines):
+            m = NON_BLOCKING_RE.match(line)
+            if not m:
+                continue
+            inline = m.group(1).strip()
+            if inline and not EMPTY_NOTE_RE.match(inline):
+                notes.append(inline)
+            for sub in lines[idx + 1:]:
+                if re.match(r"^\s{2,}[-*]\s+\S", sub):
+                    text = sub.strip().lstrip("-* ").strip()
+                    if text and not EMPTY_NOTE_RE.match(text):
+                        notes.append(text)
+                elif sub.strip():
+                    break
+        return notes
+    return []
+
+
+def append_backlog_notes(
+    repo: str,
+    pr_num: int,
+    pr_body: str,
+    notes: list[str],
+    cfg: dict[str, Any],
+) -> None:
+    if not notes:
+        return
+    tracker_labels = list(cfg.get("backlog_tracker_labels", ["backlog", "tracker", "not claimable"]))
+    labels_q = quote(",".join(tracker_labels), safe=",")
+    trackers = [
+        i for i in cfg_mod.pages(repo, f"issues?state=open&labels={labels_q}")
+        if "pull_request" not in i
+    ]
+    if trackers:
+        tracker = trackers[0]
+        body = tracker.get("body") or ""
+        tracker_num = int(tracker["number"])
+    else:
+        body = f"# Backlog: Deferred Polish & Verifier Notes\n\n{NOTES_HEADING}\n"
+        created = cfg_mod.api(
+            repo,
+            "issues",
+            method="POST",
+            fields={
+                "title": "Backlog: Deferred Polish & Verifier Notes",
+                "body": body,
+                "labels": tracker_labels,
+            },
+        )
+        tracker_num = int(created["number"])
+
+    if f"PR #{pr_num} " in body or f"PR #{pr_num}:" in body:
+        return
+
+    linked = [f"#{m.group(1)}" for m in cfg_mod.CLOSING_ISSUE_RE.finditer(pr_body or "")]
+    ref = f"PR #{pr_num} ({', '.join(linked)})" if linked else f"PR #{pr_num}"
+    entries = "\n".join(f"- [ ] {ref}: {note}" for note in notes)
+    if NOTES_HEADING in body:
+        new_body = body.rstrip() + "\n" + entries + "\n"
+    else:
+        new_body = body.rstrip() + f"\n\n{NOTES_HEADING}\n{entries}\n"
+    cfg_mod.api(repo, f"issues/{tracker_num}", method="PATCH", fields={"body": new_body})
 
 
 def collect_author_sessions(pr_body: str, comments: list[dict[str, Any]]) -> set[str]:
@@ -211,6 +289,7 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
                     )
             except RuntimeError:
                 pass
+        append_backlog_notes(repo, pr_num, pr.get("body") or "", extract_non_blocking_notes(comments), cfg)
         roadmap_sync.sync_roadmap(repo, cfg)
     return "merged"
 

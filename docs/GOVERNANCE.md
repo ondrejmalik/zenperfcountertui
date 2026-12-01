@@ -11,7 +11,7 @@ This repo uses a lean, zero-cron, portable **Agent Governance Kit** configured s
    - `claim-command.yml` serializes `/claim`, `/claim-review`, `/claim-fix`, `/unclaim`, and `/force-unclaim` with **renewable leases** (2h implement/fix, 45m review). Expired leases are **lazily taken over** by the next `/claim` — zero stuck claims, zero cron.
    - `roadmap-sync.yml` refreshes the pinned `Roadmap` issue on every issue/PR/milestone event.
    - `issue-lint.yml` quarantines any newly opened issue lacking `scope:approved` into un-milestoned `backlog` so active milestone scope stays frozen.
-   - `auto-merge.yml` merges `agent-verified` PRs one-by-one after verifying independent `Session` PASS + green CI (`verify`, `pr-check`). If a PR is behind `main`, it calls GitHub's `update-branch` API and waits for CI on the combined tree before squash-merging.
+   - `auto-merge.yml` merges `agent-verified` PRs one-by-one after verifying independent `Session` PASS + green CI (`verify`, `pr-check`). If a PR is behind `main`, it calls GitHub's `update-branch` API and waits for CI on the combined tree before squash-merging. Any `Non-blocking notes:` from the verifier comment are automatically collected as checkboxes in the single `Backlog: Deferred Polish & Verifier Notes` issue for post-MVP triage.
 3. **Protected Paths:** Any PR touching paths in `protected_paths` (`.github/`, `AGENTS.md`, `GOALS.md`, `scripts/gh_ci/`, `scripts/ci.py`) is automatically labeled `needs-human` and paused for manual maintainer merge.
 4. **Stage Completion & Delta Transition:**
    - When open `ready` issues and open PRs in the active milestone hit `0`, `roadmap-sync.yml` flips `Stage Gate` to `awaiting-human-review` (pausing workers) and opens `[Stage Review] <milestone>`.

@@ -25,6 +25,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ready_label": "ready",
     "planned_label": "planned",
     "backlog_label": "backlog",
+    "backlog_tracker_labels": ["backlog", "tracker", "not claimable"],
     "scope_approved_label": "scope:approved",
     "verified_label": "agent-verified",
     "review_label": "needs-review",

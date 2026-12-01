@@ -157,6 +157,49 @@ class AutoMergeTests(unittest.TestCase):
         self.assertEqual(closed_issues, [{"state": "closed", "state_reason": "completed"}])
         mock_sync.assert_called_once()
 
+    def test_non_blocking_notes_collected_into_single_backlog_tracker(self) -> None:
+        comments = [
+            {
+                "user": {"login": "owner"},
+                "body": (
+                    "Verification: PASS\n"
+                    f"Head: {HEAD}\n"
+                    "Session: verif-2222\n"
+                    "- Non-blocking notes: Optional core-affinity pinning once #80 lands.\n"
+                ),
+            }
+        ]
+        notes = auto_merge.extract_non_blocking_notes(comments)
+        self.assertEqual(notes, ["Optional core-affinity pinning once #80 lands."])
+
+        # Empty/None notes are ignored
+        self.assertEqual(
+            auto_merge.extract_non_blocking_notes([{"body": "Verification: PASS\n- Non-blocking notes: None."}]),
+            [],
+        )
+
+        tracker = {
+            "number": 102,
+            "body": "# Backlog\n\n## Verifier Non-Blocking Notes\n",
+        }
+        patches = []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            if method == "PATCH" and path == "issues/102":
+                patches.append(fields["body"])
+                tracker["body"] = fields["body"]
+                return {}
+            raise AssertionError((method, path))
+
+        with patch.object(cfg_mod, "pages", return_value=[tracker]), \
+             patch.object(cfg_mod, "api", side_effect=fake_api):
+            auto_merge.append_backlog_notes(REPO, 101, "Closes #86", notes, cfg_mod.load_config())
+            # Second call for same PR is deduplicated
+            auto_merge.append_backlog_notes(REPO, 101, "Closes #86", notes, cfg_mod.load_config())
+
+        self.assertEqual(len(patches), 1)
+        self.assertIn("- [ ] PR #101 (#86): Optional core-affinity pinning once #80 lands.", patches[0])
+
 
 class IssueLintAndQuarantineTests(unittest.TestCase):
     def test_unapproved_issue_quarantined_to_backlog(self) -> None:
