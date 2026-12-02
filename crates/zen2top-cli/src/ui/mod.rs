@@ -12,16 +12,17 @@ pub mod tab_threads;
 pub mod tab_tlb;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Once,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context;
@@ -41,12 +42,13 @@ use zen2top_platform::{
     allocator::{AllocatorInspector, Layer1AllocatorInspector},
     core::{
         baseline::{
-            compare_baselines, deserialize_baseline_json, BaselineSnapshot, RawCumulativeCounters,
+            compare_baselines, deserialize_baseline_json, serialize_baseline_json,
+            BaselineSnapshot, RawCumulativeCounters,
         },
         config::{parse_config, Zen2Config},
         csv_parser::{
-            checked_raw_count, parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CoreCounters,
-            CounterId, CsvSampleOptions,
+            checked_raw_count, parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CounterId,
+            CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv,
         },
         diagnostics::{DiagnosticEngine, DiagnosticInput, TierCpiSummary},
         metrics::{aggregate_smt_pairs, compute_core_metrics, summarize_ccx},
@@ -57,7 +59,11 @@ use zen2top_platform::{
     live::{
         discover_topology, discover_uprof_pcm, DiscoveredTopology, LiveWin32Sampler, RetainedTarget,
     },
-    pmu::{uprof::UprofBackend, PmuCoordinator, PmuSample},
+    pmu::{
+        contention::{EvictionDecision, EvictionPromptState},
+        uprof::UprofBackend,
+        PmuBackend, PmuCoordinator, PmuSample,
+    },
 };
 
 use self::{
@@ -127,15 +133,19 @@ impl TerminalGuard {
         })
     }
 
-    pub fn draw(&mut self, app: &App) -> io::Result<Option<ratatui::layout::Rect>> {
+    pub fn draw(&mut self, app: &mut App) -> io::Result<Option<ratatui::layout::Rect>> {
         let mut visible_confirmation = None;
         self.terminal.draw(|frame| {
             let area = frame.area();
+            modals::prepare_eviction_view(area, app);
             if confirmation_fits(area, app) {
                 visible_confirmation = Some(area);
             }
             draw_ui(frame, app);
         })?;
+        if let Some(area) = app.eviction_viewport {
+            modals::note_eviction_rendered(area, app);
+        }
         Ok(visible_confirmation)
     }
 }
@@ -143,6 +153,7 @@ impl TerminalGuard {
 fn confirmation_fits(area: ratatui::layout::Rect, app: &App) -> bool {
     match app.open_modal {
         Some(ModalKind::IfeoConfirm) => tab_tlb::confirmation_fits(area, app),
+        Some(ModalKind::ProcessPicker) => modals::process_picker_fits(area, app),
         #[cfg(windows)]
         Some(ModalKind::Affinity) => tab_threads::confirmation_fits(area, app),
         _ => false,
@@ -307,7 +318,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
 
     let loop_result = (|| -> anyhow::Result<()> {
         let mut guard = TerminalGuard::enter()?;
-        let mut last_confirmation_area = guard.draw(&app)?;
+        let mut last_confirmation_area = guard.draw(&mut app)?;
 
         while !app.should_quit {
             let mut dirty = false;
@@ -321,6 +332,38 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             if event::poll(UI_POLL_INTERVAL).context("poll terminal events")? {
                 match event::read().context("read terminal event")? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if app.open_modal == Some(ModalKind::ProcessPicker)
+                            && key.code == event::KeyCode::Enter
+                        {
+                            let size = guard
+                                .terminal
+                                .size()
+                                .context("read process picker viewport")?;
+                            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                            if dirty
+                                || last_confirmation_area != Some(area)
+                                || !modals::process_picker_fits(area, &app)
+                            {
+                                last_confirmation_area = guard.draw(&mut app)?;
+                                continue;
+                            }
+                        }
+                        if app.open_modal == Some(ModalKind::PmcContention)
+                            && key.code == event::KeyCode::Enter
+                            && app
+                                .eviction_prompt
+                                .as_ref()
+                                .is_some_and(|p| p.selected_confirm())
+                        {
+                            let size =
+                                guard.terminal.size().context("read PMC warning viewport")?;
+                            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                            if app.eviction_viewport != Some(area) || !app.eviction_confirm_visible
+                            {
+                                last_confirmation_area = guard.draw(&mut app)?;
+                                continue;
+                            }
+                        }
                         if matches!(
                             app.open_modal,
                             Some(ModalKind::IfeoConfirm | ModalKind::Affinity)
@@ -334,7 +377,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                             if last_confirmation_area != Some(area)
                                 || !confirmation_fits(area, &app)
                             {
-                                last_confirmation_area = guard.draw(&app)?;
+                                last_confirmation_area = guard.draw(&mut app)?;
                                 continue;
                             }
                         }
@@ -351,7 +394,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             }
 
             if dirty && !app.should_quit {
-                last_confirmation_area = guard.draw(&app)?;
+                last_confirmation_area = guard.draw(&mut app)?;
             }
         }
         Ok(())
@@ -381,6 +424,343 @@ fn spawn_telemetry_worker(
     thread::spawn(move || telemetry_worker_loop(cfg, cmd_rx, event_tx))
 }
 
+#[derive(Default)]
+struct BaselineWindow {
+    snapshot: Option<BaselineSnapshot>,
+    last_end_ms: Option<u64>,
+}
+
+impl BaselineWindow {
+    fn push(
+        &mut self,
+        sample: &BaselineSnapshot,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            end_ms > start_ms && self.last_end_ms.is_none_or(|end| start_ms >= end),
+            "PMU interval overlaps or runs backwards"
+        );
+        anyhow::ensure!(sample.is_measured(), "invalid measurement");
+        let next = if let Some(previous) = &self.snapshot {
+            anyhow::ensure!(
+                previous.same_cpu_scope(sample)
+                    && previous.target_name == sample.target_name
+                    && previous.enabled_packs == sample.enabled_packs
+                    && previous.mux_groups == sample.mux_groups
+                    && previous.core_pmc_slots == sample.core_pmc_slots
+                    && previous.ifeo_summary == sample.ifeo_summary
+                    && previous.counters.base_mhz == sample.counters.base_mhz,
+                "measurement scope changed"
+            );
+            let mut next = previous.clone();
+            merge_raw_baseline(&mut next.counters, &sample.counters)?;
+            next.sample_count = next
+                .sample_count
+                .checked_add(sample.sample_count)
+                .context("sample count overflow")?;
+            next.elapsed_sec += sample.elapsed_sec;
+            anyhow::ensure!(next.is_measured(), "cumulative PMU evidence is invalid");
+            next
+        } else {
+            sample.clone()
+        };
+        self.snapshot = Some(next);
+        self.last_end_ms = Some(end_ms);
+        Ok(())
+    }
+}
+
+struct TimedBaseline {
+    seconds: u64,
+    not_before_ms: u64,
+    started: Instant,
+    timeout: Duration,
+    window: BaselineWindow,
+    note: String,
+}
+
+impl TimedBaseline {
+    fn new(seconds: u64, interval: u64, note: String) -> Self {
+        // Live uProf runs last 2 * interval + 1 seconds, but partial rows can
+        // leave only one complete interval per report. Allow one extra run for
+        // the in-flight pre-request measurement, plus the backend's 10s report
+        // grace and a sampling interval for delivery of each batch. This is a
+        // wall-clock ceiling, not the amount of measured PMU time to save.
+        let runs = seconds.div_ceil(interval) + 1;
+        let run_budget = 2 * interval + 1 + 10 + interval;
+        Self {
+            seconds,
+            not_before_ms: epoch_ms(),
+            started: Instant::now(),
+            timeout: Duration::from_secs(runs * run_budget + 10),
+            window: BaselineWindow::default(),
+            note,
+        }
+    }
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn baseline_timestamp(seconds: u64) -> String {
+    // Gregorian UTC, using 400-year cycles so even an unusual clock cannot
+    // cause an unbounded year-by-year conversion.
+    let mut days = seconds / 86_400;
+    let cycles = days / 146_097;
+    let mut year = 1970 + cycles * 400;
+    days %= 146_097;
+    let leap = |year: u64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    while days >= 365 + u64::from(leap(year)) {
+        days -= 365 + u64::from(leap(year));
+        year += 1;
+    }
+    let mut month = 1;
+    for len in [
+        31,
+        28 + u64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ] {
+        if days < len {
+            break;
+        }
+        days -= len;
+        month += 1;
+    }
+    let day = days + 1;
+    let hour = seconds / 3600 % 24;
+    let minute = seconds / 60 % 60;
+    let second = seconds % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn persist_baseline(
+    directory: &Path,
+    mut snapshot: BaselineSnapshot,
+) -> anyhow::Result<(BaselineSnapshot, PathBuf)> {
+    anyhow::ensure!(snapshot.is_measured(), "cannot persist unmeasured baseline");
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    snapshot.timestamp_utc = baseline_timestamp(timestamp.as_secs());
+    let slug: String = snapshot
+        .target_name
+        .as_deref()
+        .unwrap_or("system-wide")
+        .chars()
+        .take(48)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    fs::create_dir_all(directory)?;
+    for suffix in 0..100 {
+        let filename = format!("{}_{slug}_{suffix}.json", timestamp.as_millis());
+        snapshot.name = filename.clone();
+        let data = serialize_baseline_json(&snapshot)?;
+        let path = directory.join(filename);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(data.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                return Ok((snapshot, path));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("could not allocate a unique baseline filename")
+}
+
+fn load_baseline_file(path: &Path) -> anyhow::Result<BaselineSnapshot> {
+    // Baselines are small JSON files. Do not follow an interactive device
+    // or allocate memory without a bound when a user supplies a path.
+    const LIMIT: u64 = 1024 * 1024;
+    let metadata = fs::metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= LIMIT,
+        "expected a regular baseline JSON file of at most 1 MiB"
+    );
+    let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    anyhow::ensure!(file.metadata()?.is_file(), "not a regular baseline file");
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    anyhow::ensure!(text.len() as u64 <= LIMIT, "baseline JSON exceeds 1 MiB");
+    deserialize_baseline_json(&text)
+}
+
+fn raw_baseline_sample(
+    core: &ParsedCoreCsv,
+    l3: Option<&ParsedL3Csv>,
+    opts: &CsvSampleOptions,
+) -> anyhow::Result<RawCumulativeCounters> {
+    let ids: BTreeSet<_> = core.per_cpu.iter().map(|row| row.cpu_id).collect();
+    let expected: BTreeSet<_> = opts
+        .topology
+        .cpu_ids()
+        .filter(|&id| {
+            opts.affinity_mask
+                .is_none_or(|mask| id < 64 && mask & (1u64 << id) != 0)
+        })
+        .collect();
+    anyhow::ensure!(
+        !ids.is_empty() && ids == expected,
+        "incomplete PMU logical CPU coverage"
+    );
+    let mut raw = RawCumulativeCounters {
+        cpu_ids: ids,
+        base_mhz: opts.base_mhz,
+        ..RawCumulativeCounters::default()
+    };
+    let counters = &core.total.counters;
+    macro_rules! copy_counter {
+        ($source:expr, $id:ident, $field:ident) => {
+            if $source.has_counter(CounterId::$id) {
+                raw.$field = checked_raw_count($source.$field)?;
+                raw.present.insert(stringify!($field).to_string());
+            }
+        };
+    }
+    copy_counter!(counters, Inst, inst);
+    copy_counter!(counters, Aperf, aperf);
+    copy_counter!(counters, Mperf, mperf);
+    copy_counter!(counters, Cycles, cycles);
+    copy_counter!(counters, RetUops, ret_uops);
+    copy_counter!(counters, DcDemL3, dc_dem_l3);
+    copy_counter!(counters, DcDemDram, dc_dem_dram);
+    copy_counter!(counters, DcHwpfL3, dc_hwpf_l3);
+    copy_counter!(counters, DcHwpfDram, dc_hwpf_dram);
+    copy_counter!(counters, L1DcMiss, l1_dc_miss);
+    copy_counter!(counters, L2DcMiss, l2_dc_miss);
+    copy_counter!(counters, L1IcMiss, l1_ic_miss);
+    copy_counter!(counters, L2IcMiss, l2_ic_miss);
+    copy_counter!(counters, L2PfL3, l2_pf_l3);
+    copy_counter!(counters, L2PfDram, l2_pf_dram);
+    copy_counter!(counters, Branches, branches);
+    copy_counter!(counters, BranchMiss, branch_miss);
+    copy_counter!(counters, L1ItlbHit, l1_itlb_hit);
+    copy_counter!(counters, L1ItlbMissL2Hit, l1_itlb_miss_l2_hit);
+    copy_counter!(counters, L2ItlbMiss, l2_itlb_miss);
+    copy_counter!(counters, L1DtlbMissL2Hit, l1_dtlb_miss_l2_hit);
+    copy_counter!(counters, L2DtlbMiss, l2_dtlb_miss);
+    copy_counter!(counters, DcCrossCcx, dc_cross_ccx);
+    copy_counter!(counters, LocksSerial, locks_serial);
+    copy_counter!(counters, DecUops, dec_uops);
+    copy_counter!(counters, OcUops, oc_uops);
+    copy_counter!(counters, StlfInterlock, stlf_interlock);
+    copy_counter!(counters, MisalAccess, misal_access);
+    // CCX uncore counters cover the whole CCX. Never compare a subset's
+    // core denominator against a full CCX or include an unrelated CCX.
+    if let Some(l3) = l3 {
+        let ccxs: BTreeSet<_> = core.per_cpu.iter().map(|row| row.ccx_id).collect();
+        let full = opts
+            .topology
+            .cpu_ids()
+            .filter(|id| {
+                opts.topology
+                    .ccx_for_cpu(*id)
+                    .is_some_and(|ccx| ccxs.contains(&ccx))
+            })
+            .all(|id| expected.contains(&id));
+        let mut rows = l3.per_ccx.iter().filter(|row| ccxs.contains(&row.ccx_id));
+        if full && rows.clone().count() == ccxs.len() {
+            if let Some(first) = rows.next() {
+                let mut total = first.clone();
+                for row in rows {
+                    total.add_assign(row);
+                }
+                copy_counter!(total, L3Access, l3_access);
+                copy_counter!(total, L3Miss, l3_miss);
+                copy_counter!(total, L3Lat, l3_lat);
+                copy_counter!(total, L3Mtype, l3_mtype);
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn merge_raw_baseline(
+    dst: &mut RawCumulativeCounters,
+    src: &RawCumulativeCounters,
+) -> anyhow::Result<()> {
+    // A counter absent from any constituent interval is unavailable for the
+    // entire window. Clear it permanently instead of presenting partial totals.
+    macro_rules! merge_counter {
+        ($field:ident) => {
+            if dst.has(stringify!($field)) && src.has(stringify!($field)) {
+                let sum = dst
+                    .$field
+                    .checked_add(src.$field)
+                    .context("raw counter overflow")?;
+                checked_raw_count(sum as f64)?;
+                dst.$field = sum;
+            } else {
+                dst.present.remove(stringify!($field));
+                dst.$field = 0;
+            }
+        };
+    }
+    merge_counter!(inst);
+    merge_counter!(aperf);
+    merge_counter!(mperf);
+    merge_counter!(cycles);
+    merge_counter!(ret_uops);
+    merge_counter!(dc_dem_l3);
+    merge_counter!(dc_dem_dram);
+    merge_counter!(dc_hwpf_l3);
+    merge_counter!(dc_hwpf_dram);
+    merge_counter!(l1_dc_miss);
+    merge_counter!(l2_dc_miss);
+    merge_counter!(l1_ic_miss);
+    merge_counter!(l2_ic_miss);
+    merge_counter!(l2_pf_l3);
+    merge_counter!(l2_pf_dram);
+    merge_counter!(branches);
+    merge_counter!(branch_miss);
+    merge_counter!(l1_itlb_hit);
+    merge_counter!(l1_itlb_miss_l2_hit);
+    merge_counter!(l2_itlb_miss);
+    merge_counter!(l1_dtlb_miss_l2_hit);
+    merge_counter!(l2_dtlb_miss);
+    merge_counter!(dc_cross_ccx);
+    merge_counter!(locks_serial);
+    merge_counter!(dec_uops);
+    merge_counter!(oc_uops);
+    merge_counter!(stlf_interlock);
+    merge_counter!(misal_access);
+    merge_counter!(l3_access);
+    merge_counter!(l3_miss);
+    merge_counter!(l3_lat);
+    merge_counter!(l3_mtype);
+    Ok(())
+}
+
 struct WorkerState {
     config: Zen2Config,
     topology: DiscoveredTopology,
@@ -395,23 +775,32 @@ struct WorkerState {
     target_generation: u64,
     critical_events: VecDeque<WorkerEvent>,
     #[cfg(windows)]
+    process_sampler: zen2top_platform::win32::process::ProcessSampler,
+    #[cfg(windows)]
+    process_refresh_at: Option<Instant>,
+    #[cfg(windows)]
     thread_sampler: ThreadSampler,
     #[cfg(windows)]
     thread_sample_at: Option<Instant>,
     #[cfg(windows)]
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
-    cumulative: RawCumulativeCounters,
+    baseline_window: BaselineWindow,
+    timed_baseline: Option<TimedBaseline>,
+    baseline_not_before_ms: u64,
+    baseline_ifeo_summary: String,
+    baseline_directory: PathBuf,
+    pmc_generation: u64,
+    pmc_locked: bool,
+    pmc_polling: bool,
+    pending_contention: Option<anyhow::Error>,
+    recovery_sample: Option<PmuSample>,
     sample_count: u64,
     elapsed_sec: f64,
 }
 
 impl WorkerState {
     fn new(cfg: WorkerConfig) -> Self {
-        let cumulative = RawCumulativeCounters {
-            base_mhz: cfg.config.base_mhz,
-            ..RawCumulativeCounters::default()
-        };
         Self {
             config: cfg.config,
             topology: cfg.topology,
@@ -426,50 +815,87 @@ impl WorkerState {
             target_generation: 0,
             critical_events: VecDeque::new(),
             #[cfg(windows)]
+            process_sampler: Default::default(),
+            #[cfg(windows)]
+            process_refresh_at: None,
+            #[cfg(windows)]
             thread_sampler: ThreadSampler::default(),
             #[cfg(windows)]
             thread_sample_at: None,
             #[cfg(windows)]
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
-            cumulative,
+            baseline_window: BaselineWindow::default(),
+            timed_baseline: None,
+            baseline_not_before_ms: epoch_ms(),
+            baseline_ifeo_summary: "Not applicable (system-wide)".into(),
+            baseline_directory: PathBuf::from("baselines"),
+            pmc_generation: 0,
+            pmc_locked: false,
+            pmc_polling: false,
+            pending_contention: None,
+            recovery_sample: None,
             sample_count: 0,
             elapsed_sec: 0.0,
         }
     }
 
-    fn stop_pmu(&mut self) {
-        if let Some(mut coordinator) = self.coordinator.take() {
-            let _ = coordinator.stop();
+    fn stop_pmu(&mut self) -> anyhow::Result<()> {
+        self.pmc_polling = false;
+        self.pending_contention = None;
+        if let Some(coordinator) = &mut self.coordinator {
+            coordinator.stop()?;
         }
+        self.coordinator = None;
+        Ok(())
     }
 
-    fn start_pmu_if_enabled(&mut self, event_tx: &SyncSender<WorkerEvent>) {
-        self.stop_pmu();
+    fn start_pmu_if_enabled(&mut self, _event_tx: &SyncSender<WorkerEvent>) {
+        self.recovery_sample = None;
+        if self.pmc_locked {
+            self.pmc_generation += 1;
+            if !self.no_pmu {
+                self.critical_events.push_back(WorkerEvent::PmcRetrying {
+                    generation: self.pmc_generation,
+                });
+            }
+        }
+        if let Err(err) = self.stop_pmu() {
+            let message = format!("PMC cleanup failed; restart refused: {err:#}");
+            if self.pmc_locked {
+                self.publish_pmc_recovery(false, message);
+            } else {
+                self.critical_events
+                    .push_back(WorkerEvent::StatusNotice(message));
+            }
+            return;
+        }
         if self.no_pmu {
+            if self.pmc_locked {
+                self.publish_pmc_recovery(
+                    false,
+                    "No-PMU selected; previous hardware lock remains unverified.",
+                );
+            }
             return;
         }
         let Some(ccx_topology) = self.topology.ccx_topology.clone() else {
-            let _ = event_tx.try_send(WorkerEvent::StatusNotice(
-                "CCX topology unavailable; running Win32-only live telemetry.".to_string(),
-            ));
+            self.pmc_start_failure("CCX topology unavailable; running Win32-only live telemetry.");
             return;
         };
         let plan = match pack_core_pmcs(&self.enabled_packs) {
             Ok(plan) => plan,
             Err(err) => {
-                let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                    "PMU pack plan error: {err:#}"
-                )));
+                self.pmc_start_failure(format!("PMU pack plan error: {err:#}"));
                 return;
             }
         };
         let uprof_exe = match discover_uprof_pcm() {
             Ok(path) => path,
             Err(_) => {
-                let _ = event_tx.try_send(WorkerEvent::StatusNotice(
-                    "AMDuProfPcm.exe not found; degraded to Win32-only telemetry.".to_string(),
-                ));
+                self.pmc_start_failure(
+                    "AMDuProfPcm.exe not found; degraded to Win32-only telemetry.",
+                );
                 return;
             }
         };
@@ -482,23 +908,141 @@ impl WorkerState {
         match UprofBackend::new(uprof_exe, &plan, options, self.interval_sec) {
             Ok(backend) => {
                 let mut coordinator = PmuCoordinator::new(backend);
-                match coordinator.start() {
-                    Ok(()) => self.coordinator = Some(coordinator),
-                    Err(err) => {
-                        if let Some(report) = extract_uprof_contention(&err) {
-                            let _ = event_tx.try_send(WorkerEvent::Contention(report));
-                        } else {
-                            let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                                "PMU start degraded to Win32-only: {err:#}"
-                            )));
-                        }
-                    }
+                let result = coordinator.start();
+                self.coordinator = Some(coordinator);
+                if let Err(err) = result {
+                    self.record_pmc_failure(err, "PMU start");
+                } else {
+                    self.pmc_polling = true;
                 }
             }
             Err(err) => {
-                let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                    "PMU init degraded to Win32-only: {err:#}"
-                )));
+                self.pmc_start_failure(format!("PMU init degraded to Win32-only: {err:#}"));
+            }
+        }
+    }
+
+    fn pmc_start_failure(&mut self, message: impl Into<String>) {
+        if self.pmc_locked {
+            self.publish_pmc_recovery(false, message);
+        } else {
+            self.critical_events
+                .push_back(WorkerEvent::StatusNotice(message.into()));
+        }
+    }
+
+    fn publish_pmc_recovery(&mut self, acquired: bool, message: impl Into<String>) {
+        if acquired {
+            self.pmc_locked = false;
+        }
+        self.critical_events.push_back(WorkerEvent::PmcRecovery {
+            generation: self.pmc_generation,
+            acquired,
+            message: message.into(),
+        });
+    }
+
+    fn record_pmc_failure(&mut self, err: anyhow::Error, context: &str) {
+        self.reset_baseline_window("PMU collection stopped");
+        self.recovery_sample = None;
+        self.pmc_polling = false;
+        if let Some(report) = extract_uprof_contention(&err) {
+            self.pmc_locked = true;
+            self.pmc_generation += 1;
+            // Keep the original discovery evidence and the same stopped coordinator.
+            if let Some(coordinator) = &mut self.coordinator {
+                if let Err(stop_err) = coordinator.stop() {
+                    self.critical_events
+                        .push_back(WorkerEvent::StatusNotice(format!(
+                        "PCM cleanup failed: {stop_err:#}. Eviction requires a successful stop."
+                    )));
+                }
+            }
+            self.pending_contention = Some(err);
+            self.critical_events.push_back(WorkerEvent::Contention {
+                generation: self.pmc_generation,
+                report,
+            });
+        } else {
+            let mut message = format!("{context} degraded to Win32-only: {err:#}");
+            if let Err(cleanup) = self.stop_pmu() {
+                message.push_str(&format!("; PCM cleanup failed: {cleanup:#}"));
+            }
+            if self.pmc_locked {
+                self.publish_pmc_recovery(false, message);
+            } else {
+                self.critical_events
+                    .push_back(WorkerEvent::StatusNotice(message));
+            }
+        }
+    }
+
+    fn pmc_confirmation_matches(
+        &self,
+        generation: u64,
+        prompt: &EvictionPromptState,
+        retained_report: Option<&zen2top_platform::pmu::contention::PmcContentionReport>,
+    ) -> bool {
+        !self.no_pmu
+            && self.pmc_locked
+            && generation == self.pmc_generation
+            && retained_report == Some(prompt.report())
+            && prompt.resolve_interactive() == EvictionDecision::ConfirmedEvict
+    }
+
+    fn record_pmc_recovery_sample(&mut self, sample: PmuSample, message: &str) {
+        self.pmc_polling = true;
+        self.recovery_sample = Some(sample);
+        self.publish_pmc_recovery(true, message);
+    }
+
+    fn confirm_pmc_eviction(&mut self, generation: u64, prompt: EvictionPromptState) {
+        let report = self
+            .pending_contention
+            .as_ref()
+            .and_then(extract_uprof_contention);
+        if !self.pmc_confirmation_matches(generation, &prompt, report.as_ref()) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            // Consume the authorization before attempting any side effects.
+            self.reset_baseline_window("PMC recovery restarted sampling");
+            let error = self.pending_contention.take().expect("checked contention");
+            self.pmc_generation += 1;
+            let result = (|| {
+                let original = error
+                    .chain()
+                    .find_map(|cause| {
+                        cause.downcast_ref::<zen2top_platform::pmu::uprof::UprofContentionError>()
+                    })
+                    .context("original PMC discovery missing")?;
+                let coordinator = self
+                    .coordinator
+                    .as_mut()
+                    .context("PCM coordinator missing")?;
+                anyhow::ensure!(!coordinator.is_burst_active(), "PMC burst active");
+                coordinator.stop()?;
+                coordinator
+                    .backend_mut()
+                    .resume_after_confirmed_eviction(original, &prompt, false)
+            })();
+            match result {
+                Ok((EvictionDecision::ConfirmedEvict, Some(sample))) => {
+                    self.record_pmc_recovery_sample(
+                        sample,
+                        "PMC eviction completed; hardware sampling resumed.",
+                    );
+                }
+                Ok((decision, _)) => {
+                    let mut message =
+                        format!("PMC recovery refused: {decision:?}. Retry or choose No-PMU.");
+                    if let Err(cleanup) = self.stop_pmu() {
+                        message.push_str(&format!("; PCM cleanup failed: {cleanup:#}"));
+                    }
+                    self.publish_pmc_recovery(false, message);
+                }
+                Err(err) => self.record_pmc_failure(err, "PMC eviction/reacquisition"),
             }
         }
     }
@@ -506,8 +1050,200 @@ impl WorkerState {
     fn reset_window(&mut self) {
         self.sample_count = 0;
         self.elapsed_sec = 0.0;
-        self.cumulative = RawCumulativeCounters::default();
-        self.cumulative.base_mhz = self.config.base_mhz;
+        self.reset_baseline_window("measurement window reset");
+    }
+
+    fn reset_baseline_window(&mut self, reason: &str) {
+        if self.baseline_window.snapshot.is_some() {
+            self.critical_events
+                .push_back(WorkerEvent::BaselineMeasurementReset);
+        }
+        self.baseline_window = BaselineWindow::default();
+        self.baseline_not_before_ms = epoch_ms();
+        self.cancel_timed_baseline(reason);
+    }
+
+    fn baseline_notice(&mut self, notice: impl Into<String>) {
+        self.critical_events
+            .push_back(WorkerEvent::StatusNotice(notice.into()));
+    }
+
+    fn cancel_timed_baseline(&mut self, reason: &str) {
+        if self.timed_baseline.take().is_some() {
+            self.critical_events
+                .push_back(WorkerEvent::BaselineCaptureProgress(None));
+            self.baseline_notice(format!("Timed baseline cancelled: {reason}."));
+        }
+    }
+
+    fn replace_baseline(&mut self, baseline: Option<BaselineSnapshot>) {
+        self.baseline = baseline;
+        self.critical_events.push_back(WorkerEvent::BaselineChanged(
+            self.baseline.clone().map(Box::new),
+        ));
+    }
+
+    fn save_baseline(&mut self, snapshot: BaselineSnapshot) {
+        match persist_baseline(&self.baseline_directory, snapshot) {
+            Ok((snapshot, path)) => {
+                self.replace_baseline(Some(snapshot));
+                self.baseline_notice(format!("Pinned and saved {}", path.display()));
+            }
+            Err(error) => self.baseline_notice(format!("Baseline save failed: {error:#}")),
+        }
+    }
+
+    fn pin_baseline(&mut self, note: String) {
+        let Some(mut snapshot) = self.baseline_window.snapshot.clone() else {
+            self.baseline_notice("Cannot pin: no measured PMU window.");
+            return;
+        };
+        if self.no_pmu || !snapshot.is_measured() {
+            self.baseline_notice("Cannot pin: no valid measured PMU window.");
+            return;
+        }
+        snapshot.note = note;
+        self.cancel_timed_baseline("pinning current session");
+        self.save_baseline(snapshot);
+    }
+
+    fn start_timed_baseline(&mut self, seconds: u64, note: String) {
+        if !matches!(seconds, 15 | 30)
+            || self.no_pmu
+            || self.paused
+            || !self.pmc_polling
+            || self.waiting_target.is_some()
+        {
+            self.baseline_notice(
+                "Timed baseline needs live PMU sampling and a resolved target (15s or 30s).",
+            );
+            return;
+        }
+        self.cancel_timed_baseline("replaced by a new capture");
+        self.timed_baseline = Some(TimedBaseline::new(seconds, self.interval_sec, note));
+        self.critical_events
+            .push_back(WorkerEvent::BaselineCaptureProgress(Some(seconds)));
+        self.baseline_notice(format!("Capturing {seconds}s of measured PMU intervals."));
+    }
+
+    fn check_timed_baseline_timeout(&mut self, now: Instant) {
+        if self
+            .timed_baseline
+            .as_ref()
+            .is_some_and(|capture| now.duration_since(capture.started) >= capture.timeout)
+        {
+            self.cancel_timed_baseline("not enough measured PMU intervals before timeout");
+        }
+    }
+
+    fn observe_baseline_sample(&mut self, sample: &PmuSample, affinity: Option<u64>) {
+        let Some(start_ms) = sample
+            .timestamp_ms
+            .checked_sub(sample.interval_sec.saturating_mul(1000))
+        else {
+            self.reset_baseline_window("invalid PMU timestamp");
+            return;
+        };
+        if start_ms < self.baseline_not_before_ms {
+            return;
+        }
+        if self.waiting_target.is_some() {
+            return;
+        }
+        let result = (|| -> anyhow::Result<BaselineSnapshot> {
+            anyhow::ensure!(
+                !self.no_pmu && sample.interval_sec == self.interval_sec,
+                "PMU interval or plan changed"
+            );
+            let topology = self
+                .topology
+                .ccx_topology
+                .clone()
+                .context("missing CPU topology")?;
+            let plan = pack_core_pmcs(&self.enabled_packs)?;
+            let options = CsvSampleOptions {
+                affinity_mask: affinity,
+                base_mhz: self.config.base_mhz,
+                interval_sec: sample.interval_sec as f64,
+                topology,
+            };
+            let core = parse_report_core_csv(
+                sample.raw_csv_core.as_deref().context("missing core CSV")?,
+                &options,
+            )?;
+            let l3 = sample
+                .raw_csv_l3
+                .as_deref()
+                .and_then(|csv| parse_report_l3_csv(csv, core.total.eff_ghz).ok());
+            let counters = raw_baseline_sample(&core, l3.as_ref(), &options)?;
+            let snapshot = BaselineSnapshot {
+                name: "live".into(),
+                elapsed_sec: sample.interval_sec as f64,
+                sample_count: 1,
+                target_name: self.target_name.clone(),
+                affinity_mask: affinity,
+                enabled_packs: plan.effective_packs,
+                core_pmc_slots: plan.core_slots,
+                mux_groups: plan.mux_groups,
+                ifeo_summary: self.baseline_ifeo_summary.clone(),
+                counters,
+                ..BaselineSnapshot::default()
+            };
+            anyhow::ensure!(
+                snapshot.is_measured(),
+                "PMU sample has no valid measured counter evidence"
+            );
+            Ok(snapshot)
+        })();
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.reset_baseline_window(&format!("invalid PMU measurement: {error:#}"));
+                return;
+            }
+        };
+        if self
+            .baseline_window
+            .push(&snapshot, start_ms, sample.timestamp_ms)
+            .is_err()
+        {
+            self.reset_baseline_window("PMU coverage or counter provenance changed");
+            return;
+        }
+        let mut completed = None;
+        if let Some(capture) = &mut self.timed_baseline {
+            if start_ms < capture.not_before_ms {
+                return;
+            }
+            if let Err(error) = capture
+                .window
+                .push(&snapshot, start_ms, sample.timestamp_ms)
+            {
+                self.cancel_timed_baseline(&format!("measurement changed: {error:#}"));
+                return;
+            }
+            let measured = capture
+                .window
+                .snapshot
+                .as_ref()
+                .map_or(0.0, |snapshot| snapshot.elapsed_sec);
+            let remaining = (capture.seconds as f64 - measured).max(0.0).ceil() as u64;
+            if remaining == 0 {
+                completed = capture.window.snapshot.take().map(|mut snapshot| {
+                    snapshot.note = std::mem::take(&mut capture.note);
+                    snapshot
+                });
+            } else {
+                self.critical_events
+                    .push_back(WorkerEvent::BaselineCaptureProgress(Some(remaining)));
+            }
+        }
+        if let Some(snapshot) = completed {
+            self.timed_baseline = None;
+            self.critical_events
+                .push_back(WorkerEvent::BaselineCaptureProgress(None));
+            self.save_baseline(snapshot);
+        }
     }
 
     #[cfg(windows)]
@@ -648,13 +1384,16 @@ impl WorkerState {
                 Ok(token.applied())
             });
         let notice = match result {
-            Ok(mask) => format!(
-                "TID {}: {} applied (G{}:0x{:X}); R restores original",
-                identity.tid,
-                tab_threads::preset_label(preset),
-                mask.group,
-                mask.mask
-            ),
+            Ok(mask) => {
+                self.reset_baseline_window("thread affinity changed");
+                format!(
+                    "TID {}: {} applied (G{}:0x{:X}); R restores original",
+                    identity.tid,
+                    tab_threads::preset_label(preset),
+                    mask.group,
+                    mask.mask
+                )
+            }
             Err(error) => format!("TID {} affinity unchanged: {error}", identity.tid),
         };
         self.critical_events
@@ -669,6 +1408,7 @@ impl WorkerState {
             match token.revert() {
                 Ok(()) => {
                     self.thread_affinities.remove(&identity);
+                    self.reset_baseline_window("thread affinity restored");
                     format!("TID {}: original affinity restored", identity.tid)
                 }
                 Err(SchedulerError::NotFound) => {
@@ -749,11 +1489,50 @@ impl WorkerState {
             self.validate_ifeo_target(&target)?;
             Ok(snapshot)
         });
+        if self.ifeo_target().as_ref() == Some(&target) {
+            let summary = result.as_ref().map_or_else(
+                |_| "IFEO unavailable".to_string(),
+                |snapshot| {
+                    let master = match snapshot.master {
+                        Some(true) => "enabled",
+                        Some(false) => "disabled",
+                        None => "unknown",
+                    };
+                    let mut modules: Vec<_> = snapshot
+                        .modules
+                        .iter()
+                        .map(|module| {
+                            format!(
+                                "{}={}",
+                                module.name,
+                                match module.configured {
+                                    Some(true) => "enabled",
+                                    Some(false) => "disabled",
+                                    None => "unknown",
+                                }
+                            )
+                        })
+                        .collect();
+                    modules.sort();
+                    format!("UseLargePages={master}; DLLs: {}", modules.join(", "))
+                },
+            );
+            if summary != self.baseline_ifeo_summary {
+                self.reset_baseline_window("observed IFEO configuration changed");
+                self.baseline_ifeo_summary = summary;
+            }
+        }
         self.critical_events
             .push_back(WorkerEvent::IfeoLoaded { target, result });
     }
 
     fn publish_target_change(&mut self, target: TargetState) {
+        self.reset_baseline_window("target changed");
+        self.baseline_ifeo_summary = if target.is_attached() {
+            "IFEO unavailable".into()
+        } else {
+            "Not applicable (system-wide)".into()
+        };
         #[cfg(windows)]
         {
             self.reset_thread_sampling();
@@ -812,6 +1591,82 @@ impl WorkerState {
             }
         }
     }
+
+    fn refresh_processes(&mut self, initial: bool, event_tx: &SyncSender<WorkerEvent>) {
+        #[cfg(windows)]
+        let rows = match self.process_sampler.sample(self.topology.logical_cpus) {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| ProcessEntry {
+                    pid: row.info.pid,
+                    name: row.info.name,
+                    exe_path: row.info.exe_path.map(|path| path.display().to_string()),
+                    creation_time_100ns: row.creation_time_100ns,
+                    cpu_basis_points: row.cpu_basis_points,
+                    working_set_bytes: row.working_set_bytes,
+                })
+                .collect(),
+            Err(error) => {
+                self.process_sampler.clear();
+                self.critical_events
+                    .push_back(WorkerEvent::StatusNotice(format!(
+                        "Process snapshot failed: {error}"
+                    )));
+                Vec::new()
+            }
+        };
+        #[cfg(not(windows))]
+        let rows: Vec<ProcessEntry> = Vec::new();
+        #[cfg(windows)]
+        {
+            self.process_refresh_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        let event = WorkerEvent::Processes(rows);
+        if initial {
+            self.critical_events.push_back(event);
+        } else if self.critical_events.is_empty() {
+            let _ = event_tx.try_send(event);
+        }
+    }
+
+    fn close_process_picker(&mut self) {
+        #[cfg(windows)]
+        {
+            self.process_refresh_at = None;
+            self.process_sampler.clear();
+        }
+    }
+
+    fn attach_picker_process(&mut self, pid: u32, name: &str, creation: u64) {
+        #[cfg(windows)]
+        let result = self
+            .process_sampler
+            .attach_selected(pid, creation)
+            .and_then(|process| {
+                let name = process.name.clone();
+                let retained = RetainedTarget::from_attached(&process)?;
+                anyhow::ensure!(retained.is_alive()?, "Selected process exited");
+                Ok((retained, name))
+            });
+        #[cfg(not(windows))]
+        let result: anyhow::Result<(RetainedTarget, String)> = {
+            let _ = creation;
+            Err(anyhow::anyhow!("Process picker requires Windows"))
+        };
+        self.close_process_picker();
+        match result {
+            Ok((retained, name)) => {
+                self.retained_target = Some(retained);
+                self.target_name = Some(name.clone());
+                self.publish_target_change(TargetState::Attached { pid, name });
+            }
+            Err(error) => self
+                .critical_events
+                .push_back(WorkerEvent::StatusNotice(format!(
+                    "Attach failed ({name}, PID {pid}): {error:#}"
+                ))),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -850,18 +1705,26 @@ fn telemetry_worker_loop(
     sampler.begin(state.retained_target.as_ref());
     let mut interval_started = Instant::now();
     let mut last_wait_poll = Instant::now() - Duration::from_secs(1);
-    let mut latest_pmu: Option<PmuSample> = None;
+    let mut pending_pmu: VecDeque<PmuSample> = VecDeque::new();
 
     loop {
         if !state.flush_critical_events(&event_tx) {
             break;
         }
+        state.check_timed_baseline_timeout(Instant::now());
         // Handle pending UI commands without blocking the worker for long.
         match cmd_rx.recv_timeout(WORKER_POLL_SLICE) {
             Ok(cmd) => {
                 let control_only = matches!(
                     &cmd,
-                    WorkerCommand::RefreshIfeo { .. } | WorkerCommand::WriteIfeo(_)
+                    WorkerCommand::RefreshIfeo { .. }
+                        | WorkerCommand::WriteIfeo(_)
+                        | WorkerCommand::RefreshProcesses
+                        | WorkerCommand::PinBaseline { .. }
+                        | WorkerCommand::StartTimedBaseline { .. }
+                        | WorkerCommand::CancelTimedBaseline
+                        | WorkerCommand::LoadBaseline(_)
+                        | WorkerCommand::ClearBaseline
                 );
                 #[cfg(windows)]
                 let control_only = control_only
@@ -877,12 +1740,15 @@ fn telemetry_worker_loop(
                         | WorkerCommand::AttachTarget(_)
                         | WorkerCommand::AttachPid { .. }
                         | WorkerCommand::DetachTarget
+                        | WorkerCommand::SetPaused(_)
+                        | WorkerCommand::ResetWindow
                 );
                 if !handle_worker_command(cmd, &mut state, &event_tx) {
                     break;
                 }
                 if discard_pmu {
-                    latest_pmu = None;
+                    pending_pmu.clear();
+                    state.recovery_sample = None;
                 }
                 if !control_only {
                     sampler = LiveWin32Sampler::new(state.topology.clone());
@@ -893,6 +1759,14 @@ fn telemetry_worker_loop(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        #[cfg(windows)]
+        if state
+            .process_refresh_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            state.refresh_processes(false, &event_tx);
         }
 
         if state.paused {
@@ -908,7 +1782,8 @@ fn telemetry_worker_loop(
                 state.try_attach(&waiting, &event_tx);
                 if state.target_generation != previous_generation {
                     state.reset_window();
-                    latest_pmu = None;
+                    pending_pmu.clear();
+                    state.recovery_sample = None;
                     sampler = LiveWin32Sampler::new(state.topology.clone());
                     sampler.begin(state.retained_target.as_ref());
                     interval_started = Instant::now();
@@ -918,20 +1793,31 @@ fn telemetry_worker_loop(
         }
 
         // Poll active PMU backend non-blockingly.
-        if let Some(coordinator) = state.coordinator.as_mut() {
-            match coordinator.poll_sample() {
-                Ok(Some(sample)) => {
-                    latest_pmu = Some(sample);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    state.stop_pmu();
-                    if let Some(report) = extract_uprof_contention(&err) {
-                        let _ = event_tx.try_send(WorkerEvent::Contention(report));
-                    } else {
-                        let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                            "PMU poll degraded to Win32-only: {err:#}"
-                        )));
+        if state.pmc_polling && state.recovery_sample.is_none() {
+            if let Some(coordinator) = state.coordinator.as_mut() {
+                match coordinator.poll_sample() {
+                    Ok(Some(sample)) => {
+                        if state.pmc_locked {
+                            state.record_pmc_recovery_sample(
+                                sample,
+                                "PMC hardware sampling resumed.",
+                            );
+                            pending_pmu.clear();
+                        } else {
+                            pending_pmu.push_back(sample);
+                        }
+                    }
+                    Ok(None) if state.pmc_locked && !coordinator.backend().is_running() => {
+                        pending_pmu.clear();
+                        state.record_pmc_failure(
+                            anyhow::anyhow!("PCM collector ended before acquisition was confirmed"),
+                            "PMU poll",
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        pending_pmu.clear();
+                        state.record_pmc_failure(err, "PMU poll");
                     }
                 }
             }
@@ -958,7 +1844,8 @@ fn telemetry_worker_loop(
                     "Target {exited_name} exited; returned to SYSTEM-WIDE."
                 )));
                 state.reset_window();
-                latest_pmu = None;
+                pending_pmu.clear();
+                state.recovery_sample = None;
                 sampler = LiveWin32Sampler::new(state.topology.clone());
                 sampler.begin(None);
                 interval_started = Instant::now();
@@ -978,7 +1865,14 @@ fn telemetry_worker_loop(
         sampler = LiveWin32Sampler::new(state.topology.clone());
         sampler.begin(state.retained_target.as_ref());
 
-        let pmu_sample = latest_pmu.take();
+        if let Some(sample) = state.recovery_sample.take() {
+            pending_pmu.push_front(sample);
+        }
+        let mut pmu_sample = None;
+        while let Some(sample) = pending_pmu.pop_front() {
+            state.observe_baseline_sample(&sample, win32_result.affinity_mask);
+            pmu_sample = Some(sample);
+        }
         if sampled_os || pmu_sample.is_some() {
             state.sample_count += 1;
             state.elapsed_sec += elapsed.as_secs_f64();
@@ -1009,7 +1903,9 @@ fn telemetry_worker_loop(
     for error in state.restore_thread_affinities() {
         eprintln!("Affinity sandbox cleanup: {error}");
     }
-    state.stop_pmu();
+    if let Err(err) = state.stop_pmu() {
+        eprintln!("PCM cleanup failed: {err:#}");
+    }
 }
 
 fn handle_worker_command(
@@ -1017,15 +1913,25 @@ fn handle_worker_command(
     state: &mut WorkerState,
     event_tx: &SyncSender<WorkerEvent>,
 ) -> bool {
+    let sampling_changed = matches!(
+        &cmd,
+        WorkerCommand::ApplyPacks { .. }
+            | WorkerCommand::SetInterval(_)
+            | WorkerCommand::ResetWindow
+    );
     match cmd {
         WorkerCommand::Shutdown => return false,
         WorkerCommand::SetPaused(paused) => {
+            if paused != state.paused {
+                state.reset_baseline_window("sampling pause/resume");
+            }
             state.paused = paused;
             #[cfg(windows)]
             state.reset_thread_sampling();
         }
         WorkerCommand::SetInterval(interval) => {
             if matches!(interval, 1 | 2 | 5) {
+                state.reset_baseline_window("sampling interval changed");
                 state.interval_sec = interval;
                 state.start_pmu_if_enabled(event_tx);
             }
@@ -1037,6 +1943,7 @@ fn handle_worker_command(
             state.start_pmu_if_enabled(event_tx);
         }
         WorkerCommand::AttachTarget(selector) => {
+            state.close_process_picker();
             state.reset_window();
             state.retained_target = None;
             state.target_name = None;
@@ -1044,18 +1951,20 @@ fn handle_worker_command(
             state.publish_target_change(TargetState::SystemWide);
             state.try_attach(&selector, event_tx);
         }
-        WorkerCommand::AttachPid { pid, name } => {
+        WorkerCommand::AttachPid {
+            pid,
+            name,
+            creation_time_100ns,
+        } => {
             state.reset_window();
             state.retained_target = None;
             state.target_name = None;
             state.waiting_target = None;
             state.publish_target_change(TargetState::SystemWide);
-            state.try_attach(&pid.to_string(), event_tx);
-            if state.retained_target.is_none() {
-                state.try_attach(&name, event_tx);
-            }
+            state.attach_picker_process(pid, &name, creation_time_100ns);
         }
         WorkerCommand::DetachTarget => {
+            state.close_process_picker();
             state.retained_target = None;
             state.target_name = None;
             state.waiting_target = None;
@@ -1065,9 +1974,52 @@ fn handle_worker_command(
         WorkerCommand::ResetWindow => {
             state.reset_window();
         }
+        WorkerCommand::PinBaseline { note } => state.pin_baseline(note),
+        WorkerCommand::StartTimedBaseline { seconds, note } => {
+            state.start_timed_baseline(seconds, note)
+        }
+        WorkerCommand::CancelTimedBaseline => state.cancel_timed_baseline("user request"),
+        WorkerCommand::LoadBaseline(path) => {
+            state.cancel_timed_baseline("loading another baseline");
+            match load_baseline_file(&path) {
+                Ok(mut baseline) => {
+                    if baseline.name.is_empty() {
+                        baseline.name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    let notice = if baseline.is_measured() {
+                        format!("Loaded baseline {}", path.display())
+                    } else {
+                        format!(
+                            "Loaded {} (no valid PMU measurement; deltas unavailable)",
+                            path.display()
+                        )
+                    };
+                    state.replace_baseline(Some(baseline));
+                    state.baseline_notice(notice);
+                }
+                Err(error) => state.baseline_notice(format!("Baseline load failed: {error:#}")),
+            }
+        }
+        WorkerCommand::ClearBaseline => {
+            state.cancel_timed_baseline("clearing baseline");
+            state.replace_baseline(None);
+            state.baseline_notice("Cleared active baseline; saved files retained.");
+        }
         WorkerCommand::RefreshProcesses => {
-            let list = snapshot_process_list();
-            let _ = event_tx.try_send(WorkerEvent::Processes(list));
+            state.refresh_processes(true, event_tx);
+        }
+        WorkerCommand::ConfirmPmcEviction { generation, prompt } => {
+            state.confirm_pmc_eviction(generation, prompt);
+        }
+        WorkerCommand::RetryPmc { generation } => {
+            if state.pmc_locked && generation == state.pmc_generation && !state.no_pmu {
+                state.reset_baseline_window("PMC retry restarted sampling");
+                state.start_pmu_if_enabled(event_tx);
+            }
         }
         WorkerCommand::RefreshIfeo { target } => state.refresh_ifeo(target),
         WorkerCommand::WriteIfeo(change) => {
@@ -1080,6 +2032,7 @@ fn handle_worker_command(
                 .critical_events
                 .push_back(WorkerEvent::IfeoWritten { change, result });
             if succeeded {
+                state.reset_baseline_window("IFEO configuration changed");
                 state.refresh_ifeo(target);
             }
         }
@@ -1099,28 +2052,12 @@ fn handle_worker_command(
             state.revert_thread_preset(identity, generation);
         }
     }
+    if sampling_changed {
+        state
+            .critical_events
+            .push_back(WorkerEvent::SamplingChanged);
+    }
     true
-}
-
-fn snapshot_process_list() -> Vec<ProcessEntry> {
-    #[cfg(windows)]
-    {
-        let mut procs: Vec<ProcessEntry> = zen2top_platform::win32::process::enumerate_processes()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| ProcessEntry {
-                pid: p.pid,
-                name: p.name,
-                exe_path: p.exe_path.map(|path| path.display().to_string()),
-            })
-            .collect();
-        procs.sort_by_key(|a| a.name.to_lowercase());
-        procs
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
 }
 
 fn extract_uprof_contention(
@@ -1253,7 +2190,6 @@ fn build_live_snapshot(
                 }
                 snap.smt_pairs =
                     aggregate_smt_pairs(&parsed_core.per_cpu, &state.topology.smt_pairs);
-                accumulate_core_counters(&mut state.cumulative, &agg.counters);
 
                 if snap.core_metrics.throughput.ipc_valid {
                     diag_input.ipc = snap.core_metrics.throughput.ipc;
@@ -1283,76 +2219,20 @@ fn build_live_snapshot(
         }
     }
 
-    snap.raw_cumulative = state.cumulative.clone();
-    if let (Some(base), Some(plan)) = (state.baseline.as_ref(), plan.as_ref()) {
-        let current_snap = BaselineSnapshot {
-            name: "live".to_string(),
-            elapsed_sec: state.elapsed_sec,
-            sample_count: state.sample_count,
-            enabled_packs: state.enabled_packs.clone(),
-            core_pmc_slots: plan.core_slots,
-            mux_groups: plan.mux_groups,
-            counters: state.cumulative.clone(),
-            ..BaselineSnapshot::default()
-        };
-        if base.is_measured() && current_snap.is_measured() {
-            snap.baseline_diff = Some(compare_baselines(base, &current_snap));
+    if let Some(current) = &state.baseline_window.snapshot {
+        snap.raw_cumulative = current.counters.clone();
+        snap.pmu_sample_count = current.sample_count;
+        snap.pmu_elapsed_sec = current.elapsed_sec;
+        snap.baseline_pin_ready = current.is_measured() && !state.no_pmu;
+        if let Some(base) = &state.baseline {
+            if base.is_measured() && snap.baseline_pin_ready {
+                snap.baseline_diff = Some(compare_baselines(base, current));
+            }
         }
     }
 
     snap.advisor = DiagnosticEngine::evaluate(&diag_input);
     snap
-}
-
-fn accumulate_core_counters(dst: &mut RawCumulativeCounters, src: &CoreCounters) {
-    let mut add = |id: CounterId, name: &str, value: f64, target: &mut u64| {
-        if src.has_counter(id) {
-            if let Ok(raw) = checked_raw_count(value) {
-                *target = target.saturating_add(raw);
-                dst.present.insert(name.to_string());
-            }
-        }
-    };
-    add(CounterId::Inst, "inst", src.inst, &mut dst.inst);
-    add(CounterId::Aperf, "aperf", src.aperf, &mut dst.aperf);
-    add(CounterId::Mperf, "mperf", src.mperf, &mut dst.mperf);
-    add(CounterId::Cycles, "cycles", src.cycles, &mut dst.cycles);
-    add(
-        CounterId::RetUops,
-        "ret_uops",
-        src.ret_uops,
-        &mut dst.ret_uops,
-    );
-    add(
-        CounterId::DcDemL3,
-        "dc_dem_l3",
-        src.dc_dem_l3,
-        &mut dst.dc_dem_l3,
-    );
-    add(
-        CounterId::DcDemDram,
-        "dc_dem_dram",
-        src.dc_dem_dram,
-        &mut dst.dc_dem_dram,
-    );
-    add(
-        CounterId::BranchMiss,
-        "branch_miss",
-        src.branch_miss,
-        &mut dst.branch_miss,
-    );
-    add(
-        CounterId::L2ItlbMiss,
-        "l2_itlb_miss",
-        src.l2_itlb_miss,
-        &mut dst.l2_itlb_miss,
-    );
-    add(
-        CounterId::L2DtlbMiss,
-        "l2_dtlb_miss",
-        src.l2_dtlb_miss,
-        &mut dst.l2_dtlb_miss,
-    );
 }
 
 #[cfg(test)]
@@ -1462,12 +2342,18 @@ mod tests {
         assert_eq!(app.active_tab, Tab::Advisor);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Threads);
+        assert_eq!(app.open_modal, Some(ModalKind::ProcessPicker));
+        app.handle_key(key(KeyCode::Esc));
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Profiler);
+        assert_eq!(app.open_modal, Some(ModalKind::ProcessPicker));
+        app.handle_key(key(KeyCode::Esc));
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Overview);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.active_tab, Tab::Profiler);
+        assert_eq!(app.open_modal, Some(ModalKind::ProcessPicker));
+        app.handle_key(key(KeyCode::Esc));
 
         // Toggle CCX strip
         app.handle_key(key(KeyCode::Char('c')));
@@ -1546,12 +2432,15 @@ mod tests {
     #[test]
     fn pmc_contention_banner_and_default_no_modal_render_cleanly() {
         let mut app = make_test_app();
-        app.apply_worker_event(WorkerEvent::Contention(PmcContentionReport {
-            detected: true,
-            occupants: Vec::new(),
-            summary: "SHS-2026 ETW session holds PMCs".to_string(),
-            remediation: "logman stop SHS-2026 -ets".to_string(),
-        }));
+        app.apply_worker_event(WorkerEvent::Contention {
+            generation: 1,
+            report: PmcContentionReport {
+                detected: true,
+                occupants: Vec::new(),
+                summary: "SHS-2026 ETW session holds PMCs".to_string(),
+                remediation: "logman stop SHS-2026 -ets".to_string(),
+            },
+        });
 
         let lines = render_lines(&app, 120, 24);
         assert!(lines[0].contains("PMC LOCKED"));
@@ -1683,6 +2572,407 @@ mod tests {
             interval_sec: 1,
             baseline: None,
         })
+    }
+
+    fn baseline_fixture_worker(interval: u64) -> WorkerState {
+        let mut state = make_test_worker();
+        state.no_pmu = false;
+        state.interval_sec = interval;
+        state.topology.ccx_topology = Some(
+            zen2top_platform::core::csv_parser::CcxTopology::from_cpu_ccx_pairs(&[
+                (0, 0),
+                (1, 0),
+                (2, 1),
+            ]),
+        );
+        state.baseline_not_before_ms = 0;
+        state.target_name = Some("fixture.exe".into());
+        state.baseline_ifeo_summary = "UseLargePages=enabled; DLLs: fixture.dll=disabled".into();
+        state
+    }
+
+    fn baseline_fixture_sample(timestamp_ms: u64, interval_sec: u64, optional: bool) -> PmuSample {
+        let core = if optional {
+            "cpu,inst,aperf,mperf,cycles,ret_uops,dc_dem_l3,dc_dem_dram,dc_hwpf_l3,dc_hwpf_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_ic_miss,l2_pf_l3,l2_pf_dram,branches,branch_miss,l1_itlb_hit,l1_itlb_miss_l2_hit,l2_itlb_miss,l1_dtlb_miss_l2_hit,l2_dtlb_miss,dc_cross_ccx,locks_serial,dec_uops,oc_uops,stlf_interlock,misal_access\n0,100,200,300,200,40,1,1,1,1,1,1,1,1,1,1,10,1,1,1,1,1,1,1,1,1,1,1,1\n1,200,400,600,400,80,2,2,2,2,2,2,2,2,2,2,20,2,2,2,2,2,2,2,2,2,2,2,2"
+        } else {
+            "cpu,inst,aperf,mperf,branches\n0,100,200,300,10\n1,200,400,600,20"
+        };
+        PmuSample {
+            timestamp_ms,
+            interval_sec,
+            raw_csv_core: Some(core.into()),
+            raw_csv_l3: optional.then(|| {
+                "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,100,10,200,20\n1,900,90,900,90".into()
+            }),
+        }
+    }
+
+    struct BaselineTestDirectory(PathBuf);
+
+    impl BaselineTestDirectory {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("zen2top-baseline-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for BaselineTestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn baseline_fixture_preserves_exact_cpu_scope_and_full_counter_provenance() {
+        let mut state = baseline_fixture_worker(1);
+        state.sample_count = 99; // OS-only ticks cannot count as PMU evidence.
+        state.elapsed_sec = 99.0;
+        state.observe_baseline_sample(&baseline_fixture_sample(1000, 1, true), Some(3));
+        let first = state.baseline_window.snapshot.as_ref().unwrap();
+        assert!(first.is_measured());
+        assert_eq!(first.counters.cpu_ids, BTreeSet::from([0, 1]));
+        assert_eq!(first.counters.present.len(), 32);
+        assert_eq!(first.counters.inst, 300);
+        assert_eq!(
+            first.counters.l3_access, 100,
+            "unrelated CCX must be excluded"
+        );
+        assert_eq!(first.counters.dc_hwpf_dram, 3);
+        assert_eq!(first.counters.misal_access, 3);
+        assert_eq!(first.affinity_mask, Some(3));
+        assert_eq!(first.target_name.as_deref(), Some("fixture.exe"));
+        assert!(first.ifeo_summary.contains("fixture.dll=disabled"));
+
+        state.observe_baseline_sample(&baseline_fixture_sample(2000, 1, false), Some(3));
+        state.observe_baseline_sample(&baseline_fixture_sample(4000, 1, true), Some(3));
+        let total = state.baseline_window.snapshot.as_ref().unwrap();
+        assert_eq!(total.sample_count, 3);
+        assert_eq!(
+            total.elapsed_sec, 3.0,
+            "wall gaps and OS ticks are not measured seconds"
+        );
+        assert_eq!(total.counters.inst, 900);
+        assert_eq!(total.counters.branches, 90);
+        assert_eq!(total.counters.present.len(), 4);
+        assert!(!total.counters.has("branch_miss"));
+        assert!(!total.counters.has("l3_access"));
+        assert_eq!(total.counters.l3_access, 0);
+        assert_eq!(total.counters.misal_access, 0);
+        assert!(total.is_measured());
+    }
+
+    #[test]
+    fn baseline_fixture_rejects_partial_cpu_coverage_and_partial_ccx_l3() {
+        let mut state = baseline_fixture_worker(1);
+        state.observe_baseline_sample(&baseline_fixture_sample(1000, 1, true), Some(1));
+        let partial_ccx = state.baseline_window.snapshot.as_ref().unwrap();
+        assert_eq!(partial_ccx.counters.cpu_ids, BTreeSet::from([0]));
+        assert!(!partial_ccx.counters.has("l3_access"));
+        state.timed_baseline = Some(TimedBaseline::new(15, 1, String::new()));
+        // The requested CPU 2 is missing from this CSV.
+        state.observe_baseline_sample(&baseline_fixture_sample(2000, 1, true), None);
+        assert!(state.baseline_window.snapshot.is_none());
+        assert!(state.timed_baseline.is_none());
+        assert!(state
+            .critical_events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::BaselineCaptureProgress(None))));
+    }
+
+    #[test]
+    fn baseline_timed_capture_measures_only_post_request_intervals_and_saves_both_durations() {
+        for duration in [15, 30] {
+            let directory = BaselineTestDirectory::new();
+            let mut state = baseline_fixture_worker(5);
+            state.baseline_directory = directory.0.clone();
+            state.observe_baseline_sample(&baseline_fixture_sample(5000, 5, true), Some(3));
+            let mut timed = TimedBaseline::new(duration, 5, "timed fixture note".into());
+            timed.not_before_ms = 10_000;
+            state.timed_baseline = Some(timed);
+            state.observe_baseline_sample(&baseline_fixture_sample(10_000, 5, true), Some(3));
+            assert!(state
+                .timed_baseline
+                .as_ref()
+                .unwrap()
+                .window
+                .snapshot
+                .is_none());
+            for idx in 1..=duration / 5 {
+                state.observe_baseline_sample(
+                    &baseline_fixture_sample(10_000 + idx * 5000, 5, true),
+                    Some(3),
+                );
+                if idx < duration / 5 {
+                    assert!(
+                        state.baseline.is_none(),
+                        "must not pin before measured duration"
+                    );
+                    assert!(state.timed_baseline.is_some());
+                }
+            }
+            assert!(state.timed_baseline.is_none());
+            let saved = state.baseline.as_ref().unwrap();
+            assert_eq!(saved.elapsed_sec, duration as f64);
+            assert_eq!(saved.sample_count, duration / 5);
+            assert_eq!(saved.counters.inst, duration / 5 * 300);
+            assert_eq!(saved.note, "timed fixture note");
+            assert_eq!(
+                state
+                    .baseline_window
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .sample_count,
+                duration / 5 + 2
+            );
+            let file = directory.0.join(&saved.name);
+            assert_eq!(load_baseline_file(&file).unwrap(), *saved);
+            assert!(saved.timestamp_utc.ends_with('Z'));
+            assert!(state
+                .critical_events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::BaselineChanged(Some(_)))));
+        }
+    }
+
+    #[test]
+    fn baseline_timed_capture_survives_partial_uprof_reports_and_worker_delivery() {
+        // uprof.rs records [0, 2002, 3522] ms at the 2s interval: one
+        // full sample and a 1520ms tail. Model repeated nominal 5s runs,
+        // including a worker poll delay and an in-flight pre-request run.
+        for duration in [15_u64, 30] {
+            let directory = BaselineTestDirectory::new();
+            let mut state = baseline_fixture_worker(2);
+            state.baseline_directory = directory.0.clone();
+            let mut capture = TimedBaseline::new(duration, 2, String::new());
+            capture.not_before_ms = 10_000;
+            let started = capture.started;
+            let not_before = capture.not_before_ms;
+            state.timed_baseline = Some(capture);
+            let first_arrival = 2_020;
+            let cadence = 5_050;
+            let sample_tail = 1_520;
+            let samples = duration.div_ceil(2);
+            for idx in 0..=samples {
+                let wall_ms = first_arrival + idx * cadence;
+                state.check_timed_baseline_timeout(started + Duration::from_millis(wall_ms));
+                assert!(
+                    state.timed_baseline.is_some(),
+                    "expired before report {idx}"
+                );
+                state.observe_baseline_sample(
+                    &baseline_fixture_sample(not_before + wall_ms - sample_tail, 2, true),
+                    Some(3),
+                );
+                if idx < samples {
+                    assert!(state.baseline.is_none());
+                    let measured = state
+                        .timed_baseline
+                        .as_ref()
+                        .unwrap()
+                        .window
+                        .snapshot
+                        .as_ref();
+                    assert_eq!(measured.map_or(0, |snapshot| snapshot.sample_count), idx);
+                }
+            }
+            assert!(state.timed_baseline.is_none());
+            let saved = state.baseline.as_ref().unwrap();
+            assert_eq!(saved.elapsed_sec, (samples * 2) as f64);
+            assert_eq!(saved.sample_count, samples);
+            assert_eq!(saved.counters.inst, samples * 300);
+            assert_eq!(
+                load_baseline_file(&directory.0.join(&saved.name)).unwrap(),
+                *saved
+            );
+        }
+    }
+
+    #[test]
+    fn baseline_timed_capture_without_reports_expires_at_bounded_deadline() {
+        let mut state = baseline_fixture_worker(2);
+        let capture = TimedBaseline::new(30, 2, String::new());
+        let deadline = capture.started + capture.timeout;
+        state.timed_baseline = Some(capture);
+        state.check_timed_baseline_timeout(deadline - Duration::from_millis(1));
+        assert!(state.timed_baseline.is_some());
+        state.check_timed_baseline_timeout(deadline);
+        assert!(state.timed_baseline.is_none());
+        assert!(state.baseline.is_none());
+        assert!(state.critical_events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::StatusNotice(message) if message.contains("before timeout")
+        )));
+    }
+
+    #[test]
+    fn baseline_worker_pin_load_clear_and_pause_are_authoritative() {
+        let directory = BaselineTestDirectory::new();
+        let mut state = baseline_fixture_worker(1);
+        state.baseline_directory = directory.0.clone();
+        let (tx, _rx) = mpsc::sync_channel(4);
+        assert!(handle_worker_command(
+            WorkerCommand::PinBaseline {
+                note: String::new()
+            },
+            &mut state,
+            &tx
+        ));
+        assert!(state.baseline.is_none());
+        state.observe_baseline_sample(&baseline_fixture_sample(1000, 1, true), Some(3));
+        assert!(handle_worker_command(
+            WorkerCommand::PinBaseline {
+                note: "pin fixture".into()
+            },
+            &mut state,
+            &tx
+        ));
+        let pinned = state.baseline.clone().unwrap();
+        let path = directory.0.join(&pinned.name);
+        assert_eq!(load_baseline_file(&path).unwrap(), pinned);
+        // A second pin must never overwrite the first file.
+        state.pin_baseline("second".into());
+        assert_ne!(state.baseline.as_ref().unwrap().name, pinned.name);
+        assert_eq!(load_baseline_file(&path).unwrap().note, "pin fixture");
+        let bad = directory.0.join("bad.json");
+        fs::write(&bad, "{broken").unwrap();
+        let previous = state.baseline.clone();
+        handle_worker_command(WorkerCommand::LoadBaseline(bad), &mut state, &tx);
+        assert_eq!(state.baseline, previous);
+        handle_worker_command(WorkerCommand::LoadBaseline(path.clone()), &mut state, &tx);
+        assert_eq!(state.baseline.as_ref().unwrap(), &pinned);
+        state.timed_baseline = Some(TimedBaseline::new(30, 1, String::new()));
+        handle_worker_command(WorkerCommand::SetPaused(true), &mut state, &tx);
+        assert!(state.timed_baseline.is_none());
+        assert!(state.baseline_window.snapshot.is_none());
+        assert_eq!(state.baseline.as_ref().unwrap(), &pinned);
+        assert!(state
+            .critical_events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::BaselineMeasurementReset)));
+        handle_worker_command(WorkerCommand::ClearBaseline, &mut state, &tx);
+        assert!(state.baseline.is_none());
+        assert!(path.is_file(), "clear only removes the active baseline");
+    }
+
+    #[test]
+    fn baseline_change_clears_old_diff_and_timed_events_update_ui() {
+        let mut state = baseline_fixture_worker(1);
+        state.observe_baseline_sample(&baseline_fixture_sample(1000, 1, true), Some(3));
+        let baseline = state.baseline_window.snapshot.unwrap();
+        let mut app = make_test_app();
+        app.active_baseline = Some(baseline.clone());
+        app.snapshot.baseline_diff = Some(compare_baselines(&baseline, &baseline));
+        assert!(!app
+            .snapshot
+            .baseline_diff
+            .as_ref()
+            .unwrap()
+            .deltas
+            .is_empty());
+        app.apply_worker_event(WorkerEvent::BaselineChanged(None));
+        assert!(app.active_baseline.is_none());
+        assert!(app.snapshot.baseline_diff.is_none());
+        app.apply_worker_event(WorkerEvent::BaselineCaptureProgress(Some(15)));
+        assert_eq!(app.timed_capture_remaining_sec, Some(15));
+        app.apply_worker_event(WorkerEvent::BaselineCaptureProgress(None));
+        assert_eq!(app.timed_capture_remaining_sec, None);
+        app.snapshot.baseline_pin_ready = true;
+        app.snapshot.pmu_sample_count = 7;
+        app.snapshot.pmu_elapsed_sec = 7.0;
+        app.apply_worker_event(WorkerEvent::BaselineMeasurementReset);
+        assert!(!app.snapshot.baseline_pin_ready);
+        assert_eq!(app.snapshot.pmu_sample_count, 0);
+        assert_eq!(app.snapshot.pmu_elapsed_sec, 0.0);
+    }
+
+    #[test]
+    fn pmc_worker_requires_exact_generation_report_and_explicit_confirmation() {
+        use zen2top_platform::pmu::contention::{classify_occupant, PmcOccupantKind};
+        let mut state = make_test_worker();
+        state.pmc_locked = true;
+        state.no_pmu = false;
+        state.pmc_generation = 5;
+        let report = PmcContentionReport {
+            detected: true,
+            occupants: vec![classify_occupant(
+                PmcOccupantKind::CompetingProcess,
+                "fixture-collector.exe",
+                Some(1234),
+                None,
+                None,
+            )],
+            summary: "Fixture contention".into(),
+            remediation: "Retry safely".into(),
+        };
+        let mut prompt = EvictionPromptState::new(report.clone());
+        assert!(!state.pmc_confirmation_matches(5, &prompt, Some(&report)));
+        prompt.set_confirm(true);
+        assert!(state.pmc_confirmation_matches(5, &prompt, Some(&report)));
+        assert!(!state.pmc_confirmation_matches(4, &prompt, Some(&report)));
+        assert!(!state.pmc_confirmation_matches(5, &prompt, None));
+        let mut changed = report.clone();
+        changed.occupants[0].pid = Some(4321);
+        assert!(!state.pmc_confirmation_matches(5, &prompt, Some(&changed)));
+        // Even a matching UI prompt cannot act without the original platform error.
+        state.confirm_pmc_eviction(5, prompt.clone());
+        assert_eq!(state.pmc_generation, 5);
+        assert!(state.pmc_locked);
+        state.no_pmu = true;
+        assert!(!state.pmc_confirmation_matches(5, &prompt, Some(&report)));
+    }
+
+    #[test]
+    fn pmc_recovery_status_is_fifo_and_first_sample_is_retained() {
+        let mut state = make_test_worker();
+        state.pmc_generation = 3;
+        state.pmc_locked = true;
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(WorkerEvent::StatusNotice("queued earlier".into()))
+            .unwrap();
+        state.publish_pmc_recovery(false, "Acquisition not yet confirmed");
+        assert!(state.pmc_locked);
+        assert!(state.flush_critical_events(&tx));
+        assert_eq!(state.critical_events.len(), 1);
+        let sample = PmuSample {
+            timestamp_ms: 123,
+            raw_csv_core: Some("fixture sample".into()),
+            raw_csv_l3: None,
+            interval_sec: 1,
+        };
+        state.record_pmc_recovery_sample(sample.clone(), "Sample acquired");
+        assert!(!state.pmc_locked);
+        assert_eq!(state.recovery_sample.as_ref(), Some(&sample));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::StatusNotice(_)
+        ));
+        assert!(state.flush_critical_events(&tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::PmcRecovery {
+                generation: 3,
+                acquired: false,
+                ..
+            }
+        ));
+        assert!(state.flush_critical_events(&tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::PmcRecovery {
+                generation: 3,
+                acquired: true,
+                ..
+            }
+        ));
+        assert_eq!(state.recovery_sample.take(), Some(sample));
+        assert!(state.recovery_sample.is_none());
     }
 
     #[cfg(windows)]

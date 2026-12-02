@@ -139,6 +139,23 @@ pub struct ProcessEntry {
     pub pid: u32,
     pub name: String,
     pub exe_path: Option<String>,
+    pub creation_time_100ns: Option<u64>,
+    pub cpu_basis_points: Option<u32>,
+    pub working_set_bytes: Option<u64>,
+}
+
+impl ProcessEntry {
+    pub fn identity(&self) -> (u32, Option<u64>) {
+        (self.pid, self.creation_time_100ns)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSort {
+    #[default]
+    Cpu,
+    WorkingSet,
+    Name,
 }
 
 /// One live telemetry snapshot emitted non-blockingly from the background worker.
@@ -160,6 +177,9 @@ pub struct LiveSnapshot {
     pub advisor: DiagnosticReport,
     pub baseline_diff: Option<BaselineDiff>,
     pub raw_cumulative: RawCumulativeCounters,
+    pub pmu_sample_count: u64,
+    pub pmu_elapsed_sec: f64,
+    pub baseline_pin_ready: bool,
     #[cfg(windows)]
     pub thread_view: tab_threads::ThreadView,
 }
@@ -177,10 +197,28 @@ pub enum WorkerCommand {
     AttachPid {
         pid: u32,
         name: String,
+        creation_time_100ns: u64,
     },
     DetachTarget,
     ResetWindow,
+    PinBaseline {
+        note: String,
+    },
+    StartTimedBaseline {
+        seconds: u64,
+        note: String,
+    },
+    CancelTimedBaseline,
+    LoadBaseline(std::path::PathBuf),
+    ClearBaseline,
     RefreshProcesses,
+    ConfirmPmcEviction {
+        generation: u64,
+        prompt: EvictionPromptState,
+    },
+    RetryPmc {
+        generation: u64,
+    },
     RefreshIfeo {
         target: tab_tlb::IfeoTarget,
     },
@@ -203,6 +241,7 @@ pub enum WorkerCommand {
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     Snapshot(Box<LiveSnapshot>),
+    SamplingChanged,
     #[cfg(windows)]
     ThreadsObserved(tab_threads::ThreadView),
     TargetChanged {
@@ -219,7 +258,21 @@ pub enum WorkerEvent {
         result: Result<(), String>,
     },
     Processes(Vec<ProcessEntry>),
-    Contention(PmcContentionReport),
+    Contention {
+        generation: u64,
+        report: PmcContentionReport,
+    },
+    PmcRecovery {
+        generation: u64,
+        acquired: bool,
+        message: String,
+    },
+    PmcRetrying {
+        generation: u64,
+    },
+    BaselineChanged(Option<Box<BaselineSnapshot>>),
+    BaselineCaptureProgress(Option<u64>),
+    BaselineMeasurementReset,
     StatusNotice(String),
 }
 
@@ -255,20 +308,36 @@ pub struct App {
     #[cfg(windows)]
     pub affinity_dialog: Option<tab_threads::AffinityDialog>,
     target_transition_pending: bool,
+    sampling_changes_pending: usize,
     pub logical_cpus: Option<usize>,
     pub cpu_label: String,
     pub active_baseline: Option<BaselineSnapshot>,
     pub contention: Option<PmcContentionReport>,
     pub eviction_prompt: Option<EvictionPromptState>,
+    pub pmc_generation: u64,
+    pub eviction_available: bool,
+    pub eviction_pending: bool,
+    pub eviction_page: usize,
+    pub eviction_seen_pages: usize,
+    pub eviction_viewport: Option<ratatui::layout::Rect>,
+    pub eviction_confirm_visible: bool,
     pub timed_capture_remaining_sec: Option<u64>,
+    pub baseline_path_input: Option<String>,
+    pub baseline_note: String,
+    pub baseline_note_editing: bool,
     pub burst_remaining: Option<(String, u64)>,
     pub snapshot: LiveSnapshot,
     pub history: MetricHistory,
     pub processes: Vec<ProcessEntry>,
+    pub processes_ready: bool,
+    pub process_sort: ProcessSort,
+    pub process_selected: Option<(u32, Option<u64>)>,
+    pub process_filter_active: bool,
     pub status_message: Option<String>,
     pub selected_row: usize,
     pub filter_text: String,
     pub help_tab: u8,
+    pub help_scroll: usize,
 }
 
 impl App {
@@ -295,20 +364,36 @@ impl App {
             #[cfg(windows)]
             affinity_dialog: None,
             target_transition_pending: false,
+            sampling_changes_pending: 0,
             logical_cpus: init.logical_cpus,
             cpu_label: "Zen 2".to_string(),
             active_baseline: init.active_baseline,
             contention: None,
             eviction_prompt: None,
+            pmc_generation: 0,
+            eviction_available: false,
+            eviction_pending: false,
+            eviction_page: 0,
+            eviction_seen_pages: 0,
+            eviction_viewport: None,
+            eviction_confirm_visible: false,
             timed_capture_remaining_sec: None,
+            baseline_path_input: None,
+            baseline_note: String::new(),
+            baseline_note_editing: false,
             burst_remaining: None,
             snapshot: LiveSnapshot::default(),
             history: MetricHistory::new(HISTORY_CAPACITY),
             processes: Vec::new(),
+            processes_ready: false,
+            process_sort: ProcessSort::default(),
+            process_selected: None,
+            process_filter_active: false,
             status_message: None,
             selected_row: 0,
             filter_text: String::new(),
             help_tab: 1,
+            help_scroll: 0,
         }
     }
 
@@ -407,10 +492,13 @@ impl App {
     pub fn apply_worker_event(&mut self, event: WorkerEvent) {
         match event {
             WorkerEvent::Snapshot(snap) => {
-                if !self.target_transition_pending {
+                if !self.target_transition_pending && self.sampling_changes_pending == 0 {
                     self.history.push(&snap.core_metrics);
                     self.snapshot = *snap;
                 }
+            }
+            WorkerEvent::SamplingChanged => {
+                self.sampling_changes_pending = self.sampling_changes_pending.saturating_sub(1);
             }
             #[cfg(windows)]
             WorkerEvent::ThreadsObserved(view) => {
@@ -439,15 +527,80 @@ impl App {
                 self.ifeo.apply_written(change, result);
             }
             WorkerEvent::Processes(list) => {
-                self.processes = list;
+                if self.open_modal == Some(ModalKind::ProcessPicker) {
+                    modals::update_processes(self, list);
+                }
             }
-            WorkerEvent::Contention(report) => {
-                self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
-                self.contention = Some(report);
+            WorkerEvent::Contention { generation, report } => {
+                if generation > self.pmc_generation {
+                    self.pmc_generation = generation;
+                    self.eviction_available = true;
+                    self.eviction_pending = false;
+                    self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
+                    self.contention = Some(report);
+                    self.reset_eviction_review();
+                }
+            }
+            WorkerEvent::PmcRecovery {
+                generation,
+                acquired,
+                message,
+            } => {
+                if generation >= self.pmc_generation {
+                    self.pmc_generation = generation;
+                    self.eviction_available = false;
+                    self.eviction_pending = false;
+                    self.eviction_prompt = None;
+                    self.reset_eviction_review();
+                    if self.open_modal == Some(ModalKind::PmcContention) {
+                        self.open_modal = None;
+                    }
+                    if acquired {
+                        self.contention = None;
+                    }
+                    self.status_message = Some(message);
+                }
+            }
+            WorkerEvent::PmcRetrying { generation } => {
+                if generation > self.pmc_generation {
+                    self.pmc_generation = generation;
+                    self.eviction_available = false;
+                    self.eviction_pending = true;
+                    self.eviction_prompt = None;
+                    self.reset_eviction_review();
+                    if self.open_modal == Some(ModalKind::PmcContention) {
+                        self.open_modal = None;
+                    }
+                    self.status_message = Some("Retrying PMC acquisition without eviction.".into());
+                }
+            }
+            WorkerEvent::BaselineChanged(baseline) => {
+                self.active_baseline = baseline.map(|baseline| *baseline);
+                self.snapshot.baseline_diff = None;
+            }
+            WorkerEvent::BaselineCaptureProgress(remaining) => {
+                self.timed_capture_remaining_sec = remaining;
+            }
+            WorkerEvent::BaselineMeasurementReset => {
+                self.snapshot.raw_cumulative = RawCumulativeCounters::default();
+                self.snapshot.pmu_sample_count = 0;
+                self.snapshot.pmu_elapsed_sec = 0.0;
+                self.snapshot.baseline_pin_ready = false;
+                self.snapshot.baseline_diff = None;
             }
             WorkerEvent::StatusNotice(msg) => {
                 self.status_message = Some(msg);
             }
+        }
+    }
+
+    pub fn reset_eviction_review(&mut self) {
+        self.eviction_page = 0;
+        self.eviction_seen_pages = 0;
+        self.eviction_viewport = None;
+        self.eviction_confirm_visible = false;
+        if let Some(prompt) = &mut self.eviction_prompt {
+            prompt.set_confirm(false);
         }
     }
 
@@ -483,6 +636,47 @@ impl App {
         }
     }
 
+    fn invalidate_for_sampling_commands(&mut self, cmds: &[WorkerCommand]) {
+        let changes = cmds
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    WorkerCommand::ApplyPacks { .. }
+                        | WorkerCommand::SetInterval(_)
+                        | WorkerCommand::ResetWindow
+                )
+            })
+            .count();
+        if changes > 0 {
+            self.sampling_changes_pending = self.sampling_changes_pending.saturating_add(changes);
+            self.reset_target_observations();
+        }
+    }
+
+    fn open_process_picker(&mut self, cmds: &mut Vec<WorkerCommand>) {
+        self.open_modal = Some(ModalKind::ProcessPicker);
+        self.processes.clear();
+        self.processes_ready = false;
+        self.process_selected = None;
+        self.process_filter_active = false;
+        self.filter_text.clear();
+        self.status_message = None;
+        cmds.push(WorkerCommand::RefreshProcesses);
+    }
+
+    fn navigate_tab(&mut self, tab: Tab, cmds: &mut Vec<WorkerCommand>) {
+        let changed = self.active_tab != tab;
+        self.active_tab = tab;
+        self.selected_row = 0;
+        if changed
+            && matches!(tab, Tab::Memory | Tab::Threads | Tab::Profiler)
+            && self.target == TargetState::SystemWide
+        {
+            self.open_process_picker(cmds);
+        }
+    }
+
     /// Pure keyboard handler returning any background worker commands to dispatch.
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<WorkerCommand> {
         let mut cmds = Vec::new();
@@ -509,6 +703,7 @@ impl App {
                 self.open_modal = None;
             }
             self.invalidate_for_target_commands(&cmds);
+            self.invalidate_for_sampling_commands(&cmds);
             return cmds;
         }
 
@@ -521,25 +716,20 @@ impl App {
             }
             KeyCode::Char(ch @ '1'..='7') => {
                 if let Some(tab) = Tab::from_digit(ch) {
-                    self.active_tab = tab;
-                    self.selected_row = 0;
+                    self.navigate_tab(tab, &mut cmds);
                 }
                 return cmds;
             }
             KeyCode::Tab => {
-                self.active_tab = self.active_tab.next();
-                self.selected_row = 0;
+                self.navigate_tab(self.active_tab.next(), &mut cmds);
                 return cmds;
             }
             KeyCode::BackTab => {
-                self.active_tab = self.active_tab.prev();
-                self.selected_row = 0;
+                self.navigate_tab(self.active_tab.prev(), &mut cmds);
                 return cmds;
             }
             KeyCode::Char('p') => {
-                self.open_modal = Some(ModalKind::ProcessPicker);
-                self.selected_row = 0;
-                cmds.push(WorkerCommand::RefreshProcesses);
+                self.open_process_picker(&mut cmds);
                 return cmds;
             }
             KeyCode::Char('m') => {
@@ -549,10 +739,13 @@ impl App {
             }
             KeyCode::Char('M') if self.active_tab != Tab::Profiler => {
                 cmds.push(self.fast_cycle_preset());
+                self.invalidate_for_sampling_commands(&cmds);
                 return cmds;
             }
             KeyCode::Char('b') => {
                 self.open_modal = Some(ModalKind::Baseline);
+                self.baseline_path_input = None;
+                self.baseline_note_editing = false;
                 return cmds;
             }
             KeyCode::Char('c') => {
@@ -561,6 +754,7 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.open_modal = Some(ModalKind::Help);
+                self.help_scroll = 0;
                 return cmds;
             }
             KeyCode::Char('d') => {
@@ -572,8 +766,12 @@ impl App {
                 return cmds;
             }
             KeyCode::Char('u') if self.contention.is_some() => {
+                if self.eviction_pending {
+                    return cmds;
+                }
                 if let Some(report) = &self.contention {
                     self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
+                    self.reset_eviction_review();
                     self.open_modal = Some(ModalKind::PmcContention);
                 }
                 return cmds;
