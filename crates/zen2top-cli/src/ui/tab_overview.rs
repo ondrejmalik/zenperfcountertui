@@ -4,10 +4,10 @@
 
 use crossterm::event::KeyEvent;
 use ratatui::{
-    layout::Rect,
+    layout::{Alignment, Constraint, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Cell, Paragraph, Row, Table},
     Frame,
 };
 use zen2top_platform::core::{
@@ -1043,14 +1043,17 @@ fn render_tables(
         return;
     }
 
-    let bar_len = if area.width >= 96 { 20usize } else { 12usize };
-    if !stall_rows.is_empty() {
-        let hdr = format!(
-            " {:<22} {:>10} {:>9} {:>9} {:>9}  {}",
-            "STALL SOURCE", "LIVE MPKI", "AVG", "vs BASE", "EST CPI", "IMPACT BAR"
-        );
-        text_line(frame, take(&mut area, 1), Line::styled(hdr, Theme::dim()));
+    let bar_len = ((usize::from(area.width) * 26) / 100).clamp(12, 36);
+    let col_widths = [
+        Constraint::Percentage(26),
+        Constraint::Percentage(11),
+        Constraint::Percentage(11),
+        Constraint::Percentage(11),
+        Constraint::Percentage(11),
+        Constraint::Percentage(30),
+    ];
 
+    if !stall_rows.is_empty() {
         let max_cpi = stall_rows
             .iter()
             .filter_map(|r| r.cpi)
@@ -1060,148 +1063,208 @@ fn render_tables(
             .find(|r| r.cpi.is_some_and(|v| v > 0.0))
             .map(|r| r.name);
 
-        for row in stall_rows {
-            if area.height == 0 {
-                break;
-            }
-            let is_top = Some(row.name) == top_name;
-            let row_bg = if is_top { Theme::BG_ROW_HI } else { Theme::BG };
-            let prefix = if is_top {
-                Span::styled(" >> ", Theme::red().bg(row_bg).add_modifier(Modifier::BOLD))
-            } else {
-                Span::styled("    ", Theme::muted().bg(row_bg))
-            };
-            let fmt_mpki = |v: Option<f64>| {
-                v.map_or_else(
-                    || "N/A".to_string(),
-                    |x| {
-                        if x < 1.0 {
-                            format!("{x:.3}")
-                        } else {
-                            format!("{x:.2}")
-                        }
-                    },
-                )
-            };
-            let live_s = fmt_mpki(row.mpki);
-            let avg_s = fmt_mpki(row.avg_mpki.or(row.mpki));
-            let cpi_s = row
-                .cpi
-                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}"));
-            let delta = format_delta_span(row.mpki, row.base_mpki, false);
-            let delta_text = format!("{:>9}", delta.content);
-            let delta_style = delta.style.bg(row_bg);
+        let header = Row::new([
+            Cell::from(Line::from(Span::styled("    STALL SOURCE", Theme::dim()))),
+            Cell::from(
+                Line::from(Span::styled("LIVE MPKI", Theme::dim())).alignment(Alignment::Right),
+            ),
+            Cell::from(Line::from(Span::styled("AVG", Theme::dim())).alignment(Alignment::Right)),
+            Cell::from(
+                Line::from(Span::styled("vs BASE", Theme::dim())).alignment(Alignment::Right),
+            ),
+            Cell::from(
+                Line::from(Span::styled("EST CPI", Theme::dim())).alignment(Alignment::Right),
+            ),
+            Cell::from(Line::from(Span::styled("  IMPACT BAR", Theme::dim()))),
+        ])
+        .height(1);
 
-            let filled = row
-                .cpi
-                .map(|c| {
-                    ((c / max_cpi) * bar_len as f64)
-                        .round()
-                        .clamp(0.0, bar_len as f64) as usize
-                })
-                .unwrap_or(0);
-            let filled = if row.cpi.is_some_and(|c| c > 0.0) {
-                filled.max(1)
-            } else {
-                0
-            };
-            let bar_style = if is_top {
-                Style::default().fg(row.color).bg(row_bg)
-            } else {
-                Theme::dim().bg(row_bg)
-            };
-            let name_style = if is_top {
-                Theme::bright().bg(row_bg)
-            } else {
-                Theme::fg_style().bg(row_bg)
-            };
-            let cpi_style = if is_top {
-                Style::default()
-                    .fg(row.color)
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Theme::fg_style().bg(row_bg)
-            };
+        let table_rows: Vec<Row<'static>> = stall_rows
+            .iter()
+            .map(|row| {
+                let is_top = Some(row.name) == top_name;
+                let row_bg = if is_top { Theme::BG_ROW_HI } else { Theme::BG };
+                let prefix = if is_top {
+                    Span::styled(" >> ", Theme::red().bg(row_bg).add_modifier(Modifier::BOLD))
+                } else {
+                    Span::styled("    ", Theme::muted().bg(row_bg))
+                };
+                let fmt_mpki = |v: Option<f64>| {
+                    v.map_or_else(
+                        || "N/A".to_string(),
+                        |x| {
+                            if x < 1.0 {
+                                format!("{x:.3}")
+                            } else {
+                                format!("{x:.2}")
+                            }
+                        },
+                    )
+                };
+                let live_s = fmt_mpki(row.mpki);
+                let avg_s = fmt_mpki(row.avg_mpki.or(row.mpki));
+                let cpi_s = row
+                    .cpi
+                    .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}"));
+                let delta = format_delta_span(row.mpki, row.base_mpki, false);
+                let delta_style = delta.style.bg(row_bg);
 
-            let line = Line::from(vec![
-                prefix,
-                Span::styled(format!("{:<19}", row.name), name_style),
-                Span::styled(format!(" {:>10}", live_s), name_style),
-                Span::styled(format!(" {:>9}", avg_s), Theme::dim().bg(row_bg)),
-                Span::styled(format!(" {delta_text}"), delta_style),
-                Span::styled(format!(" {:>9}  ", cpi_s), cpi_style),
-                Span::styled("█".repeat(filled), bar_style),
-                Span::styled("·".repeat(bar_len - filled), Theme::muted().bg(row_bg)),
-            ]);
-            frame.render_widget(
-                Paragraph::new(line).style(Style::default().bg(row_bg)),
-                take(&mut area, 1),
-            );
-        }
+                let filled = row
+                    .cpi
+                    .map(|c| {
+                        ((c / max_cpi) * bar_len as f64)
+                            .round()
+                            .clamp(0.0, bar_len as f64) as usize
+                    })
+                    .unwrap_or(0);
+                let filled = if row.cpi.is_some_and(|c| c > 0.0) {
+                    filled.max(1)
+                } else {
+                    0
+                };
+                let bar_style = if is_top {
+                    Style::default().fg(row.color).bg(row_bg)
+                } else {
+                    Theme::dim().bg(row_bg)
+                };
+                let name_style = if is_top {
+                    Theme::bright().bg(row_bg)
+                } else {
+                    Theme::fg_style().bg(row_bg)
+                };
+                let cpi_style = if is_top {
+                    Style::default()
+                        .fg(row.color)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Theme::fg_style().bg(row_bg)
+                };
+
+                Row::new([
+                    Cell::from(Line::from(vec![prefix, Span::styled(row.name, name_style)])),
+                    Cell::from(
+                        Line::from(Span::styled(live_s, name_style)).alignment(Alignment::Right),
+                    ),
+                    Cell::from(
+                        Line::from(Span::styled(avg_s, Theme::dim().bg(row_bg)))
+                            .alignment(Alignment::Right),
+                    ),
+                    Cell::from(
+                        Line::from(Span::styled(delta.content.into_owned(), delta_style))
+                            .alignment(Alignment::Right),
+                    ),
+                    Cell::from(
+                        Line::from(Span::styled(cpi_s, cpi_style)).alignment(Alignment::Right),
+                    ),
+                    Cell::from(Line::from(vec![
+                        Span::styled("  ", Style::default().bg(row_bg)),
+                        Span::styled("█".repeat(filled), bar_style),
+                        Span::styled("·".repeat(bar_len - filled), Theme::muted().bg(row_bg)),
+                    ])),
+                ])
+                .style(Style::default().bg(row_bg))
+            })
+            .collect();
+
+        let table_h = ((stall_rows.len() + 1) as u16).min(area.height);
+        let table = Table::new(table_rows, col_widths)
+            .header(header)
+            .column_spacing(1)
+            .style(Theme::bg());
+        frame.render_widget(table, take(&mut area, table_h));
     }
 
     if !uarch_rows.is_empty() && area.height >= 3 {
         if !stall_rows.is_empty() {
             render_h_rule(frame, take(&mut area, 1));
         }
-        let hdr = format!(
-            " {:<22} {:>10} {:>9} {:>9} {:>9}  {}",
-            "MICRO-ARCH & CONTENTION", "LIVE", "AVG", "vs BASE", "BOUND CPI", "IMPACT BAR"
-        );
-        text_line(frame, take(&mut area, 1), Line::styled(hdr, Theme::dim()));
-        for row in uarch_rows {
-            if area.height == 0 {
-                break;
-            }
-            let fmt_val = |v: Option<f64>| {
-                v.map_or_else(
-                    || "N/A".to_string(),
-                    |x| {
-                        if row.unit == "%" {
-                            format!("{x:.1}%")
-                        } else if x < 1.0 {
-                            format!("{x:.3}")
-                        } else {
-                            format!("{x:.2}")
-                        }
-                    },
-                )
-            };
-            let live_s = fmt_val(row.live);
-            let avg_s = fmt_val(row.avg.or(row.live));
-            let bound_s = row.bound_cpi.map_or_else(
-                || "--".to_string(),
-                |v| format!("{}{v:.3}", row.bound_prefix),
-            );
-            let delta = format_delta_span(row.live, row.base, row.higher_is_better);
-            let delta_text = format!("{:>9}", delta.content);
-            let filled = row
-                .live
-                .map(|v| {
-                    ((v / row.scale_max) * bar_len as f64)
-                        .round()
-                        .clamp(0.0, bar_len as f64) as usize
-                })
-                .unwrap_or(0);
-            let filled = if row.live.is_some_and(|v| v > 0.0) {
-                filled.max(1)
-            } else {
-                0
-            };
-            let glyph = if row.hatched { "▒" } else { "█" };
-            let line = Line::from(vec![
-                Span::styled("    ", Theme::muted()),
-                Span::styled(format!("{:<19}", row.name), Theme::fg_style()),
-                Span::styled(format!(" {:>10}", live_s), Theme::fg_style()),
-                Span::styled(format!(" {:>9}", avg_s), Theme::dim()),
-                Span::styled(format!(" {delta_text}"), delta.style),
-                Span::styled(format!(" {:>9}  ", bound_s), Theme::dim()),
-                Span::styled(glyph.repeat(filled), Style::default().fg(row.color)),
-                Span::styled("·".repeat(bar_len - filled), Theme::muted()),
-            ]);
-            text_line(frame, take(&mut area, 1), line);
-        }
+        let header = Row::new([
+            Cell::from(Line::from(Span::styled(
+                "    MICRO-ARCH & CONTENTION",
+                Theme::dim(),
+            ))),
+            Cell::from(Line::from(Span::styled("LIVE", Theme::dim())).alignment(Alignment::Right)),
+            Cell::from(Line::from(Span::styled("AVG", Theme::dim())).alignment(Alignment::Right)),
+            Cell::from(
+                Line::from(Span::styled("vs BASE", Theme::dim())).alignment(Alignment::Right),
+            ),
+            Cell::from(
+                Line::from(Span::styled("BOUND CPI", Theme::dim())).alignment(Alignment::Right),
+            ),
+            Cell::from(Line::from(Span::styled("  IMPACT BAR", Theme::dim()))),
+        ])
+        .height(1);
+
+        let table_rows: Vec<Row<'static>> = uarch_rows
+            .iter()
+            .map(|row| {
+                let fmt_val = |v: Option<f64>| {
+                    v.map_or_else(
+                        || "N/A".to_string(),
+                        |x| {
+                            if row.unit == "%" {
+                                format!("{x:.1}%")
+                            } else if x < 1.0 {
+                                format!("{x:.3}")
+                            } else {
+                                format!("{x:.2}")
+                            }
+                        },
+                    )
+                };
+                let live_s = fmt_val(row.live);
+                let avg_s = fmt_val(row.avg.or(row.live));
+                let bound_s = row.bound_cpi.map_or_else(
+                    || "--".to_string(),
+                    |v| format!("{}{v:.3}", row.bound_prefix),
+                );
+                let delta = format_delta_span(row.live, row.base, row.higher_is_better);
+                let filled = row
+                    .live
+                    .map(|v| {
+                        ((v / row.scale_max) * bar_len as f64)
+                            .round()
+                            .clamp(0.0, bar_len as f64) as usize
+                    })
+                    .unwrap_or(0);
+                let filled = if row.live.is_some_and(|v| v > 0.0) {
+                    filled.max(1)
+                } else {
+                    0
+                };
+                let glyph = if row.hatched { "▒" } else { "█" };
+                Row::new([
+                    Cell::from(Line::from(vec![
+                        Span::styled("    ", Theme::muted()),
+                        Span::styled(row.name, Theme::fg_style()),
+                    ])),
+                    Cell::from(
+                        Line::from(Span::styled(live_s, Theme::fg_style()))
+                            .alignment(Alignment::Right),
+                    ),
+                    Cell::from(
+                        Line::from(Span::styled(avg_s, Theme::dim())).alignment(Alignment::Right),
+                    ),
+                    Cell::from(Line::from(delta).alignment(Alignment::Right)),
+                    Cell::from(
+                        Line::from(Span::styled(bound_s, Theme::dim())).alignment(Alignment::Right),
+                    ),
+                    Cell::from(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(glyph.repeat(filled), Style::default().fg(row.color)),
+                        Span::styled("·".repeat(bar_len - filled), Theme::muted()),
+                    ])),
+                ])
+            })
+            .collect();
+
+        let table_h = ((uarch_rows.len() + 1) as u16).min(area.height);
+        let table = Table::new(table_rows, col_widths)
+            .header(header)
+            .column_spacing(1)
+            .style(Theme::bg());
+        frame.render_widget(table, take(&mut area, table_h));
     } else if stall_rows.is_empty() && area.height > 0 {
         text_line(
             frame,

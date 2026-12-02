@@ -4,10 +4,10 @@
 
 use crossterm::event::KeyEvent;
 use ratatui::{
-    layout::Rect,
+    layout::{Alignment, Constraint, Rect},
     style::Modifier,
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Cell, Paragraph, Row, Table},
     Frame,
 };
 use zen2top_platform::core::{
@@ -269,44 +269,76 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         note: l3_hit.map_or_else(|| "CCX Free Base".into(), |h| format!("Hit {h:.1}%")),
     });
 
-    // Render table header + rows.
+    // Render full-width spacious 7-column CACHE HIERARCHY Table matching prototype.
     let table_lines_needed = (rows.len() + 1) as u16;
-    let mut table_lines = Vec::with_capacity(rows.len() + 1);
-    table_lines.push(Line::styled(
-        format!(
-            " {:<22} {:>10} {:>8} {:>8} {:>10} {:>9}  {}",
-            "CACHE HIERARCHY", "RATE", "DEMAND", "HWPF", "TOTAL MPKI", "vs BASE", "SHARE / HIT"
+    let header = Row::new([
+        Cell::from(Line::from(Span::styled(" CACHE HIERARCHY", Theme::dim()))),
+        Cell::from(Line::from(Span::styled("RATE", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("DEMAND", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("HWPF", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(
+            Line::from(Span::styled("TOTAL MPKI", Theme::dim())).alignment(Alignment::Right),
         ),
-        Theme::dim(),
-    ));
-    for r in &rows {
-        let rate_s = r.rate.map_or_else(|| "N/A".to_string(), format_rate);
-        let dem_s = fmt_opt_mpki(r.demand);
-        let hwpf_s = fmt_opt_mpki(r.hwpf);
-        let tot_s = fmt_mpki(r.total);
-        let tot_style = if r.is_dram_like {
-            r.total
-                .map_or_else(Theme::dim, |v| severity_style(v, 1.5, 3.2, false))
-        } else {
-            Theme::bright()
-        };
-        let delta = format_delta_span(r.total, r.base_total, false);
-        let delta_s = format!("{:>9}", delta.content);
-        table_lines.push(Line::from(vec![
-            Span::styled(format!(" {:<22}", r.label), Theme::fg_style()),
-            Span::styled(format!(" {:>10}", rate_s), Theme::dim()),
-            Span::styled(format!(" {:>8}", dem_s), Theme::fg_style()),
-            Span::styled(format!(" {:>8}", hwpf_s), Theme::fg_style()),
-            Span::styled(format!(" {:>10}", tot_s), tot_style),
-            Span::styled(format!(" {delta_s}"), delta.style),
-            Span::styled(format!("  {}", r.note), Theme::dim()),
-        ]));
-    }
+        Cell::from(Line::from(Span::styled("vs BASE", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("  SHARE / HIT", Theme::dim()))),
+    ])
+    .height(1);
+
+    let table_rows: Vec<Row<'static>> = rows
+        .iter()
+        .map(|r| {
+            let rate_s = r.rate.map_or_else(|| "N/A".to_string(), format_rate);
+            let dem_s = fmt_opt_mpki(r.demand);
+            let hwpf_s = fmt_opt_mpki(r.hwpf);
+            let tot_s = fmt_mpki(r.total);
+            let tot_style = if r.is_dram_like {
+                r.total
+                    .map_or_else(Theme::dim, |v| severity_style(v, 1.5, 3.2, false))
+            } else {
+                Theme::bright()
+            };
+            let delta = format_delta_span(r.total, r.base_total, false);
+            Row::new([
+                Cell::from(Line::from(Span::styled(
+                    format!(" {}", r.label),
+                    Theme::fg_style(),
+                ))),
+                Cell::from(
+                    Line::from(Span::styled(rate_s, Theme::dim())).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(dem_s, Theme::fg_style())).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(hwpf_s, Theme::fg_style())).alignment(Alignment::Right),
+                ),
+                Cell::from(Line::from(Span::styled(tot_s, tot_style)).alignment(Alignment::Right)),
+                Cell::from(Line::from(delta).alignment(Alignment::Right)),
+                Cell::from(Line::from(Span::styled(
+                    format!("  {}", r.note),
+                    Theme::dim(),
+                ))),
+            ])
+        })
+        .collect();
+
     let table_h = table_lines_needed.min(area.height);
-    frame.render_widget(
-        Paragraph::new(table_lines).style(Theme::bg()),
-        take(&mut area, table_h),
-    );
+    let table = Table::new(
+        table_rows,
+        [
+            Constraint::Percentage(24),
+            Constraint::Percentage(11),
+            Constraint::Percentage(10),
+            Constraint::Percentage(10),
+            Constraint::Percentage(11),
+            Constraint::Percentage(11),
+            Constraint::Percentage(23),
+        ],
+    )
+    .header(header)
+    .column_spacing(1)
+    .style(Theme::bg());
+    frame.render_widget(table, take(&mut area, table_h));
 
     // L3 Summary strip
     if area.height > 0 {

@@ -11,7 +11,7 @@ mod pe {
     const MAX_SECTIONS: usize = 96;
     const MAX_NAMES: usize = 65_536;
     const MAX_IMPORTS: usize = 16_384;
-    const MAX_STRING: usize = 512;
+    const MAX_STRING: usize = 4096;
     const MAX_DEBUG_ENTRIES: usize = 128;
 
     pub(super) fn invalid(reason: &'static str) -> io::Error {

@@ -766,6 +766,124 @@ fn baseline_lines(app: &App) -> Vec<Line<'static>> {
     rows
 }
 
+pub fn handle_mouse(
+    app: &mut App,
+    col: u16,
+    row: u16,
+    double_click: bool,
+    area: Rect,
+    cmds: &mut Vec<WorkerCommand>,
+) -> bool {
+    let Some(modal) = app.open_modal else {
+        return false;
+    };
+    let popup = if matches!(
+        modal,
+        ModalKind::Help | ModalKind::PmcContention | ModalKind::Baseline | ModalKind::PackPicker
+    ) {
+        centered_rect(90, 90, area)
+    } else {
+        centered_rect(72, 65, area)
+    };
+    let inside = col >= popup.x
+        && col < popup.x.saturating_add(popup.width)
+        && row >= popup.y
+        && row < popup.y.saturating_add(popup.height);
+    if !inside {
+        if matches!(
+            modal,
+            ModalKind::ProcessPicker
+                | ModalKind::PackPicker
+                | ModalKind::Baseline
+                | ModalKind::Help
+        ) {
+            if modal == ModalKind::ProcessPicker {
+                close_process_picker(app);
+            } else {
+                app.open_modal = None;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    let inner_y = row.saturating_sub(popup.y.saturating_add(1));
+    let inner_x = col.saturating_sub(popup.x.saturating_add(1));
+
+    match modal {
+        ModalKind::ProcessPicker => {
+            let entries = filtered_processes(app);
+            let inner_height = usize::from(popup.height.saturating_sub(2));
+            let header_lines = if inner_height >= 5 {
+                3 + usize::from(app.status_message.is_some())
+            } else {
+                1
+            };
+            if usize::from(inner_y) == 0 {
+                // Click on Sort header toggles sort order.
+                app.process_sort = match app.process_sort {
+                    ProcessSort::Cpu => ProcessSort::WorkingSet,
+                    ProcessSort::WorkingSet => ProcessSort::Name,
+                    ProcessSort::Name => ProcessSort::Cpu,
+                };
+                return true;
+            }
+            if usize::from(inner_y) >= header_lines && !entries.is_empty() {
+                let capacity = inner_height.saturating_sub(header_lines);
+                let selected = process_selection(app, &entries);
+                let start = selected
+                    .unwrap_or(0)
+                    .saturating_sub(capacity.saturating_sub(1));
+                let target_idx = start + (usize::from(inner_y) - header_lines);
+                if let Some(entry) = entries.get(target_idx) {
+                    app.process_selected = Some(entry.identity());
+                    if double_click {
+                        let _ = handle_process_picker(
+                            app,
+                            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                            cmds,
+                        );
+                    }
+                    return true;
+                }
+            }
+            false
+        }
+        ModalKind::PackPicker => {
+            let header_lines = 4usize;
+            if usize::from(inner_y) >= header_lines {
+                let capacity =
+                    usize::from(popup.height.saturating_sub(2)).saturating_sub(header_lines);
+                let selected = app.selected_row.min(PACK_PICKER_ROWS - 1);
+                let start = selected.saturating_add(1).saturating_sub(capacity);
+                let target_idx = start + (usize::from(inner_y) - header_lines);
+                if target_idx < PACK_PICKER_ROWS {
+                    app.selected_row = target_idx;
+                    let _ = handle_pack_key(
+                        app,
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        cmds,
+                    );
+                    return true;
+                }
+            }
+            false
+        }
+        ModalKind::Help => {
+            if inner_y <= 1 {
+                let quarter = popup.width.saturating_sub(2) / 4;
+                if let Some(q) = inner_x.checked_div(quarter) {
+                    app.help_tab = (q.min(3) + 1) as u8;
+                    app.help_scroll = 0;
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let Some(modal) = app.open_modal else {
         return;

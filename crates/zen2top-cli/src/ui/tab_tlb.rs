@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap},
     Frame,
 };
 use zen2top_platform::core::{
@@ -51,6 +52,12 @@ pub struct IfeoModule {
     pub configured: Option<bool>,
     pub protected: bool,
     pub observation: ModuleObservation,
+    /// Observed hardware page backing from `K32QueryWorkingSetEx`: `Some(true)` = 2 MiB, `Some(false)` = 4 KiB.
+    pub large_page: Option<bool>,
+    /// Observed working-set share flag (`WS_SHARED`).
+    pub shared: Option<bool>,
+    /// Observed primary memory protection label (`RX`, `RWX`, `RO`, `RW`).
+    pub prot: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +256,18 @@ impl IfeoState {
         Some(change)
     }
 
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
+
+    pub fn module_count(&self) -> usize {
+        self.snapshot.as_ref().map_or(0, |s| s.modules.len())
+    }
+
+    pub fn select_index(&mut self, index: usize) {
+        self.select(index);
+    }
+
     fn select(&mut self, index: usize) {
         if let Some(snapshot) = &self.snapshot {
             self.selected = index.min(snapshot.modules.len().saturating_sub(1));
@@ -364,7 +383,11 @@ fn module_identity(
 /// Called on the telemetry worker, never during rendering.
 #[cfg(windows)]
 pub fn load_ifeo(target: &IfeoTarget) -> Result<IfeoSnapshot, String> {
-    use zen2top_platform::win32::modules::{enumerate_modules, is_elevated, read_ifeo};
+    use zen2top_platform::win32::{
+        modules::{enumerate_modules, is_elevated, read_ifeo},
+        process::{open_process, ProcessAccess, ProcessOpen},
+        va_map::{query_module_backing, ModuleBacking},
+    };
 
     // Rust ASCII equality cannot reproduce Windows registry ordinal case
     // comparison for Unicode basenames. Fail closed instead of presenting
@@ -389,6 +412,10 @@ pub fn load_ifeo(target: &IfeoTarget) -> Result<IfeoSnapshot, String> {
     }
     let elevated = is_elevated().map_err(native_error)?;
     let settings = read_ifeo(&target.exe_name).map_err(native_error)?;
+    let proc_handle = match open_process(target.pid, ProcessAccess::ReadMemory) {
+        Ok(ProcessOpen::Opened(handle)) => Some(handle),
+        _ => None,
+    };
     let mut rows: Vec<IfeoModule> = Vec::new();
     for module in modules {
         let name = module
@@ -425,6 +452,9 @@ pub fn load_ifeo(target: &IfeoTarget) -> Result<IfeoSnapshot, String> {
             row.protected |= protected;
             continue;
         }
+        let backing = proc_handle.as_ref().map_or(ModuleBacking::default(), |h| {
+            query_module_backing(h, module.base_address, module.size_bytes)
+        });
         rows.push(IfeoModule {
             name: name.into(),
             size_bytes: module.size_bytes,
@@ -432,6 +462,9 @@ pub fn load_ifeo(target: &IfeoTarget) -> Result<IfeoSnapshot, String> {
             protected,
             observation: module_identity(&module)
                 .map_or(ModuleObservation::Unverified, ModuleObservation::Loaded),
+            large_page: backing.large_page,
+            shared: backing.shared,
+            prot: backing.prot,
         });
     }
     // Include configured DLLs even when they are not currently loaded. A zero
@@ -451,6 +484,9 @@ pub fn load_ifeo(target: &IfeoTarget) -> Result<IfeoSnapshot, String> {
                 configured: Some(setting.enabled),
                 protected: protected_dll(name),
                 observation: ModuleObservation::Unloaded,
+                large_page: None,
+                shared: None,
+                prot: None,
             });
         }
     }
@@ -777,6 +813,26 @@ fn flag(value: Option<bool>) -> &'static str {
     }
 }
 
+fn render_lr_line(
+    frame: &mut Frame,
+    area: Rect,
+    left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let lw: usize = left.iter().map(|s| s.content.chars().count()).sum();
+    let rw: usize = right.iter().map(|s| s.content.chars().count()).sum();
+    let pad = usize::from(area.width).saturating_sub(lw + rw);
+    let mut spans = left;
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), Theme::bg()));
+    }
+    spans.extend(right);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(Theme::bg()), area);
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -788,43 +844,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     // Top TLB Braille graph band (only active packs rendered; no disabled "--" walls).
     let graph_h: u16 = if !has_itlb && !has_dtlb {
         2
-    } else if area.height >= 18 {
-        ((area.height as u32 * 28) / 100).clamp(5, 9) as u16
-    } else if area.height >= 12 {
-        4
+    } else if area.height >= 16 {
+        ((u32::from(area.height) * 36) / 100).clamp(6, 11) as u16
+    } else if area.height >= 10 {
+        5
     } else {
         2
-    };
-
-    let backing_lines = if app.target.is_attached() {
-        let win32 = &app.snapshot.win32_etw;
-        let va = &win32.va_map;
-        if win32
-            .available_metrics
-            .iter()
-            .any(|m| m == "jit_exec_4k_mib")
-        {
-            vec![Line::from(vec![
-                Span::styled(" Image backing: ", Theme::dim()),
-                Span::styled(format!("2 MiB {:.1} MiB", va.image_2m_mib), Theme::cyan()),
-                Span::styled(" │ ", Theme::muted()),
-                Span::styled(
-                    format!("4 KiB {:.1} MiB", va.image_4k_mib),
-                    Theme::fg_style(),
-                ),
-                Span::styled("   Private JIT: ", Theme::dim()),
-                Span::styled(format!("2 MiB {:.1} MiB", va.jit_2m_mib), Theme::cyan()),
-                Span::styled(" │ ", Theme::muted()),
-                Span::styled(format!("4 KiB {:.1} MiB", va.jit_4k_mib), Theme::fg_style()),
-            ])]
-        } else {
-            vec![Line::styled(
-                " Page backing not yet measured.",
-                Theme::dim(),
-            )]
-        }
-    } else {
-        Vec::new()
     };
 
     let chunks = Layout::default()
@@ -832,7 +857,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .constraints([
             Constraint::Length(graph_h),
             Constraint::Length(1),
-            Constraint::Length(backing_lines.len() as u16),
             Constraint::Min(0),
         ])
         .split(area);
@@ -870,167 +894,406 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     render_h_rule(frame, chunks[1]);
-    if !backing_lines.is_empty() {
-        frame.render_widget(Paragraph::new(backing_lines).style(Theme::bg()), chunks[2]);
+
+    let lower = chunks[2];
+    if lower.height == 0 {
+        return;
     }
 
     let state = &app.ifeo;
-    let mut rows = Vec::new();
     if !app.target.is_attached() {
-        rows.push(Line::styled(
-            " Attach a target (p) to inspect PE modules and IFEO.",
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                " Attach a target (p) to inspect PE modules, 2 MiB backing, and IFEO.",
+                Theme::dim(),
+            ))
+            .style(Theme::bg()),
+            lower,
+        );
+        return;
+    }
+
+    if state.loading {
+        let mut msg = vec![Line::styled(
+            if state.readback {
+                " IFEO write succeeded; reading back registry settings..."
+            } else {
+                " Reading loaded modules, page backing, and IFEO registry settings..."
+            },
+            Theme::dim(),
+        )];
+        if let Some(error) = &state.error {
+            msg.insert(
+                0,
+                Line::from(Span::styled(format!(" {error}"), Theme::red())),
+            );
+        }
+        frame.render_widget(Paragraph::new(msg).style(Theme::bg()), lower);
+        return;
+    }
+
+    let Some(snapshot) = &state.snapshot else {
+        let mut msg = Vec::new();
+        if let Some(error) = &state.error {
+            msg.push(Line::from(Span::styled(format!(" {error}"), Theme::red())));
+        }
+        msg.push(Line::styled(
+            if state.target.is_some() {
+                " Press r to refresh IFEO settings."
+            } else {
+                " IFEO unavailable: attached image identity is unverified."
+            },
             Theme::dim(),
         ));
-    } else {
-        rows.push(Line::from(vec![
-            Span::styled(" IFEO LargePageDLLs / UseLargePages", Theme::bright()),
-            Span::styled("  │  ", Theme::muted()),
+        frame.render_widget(Paragraph::new(msg).style(Theme::bg()), lower);
+        return;
+    };
+
+    // ── Summary strip matching prototype Screenshot 4 ──
+    let mut y = lower.y;
+    let bottom_y = lower.y.saturating_add(lower.height);
+
+    // Line 1: IFEO\<exe>\UseLargePages: ENABLED/DISABLED (N DLLs in LargePageDLLs)  |  [Sort: ...] [Toggle Master (U)]
+    if y < bottom_y {
+        let master_pending = state
+            .pending
+            .iter()
+            .any(|(setting, _)| setting == &IfeoSetting::Master);
+        let (master_text, master_style) = match snapshot.master {
+            Some(true) => ("ENABLED", Theme::green().add_modifier(Modifier::BOLD)),
+            Some(false) => ("DISABLED", Theme::dim()),
+            None => ("unset", Theme::muted()),
+        };
+        let dll_count = snapshot
+            .modules
+            .iter()
+            .filter(|m| m.configured == Some(true))
+            .count();
+        let exe = state.target().map_or("", |t| t.exe_name.as_str());
+        let mut left = vec![
+            Span::styled(format!(" IFEO\\{exe}\\UseLargePages: "), Theme::dim()),
+            Span::styled(master_text, master_style),
             Span::styled(
-                "Configured intent; actual per-DLL page backing unknown.",
+                format!(" ({dll_count} DLLs in LargePageDLLs)"),
                 Theme::dim(),
             ),
-        ]));
-        if let Some(error) = &state.error {
-            rows.push(Line::from(Span::styled(format!(" {error}"), Theme::red())));
+        ];
+        if master_pending {
+            left.push(Span::styled(" (pending restart*)", Theme::yellow()));
         }
-        if state.loading {
-            rows.push(Line::styled(
-                if state.readback {
-                    " IFEO write succeeded; reading back registry settings…"
-                } else {
-                    " Reading loaded modules and registry settings…"
-                },
-                Theme::dim(),
-            ));
-        } else if let Some(snapshot) = &state.snapshot {
-            let master_pending = state
-                .pending
-                .iter()
-                .any(|(setting, _)| setting == &IfeoSetting::Master);
-            let master_style = match snapshot.master {
-                Some(true) => Theme::cyan(),
-                Some(false) => Theme::dim(),
-                None => Theme::muted(),
-            };
-            let mut summary_spans = vec![
-                Span::styled(
-                    format!(" {} ", state.target().map_or("", |t| t.exe_name.as_str())),
-                    Theme::bright(),
-                ),
-                Span::styled("│ ", Theme::muted()),
-                Span::styled("UseLargePages: ", Theme::dim()),
-                Span::styled(flag(snapshot.master), master_style),
-            ];
-            if master_pending {
-                summary_spans.push(Span::styled(" (pending restart*)", Theme::yellow()));
-            }
-            summary_spans.push(Span::styled("  │  ", Theme::muted()));
-            summary_spans.push(Span::styled(
-                format!(
-                    "↑/↓ Select │ Space/Enter DLL │ U Master │ s Sort: {} │ r Refresh",
-                    if state.sort_by_name { "name" } else { "size" }
-                ),
-                Theme::dim(),
-            ));
-            rows.push(Line::from(summary_spans));
+        let sort_label = if state.sort_by_name { "name" } else { "size" };
+        let right = vec![
+            Span::styled(format!(" Sort: {sort_label} "), Theme::elev()),
+            Span::styled(" ", Theme::bg()),
+            Span::styled(" Toggle Master (U) ", Theme::elev()),
+            Span::styled(" ", Theme::bg()),
+        ];
+        render_lr_line(frame, Rect::new(lower.x, y, lower.width, 1), left, right);
+        y += 1;
+    }
 
-            if !snapshot.elevated {
-                rows.push(Line::from(Span::styled(
-                    " Administrator required; settings are read-only.",
-                    Theme::yellow(),
-                )));
-            }
-            if state.writing.is_some() {
-                rows.push(Line::styled(" Applying confirmed change…", Theme::yellow()));
-            }
-
-            rows.push(Line::styled(
-                format!("   {:>9} {:>12}  {}", "IFEO REG", "IMAGE SIZE", "MODULE"),
-                Theme::dim(),
-            ));
-
-            let visible = usize::from(chunks[3].height).saturating_sub(rows.len());
-            let start = state.selected.saturating_add(1).saturating_sub(visible);
-            for (idx, module) in snapshot
-                .modules
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(visible)
-            {
-                let pending = state.pending.iter().any(|(setting, _)| {
-                    matches!(setting, IfeoSetting::Dll(name) if name.eq_ignore_ascii_case(&module.name))
-                });
-                let (configured, reg_style) = if pending {
-                    if module.configured == Some(true) {
-                        ("-> 2MiB*", Theme::yellow())
-                    } else {
-                        ("-> 4KiB*", Theme::yellow())
-                    }
-                } else {
-                    match module.configured {
-                        Some(true) => ("1", Theme::cyan()),
-                        Some(false) => ("0", Theme::dim()),
-                        None => ("unset", Theme::muted()),
-                    }
-                };
-                let size = if module.size_bytes == 0 {
-                    "not loaded".into()
-                } else {
-                    format!("{:.1} MiB", f64::from(module.size_bytes) / 1_048_576.0)
-                };
-                let selected = idx == state.selected;
-                let mark = if selected { ">" } else { " " };
-                let protected = if module.protected { " [OS/DRV]" } else { "" };
-                let unverified = if module.observation == ModuleObservation::Unverified {
-                    " [unverified]"
-                } else {
-                    ""
-                };
-                if selected {
-                    rows.push(Line::from(Span::styled(
-                        format!(
-                            " {mark} {configured:>9} {size:>12}  {}{protected}{unverified}",
-                            module.name
-                        ),
-                        Theme::selected(),
-                    )));
-                } else {
-                    let mut spans = vec![
-                        Span::styled(format!(" {mark} "), Theme::dim()),
-                        Span::styled(format!("{configured:>9}"), reg_style),
-                        Span::styled(format!(" {size:>12}  "), Theme::dim()),
-                        Span::styled(
-                            module.name.clone(),
-                            if module.protected {
-                                Theme::dim()
-                            } else {
-                                Theme::fg_style()
-                            },
-                        ),
-                    ];
-                    if !protected.is_empty() {
-                        spans.push(Span::styled(protected, Theme::muted()));
-                    }
-                    if !unverified.is_empty() {
-                        spans.push(Span::styled(unverified, Theme::yellow()));
-                    }
-                    rows.push(Line::from(spans));
+    // Line 2: 2 MiB / 4 KiB / iTLB Saved summary  |  Space/Enter or dbl-click: toggle DLL
+    if y < bottom_y {
+        let mut bytes_2m = 0u64;
+        let mut mods_2m = 0usize;
+        let mut bytes_4k = 0u64;
+        let mut mods_4k = 0usize;
+        for m in &snapshot.modules {
+            match m.large_page {
+                Some(true) => {
+                    bytes_2m += u64::from(m.size_bytes);
+                    mods_2m += 1;
                 }
+                Some(false) => {
+                    bytes_4k += u64::from(m.size_bytes);
+                    mods_4k += 1;
+                }
+                None => {}
             }
-        } else if state.target.is_some() {
-            rows.push(Line::styled(
-                " Press r to refresh IFEO settings.",
-                Theme::dim(),
-            ));
+        }
+        let win32 = &app.snapshot.win32_etw;
+        let va = &win32.va_map;
+        let left = if mods_2m + mods_4k > 0 {
+            let mib_2m = bytes_2m as f64 / 1_048_576.0;
+            let mib_4k = bytes_4k as f64 / 1_048_576.0;
+            let ent_2m = bytes_2m.div_ceil(2 * 1024 * 1024);
+            let ent_4k = bytes_4k.div_ceil(4096);
+            let equiv_4k_for_2m = bytes_2m.div_ceil(4096);
+            let saved = equiv_4k_for_2m.saturating_sub(ent_2m);
+            let total_4k_equiv = ent_4k + equiv_4k_for_2m;
+            let saved_pct = if total_4k_equiv > 0 {
+                (saved as f64 / total_4k_equiv as f64) * 100.0
+            } else {
+                0.0
+            };
+            vec![
+                Span::styled(" 2 MiB: ", Theme::dim()),
+                Span::styled(
+                    format!("{mib_2m:.1} MiB ({mods_2m} mods, ~{ent_2m} ent)"),
+                    if mods_2m > 0 {
+                        Theme::green()
+                    } else {
+                        Theme::fg_style()
+                    },
+                ),
+                Span::styled("  │  ", Theme::muted()),
+                Span::styled("4 KiB: ", Theme::dim()),
+                Span::styled(
+                    format!("{mib_4k:.1} MiB ({mods_4k} mods, ~{ent_4k} ent)"),
+                    Theme::fg_style(),
+                ),
+                Span::styled("  │  ", Theme::muted()),
+                Span::styled("iTLB Saved: ", Theme::dim()),
+                Span::styled(
+                    format!("-{saved} ({saved_pct:.1}%)"),
+                    if saved > 0 {
+                        Theme::green()
+                    } else {
+                        Theme::dim()
+                    },
+                ),
+            ]
+        } else if win32
+            .available_metrics
+            .iter()
+            .any(|m| m == "jit_exec_4k_mib")
+        {
+            vec![
+                Span::styled(" Image backing: ", Theme::dim()),
+                Span::styled(format!("2 MiB {:.1} MiB", va.image_2m_mib), Theme::green()),
+                Span::styled("  │  ", Theme::muted()),
+                Span::styled(
+                    format!("4 KiB {:.1} MiB", va.image_4k_mib),
+                    Theme::fg_style(),
+                ),
+            ]
         } else {
-            rows.push(Line::styled(
-                " IFEO unavailable: attached image identity is unverified.",
+            vec![Span::styled(
+                " Page backing not yet measured (per-DLL WorkingSetEx unavailable).",
                 Theme::dim(),
-            ));
+            )]
+        };
+        let right = vec![Span::styled(
+            "Space/Enter or dbl-click: toggle DLL ",
+            Theme::muted(),
+        )];
+        render_lr_line(frame, Rect::new(lower.x, y, lower.width, 1), left, right);
+        y += 1;
+    }
+
+    // Line 3 (optional): Private JIT/RWX Code warning
+    let jit_4k = app.snapshot.win32_etw.va_map.jit_4k_mib;
+    if y < bottom_y && jit_4k >= 1.0 {
+        let left = vec![
+            Span::styled(" Private JIT/RWX Code: ", Theme::dim()),
+            Span::styled(format!("{jit_4k:.1} MiB (4 KiB)"), Theme::cyan()),
+            Span::styled(
+                " (dynamic executable pages outside PE images; IFEO cannot back with 2 MiB)",
+                Theme::muted(),
+            ),
+        ];
+        let right = vec![Span::styled("VA Map ", Theme::dim())];
+        render_lr_line(frame, Rect::new(lower.x, y, lower.width, 1), left, right);
+        y += 1;
+    }
+
+    // Optional error / read-only / writing status lines.
+    if y < bottom_y {
+        if let Some(error) = &state.error {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(format!(" {error}"), Theme::red())))
+                    .style(Theme::bg()),
+                Rect::new(lower.x, y, lower.width, 1),
+            );
+            y += 1;
         }
     }
-    frame.render_widget(Paragraph::new(rows).style(Theme::bg()), chunks[3]);
+    if y < bottom_y && !snapshot.elevated {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Administrator required; IFEO registry settings are read-only.",
+                Theme::yellow(),
+            )))
+            .style(Theme::bg()),
+            Rect::new(lower.x, y, lower.width, 1),
+        );
+        y += 1;
+    }
+    if y < bottom_y && state.writing.is_some() {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                " Applying confirmed change...",
+                Theme::yellow(),
+            ))
+            .style(Theme::bg()),
+            Rect::new(lower.x, y, lower.width, 1),
+        );
+        y += 1;
+    }
+
+    if y < bottom_y {
+        render_h_rule(frame, Rect::new(lower.x, y, lower.width, 1));
+        y += 1;
+    }
+
+    if y >= bottom_y {
+        return;
+    }
+
+    // ── Full-width 7-column Module Table matching prototype/js/render-tabs.js ──
+    let table_area = Rect::new(lower.x, y, lower.width, bottom_y - y);
+    let visible = usize::from(table_area.height).saturating_sub(1).max(1);
+    let start = state.selected.saturating_add(1).saturating_sub(visible);
+
+    let header = Row::new([
+        Cell::from(Line::from(Span::styled(" Module", Theme::dim()))),
+        Cell::from(Line::from(Span::styled("Image", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("Page", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("IFEO Reg", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("Prot", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("Shared", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(
+            Line::from(Span::styled("Base Address ", Theme::dim())).alignment(Alignment::Right),
+        ),
+    ])
+    .style(Theme::bg())
+    .height(1);
+
+    let table_rows: Vec<Row<'static>> = snapshot
+        .modules
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+        .map(|(idx, module)| {
+            let selected = idx == state.selected;
+            let pending = state.pending.iter().any(|(setting, _)| {
+                matches!(setting, IfeoSetting::Dll(name) if name.eq_ignore_ascii_case(&module.name))
+            });
+
+            let (prefix, prefix_style) = if selected {
+                (" > ", Theme::bright())
+            } else if module.large_page == Some(true) {
+                (" * ", Theme::green().add_modifier(Modifier::BOLD))
+            } else {
+                ("   ", Theme::dim())
+            };
+
+            let mut mod_spans = vec![
+                Span::styled(prefix, prefix_style),
+                Span::styled(
+                    module.name.clone(),
+                    if selected {
+                        Theme::bright()
+                    } else if module.protected {
+                        Theme::dim()
+                    } else {
+                        Theme::fg_style()
+                    },
+                ),
+            ];
+            if module.protected {
+                mod_spans.push(Span::styled(" [OS/DRV]", Theme::muted()));
+            }
+            if module.observation == ModuleObservation::Unverified {
+                mod_spans.push(Span::styled(" [unverified]", Theme::yellow()));
+            }
+
+            let image_text = if module.size_bytes == 0 {
+                "not loaded".to_string()
+            } else {
+                format!("{:.2} MiB", f64::from(module.size_bytes) / 1_048_576.0)
+            };
+
+            let (page_text, page_style) = match module.large_page {
+                Some(true) => ("2 MiB", Theme::green().add_modifier(Modifier::BOLD)),
+                Some(false) => ("4 KiB", Theme::dim()),
+                None => ("N/A", Theme::muted()),
+            };
+
+            let (reg_text, reg_style) = if pending {
+                if module.configured == Some(true) {
+                    ("-> 2MiB*", Theme::yellow())
+                } else {
+                    ("-> 4KiB*", Theme::yellow())
+                }
+            } else {
+                match module.configured {
+                    Some(true) => {
+                        if snapshot.master == Some(true) && module.large_page == Some(false) {
+                            ("1 (4K FAIL)", Theme::red().add_modifier(Modifier::BOLD))
+                        } else {
+                            ("1 (2MiB)", Theme::cyan())
+                        }
+                    }
+                    Some(false) => ("0", Theme::dim()),
+                    None => ("unset", Theme::muted()),
+                }
+            };
+
+            let (prot_text, prot_style) = match module.prot {
+                Some(p) => (p, Theme::cyan()),
+                None => ("--", Theme::muted()),
+            };
+
+            let (shared_text, shared_style) = match module.shared {
+                Some(true) => ("Yes", Theme::dim()),
+                Some(false) => ("No", Theme::dim()),
+                None => ("--", Theme::muted()),
+            };
+
+            let base_text = match &module.observation {
+                ModuleObservation::Loaded(id) if id.base_address != 0 => {
+                    format!("0x{:014X} ", id.base_address)
+                }
+                _ => "-- ".to_string(),
+            };
+
+            let row = Row::new([
+                Cell::from(Line::from(mod_spans)),
+                Cell::from(
+                    Line::from(Span::styled(image_text, Theme::fg_style()))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(page_text, page_style)).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(reg_text, reg_style)).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(prot_text, prot_style)).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(shared_text, shared_style)).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(base_text, Theme::dim())).alignment(Alignment::Right),
+                ),
+            ]);
+            if selected {
+                row.style(Theme::selected())
+            } else {
+                row.style(Theme::bg())
+            }
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Percentage(28),
+        Constraint::Percentage(11),
+        Constraint::Percentage(10),
+        Constraint::Percentage(14),
+        Constraint::Percentage(7),
+        Constraint::Percentage(8),
+        Constraint::Percentage(22),
+    ];
+
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Theme::bg());
+    frame.render_widget(table, table_area);
 }
 
 #[cfg(test)]
@@ -1092,6 +1355,9 @@ mod tests {
                     base_address: 0x20000,
                     size_bytes: 2_097_152,
                 }),
+                large_page: None,
+                shared: None,
+                prot: None,
             }],
         }
     }
@@ -1289,6 +1555,9 @@ mod tests {
             configured: Some(true),
             protected: false,
             observation: ModuleObservation::Unloaded,
+            large_page: None,
+            shared: None,
+            prot: None,
         });
         app.ifeo.refresh().unwrap();
         app.ifeo.apply_loaded(target, Ok(snapshot));

@@ -2,10 +2,10 @@
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
-    layout::Rect,
-    style::Style,
+    layout::{Alignment, Constraint, Rect},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Cell, Paragraph, Row, Table},
     Frame,
 };
 use zen2top_platform::core::diagnostics::{
@@ -303,24 +303,134 @@ fn finding_details<'a>(finding: &'a Finding, proof: &str) -> Vec<Line<'a>> {
 fn healthy_line(report: &DiagnosticReport) -> Line<'_> {
     let mut spans = vec![Span::styled(
         format!(" Verified Healthy ({}): ", report.verified_healthy.len()),
-        Theme::bright(),
+        Theme::green()
+            .bg(Theme::BG_ELEV)
+            .add_modifier(Modifier::BOLD),
     )];
     if report.verified_healthy.is_empty() {
-        spans.push(Span::styled("No checks verified", Theme::dim()));
+        spans.push(Span::styled(
+            "No checks verified",
+            Theme::dim().bg(Theme::BG_ELEV),
+        ));
     }
     for (idx, check) in report.verified_healthy.iter().enumerate() {
         if idx != 0 {
-            spans.push(Span::styled("  │  ", Theme::dim()));
+            spans.push(Span::styled("   │   ", Theme::muted().bg(Theme::BG_ELEV)));
         }
-        spans.push(Span::styled(check.label.as_str(), Theme::green()));
+        spans.push(Span::styled(
+            check.label.as_str(),
+            Theme::bright().bg(Theme::BG_ELEV),
+        ));
         if !check.observed_summary.is_empty() {
             spans.push(Span::styled(
                 format!(" ({})", check.observed_summary),
-                Theme::dim(),
+                Theme::cyan().bg(Theme::BG_ELEV),
             ));
         }
     }
-    Line::from(spans)
+    Line::from(spans).style(Theme::elev())
+}
+
+fn finding_short_gain(finding: &Finding) -> String {
+    match &finding.est_gain {
+        EstGain::Numeric { detail, .. } | EstGain::Clock { detail, .. } => detail.clone(),
+        EstGain::Qualitative { label, .. } => label.clone(),
+    }
+}
+
+fn render_findings_table(
+    frame: &mut Frame,
+    area: Rect,
+    findings: &[Finding],
+    pinned_first: bool,
+    start: usize,
+    list_len: usize,
+    selected: usize,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let header = Row::new([
+        Cell::from(Line::from(Span::styled("   SEV", Theme::dim()))),
+        Cell::from(Line::from(Span::styled("SCOPE", Theme::dim()))),
+        Cell::from(Line::from(Span::styled("FINDING", Theme::dim()))),
+        Cell::from(
+            Line::from(Span::styled("KEY METRIC", Theme::dim())).alignment(Alignment::Right),
+        ),
+        Cell::from(Line::from(Span::styled("EST. GAIN", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("CONF ", Theme::dim())).alignment(Alignment::Right)),
+    ])
+    .height(1);
+
+    let mut rows = Vec::new();
+    let make_row = |finding: &Finding, is_sel: bool| -> Row<'static> {
+        let (level, sev_color) = severity(finding.severity);
+        let marker = if is_sel { " > " } else { "   " };
+        let primary = if finding.is_primary_anchor { ">> " } else { "" };
+        let conf = match finding.confidence {
+            Confidence::High => "High ",
+            Confidence::Med => "Med ",
+            Confidence::Low => "Low ",
+        };
+        let row_style = if is_sel {
+            Theme::selected()
+        } else if finding.is_primary_anchor {
+            Theme::row_hi()
+        } else {
+            Theme::bg()
+        };
+        Row::new([
+            Cell::from(Line::from(vec![
+                Span::styled(marker, Theme::dim()),
+                Span::styled(level, sev_color.add_modifier(Modifier::BOLD)),
+            ])),
+            Cell::from(Line::from(Span::styled(
+                finding.scope.label().to_string(),
+                scope_style(finding.scope),
+            ))),
+            Cell::from(Line::from(Span::styled(
+                format!("{primary}{}", finding.title),
+                if is_sel || finding.is_primary_anchor {
+                    Theme::bright()
+                } else {
+                    Theme::fg_style()
+                },
+            ))),
+            Cell::from(
+                Line::from(Span::styled(finding.key_metric.clone(), Theme::fg_style()))
+                    .alignment(Alignment::Right),
+            ),
+            Cell::from(
+                Line::from(Span::styled(finding_short_gain(finding), Theme::green()))
+                    .alignment(Alignment::Right),
+            ),
+            Cell::from(Line::from(Span::styled(conf, Theme::dim())).alignment(Alignment::Right)),
+        ])
+        .style(row_style)
+    };
+
+    if pinned_first && !findings.is_empty() {
+        rows.push(make_row(&findings[0], false));
+    }
+    for (idx, finding) in findings[start..start + list_len].iter().enumerate() {
+        rows.push(make_row(finding, idx + start == selected));
+    }
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(7),
+            Constraint::Percentage(14),
+            Constraint::Percentage(34),
+            Constraint::Percentage(20),
+            Constraint::Percentage(17),
+            Constraint::Percentage(8),
+        ],
+    )
+    .header(header)
+    .column_spacing(1)
+    .style(Theme::bg());
+    frame.render_widget(table, area);
 }
 
 pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
@@ -403,15 +513,25 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         render_h_rule(frame, take_rows(&mut area, 1));
     }
 
-    let healthy = wrap_line(healthy_line(report), area.width);
+    let healthy_styled = healthy_line(report);
+    let healthy_needs_wrap = healthy_styled.width() > usize::from(area.width);
+    let healthy_wrapped = if healthy_needs_wrap {
+        wrap_line(healthy_styled.clone(), area.width)
+            .into_iter()
+            .map(|l| l.style(Theme::elev()))
+            .collect()
+    } else {
+        vec![healthy_styled]
+    };
     let healthy_rows = if area.height >= 3 || report.findings.is_empty() {
-        (healthy.len().min(3) as u16)
+        (healthy_wrapped.len().min(3) as u16)
             .max(1)
             .min((area.height / 3).max(1))
     } else {
         0
     };
-    let finding_height = area.height.saturating_sub(healthy_rows);
+    let healthy_rule_h: u16 = u16::from(healthy_rows > 0 && area.height >= healthy_rows + 6);
+    let finding_height = area.height.saturating_sub(healthy_rows + healthy_rule_h);
     if let Some(selected) = selection(app) {
         if finding_height > 0 {
             let details: Vec<_> = finding_details(&report.findings[selected], &proof)
@@ -427,16 +547,6 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
                 .saturating_sub(detail_rows.min(usize::from(u16::MAX)) as u16)
                 .max(1)
                 .min(report.findings.len().min(usize::from(u16::MAX)) as u16);
-            if show_header {
-                draw_lines(
-                    frame,
-                    take_rows(&mut area, 1),
-                    vec![Line::styled(
-                        "   SEV  SCOPE         FINDING & METRIC",
-                        Theme::dim(),
-                    )],
-                );
-            }
             let list_len = usize::from(list_rows);
             let start = selected
                 .saturating_sub(list_len - 1)
@@ -449,17 +559,44 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             } else {
                 (start, list_len)
             };
-            let mut rows = Vec::new();
-            if pinned {
-                rows.push(finding_row(&report.findings[0], &proof, false));
+
+            if show_header && area.width >= 100 {
+                let table_area = take_rows(&mut area, list_rows + 1);
+                render_findings_table(
+                    frame,
+                    table_area,
+                    &report.findings,
+                    pinned,
+                    start,
+                    list_len,
+                    selected,
+                );
+            } else {
+                if show_header {
+                    draw_lines(
+                        frame,
+                        take_rows(&mut area, 1),
+                        vec![Line::styled(
+                            "   SEV  SCOPE         FINDING & METRIC",
+                            Theme::dim(),
+                        )],
+                    );
+                }
+                let mut rows = Vec::new();
+                if pinned {
+                    rows.push(finding_row(&report.findings[0], &proof, false));
+                }
+                rows.extend(
+                    report.findings[start..start + list_len]
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, finding)| {
+                            finding_row(finding, &proof, idx + start == selected)
+                        }),
+                );
+                draw_lines(frame, take_rows(&mut area, list_rows), rows);
             }
-            rows.extend(
-                report.findings[start..start + list_len]
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, finding)| finding_row(finding, &proof, idx + start == selected)),
-            );
-            draw_lines(frame, take_rows(&mut area, list_rows), rows);
+
             let mut detail_height = usable_height - list_rows;
             if detail_height >= 7 {
                 render_h_rule(frame, take_rows(&mut area, 1));
@@ -485,20 +622,18 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     }
 
     if healthy_rows > 0 {
-        // Anchor the strip to the bottom, regardless of how many findings exist.
-        let bottom = Rect::new(
-            area.x,
-            area.y + area.height.saturating_sub(healthy_rows),
-            area.width,
-            healthy_rows.min(area.height),
-        );
+        let bottom_y = area.y + area.height.saturating_sub(healthy_rows);
+        if healthy_rule_h > 0 && bottom_y > area.y {
+            render_h_rule(frame, Rect::new(area.x, bottom_y - 1, area.width, 1));
+        }
+        let bottom = Rect::new(area.x, bottom_y, area.width, healthy_rows.min(area.height));
         let healthy = fit_rows(
-            healthy,
+            healthy_wrapped,
             healthy_rows,
             area.width,
             " … More verified checks; enlarge terminal",
         );
-        draw_lines(frame, bottom, healthy);
+        frame.render_widget(Paragraph::new(healthy).style(Theme::elev()), bottom);
     }
 }
 

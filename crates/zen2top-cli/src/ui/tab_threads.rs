@@ -13,7 +13,7 @@ mod native {
     };
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::{
-        layout::{Constraint, Layout},
+        layout::{Alignment, Constraint, Layout},
         style::Modifier,
         text::{Line, Span},
         widgets::{
@@ -41,6 +41,10 @@ mod native {
         /// The observed primary-group mask includes two siblings of one core.
         /// This is eligibility, not evidence of simultaneous execution.
         pub smt_eligible: Option<bool>,
+        /// Ideal/current logical CPU core mapped to flat `0..N` index.
+        pub current_cpu: Option<u32>,
+        /// Base thread priority from `SystemProcessInformation`.
+        pub base_priority: i32,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -511,6 +515,145 @@ mod native {
         if area.is_empty() {
             return;
         }
+        let sorted = sorted_rows(app);
+
+        if full {
+            // Full-width 7-column layout matching prototype/js/render-tabs.js
+            let header = Row::new([
+                Cell::from(
+                    Line::from(Span::styled(" TID", Theme::dim())).alignment(Alignment::Right),
+                ),
+                Cell::from(Line::from(Span::styled(" Thread / Entry", Theme::dim()))),
+                Cell::from(
+                    Line::from(Span::styled("CPU %", Theme::dim())).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled("CtxSw/s", Theme::dim())).alignment(Alignment::Right),
+                ),
+                Cell::from(Line::from(Span::styled(" State / Wait", Theme::dim()))),
+                Cell::from(Line::from(Span::styled("CPU / Affinity", Theme::dim()))),
+                Cell::from(
+                    Line::from(Span::styled("Prio ", Theme::dim())).alignment(Alignment::Right),
+                ),
+            ])
+            .height(1);
+
+            let table_rows = sorted.into_iter().map(|row| {
+                let cpu_style = match row.cpu_pct.filter(|v| v.is_finite()) {
+                    Some(v) if v >= 40.0 => Theme::yellow().add_modifier(Modifier::BOLD),
+                    Some(v) if v >= 10.0 => Theme::cyan(),
+                    Some(v) if v > 0.0 => Theme::fg_style(),
+                    _ => Theme::dim(),
+                };
+                let state_style = match row.state {
+                    ThreadState::Running => Theme::green().add_modifier(Modifier::BOLD),
+                    ThreadState::Ready | ThreadState::Standby | ThreadState::DeferredReady => {
+                        Theme::cyan()
+                    }
+                    ThreadState::Waiting => Theme::dim(),
+                    _ => Theme::fg_style(),
+                };
+                let entry_spans = match (
+                    row.name.as_deref().filter(|v| !v.trim().is_empty()),
+                    row.start_address.filter(|v| *v != 0),
+                ) {
+                    (Some(name), Some(addr)) => vec![
+                        Span::styled(format!(" {}", observation_text(name)), Theme::fg_style()),
+                        Span::styled(format!(" (0x{addr:X})"), Theme::dim()),
+                    ],
+                    (Some(name), None) => {
+                        vec![Span::styled(
+                            format!(" {}", observation_text(name)),
+                            Theme::fg_style(),
+                        )]
+                    }
+                    (None, Some(addr)) => {
+                        vec![Span::styled(format!(" 0x{addr:X}"), Theme::dim())]
+                    }
+                    (None, None) => vec![Span::styled(" Name unavailable (?)", Theme::dim())],
+                };
+
+                let mut cpu_aff_spans: Vec<Span<'static>> = Vec::new();
+                if let Some(cpu) = row.current_cpu {
+                    cpu_aff_spans.push(Span::styled(
+                        format!("C{cpu:02}"),
+                        Theme::cyan().add_modifier(Modifier::BOLD),
+                    ));
+                    cpu_aff_spans.push(Span::styled(" │ ", Theme::muted()));
+                }
+                if let Some(mask) = row.affinity {
+                    cpu_aff_spans.push(Span::styled(
+                        format!("G{}:0x{:X}", mask.group, mask.mask),
+                        Theme::fg_style(),
+                    ));
+                    match row.smt_eligible {
+                        Some(true) => cpu_aff_spans.push(Span::styled(
+                            " ⇄",
+                            Theme::yellow().add_modifier(Modifier::BOLD),
+                        )),
+                        Some(false) => {}
+                        None => cpu_aff_spans.push(Span::styled(" SMT?", Theme::dim())),
+                    }
+                } else {
+                    cpu_aff_spans.push(Span::styled(affinity_label(row), Theme::dim()));
+                }
+
+                Row::new([
+                    Cell::from(
+                        Line::from(Span::styled(row.identity.tid.to_string(), Theme::dim()))
+                            .alignment(Alignment::Right),
+                    ),
+                    Cell::from(Line::from(entry_spans)),
+                    Cell::from(
+                        Line::from(Span::styled(rate(row.cpu_pct, 1), cpu_style))
+                            .alignment(Alignment::Right),
+                    ),
+                    Cell::from(
+                        Line::from(Span::styled(
+                            rate(row.switches_per_sec, 0),
+                            Theme::fg_style(),
+                        ))
+                        .alignment(Alignment::Right),
+                    ),
+                    Cell::from(Line::from(Span::styled(
+                        format!(" {}", state_label(row)),
+                        state_style,
+                    ))),
+                    Cell::from(Line::from(cpu_aff_spans)),
+                    Cell::from(
+                        Line::from(Span::styled(
+                            format!("{} ", row.base_priority),
+                            if row.base_priority >= 12 {
+                                Theme::cyan()
+                            } else {
+                                Theme::dim()
+                            },
+                        ))
+                        .alignment(Alignment::Right),
+                    ),
+                ])
+            });
+
+            let widths = [
+                Constraint::Percentage(7),
+                Constraint::Percentage(29),
+                Constraint::Percentage(8),
+                Constraint::Percentage(10),
+                Constraint::Percentage(17),
+                Constraint::Percentage(23),
+                Constraint::Percentage(6),
+            ];
+            let table = Table::new(table_rows, widths)
+                .header(header)
+                .column_spacing(1)
+                .style(Theme::bg())
+                .row_highlight_style(Theme::selected())
+                .highlight_spacing(HighlightSpacing::Never);
+            let mut state = TableState::default().with_selected(selected_index(app));
+            frame.render_stateful_widget(table, area, &mut state);
+            return;
+        }
+
         let mut headers = vec!["TID", "CPU %", "CtxSw/s", "State/Wait"];
         let mut widths = vec![
             Constraint::Length(10),
@@ -518,19 +661,10 @@ mod native {
             Constraint::Length(10),
             Constraint::Min(12),
         ];
-        if full {
-            headers.extend(["Start address", "Name / module", "Primary affinity"]);
-            widths[3] = Constraint::Length(25);
-            widths.extend([
-                Constraint::Length(18),
-                Constraint::Min(10),
-                Constraint::Length(25),
-            ]);
-        } else if medium {
-            headers.push("Primary affinity");
-            widths.push(Constraint::Length(25));
+        if medium {
+            headers.push("CPU / Affinity");
+            widths.push(Constraint::Length(28));
         }
-        let sorted = sorted_rows(app);
         let table_rows = sorted.into_iter().map(|row| {
             let cpu_style = match row.cpu_pct.filter(|v| v.is_finite()) {
                 Some(v) if v >= 40.0 => Theme::yellow().add_modifier(Modifier::BOLD),
@@ -546,23 +680,30 @@ mod native {
                 ThreadState::Waiting => Theme::dim(),
                 _ => Theme::fg_style(),
             };
-            let affinity_cell = if let Some(mask) = row.affinity {
-                let mut spans = vec![Span::styled(
+            let mut aff_spans = Vec::new();
+            if let Some(cpu) = row.current_cpu {
+                aff_spans.push(Span::styled(
+                    format!("C{cpu:02}"),
+                    Theme::cyan().add_modifier(Modifier::BOLD),
+                ));
+                aff_spans.push(Span::styled(" │ ", Theme::muted()));
+            }
+            if let Some(mask) = row.affinity {
+                aff_spans.push(Span::styled(
                     format!("G{}:0x{:X}", mask.group, mask.mask),
                     Theme::fg_style(),
-                )];
+                ));
                 match row.smt_eligible {
-                    Some(true) => spans.push(Span::styled(
+                    Some(true) => aff_spans.push(Span::styled(
                         " ⇄",
                         Theme::yellow().add_modifier(Modifier::BOLD),
                     )),
                     Some(false) => {}
-                    None => spans.push(Span::styled(" SMT?", Theme::dim())),
+                    None => aff_spans.push(Span::styled(" SMT?", Theme::dim())),
                 }
-                Cell::from(Line::from(spans))
             } else {
-                Cell::from(Span::styled(affinity_label(row), Theme::dim()))
-            };
+                aff_spans.push(Span::styled(affinity_label(row), Theme::dim()));
+            }
             let mut cells = vec![
                 Cell::from(Span::styled(row.identity.tid.to_string(), Theme::dim())),
                 Cell::from(Span::styled(rate(row.cpu_pct, 1), cpu_style)),
@@ -572,14 +713,8 @@ mod native {
                 )),
                 Cell::from(Span::styled(state_label(row), state_style)),
             ];
-            if full {
-                cells.extend([
-                    Cell::from(Span::styled(address_label(row), Theme::dim())),
-                    Cell::from(Span::styled(name_label(row), Theme::fg_style())),
-                    affinity_cell,
-                ]);
-            } else if medium {
-                cells.push(affinity_cell);
+            if medium {
+                cells.push(Cell::from(Line::from(aff_spans)));
             }
             Row::new(cells)
         });
@@ -761,6 +896,8 @@ mod native {
                         }),
                         affinity_error: None,
                         smt_eligible: Some(true),
+                        current_cpu: Some(4),
+                        base_priority: 8,
                     },
                     ThreadRow {
                         identity: ThreadIdentity {
@@ -777,6 +914,8 @@ mod native {
                         affinity: None,
                         affinity_error: Some("scheduler access denied".into()),
                         smt_eligible: None,
+                        current_cpu: None,
+                        base_priority: 8,
                     },
                 ],
             };

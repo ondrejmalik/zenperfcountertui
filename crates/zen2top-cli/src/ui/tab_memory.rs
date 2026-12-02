@@ -2,10 +2,10 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Cell, Paragraph, Row, Table},
     Frame,
 };
 use zen2top_platform::allocator::{
@@ -235,7 +235,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     if area.height >= 16 && area.width >= 76 {
-        let top_h = ((area.height as u32 * 36) / 100).clamp(7, 11) as u16;
+        let top_h = ((area.height as u32 * 38) / 100).clamp(9, 12) as u16;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -250,11 +250,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         render_h_rule(frame, chunks[1]);
 
         // Prototype Split-2 Mimalloc v2 Huge Arenas + Heap Stats on wide viewports when verified.
-        if app.target.is_attached() && !app.mem_show_va_map && chunks[2].width >= 115 {
-            if let Some(metrics) = verified_tier0_metrics(app) {
-                render_mimalloc_split(frame, chunks[2], app, metrics);
-                return;
+        if app.target.is_attached() && chunks[2].width >= 115 {
+            if !app.mem_show_va_map {
+                if let Some(metrics) = verified_tier0_metrics(app) {
+                    render_mimalloc_split(frame, chunks[2], app, metrics);
+                    return;
+                }
             }
+            render_layer1_wide(frame, chunks[2], app);
+            return;
         }
 
         let limit = usize::from(chunks[2].height);
@@ -405,7 +409,7 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let tag = match &app.target {
-        TargetState::Attached { pid, name } => format!("{name} ({pid}) │ Win32"),
+        TargetState::Attached { pid, name } => format!("{name} (PID {pid}) │ NtQueryInfo"),
         TargetState::Waiting { name } => format!("Waiting: {name}"),
         TargetState::SystemWide => "Layer 1 (Win32)".into(),
     };
@@ -425,17 +429,15 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
         let va = &os.va_map;
         let va_ready = available("jit_exec_4k_mib");
         let total_ws = os.target_ws_mib.filter(|v| v.is_finite() && *v >= 0.0);
-        let priv_ws = if va_ready {
-            Some(va.private_rw_4k_mib + va.jit_4k_mib)
-        } else {
-            os.target_private_ws_mib
-                .filter(|v| v.is_finite() && *v >= 0.0)
-        };
-        let shared_ws = if va_ready {
-            Some(va.mapped_4k_mib + va.image_4k_mib)
-        } else {
-            total_ws.zip(priv_ws).map(|(t, p)| (t - p).max(0.0))
-        };
+        let priv_ws = os
+            .target_private_ws_mib
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| va_ready.then_some(va.private_rw_4k_mib + va.jit_4k_mib));
+        let shared_ws = os
+            .target_shared_ws_mib
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| va_ready.then_some(va.mapped_4k_mib + va.image_4k_mib))
+            .or_else(|| total_ws.zip(priv_ws).map(|(t, p)| (t - p).max(0.0)));
         let huge_mib = os
             .target_huge_mib
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -510,6 +512,24 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled(format!(" / {peak}"), Theme::dim()),
             ],
         ));
+        if let (Some(usr), Some(sys), Some(elap)) =
+            (os.target_user_sec, os.target_sys_sec, os.target_elapsed_sec)
+        {
+            let logical = os.logical_cpus.unwrap_or(1).max(1) as f64;
+            let pct = if elap > 0.0 {
+                (((usr + sys) / (elap * logical)) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            lines.push(kv_line(
+                width,
+                "CPU (usr / sys / elapsed)",
+                vec![
+                    Span::styled(format!("{usr:.1} s / {sys:.1} s"), Theme::fg_style()),
+                    Span::styled(format!(" / {elap:.1} s ({pct:.1}%)"), Theme::dim()),
+                ],
+            ));
+        }
     }
 
     lines.push(Line::from(vec![
@@ -827,53 +847,403 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
         .collect();
     frame.render_widget(Paragraph::new(left_vis).style(Theme::bg()), left);
 
-    // Right pane: Mimalloc Heap Stats (_mi_stats_main) 5-column table
+    // Right pane: Mimalloc Heap Stats (_mi_stats_main) full-width 5-column Table
     let stats = &metrics.global_stats;
-    let mut right_lines = vec![
-        Line::from(vec![
-            Span::styled(" Mimalloc Heap Stats (_mi_stats_main)", Theme::bright()),
-            Span::styled("  32 MiB blocks", Theme::dim()),
-        ]),
-        Line::styled(
-            format!(
-                " {:<14} {:>10} {:>10} {:>10} {:>10}",
-                "stat", "peak", "total", "freed", "current"
-            ),
-            Theme::dim(),
-        ),
-    ];
-    for (name, count) in &stats.counts {
-        let name_style = if matches!(name.as_str(), "huge" | "committed" | "touched") {
-            Theme::cyan()
-        } else {
-            Theme::fg_style()
-        };
-        let cur_style = if name == "huge" {
-            Theme::green().add_modifier(Modifier::BOLD)
-        } else {
-            Theme::bright()
-        };
-        let freed_str = count.freed.map_or_else(|| "--".into(), |v| v.to_string());
-        right_lines.push(Line::from(vec![
-            Span::styled(format!(" {:<14} ", name), name_style),
-            Span::styled(format!("{:>10} ", count.peak), Theme::dim()),
-            Span::styled(format!("{:>10} ", count.total), Theme::dim()),
-            Span::styled(format!("{:>10} ", freed_str), Theme::dim()),
-            Span::styled(format!("{:>10}", count.current), cur_style),
-        ]));
-    }
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .split(right);
+
+    let rw = usize::from(right_chunks[0].width);
+    let r_left = " Mimalloc Heap Stats (_mi_stats_main)";
+    let r_right = "32 MiB blocks ";
+    let r_pad = rw.saturating_sub(r_left.len() + r_right.len());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(r_left, Theme::bright()),
+            Span::raw(" ".repeat(r_pad)),
+            Span::styled(r_right, Theme::dim()),
+        ]))
+        .style(Theme::bg()),
+        right_chunks[0],
+    );
+
+    let header = Row::new([
+        Cell::from(Line::from(Span::styled(" stat", Theme::dim()))),
+        Cell::from(Line::from(Span::styled("peak", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("total", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("freed", Theme::dim())).alignment(Alignment::Right)),
+        Cell::from(Line::from(Span::styled("current ", Theme::dim())).alignment(Alignment::Right)),
+    ])
+    .style(Theme::bg())
+    .height(1);
+
+    let mut table_rows: Vec<Row<'static>> = stats
+        .counts
+        .iter()
+        .map(|(name, count)| {
+            let name_style = if matches!(name.as_str(), "huge" | "committed" | "touched") {
+                Theme::cyan()
+            } else {
+                Theme::fg_style()
+            };
+            let cur_style = if name == "huge" {
+                Theme::green().add_modifier(Modifier::BOLD)
+            } else {
+                Theme::bright()
+            };
+            let freed_str = count.freed.map_or_else(|| "--".into(), |v| v.to_string());
+            Row::new([
+                Cell::from(Line::from(Span::styled(format!(" {name}"), name_style))),
+                Cell::from(
+                    Line::from(Span::styled(count.peak.to_string(), Theme::dim()))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(count.total.to_string(), Theme::dim()))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(freed_str, Theme::dim())).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(format!("{} ", count.current), cur_style))
+                        .alignment(Alignment::Right),
+                ),
+            ])
+        })
+        .collect();
     for (name, counter) in &stats.counters {
-        right_lines.push(Line::from(vec![
-            Span::styled(format!(" {:<14} ", name), Theme::dim()),
-            Span::styled(format!("total={}", counter.total), Theme::fg_style()),
+        table_rows.push(Row::new([
+            Cell::from(Line::from(Span::styled(format!(" {name}"), Theme::dim()))),
+            Cell::from(Line::from("")),
+            Cell::from(
+                Line::from(Span::styled(counter.total.to_string(), Theme::fg_style()))
+                    .alignment(Alignment::Right),
+            ),
+            Cell::from(Line::from("")),
+            Cell::from(Line::from("")),
         ]));
     }
-    right_lines.push(Line::styled(
-        format!(" {}", stats.collection_note),
-        Theme::dim(),
-    ));
-    right_lines.truncate(usize::from(right.height));
-    frame.render_widget(Paragraph::new(right_lines).style(Theme::bg()), right);
+    let widths = [
+        Constraint::Percentage(24),
+        Constraint::Percentage(19),
+        Constraint::Percentage(19),
+        Constraint::Percentage(19),
+        Constraint::Percentage(19),
+    ];
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Theme::bg());
+    frame.render_widget(table, right_chunks[1]);
+}
+
+/// Full-width spacious Layer 1 Virtual Memory Backing + VA Region Breakdown matching prototype.
+fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let os = &app.snapshot.win32_etw;
+    let va = &os.va_map;
+    let va_ready = os.available_metrics.iter().any(|m| m == "jit_exec_4k_mib");
+    let alloc_label = app
+        .snapshot
+        .allocator_report
+        .as_ref()
+        .map_or("OS / Unknown", |r| r.kind.generic_label());
+
+    let mut y = area.y;
+    let bottom_y = area.y.saturating_add(area.height);
+
+    // Header row with right-aligned Allocator badge + clickable [VA Map / Allocator (v)] button.
+    let w = usize::from(area.width);
+    let left_hdr = " OS Virtual Memory Backing (Layer 1)";
+    let right_hdr = format!("Allocator: {alloc_label}  │   Toggle View (v)  ");
+    let pad = w.saturating_sub(left_hdr.chars().count() + right_hdr.chars().count());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(left_hdr, Theme::bright()),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(format!("Allocator: {alloc_label}  │  "), Theme::dim()),
+            Span::styled(" Toggle View (v) ", Theme::elev()),
+            Span::raw(" "),
+        ]))
+        .style(Theme::bg()),
+        Rect::new(area.x, y, area.width, 1),
+    );
+    y += 1;
+    if y >= bottom_y {
+        return;
+    }
+
+    // 1. Backing Distribution full-width 5-column Table (2 MiB Large / 4 KiB Private / Mapped & Image)
+    let huge = os
+        .target_huge_mib
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| {
+            va_ready.then_some(
+                va.private_rw_2m_mib + va.jit_2m_mib + va.mapped_2m_mib + va.image_2m_mib,
+            )
+        })
+        .unwrap_or(0.0);
+    let priv_4k = os
+        .target_private_ws_mib
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| va_ready.then_some(va.private_rw_4k_mib + va.jit_4k_mib));
+    let shared_4k = os
+        .target_shared_ws_mib
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| va_ready.then_some(va.mapped_4k_mib + va.image_4k_mib))
+        .or_else(|| {
+            os.target_ws_mib
+                .zip(priv_4k)
+                .map(|(ws, p)| (ws - p).max(0.0))
+        });
+
+    if let (Some(p4k), Some(s4k)) = (priv_4k, shared_4k) {
+        let total = (huge + p4k + s4k).max(1e-6);
+        let dist_h = 4u16.min(bottom_y.saturating_sub(y));
+        if dist_h >= 2 {
+            let hdr = Row::new([
+                Cell::from(Line::from(Span::styled(" BACKING TYPE", Theme::dim()))),
+                Cell::from(
+                    Line::from(Span::styled("SIZE", Theme::dim())).alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled("SHARE", Theme::dim())).alignment(Alignment::Right),
+                ),
+                Cell::from(Line::from(Span::styled("  DISTRIBUTION", Theme::dim()))),
+                Cell::from(Line::from(Span::styled("NOTES", Theme::dim()))),
+            ])
+            .height(1);
+
+            let items: [(&str, f64, Color, &str); 3] = [
+                (
+                    "2 MiB Large Pages",
+                    huge,
+                    Theme::GREEN,
+                    "Locked physical huge pages (VirtualAlloc MEM_LARGE_PAGES / IFEO)",
+                ),
+                (
+                    "4 KiB Private WS",
+                    p4k,
+                    Theme::FG,
+                    "Process-private heap & stack (~8 MiB Zen 2 L2 dTLB reach)",
+                ),
+                (
+                    "Mapped / Image Shared",
+                    s4k,
+                    Theme::CYAN,
+                    "PE images, shared sections, and memory-mapped files",
+                ),
+            ];
+            let rows: Vec<Row<'static>> = items
+                .into_iter()
+                .map(|(label, mib, color, note)| {
+                    let pct = ((mib / total) * 100.0).clamp(0.0, 100.0);
+                    let fill = ((pct / 100.0) * 20.0).round().clamp(0.0, 20.0) as usize;
+                    Row::new([
+                        Cell::from(Line::from(Span::styled(
+                            format!(" {label}"),
+                            Theme::bright(),
+                        ))),
+                        Cell::from(
+                            Line::from(Span::styled(format_mib(mib), Style::default().fg(color)))
+                                .alignment(Alignment::Right),
+                        ),
+                        Cell::from(
+                            Line::from(Span::styled(format!("{pct:.1}%"), Theme::dim()))
+                                .alignment(Alignment::Right),
+                        ),
+                        Cell::from(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled("█".repeat(fill), Style::default().fg(color)),
+                            Span::styled("·".repeat(20 - fill), Theme::muted()),
+                        ])),
+                        Cell::from(Line::from(Span::styled(note, Theme::dim()))),
+                    ])
+                })
+                .collect();
+
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Percentage(22),
+                    Constraint::Percentage(11),
+                    Constraint::Percentage(8),
+                    Constraint::Percentage(21),
+                    Constraint::Percentage(38),
+                ],
+            )
+            .header(hdr)
+            .column_spacing(1)
+            .style(Theme::bg());
+            frame.render_widget(table, Rect::new(area.x, y, area.width, dist_h));
+            y += dist_h;
+        }
+    }
+
+    if y < bottom_y {
+        render_h_rule(frame, Rect::new(area.x, y, area.width, 1));
+        y += 1;
+    }
+    if y >= bottom_y {
+        return;
+    }
+
+    // 2. Full-width VA Region Breakdown Table
+    if va_ready {
+        let va_h = 5u16.min(bottom_y.saturating_sub(y));
+        if va_h >= 2 {
+            let hdr = Row::new([
+                Cell::from(Line::from(Span::styled(" VA REGION", Theme::dim()))),
+                Cell::from(
+                    Line::from(Span::styled("2 MiB PAGES", Theme::dim()))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled("4 KiB PAGES", Theme::dim()))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(Line::from(Span::styled("  NOTES", Theme::dim()))),
+            ])
+            .height(1);
+
+            let breakdown = [
+                (
+                    "Private RW",
+                    va.private_rw_2m_mib,
+                    va.private_rw_4k_mib,
+                    "Private heap, thread stacks, and anonymous allocations",
+                ),
+                (
+                    "JIT (Private Exec)",
+                    va.jit_2m_mib,
+                    va.jit_4k_mib,
+                    "Private executable pages (JIT / dynamic code; IFEO cannot back 2 MiB)",
+                ),
+                (
+                    "Mapped",
+                    va.mapped_2m_mib,
+                    va.mapped_4k_mib,
+                    "Memory-mapped files and shared sections",
+                ),
+                (
+                    "Image",
+                    va.image_2m_mib,
+                    va.image_4k_mib,
+                    "Loaded EXE and DLL PE image sections (2 MiB via IFEO LargePageDLLs)",
+                ),
+            ];
+
+            let rows: Vec<Row<'static>> = breakdown
+                .into_iter()
+                .map(|(label, large, small, note)| {
+                    let is_jit = label.starts_with("JIT");
+                    let small_style = if is_jit && small >= 8.0 {
+                        Theme::yellow().add_modifier(Modifier::BOLD)
+                    } else if is_jit && small >= 4.0 {
+                        Theme::cyan()
+                    } else {
+                        Theme::fg_style()
+                    };
+                    Row::new([
+                        Cell::from(Line::from(Span::styled(
+                            format!(" {label}"),
+                            if is_jit && small >= 8.0 {
+                                Theme::yellow().add_modifier(Modifier::BOLD)
+                            } else {
+                                Theme::bright()
+                            },
+                        ))),
+                        Cell::from(
+                            Line::from(Span::styled(
+                                format_mib(large),
+                                if large > 0.0 {
+                                    Theme::green().add_modifier(Modifier::BOLD)
+                                } else {
+                                    Theme::dim()
+                                },
+                            ))
+                            .alignment(Alignment::Right),
+                        ),
+                        Cell::from(
+                            Line::from(Span::styled(format_mib(small), small_style))
+                                .alignment(Alignment::Right),
+                        ),
+                        Cell::from(Line::from(Span::styled(format!("  {note}"), Theme::dim()))),
+                    ])
+                })
+                .collect();
+
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Percentage(22),
+                    Constraint::Percentage(15),
+                    Constraint::Percentage(15),
+                    Constraint::Percentage(48),
+                ],
+            )
+            .header(hdr)
+            .column_spacing(1)
+            .style(Theme::bg());
+            frame.render_widget(table, Rect::new(area.x, y, area.width, va_h));
+            y += va_h;
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                " VA map scan pending or unavailable (press r or wait for next 5s refresh).",
+                Theme::dim(),
+            ))
+            .style(Theme::bg()),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+
+    if y < bottom_y {
+        render_h_rule(frame, Rect::new(area.x, y, area.width, 1));
+        y += 1;
+    }
+
+    // 3. Compact Layer 2 Allocator Summary footer
+    if y < bottom_y {
+        let mut foot = Vec::new();
+        if let Some(report) = &app.snapshot.allocator_report {
+            foot.push(Line::from(vec![
+                Span::styled(" Layer 2 Allocator: ", Theme::dim()),
+                Span::styled(report.kind.generic_label(), Theme::cyan()),
+                Span::styled("  │  ", Theme::muted()),
+                Span::styled(
+                    report.matched_module.as_deref().unwrap_or("OS heap"),
+                    Theme::fg_style(),
+                ),
+                Span::styled("  │  ", Theme::muted()),
+                Span::styled(report.detection_method.clone(), Theme::dim()),
+            ]));
+            if let Some(live) = &report.live {
+                if let Some(reason) = live.reason.as_deref().filter(|s| !s.is_empty()) {
+                    foot.push(Line::from(Span::styled(
+                        format!(" Note: {reason}"),
+                        Theme::dim(),
+                    )));
+                }
+            }
+        } else {
+            foot.push(Line::from(Span::styled(
+                " Layer 2 Allocator: inspecting loaded PE exports...",
+                Theme::dim(),
+            )));
+        }
+        foot.truncate(usize::from(bottom_y.saturating_sub(y)));
+        frame.render_widget(
+            Paragraph::new(foot).style(Theme::bg()),
+            Rect::new(area.x, y, area.width, bottom_y - y),
+        );
+    }
 }
 
 fn push_backing_distribution(rows: &mut Rows, app: &App) {

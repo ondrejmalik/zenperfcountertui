@@ -14,22 +14,26 @@ use std::{
 
 const PAGE_4K: usize = 4096;
 const PAGE_2M: usize = 2 * 1024 * 1024;
-const MAX_REGIONS: usize = 65_536;
-const MAX_PAGE_PROBES: usize = 1_048_576;
-const BATCH_SIZE: usize = 1024;
+const MAX_REGIONS: usize = 262_144;
+const MAX_PAGE_PROBES: usize = 8_388_608;
+const BATCH_SIZE: usize = 4096;
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_PRIVATE: u32 = 0x20000;
 const MEM_MAPPED: u32 = 0x40000;
 const MEM_IMAGE: u32 = 0x1000000;
 
+const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE: u32 = 0x10;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 
-// PSAPI_WORKING_SET_EX_BLOCK: LargePage is bit 23 in the valid layout.
+// PSAPI_WORKING_SET_EX_BLOCK on x64: Valid = bit 0, Shared = bit 15, LargePage = bit 23, Bad = bit 31.
 const WS_VALID: usize = 1;
+const WS_SHARED: usize = 1 << 15;
 const WS_LARGE_PAGE: usize = 1 << 23;
 const WS_BAD: usize = 1 << 31;
 
@@ -256,13 +260,108 @@ pub fn scan_va_map(process: &SafeHandle) -> io::Result<VaMap> {
     ))
 }
 
+/// Observed page-size, protection, and sharing attributes for one loaded PE module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModuleBacking {
+    pub large_page: Option<bool>,
+    pub shared: Option<bool>,
+    pub prot: Option<&'static str>,
+}
+
+fn protect_label(protect: u32) -> Option<&'static str> {
+    match protect & 0xff {
+        PAGE_EXECUTE_READ => Some("RX"),
+        PAGE_EXECUTE_READWRITE => Some("RWX"),
+        PAGE_EXECUTE_WRITECOPY => Some("RXC"),
+        PAGE_EXECUTE => Some("X"),
+        PAGE_READWRITE => Some("RW"),
+        PAGE_READONLY => Some("R"),
+        PAGE_WRITECOPY => Some("WC"),
+        _ => None,
+    }
+}
+
+/// Probes the executable code section (or first committed region) of one loaded
+/// PE module via `VirtualQueryEx` + `K32QueryWorkingSetEx`.
+pub fn query_module_backing(
+    process: &SafeHandle,
+    base_address: usize,
+    size_bytes: u32,
+) -> ModuleBacking {
+    let mut result = ModuleBacking::default();
+    if base_address == 0 || size_bytes == 0 {
+        return result;
+    }
+    let Some(end) = base_address.checked_add(size_bytes as usize) else {
+        return result;
+    };
+    // SAFETY: GetLargePageMinimum takes no arguments and returns a byte size.
+    let supports_2m = unsafe { GetLargePageMinimum() } == PAGE_2M;
+
+    let mut cursor = base_address;
+    let mut probe_addr: Option<usize> = None;
+    let mut fallback_addr: Option<usize> = None;
+    let mut fallback_prot: Option<&'static str> = None;
+    let mut visited = 0usize;
+    while cursor < end && visited < 64 {
+        visited += 1;
+        let Ok(region) = query_region(process, cursor) else {
+            break;
+        };
+        let Some(region_end) = region.base_address.checked_add(region.region_size) else {
+            break;
+        };
+        if region_end <= cursor {
+            break;
+        }
+        if region.state == MEM_COMMIT {
+            let p = region.protect & 0xff;
+            if matches!(
+                p,
+                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY | PAGE_EXECUTE
+            ) {
+                probe_addr = Some(cursor);
+                result.prot = protect_label(region.protect);
+                break;
+            }
+            if fallback_addr.is_none() {
+                fallback_addr = Some(cursor);
+                fallback_prot = protect_label(region.protect);
+            }
+        }
+        cursor = region_end;
+    }
+    let target_addr = match probe_addr {
+        Some(addr) => addr,
+        None => {
+            result.prot = fallback_prot;
+            match fallback_addr {
+                Some(addr) => addr,
+                None => return result,
+            }
+        }
+    };
+    let mut entry = [WorkingSetEntry {
+        virtual_address: target_addr,
+        flags: 0,
+    }];
+    if query_pages(process, &mut entry).is_ok() {
+        let flags = entry[0].flags;
+        if flags & WS_VALID != 0 && flags & WS_BAD == 0 {
+            result.large_page = Some(supports_2m && (flags & WS_LARGE_PAGE != 0));
+            result.shared = Some(flags & WS_SHARED != 0);
+        }
+    }
+    result
+}
+
 fn scan_with(
     bounds: ScanBounds,
     mut region_at: impl FnMut(usize) -> io::Result<MemoryBasicInformation>,
     mut probe: impl FnMut(&mut [WorkingSetEntry]) -> io::Result<()>,
 ) -> VaMap {
     let mut map = VaMap::new(bounds.start);
-    let mut entries = [WorkingSetEntry::default(); BATCH_SIZE];
+    let mut entries = vec![WorkingSetEntry::default(); BATCH_SIZE];
     let mut cursor = bounds.start;
     while cursor < bounds.end {
         if map.regions_visited == bounds.max_regions {

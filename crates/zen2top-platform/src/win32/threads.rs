@@ -136,6 +136,14 @@ impl From<GroupAffinity> for GroupMask {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct ProcessorNumber {
+    group: u16,
+    number: u8,
+    reserved: u8,
+}
+
+#[repr(C)]
 struct PowerThrottlingState {
     version: u32,
     control_mask: u32,
@@ -173,6 +181,7 @@ unsafe extern "system" {
         user: *mut FileTime,
     ) -> i32;
     fn GetThreadGroupAffinity(thread: RawHandle, affinity: *mut GroupAffinity) -> i32;
+    fn GetThreadIdealProcessorEx(thread: RawHandle, ideal: *mut ProcessorNumber) -> i32;
     fn SetThreadGroupAffinity(
         thread: RawHandle,
         affinity: *const GroupAffinity,
@@ -329,6 +338,64 @@ pub struct ThreadSample {
     /// On Windows 11 this is the thread's primary-group affinity, not
     /// necessarily its entire cross-group scheduling eligibility.
     pub affinity: Result<GroupMask, SchedulerError>,
+    /// Ideal processor `(group, number)` reported by `GetThreadIdealProcessorEx`.
+    pub ideal_processor: Option<(u16, u8)>,
+}
+
+/// Process-level working set private bytes and cumulative CPU/elapsed times
+/// read directly from `NtQuerySystemInformation(SystemProcessInformation)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessOsInfo {
+    pub working_set_bytes: u64,
+    pub private_working_set_bytes: u64,
+    pub user_sec: f64,
+    pub sys_sec: f64,
+    pub elapsed_sec: f64,
+}
+
+/// Queries private working set and cumulative user/kernel/elapsed seconds for `pid`.
+pub fn process_os_info(pid: u32) -> io::Result<ProcessOsInfo> {
+    let buffer = query_system_processes()?;
+    let mut bytes = buffer.as_slice();
+    loop {
+        let process = read_process(bytes)?;
+        if process.unique_process_id == pid as usize {
+            let now_100ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_nanos() as u64 / 100 + 116_444_736_000_000_000);
+            let elapsed_sec = now_100ns
+                .and_then(|now| {
+                    u64::try_from(process.create_time)
+                        .ok()
+                        .and_then(|c| now.checked_sub(c))
+                })
+                .map_or(0.0, |ticks| ticks as f64 / 10_000_000.0);
+            return Ok(ProcessOsInfo {
+                working_set_bytes: process.working_set_size as u64,
+                private_working_set_bytes: u64::try_from(process.working_set_private_size)
+                    .unwrap_or(0),
+                user_sec: u64::try_from(process.user_time).unwrap_or(0) as f64 / 10_000_000.0,
+                sys_sec: u64::try_from(process.kernel_time).unwrap_or(0) as f64 / 10_000_000.0,
+                elapsed_sec,
+            });
+        }
+        if process.next_entry_offset == 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "process not found"));
+        }
+        let next = process.next_entry_offset as usize;
+        bytes = bytes.get(next..).ok_or_else(invalid_snapshot)?;
+    }
+}
+
+fn thread_ideal_processor(thread: &SafeHandle) -> Option<(u16, u8)> {
+    let mut num = ProcessorNumber::default();
+    // SAFETY: The borrowed thread handle stays live and `num` is a writable PROCESSOR_NUMBER.
+    if unsafe { GetThreadIdealProcessorEx(thread.as_raw_handle(), &mut num) } != 0 {
+        Some((num.group, num.number))
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -366,9 +433,13 @@ impl ThreadSampler {
             };
             let previous = self.previous.get(&identity);
             let state = ThreadState::from(thread.thread_state);
-            let (affinity, description) = match open_thread(identity, false) {
-                Ok(handle) => (thread_affinity(&handle), thread_description(&handle)),
-                Err(error) => (Err(error), None),
+            let (affinity, description, ideal_processor) = match open_thread(identity, false) {
+                Ok(handle) => (
+                    thread_affinity(&handle),
+                    thread_description(&handle),
+                    thread_ideal_processor(&handle),
+                ),
+                Err(error) => (Err(error), None, None),
             };
             samples.push(ThreadSample {
                 identity,
@@ -385,6 +456,7 @@ impl ThreadSampler {
                 context_switch_delta: previous
                     .map(|old| counters.switches.wrapping_sub(old.switches)),
                 affinity,
+                ideal_processor,
             });
             next.insert(identity, counters);
         }

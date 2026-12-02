@@ -1,6 +1,9 @@
 //! Shared TUI application state, live snapshot container, and keyboard dispatcher.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use zen2top_platform::{
     allocator::AllocatorReport,
     core::{
@@ -356,6 +359,7 @@ pub struct App {
     pub help_scroll: usize,
     pub mem_show_va_map: bool,
     pub thread_sort: ThreadSort,
+    pub last_click: Option<(Instant, u16, u16)>,
 }
 
 impl App {
@@ -414,6 +418,7 @@ impl App {
             help_scroll: 0,
             mem_show_va_map: false,
             thread_sort: ThreadSort::default(),
+            last_click: None,
         }
     }
 
@@ -878,6 +883,358 @@ impl App {
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 self.selected_row = self.selected_row.saturating_sub(1);
+            }
+            _ => {}
+        }
+
+        cmds
+    }
+
+    /// Computes the exact body rectangle matching `ui::draw_ui`.
+    fn body_rect(&self, area: Rect) -> Rect {
+        if area.height < 3 {
+            return Rect::default();
+        }
+        let mut y = area.y + 2;
+        let mut h = area.height - 3;
+        if self.status_banner().is_some() && h > 0 {
+            y += 1;
+            h -= 1;
+        }
+        if self.ccx_open && h >= 6 {
+            let ccx_h = super::chrome::ccx_strip_height(self).min(h.saturating_sub(3));
+            let skip = ccx_h.saturating_add(1).min(h);
+            y += skip;
+            h -= skip;
+        }
+        Rect::new(area.x, y, area.width, h)
+    }
+
+    /// Pure mouse click & scroll handler returning any background worker commands to dispatch.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, area: Rect) -> Vec<WorkerCommand> {
+        let mut cmds = Vec::new();
+        if area.width == 0 || area.height < 3 {
+            return cmds;
+        }
+
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                return self.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            }
+            MouseEventKind::ScrollDown => {
+                return self.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return cmds,
+        }
+
+        let col = mouse.column;
+        let row = mouse.row;
+        let now = Instant::now();
+        let double_click = self.last_click.is_some_and(|(prev_t, prev_c, prev_r)| {
+            prev_r == row
+                && prev_c.abs_diff(col) <= 3
+                && now.saturating_duration_since(prev_t) <= Duration::from_millis(400)
+        });
+        self.last_click = Some((now, col, row));
+
+        // 1. Active modal intercepts mouse clicks first.
+        if self.open_modal.is_some() {
+            if modals::handle_mouse(self, col, row, double_click, area, &mut cmds) {
+                self.invalidate_for_target_commands(&cmds);
+                self.invalidate_for_sampling_commands(&cmds);
+            }
+            return cmds;
+        }
+
+        // 2. Top chrome line 1: target / pack plan / baseline / LIVE-PAUSED toggle.
+        if row == area.y {
+            let rel_x = col.saturating_sub(area.x) as usize;
+            let width = usize::from(area.width);
+            if rel_x + 12 >= width {
+                return self.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+            }
+            // Compute exact X spans matching `chrome::render_top_line_1`.
+            let target_len = match &self.target {
+                TargetState::Waiting { name } => format!("WAITING: {name}").chars().count(),
+                TargetState::Attached { pid, name } => {
+                    name.chars().count() + format!(" ({pid})").chars().count()
+                }
+                TargetState::SystemWide => "SYSTEM-WIDE".len(),
+            };
+            let target_start = " zen2top │ ".chars().count();
+            let target_end = target_start + target_len;
+            let plan_start = target_end + 3;
+            let plan_label =
+                super::chrome::format_plan_top_bar_label(self.pack_plan.as_ref(), self.no_pmu);
+            let plan_end = plan_start + plan_label.chars().count();
+            if (target_start..=target_end).contains(&rel_x) {
+                self.open_process_picker(&mut cmds);
+                return cmds;
+            }
+            if (plan_start..=plan_end).contains(&rel_x) {
+                self.open_modal = Some(ModalKind::PackPicker);
+                self.selected_row = 0;
+                return cmds;
+            }
+            if rel_x > plan_end + 10 {
+                self.open_modal = Some(ModalKind::Baseline);
+                self.baseline_path_input = None;
+                self.baseline_note_editing = false;
+                return cmds;
+            }
+            return cmds;
+        }
+
+        // 3. Top chrome line 2: click any of the 7 tabs, or right side to cycle interval.
+        if row == area.y + 1 {
+            let rel_x = col.saturating_sub(area.x) as usize;
+            let hi_count = self.advisor_high_count();
+            let mut cursor = 1usize; // leading space
+            for (idx, tab) in Tab::ALL.iter().enumerate() {
+                if idx > 0 {
+                    cursor += 2; // "  "
+                }
+                let is_active = *tab == self.active_tab;
+                let mut len = if is_active {
+                    format!("[{}] {}", tab.number(), tab.label())
+                        .chars()
+                        .count()
+                } else {
+                    format!("{} {}", tab.number(), tab.label()).chars().count()
+                };
+                if *tab == Tab::Advisor && hi_count > 0 {
+                    len += format!("({hi_count})").chars().count();
+                }
+                if rel_x >= cursor && rel_x < cursor + len {
+                    self.navigate_tab(*tab, &mut cmds);
+                    return cmds;
+                }
+                cursor += len;
+            }
+            // Right-side status click toggles CCX or cycles interval.
+            if rel_x + 12 >= usize::from(area.width) {
+                cmds.push(self.cycle_interval());
+                self.invalidate_for_sampling_commands(&cmds);
+                return cmds;
+            }
+            return cmds;
+        }
+
+        // 4. Bottom chrome line: primary buttons on left + context hints on right.
+        if row == area.y + area.height - 1 {
+            let rel_x = col.saturating_sub(area.x) as usize;
+            let mut cursor = 1usize;
+            for (idx, (key, label)) in super::chrome::PRIMARY_BOTTOM_ITEMS.iter().enumerate() {
+                if idx > 0 {
+                    cursor += 2;
+                }
+                let len = key.chars().count() + 1 + label.chars().count();
+                if rel_x >= cursor && rel_x < cursor + len {
+                    let ch = match idx {
+                        0 => {
+                            self.navigate_tab(self.active_tab.next(), &mut cmds);
+                            return cmds;
+                        }
+                        1 => 'p',
+                        2 => 'm',
+                        3 => 'b',
+                        4 => 'c',
+                        5 => '?',
+                        _ => 'q',
+                    };
+                    return self.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+                }
+                cursor += len;
+            }
+
+            // Right-side context hint clicks.
+            let hint = super::chrome::bottom_hint(self);
+            let hint_len = hint.chars().count() + 1;
+            let hint_start = usize::from(area.width).saturating_sub(hint_len);
+            if rel_x >= hint_start {
+                let offset = rel_x - hint_start;
+                let mut pos = 0usize;
+                for segment in hint.split(" │ ") {
+                    let seg_len = segment.chars().count();
+                    if offset >= pos && offset <= pos + seg_len {
+                        let key_code = if segment.contains("Toggle VA/JIT") {
+                            Some(KeyCode::Char('v'))
+                        } else if segment.contains("Pause") {
+                            Some(KeyCode::Char(' '))
+                        } else if segment.contains("Detach") {
+                            Some(KeyCode::Char('d'))
+                        } else if segment.contains("Fast Preset") {
+                            Some(KeyCode::Char('M'))
+                        } else if segment.contains("Toggle DLL") {
+                            Some(KeyCode::Enter)
+                        } else if segment.contains("Master IFEO") {
+                            Some(KeyCode::Char('U'))
+                        } else if segment.contains("Sort") {
+                            Some(KeyCode::Char('s'))
+                        } else if segment.contains("Jump") {
+                            Some(KeyCode::Enter)
+                        } else if segment.contains("Affinity") {
+                            Some(KeyCode::Char('a'))
+                        } else if segment.contains("Revert") {
+                            Some(KeyCode::Char('R'))
+                        } else {
+                            None
+                        };
+                        if let Some(code) = key_code {
+                            return self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+                        }
+                        break;
+                    }
+                    pos += seg_len + 3;
+                }
+            }
+            return cmds;
+        }
+
+        // 5. Status banner click (Unlock PMCs / Cancel).
+        if self.status_banner().is_some() && row == area.y + 2 {
+            if self.contention.is_some() {
+                return self.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+            }
+            return self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+
+        // 6. Tab body interactive regions (lists, inline buttons, double-click actions).
+        let body = self.body_rect(area);
+        if row < body.y || row >= body.y.saturating_add(body.height) {
+            return cmds;
+        }
+        let body_y = usize::from(row - body.y);
+        let body_x = usize::from(col.saturating_sub(body.x));
+
+        match self.active_tab {
+            Tab::Tlb => {
+                // Top charts occupy ~36% of body height (min 6) + 1 rule line.
+                let chart_h = if body.height >= 16 {
+                    ((usize::from(body.height) * 36) / 100).clamp(6, 11)
+                } else if body.height >= 10 {
+                    5usize
+                } else {
+                    2usize
+                };
+                let lower_start = if chart_h > 0 { chart_h + 1 } else { 0 };
+                if body_y >= lower_start {
+                    let rel_y = body_y - lower_start;
+                    // Line 0 of lower pane has right-aligned `[Sort: ...]` and `[Toggle Master (U)]`.
+                    if rel_y == 0 {
+                        let w = usize::from(body.width);
+                        if body_x + 20 >= w {
+                            return self
+                                .handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE));
+                        }
+                        if body_x + 36 >= w {
+                            return self
+                                .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+                        }
+                    }
+                    // Header lines above module rows: summary (2 or 3) + divider (1) + table header (1).
+                    let has_jit = self.snapshot.win32_etw.va_map.jit_4k_mib >= 1.0;
+                    let table_rows_start = if has_jit { 5usize } else { 4usize };
+                    if rel_y >= table_rows_start {
+                        let row_in_view = rel_y - table_rows_start;
+                        let visible_h = usize::from(body.height)
+                            .saturating_sub(lower_start + table_rows_start)
+                            .max(1);
+                        let scroll = self
+                            .ifeo
+                            .selected_index()
+                            .saturating_sub(visible_h.saturating_sub(1));
+                        let idx = scroll + row_in_view;
+                        if idx < self.ifeo.module_count() {
+                            self.ifeo.select_index(idx);
+                            if double_click {
+                                return self
+                                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            }
+                        }
+                    }
+                }
+            }
+            Tab::Memory => {
+                if !self.target.is_attached() {
+                    // Detached inline process picker: header at lines 0..5, rows start at line 5.
+                    if body_y >= 5 {
+                        let row_in_view = body_y - 5;
+                        let query = self.filter_text.trim().to_lowercase();
+                        let mut filtered: Vec<_> = self
+                            .processes
+                            .iter()
+                            .filter(|p| {
+                                query.is_empty()
+                                    || p.name.to_lowercase().contains(&query)
+                                    || p.pid.to_string().contains(&query)
+                            })
+                            .collect();
+                        filtered.sort_by_key(|p| {
+                            let m = match self.process_sort {
+                                ProcessSort::Cpu => p.cpu_basis_points.map(u64::from),
+                                ProcessSort::WorkingSet => p.working_set_bytes,
+                                ProcessSort::Name => None,
+                            };
+                            (std::cmp::Reverse(m), p.name.to_lowercase(), p.pid)
+                        });
+                        if let Some(entry) = filtered.get(row_in_view) {
+                            self.process_selected = Some(entry.identity());
+                            if double_click {
+                                return self
+                                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            }
+                        }
+                    } else if body_y == 2 {
+                        return self
+                            .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+                    }
+                } else {
+                    // Attached Memory tab: clicking the Layer header row toggles VA Map (`v`).
+                    let top_h = if body.height >= 16 {
+                        10usize
+                    } else if body.height >= 10 {
+                        7usize
+                    } else {
+                        0usize
+                    };
+                    if top_h > 0 && body_y == top_h + 1 && body_x + 22 >= usize::from(body.width) {
+                        return self
+                            .handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+                    }
+                }
+            }
+            Tab::Advisor => {
+                // Header + divider + column header occupy lines 0..3; findings start at line 3.
+                if body_y >= 3 {
+                    let idx = body_y - 3;
+                    let count = self.snapshot.advisor.findings.len();
+                    if idx < count {
+                        self.selected_row = idx;
+                        if double_click {
+                            return self
+                                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Tab::Threads => {
+                // Header + divider + column header occupy lines 0..3; threads start at line 3.
+                if body_y >= 3 {
+                    let row_in_view = body_y - 3;
+                    let total = self.snapshot.thread_view.rows.len();
+                    if row_in_view < total {
+                        self.selected_row = row_in_view;
+                        if double_click {
+                            return self
+                                .handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+                        }
+                    }
+                } else if body_y == 0 && body_x + 25 >= usize::from(body.width) {
+                    return self.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+                }
             }
             _ => {}
         }

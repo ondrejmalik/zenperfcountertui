@@ -211,9 +211,13 @@ pub struct LiveWin32Sampler {
     ws_mib: Option<f64>,
     peak_ws_mib: Option<f64>,
     private_ws_mib: Option<f64>,
+    shared_ws_mib: Option<f64>,
     commit_mib: Option<f64>,
     peak_commit_mib: Option<f64>,
     page_faults_total: Option<u64>,
+    target_user_sec: Option<f64>,
+    target_sys_sec: Option<f64>,
+    target_elapsed_sec: Option<f64>,
     io_read_bytes: f64,
     io_read_ops: f64,
     io_write_bytes: f64,
@@ -258,9 +262,13 @@ impl LiveWin32Sampler {
             ws_mib: None,
             peak_ws_mib: None,
             private_ws_mib: None,
+            shared_ws_mib: None,
             commit_mib: None,
             peak_commit_mib: None,
             page_faults_total: None,
+            target_user_sec: None,
+            target_sys_sec: None,
+            target_elapsed_sec: None,
             io_read_bytes: 0.0,
             io_read_ops: 0.0,
             io_write_bytes: 0.0,
@@ -365,7 +373,6 @@ impl LiveWin32Sampler {
                 self.peak_ws_mib
                     .map_or(mem.peak_ws_mib, |old| old.max(mem.peak_ws_mib)),
             );
-            self.private_ws_mib = Some(mem.private_mib);
             self.commit_mib = Some(mem.commit_mib);
             self.peak_commit_mib = Some(
                 self.peak_commit_mib
@@ -383,6 +390,20 @@ impl LiveWin32Sampler {
                     self.soft_fault_intervals += 1;
                 }
             }
+        }
+        if let Ok(os_info) = crate::win32::threads::process_os_info(target.pid) {
+            let total_ws_mib = self
+                .ws_mib
+                .unwrap_or(os_info.working_set_bytes as f64 / MIB);
+            if self.ws_mib.is_none() {
+                self.ws_mib = Some(total_ws_mib);
+            }
+            let priv_ws_mib = (os_info.private_working_set_bytes as f64 / MIB).min(total_ws_mib);
+            self.private_ws_mib = Some(priv_ws_mib);
+            self.shared_ws_mib = Some((total_ws_mib - priv_ws_mib).max(0.0));
+            self.target_user_sec = Some(os_info.user_sec);
+            self.target_sys_sec = Some(os_info.sys_sec);
+            self.target_elapsed_sec = Some(os_info.elapsed_sec);
         }
     }
 
@@ -677,9 +698,13 @@ impl LiveWin32Sampler {
             win32.ecoqos_active = self.ecoqos_active;
             win32.target_ws_mib = self.ws_mib;
             win32.target_private_ws_mib = self.private_ws_mib;
+            win32.target_shared_ws_mib = self.shared_ws_mib;
             win32.target_commit_mib = self.commit_mib;
             win32.target_peak_commit_mib = self.peak_commit_mib;
             win32.target_page_faults_total = self.page_faults_total;
+            win32.target_user_sec = self.target_user_sec;
+            win32.target_sys_sec = self.target_sys_sec;
+            win32.target_elapsed_sec = self.target_elapsed_sec;
 
             if let Some(va) = &self.va_snapshot {
                 win32.va_map = va.va_map.clone();
@@ -2034,7 +2059,6 @@ mod native {
     pub(super) struct TargetMemoryDetail {
         pub ws_mib: f64,
         pub peak_ws_mib: f64,
-        pub private_mib: f64,
         pub commit_mib: f64,
         pub peak_commit_mib: f64,
         pub page_fault_count: u32,
@@ -2047,7 +2071,6 @@ mod native {
         Some(TargetMemoryDetail {
             ws_mib: mem.working_set_bytes as f64 / MIB,
             peak_ws_mib: mem.peak_working_set_bytes as f64 / MIB,
-            private_mib: mem.private_bytes as f64 / MIB,
             commit_mib: mem.pagefile_usage_bytes as f64 / MIB,
             peak_commit_mib: mem.peak_pagefile_usage_bytes as f64 / MIB,
             page_fault_count: mem.page_fault_count,

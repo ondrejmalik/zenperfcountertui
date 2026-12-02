@@ -29,7 +29,7 @@ use std::{
 use anyhow::Context;
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, Event, KeyEventKind},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -130,7 +130,8 @@ impl TerminalGuard {
         let restore = RestoreOnDrop::new(restore_terminal_best_effort as fn());
 
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, Hide).context("enter alternate terminal screen")?;
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide)
+            .context("enter alternate terminal screen")?;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend).context("initialize ratatui terminal")?;
         terminal.clear().context("clear terminal screen")?;
@@ -181,7 +182,7 @@ fn restore_terminal_best_effort() {
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = execute!(stdout, DisableMouseCapture, Show, LeaveAlternateScreen);
         let _ = stdout.flush();
     }
 }
@@ -409,6 +410,15 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                             }
                         }
                         for cmd in app.handle_key(key) {
+                            let _ = cmd_tx.send(cmd);
+                        }
+                        dirty = true;
+                    }
+                    Event::Mouse(mouse) => {
+                        let size = guard.terminal.size().context("read terminal viewport")?;
+                        let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                        let cmds = app.handle_mouse(mouse, area);
+                        for cmd in cmds {
                             let _ = cmd_tx.send(cmd);
                         }
                         dirty = true;
@@ -1372,6 +1382,12 @@ impl WorkerState {
                         .then(|| format!("{}+0x{offset:X}", module.name.to_string_lossy()))
                 })
             });
+            let current_cpu = sample.ideal_processor.and_then(|(group, proc_idx)| {
+                self.topology
+                    .group_cpu_to_logical
+                    .get(&(group, proc_idx))
+                    .and_then(|&id| u32::try_from(id).ok())
+            });
             view.rows.push(tab_threads::ThreadRow {
                 identity: sample.identity,
                 cpu_pct: elapsed
@@ -1387,6 +1403,8 @@ impl WorkerState {
                 affinity,
                 affinity_error,
                 smt_eligible: affinity.and_then(|mask| smt_eligible(&self.topology, mask)),
+                current_cpu,
+                base_priority: sample.base_priority,
             });
         }
         view.rows
