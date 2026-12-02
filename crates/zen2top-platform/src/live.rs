@@ -2281,6 +2281,7 @@ mod tests {
                 "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,500000,50000,100000,40000\n".into(),
             ),
             interval_sec,
+            interval_ms: None,
         }
     }
 

@@ -530,7 +530,8 @@ pub fn ccx_strip_height(app: &App) -> u16 {
         return 2;
     }
     let ccx_rows = app.snapshot.ccx_summary.len().max(1);
-    (ccx_rows + 1).clamp(3, 5) as u16
+    let smt_rows = app.snapshot.smt_pairs.len().min(8);
+    (ccx_rows.max(smt_rows) + 1).clamp(3, 9) as u16
 }
 
 /// Renders the global CCX0 vs CCX1 + physical-core SMT sibling strip above any active tab.
@@ -605,44 +606,85 @@ pub fn render_ccx_strip(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    // Build right SMT sibling lines.
-    let mut right_lines = vec![Line::styled(" CCX / SMT Strip  IPC(C0%)", Theme::bright())];
-    if app.snapshot.smt_pairs.is_empty() {
-        right_lines.push(Line::styled(" SMT sibling counters N/A", Theme::dim()));
+    // Build right SMT sibling stack: cores stacked vertically under each other
+    // with every `│` / `⇄` separator aligned on the exact same vertical column.
+    const SIB_W: usize = 11;
+    const PREFIX_W: usize = 10; // " CCX0 P0  " = 10 chars
+    const ROW_W: usize = PREFIX_W + SIB_W + 3 + SIB_W; // 35 chars total
+
+    let right_w = if area.width >= 96 {
+        usize::from(area.width.saturating_sub(50u16.min(area.width / 2) + 1))
     } else {
-        let fmt_sib = |ipc: Option<f64>, c0: Option<f64>| -> Span<'static> {
-            if c0.is_some_and(|v| v.is_finite() && v < SMT_IDLE_C0_PCT) {
-                Span::styled("idle", Theme::muted())
+        usize::from(area.width)
+    };
+    // Center the `│` column inside the right pane.
+    let center_pad = right_w.saturating_sub(ROW_W) / 2;
+    let pad_str = " ".repeat(center_pad);
+
+    let mut right_lines = vec![Line::from(vec![
+        Span::styled(pad_str.clone(), Theme::bg()),
+        Span::styled(" CCX / SMT Strip", Theme::bright()),
+        Span::styled("  T0 ", Theme::dim()),
+        Span::styled(" │ ", Theme::muted()),
+        Span::styled(format!("{:<SIB_W$}", "T1 IPC(C0%)"), Theme::dim()),
+    ])];
+
+    if app.snapshot.smt_pairs.is_empty() {
+        right_lines.push(Line::styled(
+            format!("{pad_str} SMT sibling counters N/A"),
+            Theme::dim(),
+        ));
+    } else {
+        let fmt_sib = |ipc: Option<f64>, c0: Option<f64>, right_align: bool| -> Span<'static> {
+            let (raw, style) = if c0.is_some_and(|v| v.is_finite() && v < SMT_IDLE_C0_PCT) {
+                ("idle".to_string(), Theme::muted())
             } else {
                 let ipc_s = fmt_opt(ipc, 2, "");
-                let c0_s = fmt_opt(c0, 0, "%");
+                let c0_s = c0
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                    .map_or_else(|| "N/A".to_string(), |x| format!("{x:>2.0}%"));
                 let st = ipc
                     .filter(|v| *v >= 1.25)
                     .map_or_else(Theme::fg_style, |_| Theme::green());
-                Span::styled(format!("{ipc_s}({c0_s})"), st)
-            }
+                (format!("{ipc_s}({c0_s})"), st)
+            };
+            let aligned = if right_align {
+                format!("{raw:>SIB_W$}")
+            } else {
+                format!("{raw:<SIB_W$}")
+            };
+            Span::styled(aligned, style)
         };
-        let per_row = (app.snapshot.smt_pairs.len().div_ceil(2)).max(1);
-        for chunk in app.snapshot.smt_pairs.chunks(per_row) {
-            let mut spans = vec![Span::styled(" ", Theme::bg())];
-            for (idx, pair) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    spans.push(Span::styled("  ", Theme::bg()));
-                }
-                let sep = if pair.state == SmtPairState::BothActive {
-                    Span::styled("⇄", Theme::yellow().add_modifier(Modifier::BOLD))
-                } else {
-                    Span::styled("│", Theme::muted())
-                };
-                spans.push(Span::styled(
-                    format!("P{} ", pair.core_index),
-                    Theme::bright(),
-                ));
-                spans.push(fmt_sib(pair.ipc_a, pair.c0_a));
-                spans.push(sep);
-                spans.push(fmt_sib(pair.ipc_b, pair.c0_b));
-            }
-            right_lines.push(Line::from(spans));
+
+        let ccx_count = app.snapshot.ccx_summary.len().max(1);
+        let cores_per_ccx = app.snapshot.smt_pairs.len().div_ceil(ccx_count).max(1);
+
+        for (idx, pair) in app.snapshot.smt_pairs.iter().enumerate() {
+            let ccx_label = if idx % cores_per_ccx == 0 {
+                let ccx_idx = idx / cores_per_ccx;
+                let ccx_id = app
+                    .snapshot
+                    .ccx_summary
+                    .get(ccx_idx)
+                    .map_or(ccx_idx, |c| c.ccx_id);
+                format!(" CCX{ccx_id} ")
+            } else {
+                "      ".to_string()
+            };
+            let core_tag = format!("P{:<2} ", pair.core_index);
+            let sep = if pair.state == SmtPairState::BothActive {
+                Span::styled(" ⇄ ", Theme::yellow().add_modifier(Modifier::BOLD))
+            } else {
+                Span::styled(" │ ", Theme::muted())
+            };
+            right_lines.push(Line::from(vec![
+                Span::styled(pad_str.clone(), Theme::bg()),
+                Span::styled(ccx_label, Theme::dim()),
+                Span::styled(core_tag, Theme::bright()),
+                fmt_sib(pair.ipc_a, pair.c0_a, true),
+                sep,
+                fmt_sib(pair.ipc_b, pair.c0_b, false),
+            ]));
         }
     }
 

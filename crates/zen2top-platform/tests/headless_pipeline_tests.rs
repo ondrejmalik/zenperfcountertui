@@ -119,6 +119,7 @@ ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=
             raw_csv_core: Some(core_csv.to_string()),
             raw_csv_l3: Some(l3_csv.to_string()),
             interval_sec: 1,
+            interval_ms: None,
         })
         .collect();
     let mut coord = PmuCoordinator::new(QueuePmuBackend {
@@ -202,6 +203,7 @@ fn sample(t: u64, interval: u64, core: Option<&str>, l3: Option<&str>) -> PmuSam
     PmuSample {
         timestamp_ms: t,
         interval_sec: interval,
+        interval_ms: None,
         raw_csv_core: core.map(str::to_owned),
         raw_csv_l3: l3.map(str::to_owned),
     }

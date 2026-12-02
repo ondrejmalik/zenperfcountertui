@@ -13,6 +13,21 @@ pub struct PmuSample {
     pub raw_csv_core: Option<String>,
     pub raw_csv_l3: Option<String>,
     pub interval_sec: u64,
+    /// Exact millisecond interval when sub-second polling (e.g. 500 ms) is used.
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+}
+
+impl PmuSample {
+    pub fn effective_interval_ms(&self) -> u64 {
+        self.interval_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or_else(|| self.interval_sec.saturating_mul(1000))
+    }
+
+    pub fn effective_interval_sec(&self) -> f64 {
+        self.effective_interval_ms() as f64 / 1000.0
+    }
 }
 
 /// Supported short-duration diagnostic burst profiles.

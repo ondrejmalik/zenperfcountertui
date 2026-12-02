@@ -79,6 +79,7 @@ pub struct UprofBackend {
     config: CollectorConfig,
     options: CsvSampleOptions,
     interval_sec: u64,
+    log_interval_ms: u64,
     requested_duration_sec: Option<u64>,
     completed_bounded: bool,
     active: bool,
@@ -125,6 +126,7 @@ impl UprofBackend {
             config,
             options,
             interval_sec,
+            log_interval_ms: interval_sec * 1000,
             requested_duration_sec: None,
             completed_bounded: false,
             active: false,
@@ -136,6 +138,17 @@ impl UprofBackend {
         })
     }
 
+    /// Enables faster sub-second live polling (e.g. 500 ms) for interactive TUI mode.
+    pub fn with_live_interval_ms(mut self, interval_ms: u64) -> Result<Self> {
+        ensure!(
+            matches!(interval_ms, 500 | 1000 | 2000 | 5000),
+            "PCM live interval_ms must be 500, 1000, 2000, or 5000"
+        );
+        self.log_interval_ms = interval_ms;
+        self.options.interval_sec = interval_ms as f64 / 1000.0;
+        Ok(self)
+    }
+
     /// Configures a single bounded capture duration (used by `--headless --duration <sec>`)
     /// so all requested intervals are collected contiguously in one `AMDuProfPcm` run.
     pub fn with_capture_duration(mut self, duration_sec: u64) -> Self {
@@ -144,6 +157,11 @@ impl UprofBackend {
     }
 
     fn effective_run_duration(&self) -> u64 {
+        if self.requested_duration_sec.is_none() && self.log_interval_ms == 500 {
+            // A 2-second run at 500 ms log interval produces 3-4 full contiguous
+            // half-second intervals so the live TUI can stream smoothly at 2 Hz.
+            return 2;
+        }
         collection_duration_for(self.interval_sec, self.requested_duration_sec)
     }
 
@@ -201,7 +219,7 @@ impl UprofBackend {
             self.executable.clone()
         };
         let mut command = Command::new(executable);
-        command.args(cli_args_with_duration(self.interval_sec, run_duration)?);
+        command.args(cli_args_with_ms(self.log_interval_ms, run_duration)?);
         self.run = Some(OwnedRun::spawn(command, dir, run_duration)?);
         Ok(())
     }
@@ -229,15 +247,16 @@ impl UprofBackend {
         if !status.success() || busy_diagnostic(&diagnostic) || access_diagnostic(&diagnostic) {
             return Err(collection_error(status, &diagnostic));
         }
+        let min_elapsed = Duration::from_millis(self.log_interval_ms);
         ensure!(
-            completed.duration_since(run.started) >= Duration::from_secs(self.interval_sec),
+            completed.duration_since(run.started) >= min_elapsed,
             "PCM child exited before the requested sampling interval"
         );
         let run_duration = run.duration_sec;
-        let report = read_reports(
+        let report = read_reports_ms(
             &run.dir.0,
             &self.options,
-            self.interval_sec,
+            self.log_interval_ms,
             run_duration,
             &self.config,
         )?;
@@ -250,7 +269,7 @@ impl UprofBackend {
         ensure!(
             sample_end
                 .checked_duration_since(run.started)
-                .is_some_and(|elapsed| elapsed >= Duration::from_secs(self.interval_sec)),
+                .is_some_and(|elapsed| elapsed >= min_elapsed),
             "PCM sample precedes its requested sampling window"
         );
         // Anchor this contiguous single-run batch at the real completion clock.
@@ -262,7 +281,7 @@ impl UprofBackend {
             .epoch_ms
             .checked_add(elapsed)
             .context("PCM clock overflow")?;
-        let interval_ms = self.interval_sec * 1000;
+        let interval_ms = self.log_interval_ms;
         let sample_count =
             u64::try_from(report.samples.len()).context("PCM sample count exceeds u64")?;
         let batch_span_ms = sample_count
@@ -284,6 +303,7 @@ impl UprofBackend {
                 raw_csv_core: Some(item.core_csv),
                 raw_csv_l3: Some(item.l3_csv),
                 interval_sec: self.interval_sec,
+                interval_ms: Some(interval_ms),
             });
         }
         if self.requested_duration_sec.is_some() {
@@ -380,15 +400,22 @@ impl Drop for UprofBackend {
 // with spaces or commas in the parent directory.
 #[cfg(test)]
 fn cli_args(interval_sec: u64) -> Result<Vec<OsString>> {
-    cli_args_with_duration(interval_sec, collection_duration(interval_sec))
-}
-
-fn cli_args_with_duration(interval_sec: u64, duration_sec: u64) -> Result<Vec<OsString>> {
     ensure!(
         matches!(interval_sec, 1 | 2 | 5),
         "unsupported PCM interval"
     );
-    ensure!(duration_sec >= interval_sec, "unsupported PCM duration");
+    cli_args_with_ms(interval_sec * 1000, collection_duration(interval_sec))
+}
+
+fn cli_args_with_ms(interval_ms: u64, duration_sec: u64) -> Result<Vec<OsString>> {
+    ensure!(
+        matches!(interval_ms, 500 | 1000 | 2000 | 5000),
+        "unsupported PCM interval"
+    );
+    ensure!(
+        duration_sec.saturating_mul(1000) >= interval_ms,
+        "unsupported PCM duration"
+    );
     Ok([
         "collect".into(),
         "--config".into(),
@@ -396,7 +423,7 @@ fn cli_args_with_duration(interval_sec: u64, duration_sec: u64) -> Result<Vec<Os
         "-d".into(),
         duration_sec.to_string().into(),
         "-I".into(),
-        (interval_sec * 1000).to_string().into(),
+        interval_ms.to_string().into(),
         "-T".into(),
         "--drop-first-sample".into(),
         "0".into(),
@@ -1012,10 +1039,27 @@ struct ReportBatch {
     tail_ms: u64,
 }
 
+#[cfg(test)]
 fn read_reports(
     directory: &Path,
     options: &CsvSampleOptions,
     interval_sec: u64,
+    expected_duration_sec: u64,
+    config: &CollectorConfig,
+) -> Result<ReportBatch> {
+    read_reports_ms(
+        directory,
+        options,
+        interval_sec * 1000,
+        expected_duration_sec,
+        config,
+    )
+}
+
+fn read_reports_ms(
+    directory: &Path,
+    options: &CsvSampleOptions,
+    nominal_ms: u64,
     expected_duration_sec: u64,
     config: &CollectorConfig,
 ) -> Result<ReportBatch> {
@@ -1043,7 +1087,6 @@ fn read_reports(
     let interval_ms = profile["log_interval_ms"]
         .as_u64()
         .context("PCM session missing actual log interval")?;
-    let nominal_ms = interval_sec * 1000;
     let mux_period_ms = session["predefined_values"]["event_sets_per_pmu"]["core"]
         .as_u64()
         .zip(session["predefined_values"]["mux_intervals_per_pmu"]["core"].as_u64())

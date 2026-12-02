@@ -412,7 +412,7 @@ impl App {
             filter_text: String::new(),
             help_tab: 1,
             help_scroll: 0,
-            mem_show_va_map: true,
+            mem_show_va_map: false,
             thread_sort: ThreadSort::default(),
         }
     }
@@ -761,6 +761,16 @@ impl App {
             return cmds;
         }
 
+        // Inline filter text entry on Tab 4 intercepts typing before global single-key hotkeys.
+        if self.active_tab == Tab::Memory
+            && !self.target.is_attached()
+            && self.process_filter_active
+            && tab_memory::handle_key(self, key, &mut cmds)
+        {
+            self.invalidate_for_target_commands(&cmds);
+            return cmds;
+        }
+
         // Global navigation and primary chrome hotkeys (docs/ARCHITECTURE_RULES.md §6).
         match key.code {
             KeyCode::Char('q') => {
@@ -854,6 +864,7 @@ impl App {
             Tab::Profiler => tab_profiler::handle_key(self, key, &mut cmds),
         };
         if consumed {
+            self.invalidate_for_target_commands(&cmds);
             return cmds;
         }
 

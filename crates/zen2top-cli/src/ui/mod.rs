@@ -953,7 +953,15 @@ impl WorkerState {
             interval_sec: self.interval_sec as f64,
             topology: ccx_topology,
         };
-        match UprofBackend::new(uprof_exe, &plan, options, self.interval_sec) {
+        let backend_result = UprofBackend::new(uprof_exe, &plan, options, self.interval_sec)
+            .and_then(|backend| {
+                if self.interval_sec == 1 {
+                    backend.with_live_interval_ms(500)
+                } else {
+                    Ok(backend)
+                }
+            });
+        match backend_result {
             Ok(backend) => {
                 let mut coordinator = PmuCoordinator::new(backend);
                 let result = coordinator.start();
@@ -1187,10 +1195,9 @@ impl WorkerState {
     }
 
     fn observe_baseline_sample(&mut self, sample: &PmuSample, affinity: Option<u64>) {
-        let Some(start_ms) = sample
-            .timestamp_ms
-            .checked_sub(sample.interval_sec.saturating_mul(1000))
-        else {
+        let interval_ms = sample.effective_interval_ms();
+        let interval_sec = sample.effective_interval_sec();
+        let Some(start_ms) = sample.timestamp_ms.checked_sub(interval_ms) else {
             self.reset_baseline_window("invalid PMU timestamp");
             return;
         };
@@ -1214,7 +1221,7 @@ impl WorkerState {
             let options = CsvSampleOptions {
                 affinity_mask: affinity,
                 base_mhz: self.config.base_mhz,
-                interval_sec: sample.interval_sec as f64,
+                interval_sec,
                 topology,
             };
             let core = parse_report_core_csv(
@@ -1228,7 +1235,7 @@ impl WorkerState {
             let counters = raw_baseline_sample(&core, l3.as_ref(), &options)?;
             let snapshot = BaselineSnapshot {
                 name: "live".into(),
-                elapsed_sec: sample.interval_sec as f64,
+                elapsed_sec: interval_sec,
                 sample_count: 1,
                 target_name: self.target_name.clone(),
                 affinity_mask: affinity,
@@ -1880,7 +1887,11 @@ fn telemetry_worker_loop(
             }
         }
 
-        let target_interval = Duration::from_secs(state.interval_sec.max(1));
+        let target_interval = if state.interval_sec == 1 {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(state.interval_sec.max(1))
+        };
         if interval_started.elapsed() < target_interval {
             continue;
         }
@@ -1912,7 +1923,7 @@ fn telemetry_worker_loop(
 
         let sampled_os = sampler.sample_interval(state.retained_target.as_ref(), elapsed);
         if let Some(target) = state.retained_target.as_ref() {
-            if state.sample_count % 3 == 0 {
+            if state.sample_count % 4 == 0 {
                 sampler.refresh_va_map(target);
             }
         }
@@ -1921,24 +1932,23 @@ fn telemetry_worker_loop(
         if let Some(sample) = state.recovery_sample.take() {
             pending_pmu.push_front(sample);
         }
-        if !pending_pmu.is_empty() {
-            let batch_count = pending_pmu.len();
-            let mut idx = 0usize;
-            while let Some(sample) = pending_pmu.pop_front() {
-                idx += 1;
+        // Pace queued batch samples at 1 per tick (2 Hz at 500ms) for smooth continuous
+        // live motion; drain any excess backlog beyond 4 samples so display stays real-time.
+        while pending_pmu.len() > 4 {
+            if let Some(sample) = pending_pmu.pop_front() {
                 state.observe_baseline_sample(&sample, win32_result.affinity_mask);
-                state.sample_count += 1;
-                if idx == batch_count {
-                    state.elapsed_sec += elapsed.as_secs_f64();
-                }
-                let snapshot =
-                    build_live_snapshot(&mut state, win32_result.clone(), Some(sample), false);
-                if !state.flush_critical_events(&event_tx) {
-                    break;
-                }
-                if state.critical_events.is_empty() {
-                    let _ = event_tx.try_send(WorkerEvent::Snapshot(Box::new(snapshot)));
-                }
+            }
+        }
+        if let Some(sample) = pending_pmu.pop_front() {
+            state.observe_baseline_sample(&sample, win32_result.affinity_mask);
+            state.sample_count += 1;
+            state.elapsed_sec += elapsed.as_secs_f64();
+            let snapshot = build_live_snapshot(&mut state, win32_result, Some(sample), false);
+            if !state.flush_critical_events(&event_tx) {
+                break;
+            }
+            if state.critical_events.is_empty() {
+                let _ = event_tx.try_send(WorkerEvent::Snapshot(Box::new(snapshot)));
             }
         } else if sampled_os {
             state.sample_count += 1;
@@ -2182,7 +2192,7 @@ fn build_live_snapshot(
     }
 
     if let (Some(sample), Some(topo)) = (pmu, state.topology.ccx_topology.as_ref()) {
-        let interval_sec = sample.interval_sec.max(1) as f64;
+        let interval_sec = sample.effective_interval_sec().max(0.1);
         let opts = CsvSampleOptions {
             affinity_mask: win32.affinity_mask,
             base_mhz: state.config.base_mhz,
@@ -2800,6 +2810,7 @@ mod tests {
         PmuSample {
             timestamp_ms,
             interval_sec,
+            interval_ms: None,
             raw_csv_core: Some(core.into()),
             raw_csv_l3: optional.then(|| {
                 "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,100,10,200,20\n1,900,90,900,90".into()
@@ -3145,6 +3156,7 @@ mod tests {
             raw_csv_core: Some("fixture sample".into()),
             raw_csv_l3: None,
             interval_sec: 1,
+            interval_ms: None,
         };
         state.record_pmc_recovery_sample(sample.clone(), "Sample acquired");
         assert!(!state.pmc_locked);

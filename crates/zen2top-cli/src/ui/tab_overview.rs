@@ -70,6 +70,7 @@ struct StallRow {
 #[derive(Clone)]
 struct UarchRow {
     name: &'static str,
+    short: &'static str,
     unit: &'static str,
     live: Option<f64>,
     avg: Option<f64>,
@@ -248,6 +249,7 @@ fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Uarch
         };
         rows.push(UarchRow {
             name: "Serialized Locks",
+            short: "Lock",
             unit: "MPKI",
             live,
             avg: cum.and_then(|r| r.locks_serial_mpki),
@@ -265,6 +267,7 @@ fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Uarch
         let splits = mpki_of(c, CounterId::MisalAccess, c.misal_access);
         rows.push(UarchRow {
             name: "STLF Interlocks",
+            short: "STLF",
             unit: "MPKI",
             live: stlf,
             avg: cum.and_then(|r| r.stlf_interlock_mpki),
@@ -282,6 +285,7 @@ fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Uarch
         });
         rows.push(UarchRow {
             name: "Cache-Line Splits",
+            short: "Split",
             unit: "MPKI",
             live: splits,
             avg: cum.and_then(|r| r.misal_access_mpki),
@@ -312,6 +316,7 @@ fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Uarch
         let base_leg = base_oc.map(|v| (100.0 - v).clamp(0.0, 100.0));
         rows.push(UarchRow {
             name: "Legacy Decode %",
+            short: "Leg",
             unit: "%",
             live: legacy_pct,
             avg: avg_leg,
@@ -329,6 +334,7 @@ fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Uarch
         });
         rows.push(UarchRow {
             name: "Op-Cache Hit %",
+            short: "OpC",
             unit: "%",
             live: opcache_pct,
             avg: avg_oc,
@@ -597,6 +603,44 @@ fn render_graphs(
     }
 }
 
+fn bar_segment(width: usize, label: &str, bg: Color, fg: Color) -> Span<'static> {
+    if width == 0 {
+        return Span::raw("");
+    }
+    let style = Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD);
+    let label_len = label.chars().count();
+    let text = if !label.is_empty() && label_len + 2 <= width {
+        let left_pad = (width - label_len) / 2;
+        let right_pad = width - label_len - left_pad;
+        format!("{}{label}{}", " ".repeat(left_pad), " ".repeat(right_pad))
+    } else if !label.is_empty() && label_len <= width {
+        let right_pad = width - label_len;
+        format!("{label}{}", " ".repeat(right_pad))
+    } else {
+        " ".repeat(width)
+    };
+    Span::styled(text, style)
+}
+
+fn hatched_segment(width: usize, label: &str, fg: Color, bg: Color) -> Span<'static> {
+    if width == 0 {
+        return Span::raw("");
+    }
+    let style = Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD);
+    let label_len = label.chars().count();
+    let text = if !label.is_empty() && label_len + 4 <= width {
+        let left_pad = (width - label_len - 2) / 2;
+        let right_pad = width - label_len - 2 - left_pad;
+        format!("{} {label} {}", "▒".repeat(left_pad), "▒".repeat(right_pad))
+    } else if !label.is_empty() && label_len <= width {
+        let right_pad = width - label_len;
+        format!("{label}{}", "▒".repeat(right_pad))
+    } else {
+        "▒".repeat(width)
+    };
+    Span::styled(text, style)
+}
+
 fn render_cpi_stack(
     frame: &mut Frame,
     mut area: Rect,
@@ -745,7 +789,7 @@ fn render_cpi_stack(
         }
     };
 
-    // Track 1: Actual CPI + │ marker + hatched OoO/MLP overlap
+    // Track 1: Actual CPI (with embedded "Actual X.XX" label) + │ marker + hatched OoO/MLP overlap
     let actual_cells = to_cells(actual.unwrap_or(0.0));
     let modeled_cells = to_cells(modeled.unwrap_or(0.0));
     let ooo_cells = if complete && modeled_cells > actual_cells {
@@ -754,15 +798,35 @@ fn render_cpi_stack(
         0
     };
     let actual_val_str = actual.map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));
+    let actual_bar_label = match actual {
+        Some(v) if actual_cells >= 13 => format!("Actual {v:.2}"),
+        Some(v) if actual_cells >= 5 => format!("{v:.2}"),
+        _ => String::new(),
+    };
     let mut actual_spans = vec![
         Span::styled(format!(" Actual  {actual_val_str:>6} "), Theme::dim()),
-        Span::styled("█".repeat(actual_cells), Theme::bright()),
+        bar_segment(
+            actual_cells,
+            &actual_bar_label,
+            Color::Rgb(205, 214, 224),
+            Theme::BG,
+        ),
     ];
     if actual_cells > 0 {
         actual_spans.push(Span::styled("│", Theme::bright()));
     }
     if ooo_cells > 0 {
-        actual_spans.push(Span::styled("▒".repeat(ooo_cells), Theme::muted()));
+        let ooo_label = match hidden {
+            Some(h) if ooo_cells >= 15 => format!("OoO/MLP +{h:.2}"),
+            Some(h) if ooo_cells >= 6 => format!("+{h:.2}"),
+            _ => String::new(),
+        };
+        actual_spans.push(hatched_segment(
+            ooo_cells,
+            &ooo_label,
+            Theme::CYAN,
+            Color::Rgb(20, 38, 46),
+        ));
     }
     let used_actual = actual_cells + usize::from(actual_cells > 0) + ooo_cells;
     let pad_actual = (bar_w + 1).saturating_sub(used_actual);
@@ -774,59 +838,108 @@ fn render_cpi_stack(
     }
     text_line(frame, take(&mut area, 1), Line::from(actual_spans));
 
-    // Track 2: Modeled per-tier colored segments (Flush left, MLP right)
-    let modeled_val_str = modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}"));
-    let mut mod_spans = vec![Span::styled(
-        format!(" Modeled {modeled_val_str:>6} "),
-        Theme::dim(),
-    )];
+    // Track 2: Modeled per-tier colored segments with embedded names + percentages (Flush left, MLP right)
     let ordered: Vec<&StallRow> = flush_rows.into_iter().chain(mlp_rows).collect();
     let total_mod = ordered.iter().filter_map(|r| r.cpi).sum::<f64>();
-    let mut drawn = 0usize;
-    if total_mod > 0.0 && modeled_cells > 0 {
-        // Largest-remainder rounding so segment widths sum cleanly to `modeled_cells`.
-        let raw: Vec<f64> = ordered
-            .iter()
-            .map(|r| (r.cpi.unwrap_or(0.0) / total_mod) * modeled_cells as f64)
-            .collect();
-        let mut widths: Vec<usize> = raw.iter().map(|w| w.floor() as usize).collect();
-        let mut rem = modeled_cells.saturating_sub(widths.iter().sum());
-        let mut order: Vec<(usize, f64)> = raw
-            .iter()
-            .enumerate()
-            .map(|(i, w)| (i, w - widths[i] as f64))
-            .collect();
-        order.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (i, _) in order {
-            if rem == 0 {
-                break;
-            }
-            widths[i] += 1;
-            rem -= 1;
+    if ordered.is_empty() && !has_any_tier {
+        // Free-Base fallback: show L3 Hit% vs Miss% bar when no stall packs are active.
+        let hit_pct = observed(app.snapshot.l3_hit_pct);
+        let hit_str = hit_pct.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%"));
+        let mut l3_spans = vec![Span::styled(
+            format!(" L3 Hit  {hit_str:>6} "),
+            Theme::dim(),
+        )];
+        if let Some(hit) = hit_pct {
+            let miss = (100.0 - hit).clamp(0.0, 100.0);
+            let hit_w = ((hit / 100.0) * bar_w as f64).round() as usize;
+            let miss_w = bar_w.saturating_sub(hit_w);
+            let hit_lbl = if hit_w >= 14 {
+                format!("L3 Hit {hit:.1}%")
+            } else if hit_w >= 6 {
+                format!("{hit:.0}%")
+            } else {
+                String::new()
+            };
+            let miss_lbl = if miss_w >= 12 {
+                format!("Miss {miss:.1}%")
+            } else if miss_w >= 5 {
+                format!("{miss:.0}%")
+            } else {
+                String::new()
+            };
+            l3_spans.push(bar_segment(hit_w, &hit_lbl, Theme::GREEN, Theme::BG));
+            l3_spans.push(bar_segment(miss_w, &miss_lbl, Theme::YELLOW, Theme::BG));
+        } else {
+            l3_spans.push(Span::styled(
+                " Press 'm' to enable CPI stall packs",
+                Theme::dim(),
+            ));
         }
-        for (idx, (row, w)) in ordered.iter().zip(widths).enumerate() {
-            if w == 0 {
-                continue;
+        text_line(frame, take(&mut area, 1), Line::from(l3_spans));
+    } else {
+        let modeled_val_str = modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}"));
+        let mut mod_spans = vec![Span::styled(
+            format!(" Modeled {modeled_val_str:>6} "),
+            Theme::dim(),
+        )];
+        let mut drawn = 0usize;
+        if total_mod > 0.0 && modeled_cells > 0 {
+            // Largest-remainder rounding so segment widths sum cleanly to `modeled_cells`.
+            let raw: Vec<f64> = ordered
+                .iter()
+                .map(|r| (r.cpi.unwrap_or(0.0) / total_mod) * modeled_cells as f64)
+                .collect();
+            let mut widths: Vec<usize> = raw.iter().map(|w| w.floor() as usize).collect();
+            let mut rem = modeled_cells.saturating_sub(widths.iter().sum());
+            let mut order: Vec<(usize, f64)> = raw
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i, w - widths[i] as f64))
+                .collect();
+            order.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (i, _) in order {
+                if rem == 0 {
+                    break;
+                }
+                widths[i] += 1;
+                rem -= 1;
             }
-            if idx > 0 && ordered[idx - 1].is_flush != row.is_flush && drawn < bar_w {
-                mod_spans.push(Span::styled(" ", Theme::bg()));
-                drawn += 1;
+            for (idx, (row, w)) in ordered.iter().zip(widths).enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                if idx > 0 && ordered[idx - 1].is_flush != row.is_flush && drawn < bar_w {
+                    mod_spans.push(Span::styled(" ", Theme::bg()));
+                    drawn += 1;
+                }
+                let pct = ((row.cpi.unwrap_or(0.0) / total_mod) * 100.0).round() as u32;
+                let full_lbl = format!("{} {pct}%", row.short);
+                let pct_lbl = format!("{pct}%");
+                let seg_lbl = if w >= full_lbl.len() + 2 {
+                    full_lbl
+                } else if w > row.short.len() {
+                    row.short.to_string()
+                } else if w >= pct_lbl.len() {
+                    pct_lbl
+                } else {
+                    String::new()
+                };
+                mod_spans.push(bar_segment(w, &seg_lbl, row.color, Theme::BG));
+                drawn += w;
             }
-            mod_spans.push(Span::styled("█".repeat(w), Style::default().fg(row.color)));
-            drawn += w;
         }
+        let pad_mod = (bar_w + 1).saturating_sub(drawn);
+        if pad_mod > 0 {
+            mod_spans.push(Span::raw(" ".repeat(pad_mod)));
+        }
+        mod_spans.push(Span::styled(" Flush ", Theme::cyan()));
+        mod_spans.push(Span::styled(format!("{flush_cpi:.2}"), Theme::fg_style()));
+        mod_spans.push(Span::styled(" │ MLP ", Theme::yellow()));
+        mod_spans.push(Span::styled(format!("{mlp_cpi:.2}"), Theme::fg_style()));
+        text_line(frame, take(&mut area, 1), Line::from(mod_spans));
     }
-    let pad_mod = (bar_w + 1).saturating_sub(drawn);
-    if pad_mod > 0 {
-        mod_spans.push(Span::raw(" ".repeat(pad_mod)));
-    }
-    mod_spans.push(Span::styled(" Flush ", Theme::cyan()));
-    mod_spans.push(Span::styled(format!("{flush_cpi:.2}"), Theme::fg_style()));
-    mod_spans.push(Span::styled(" │ MLP ", Theme::yellow()));
-    mod_spans.push(Span::styled(format!("{mlp_cpi:.2}"), Theme::fg_style()));
-    text_line(frame, take(&mut area, 1), Line::from(mod_spans));
 
-    // Optional Track 3: Scale-matched hatched overlapping uArch bounds
+    // Optional Track 3: Scale-matched hatched overlapping uArch bounds with embedded short names
     let active_bounds: Vec<&UarchRow> = uarch_rows
         .iter()
         .filter(|r| r.bound_cpi.is_some_and(|v| v > 0.0005))
@@ -838,9 +951,16 @@ fn render_cpi_stack(
             let w = to_cells(r.bound_cpi.unwrap_or(0.0)).max(1);
             let clipped = w.min(bar_w.saturating_sub(used));
             if clipped > 0 {
-                spans.push(Span::styled(
-                    "▒".repeat(clipped),
-                    Style::default().fg(r.color),
+                let lbl = if clipped >= r.short.len() {
+                    r.short
+                } else {
+                    ""
+                };
+                spans.push(hatched_segment(
+                    clipped,
+                    lbl,
+                    r.color,
+                    Color::Rgb(24, 28, 36),
                 ));
                 used += clipped;
             }
@@ -856,7 +976,7 @@ fn render_cpi_stack(
         text_line(frame, take(&mut area, 1), Line::from(spans));
     }
 
-    // Optional Track 4: Op-Cache vs Legacy Decode bar
+    // Optional Track 4: Op-Cache vs Legacy Decode bar with embedded labels
     if has_decode && area.height > 0 {
         if let Some(op_row) = uarch_rows.iter().find(|r| r.name == "Op-Cache Hit %") {
             if let Some(op_pct) = op_row.live {
@@ -868,10 +988,28 @@ fn render_cpi_stack(
                 } else {
                     Theme::ORANGE
                 };
+                let op_lbl = if op_w >= 16 {
+                    format!("Op-Cache {op_pct:.1}%")
+                } else if op_w >= 9 {
+                    format!("OpC {op_pct:.0}%")
+                } else if op_w >= 4 {
+                    format!("{op_pct:.0}%")
+                } else {
+                    String::new()
+                };
+                let leg_lbl = if leg_w >= 14 {
+                    format!("Legacy {leg_pct:.1}%")
+                } else if leg_w >= 9 {
+                    format!("Leg {leg_pct:.0}%")
+                } else if leg_w >= 4 {
+                    format!("{leg_pct:.0}%")
+                } else {
+                    String::new()
+                };
                 let spans = vec![
                     Span::styled(format!(" Decode  {op_pct:>5.1}% "), Theme::dim()),
-                    Span::styled("█".repeat(op_w), Theme::green()),
-                    Span::styled("█".repeat(leg_w), Style::default().fg(leg_color)),
+                    bar_segment(op_w, &op_lbl, Theme::GREEN, Theme::BG),
+                    bar_segment(leg_w, &leg_lbl, leg_color, Theme::BG),
                     Span::styled(
                         format!("  OpC {op_pct:.1}% │ Leg {leg_pct:.1}%"),
                         Theme::dim(),
@@ -1279,24 +1417,63 @@ mod tests {
             .position(|row| row.starts_with(" Actual "))
             .unwrap();
         let modeled_row = actual_row + 1;
-        let a = text[actual_row].matches('█').count();
-        let m = text[modeled_row].matches('█').count();
-        assert!(a > 0 && m.abs_diff(a * 2) <= 2);
+        assert!(
+            text[actual_row].contains("Actual 1.00"),
+            "{}",
+            text[actual_row]
+        );
+        assert!(
+            text[actual_row].contains("OoO/MLP +1.00"),
+            "{}",
+            text[actual_row]
+        );
+        assert!(
+            text[modeled_row].contains("DRAM 75%"),
+            "{}",
+            text[modeled_row]
+        );
+        assert!(
+            text[modeled_row].contains("Br 25%"),
+            "{}",
+            text[modeled_row]
+        );
+        let a = (0..buf.area.width)
+            .filter(|&x| buf[(x, actual_row as u16)].bg == Color::Rgb(205, 214, 224))
+            .count();
+        let m = (0..buf.area.width)
+            .filter(|&x| {
+                let bg = buf[(x, modeled_row as u16)].bg;
+                bg == Theme::ORANGE || bg == Theme::RED
+            })
+            .count();
+        assert!(a > 0 && m.abs_diff(a * 2) <= 2, "a={a} m={m}");
     }
 
     #[test]
     fn global_ccx_toggle_renders_above_tabs_and_preserves_no_pmu() {
         let mut app = app();
-        app.snapshot.smt_pairs = vec![SmtPair {
-            core_index: 3,
-            cpu_a: 6,
-            cpu_b: 7,
-            c0_a: Some(88.0),
-            c0_b: Some(16.0),
-            ipc_a: Some(1.42),
-            ipc_b: Some(0.8),
-            state: SmtPairState::BothActive,
-        }];
+        app.snapshot.smt_pairs = vec![
+            SmtPair {
+                core_index: 3,
+                cpu_a: 6,
+                cpu_b: 7,
+                c0_a: Some(88.0),
+                c0_b: Some(16.0),
+                ipc_a: Some(1.42),
+                ipc_b: Some(0.8),
+                state: SmtPairState::BothActive,
+            },
+            SmtPair {
+                core_index: 4,
+                cpu_a: 8,
+                cpu_b: 9,
+                c0_a: Some(0.5),
+                c0_b: Some(40.0),
+                ipc_a: Some(0.0),
+                ipc_b: Some(1.10),
+                state: SmtPairState::SingleThread,
+            },
+        ];
         app.snapshot.ccx_summary.push(CcxSummary {
             ccx_id: 1,
             cpu_count: 6,
@@ -1307,10 +1484,25 @@ mod tests {
         let off = rows(&render_buf(&app, 120, 28)).join("\n");
         assert!(!off.contains("CCX / SMT Strip"));
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-        let on = rows(&render_buf(&app, 120, 28)).join("\n");
-        assert!(on.contains("CCX / SMT Strip"));
-        assert!(on.contains("CCX1"));
-        assert!(on.contains("P3 1.42(88%)⇄0.80(16%)"));
+        let on_rows = rows(&render_buf(&app, 120, 28));
+        let on = on_rows.join("\n");
+        assert!(on.contains("CCX / SMT Strip"), "{on}");
+        assert!(on.contains("CCX1"), "{on}");
+        let p3_line = on_rows.iter().find(|r| r.contains("P3 ")).unwrap();
+        let p4_line = on_rows.iter().find(|r| r.contains("P4 ")).unwrap();
+        assert!(p3_line.contains("1.42(88%) ⇄ 0.80(16%)"), "{p3_line}");
+        assert!(p4_line.contains("idle │ 1.10(40%)"), "{p4_line}");
+        let p3_sep_col = p3_line.chars().position(|c| c == '⇄').unwrap();
+        let p4_sep_col = p4_line
+            .char_indices()
+            .filter(|(_, c)| *c == '│')
+            .map(|(byte_idx, _)| p4_line[..byte_idx].chars().count())
+            .next_back()
+            .unwrap();
+        assert_eq!(
+            p3_sep_col, p4_sep_col,
+            "SMT separators must align vertically"
+        );
         render_buf(&app, 40, 8);
     }
 }

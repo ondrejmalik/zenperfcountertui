@@ -147,6 +147,7 @@ impl PmuBackend for MockPmuBackend {
             raw_csv_core: Some("core,0,1.25".to_string()),
             raw_csv_l3: None,
             interval_sec: 1,
+            interval_ms: None,
         }))
     }
 }
