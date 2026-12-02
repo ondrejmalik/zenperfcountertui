@@ -177,6 +177,9 @@ pub struct LiveSnapshot {
     pub advisor: DiagnosticReport,
     pub baseline_diff: Option<BaselineDiff>,
     pub raw_cumulative: RawCumulativeCounters,
+    pub pmu_sample_count: u64,
+    pub pmu_elapsed_sec: f64,
+    pub baseline_pin_ready: bool,
     #[cfg(windows)]
     pub thread_view: tab_threads::ThreadView,
 }
@@ -198,6 +201,16 @@ pub enum WorkerCommand {
     },
     DetachTarget,
     ResetWindow,
+    PinBaseline {
+        note: String,
+    },
+    StartTimedBaseline {
+        seconds: u64,
+        note: String,
+    },
+    CancelTimedBaseline,
+    LoadBaseline(std::path::PathBuf),
+    ClearBaseline,
     RefreshProcesses,
     RefreshIfeo {
         target: tab_tlb::IfeoTarget,
@@ -239,6 +252,9 @@ pub enum WorkerEvent {
     },
     Processes(Vec<ProcessEntry>),
     Contention(PmcContentionReport),
+    BaselineChanged(Option<Box<BaselineSnapshot>>),
+    BaselineCaptureProgress(Option<u64>),
+    BaselineMeasurementReset,
     StatusNotice(String),
 }
 
@@ -281,6 +297,9 @@ pub struct App {
     pub contention: Option<PmcContentionReport>,
     pub eviction_prompt: Option<EvictionPromptState>,
     pub timed_capture_remaining_sec: Option<u64>,
+    pub baseline_path_input: Option<String>,
+    pub baseline_note: String,
+    pub baseline_note_editing: bool,
     pub burst_remaining: Option<(String, u64)>,
     pub snapshot: LiveSnapshot,
     pub history: MetricHistory,
@@ -327,6 +346,9 @@ impl App {
             contention: None,
             eviction_prompt: None,
             timed_capture_remaining_sec: None,
+            baseline_path_input: None,
+            baseline_note: String::new(),
+            baseline_note_editing: false,
             burst_remaining: None,
             snapshot: LiveSnapshot::default(),
             history: MetricHistory::new(HISTORY_CAPACITY),
@@ -481,6 +503,20 @@ impl App {
                 self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
                 self.contention = Some(report);
             }
+            WorkerEvent::BaselineChanged(baseline) => {
+                self.active_baseline = baseline.map(|baseline| *baseline);
+                self.snapshot.baseline_diff = None;
+            }
+            WorkerEvent::BaselineCaptureProgress(remaining) => {
+                self.timed_capture_remaining_sec = remaining;
+            }
+            WorkerEvent::BaselineMeasurementReset => {
+                self.snapshot.raw_cumulative = RawCumulativeCounters::default();
+                self.snapshot.pmu_sample_count = 0;
+                self.snapshot.pmu_elapsed_sec = 0.0;
+                self.snapshot.baseline_pin_ready = false;
+                self.snapshot.baseline_diff = None;
+            }
             WorkerEvent::StatusNotice(msg) => {
                 self.status_message = Some(msg);
             }
@@ -627,6 +663,8 @@ impl App {
             }
             KeyCode::Char('b') => {
                 self.open_modal = Some(ModalKind::Baseline);
+                self.baseline_path_input = None;
+                self.baseline_note_editing = false;
                 return cmds;
             }
             KeyCode::Char('c') => {

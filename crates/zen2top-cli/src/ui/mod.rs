@@ -12,16 +12,17 @@ pub mod tab_threads;
 pub mod tab_tlb;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Once,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context;
@@ -41,12 +42,13 @@ use zen2top_platform::{
     allocator::{AllocatorInspector, Layer1AllocatorInspector},
     core::{
         baseline::{
-            compare_baselines, deserialize_baseline_json, BaselineSnapshot, RawCumulativeCounters,
+            compare_baselines, deserialize_baseline_json, serialize_baseline_json,
+            BaselineSnapshot, RawCumulativeCounters,
         },
         config::{parse_config, Zen2Config},
         csv_parser::{
-            checked_raw_count, parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CoreCounters,
-            CounterId, CsvSampleOptions,
+            checked_raw_count, parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CounterId,
+            CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv,
         },
         diagnostics::{DiagnosticEngine, DiagnosticInput, TierCpiSummary},
         metrics::{aggregate_smt_pairs, compute_core_metrics, summarize_ccx},
@@ -398,6 +400,337 @@ fn spawn_telemetry_worker(
     thread::spawn(move || telemetry_worker_loop(cfg, cmd_rx, event_tx))
 }
 
+#[derive(Default)]
+struct BaselineWindow {
+    snapshot: Option<BaselineSnapshot>,
+    last_end_ms: Option<u64>,
+}
+
+impl BaselineWindow {
+    fn push(
+        &mut self,
+        sample: &BaselineSnapshot,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            end_ms > start_ms && self.last_end_ms.is_none_or(|end| start_ms >= end),
+            "PMU interval overlaps or runs backwards"
+        );
+        anyhow::ensure!(sample.is_measured(), "invalid measurement");
+        let next = if let Some(previous) = &self.snapshot {
+            anyhow::ensure!(
+                previous.same_cpu_scope(sample)
+                    && previous.target_name == sample.target_name
+                    && previous.enabled_packs == sample.enabled_packs
+                    && previous.mux_groups == sample.mux_groups
+                    && previous.core_pmc_slots == sample.core_pmc_slots
+                    && previous.ifeo_summary == sample.ifeo_summary
+                    && previous.counters.base_mhz == sample.counters.base_mhz,
+                "measurement scope changed"
+            );
+            let mut next = previous.clone();
+            merge_raw_baseline(&mut next.counters, &sample.counters)?;
+            next.sample_count = next
+                .sample_count
+                .checked_add(sample.sample_count)
+                .context("sample count overflow")?;
+            next.elapsed_sec += sample.elapsed_sec;
+            anyhow::ensure!(next.is_measured(), "cumulative PMU evidence is invalid");
+            next
+        } else {
+            sample.clone()
+        };
+        self.snapshot = Some(next);
+        self.last_end_ms = Some(end_ms);
+        Ok(())
+    }
+}
+
+struct TimedBaseline {
+    seconds: u64,
+    not_before_ms: u64,
+    started: Instant,
+    timeout: Duration,
+    window: BaselineWindow,
+    note: String,
+}
+
+impl TimedBaseline {
+    fn new(seconds: u64, interval: u64, note: String) -> Self {
+        Self {
+            seconds,
+            not_before_ms: epoch_ms(),
+            started: Instant::now(),
+            // Bounded allowance for the first complete sample and backend gaps.
+            timeout: Duration::from_secs(seconds + 2 * interval + 10),
+            window: BaselineWindow::default(),
+            note,
+        }
+    }
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn baseline_timestamp(seconds: u64) -> String {
+    // Gregorian UTC, using 400-year cycles so even an unusual clock cannot
+    // cause an unbounded year-by-year conversion.
+    let mut days = seconds / 86_400;
+    let cycles = days / 146_097;
+    let mut year = 1970 + cycles * 400;
+    days %= 146_097;
+    let leap = |year: u64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    while days >= 365 + u64::from(leap(year)) {
+        days -= 365 + u64::from(leap(year));
+        year += 1;
+    }
+    let mut month = 1;
+    for len in [
+        31,
+        28 + u64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ] {
+        if days < len {
+            break;
+        }
+        days -= len;
+        month += 1;
+    }
+    let day = days + 1;
+    let hour = seconds / 3600 % 24;
+    let minute = seconds / 60 % 60;
+    let second = seconds % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn persist_baseline(
+    directory: &Path,
+    mut snapshot: BaselineSnapshot,
+) -> anyhow::Result<(BaselineSnapshot, PathBuf)> {
+    anyhow::ensure!(snapshot.is_measured(), "cannot persist unmeasured baseline");
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    snapshot.timestamp_utc = baseline_timestamp(timestamp.as_secs());
+    let slug: String = snapshot
+        .target_name
+        .as_deref()
+        .unwrap_or("system-wide")
+        .chars()
+        .take(48)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    fs::create_dir_all(directory)?;
+    for suffix in 0..100 {
+        let filename = format!("{}_{slug}_{suffix}.json", timestamp.as_millis());
+        snapshot.name = filename.clone();
+        let data = serialize_baseline_json(&snapshot)?;
+        let path = directory.join(filename);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(data.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                return Ok((snapshot, path));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("could not allocate a unique baseline filename")
+}
+
+fn load_baseline_file(path: &Path) -> anyhow::Result<BaselineSnapshot> {
+    // Baselines are small JSON files. Do not follow an interactive device
+    // or allocate memory without a bound when a user supplies a path.
+    const LIMIT: u64 = 1024 * 1024;
+    let metadata = fs::metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= LIMIT,
+        "expected a regular baseline JSON file of at most 1 MiB"
+    );
+    let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    anyhow::ensure!(file.metadata()?.is_file(), "not a regular baseline file");
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    anyhow::ensure!(text.len() as u64 <= LIMIT, "baseline JSON exceeds 1 MiB");
+    deserialize_baseline_json(&text)
+}
+
+fn raw_baseline_sample(
+    core: &ParsedCoreCsv,
+    l3: Option<&ParsedL3Csv>,
+    opts: &CsvSampleOptions,
+) -> anyhow::Result<RawCumulativeCounters> {
+    let ids: BTreeSet<_> = core.per_cpu.iter().map(|row| row.cpu_id).collect();
+    let expected: BTreeSet<_> = opts
+        .topology
+        .cpu_ids()
+        .filter(|&id| {
+            opts.affinity_mask
+                .is_none_or(|mask| id < 64 && mask & (1u64 << id) != 0)
+        })
+        .collect();
+    anyhow::ensure!(
+        !ids.is_empty() && ids == expected,
+        "incomplete PMU logical CPU coverage"
+    );
+    let mut raw = RawCumulativeCounters {
+        cpu_ids: ids,
+        base_mhz: opts.base_mhz,
+        ..RawCumulativeCounters::default()
+    };
+    let counters = &core.total.counters;
+    macro_rules! copy_counter {
+        ($source:expr, $id:ident, $field:ident) => {
+            if $source.has_counter(CounterId::$id) {
+                raw.$field = checked_raw_count($source.$field)?;
+                raw.present.insert(stringify!($field).to_string());
+            }
+        };
+    }
+    copy_counter!(counters, Inst, inst);
+    copy_counter!(counters, Aperf, aperf);
+    copy_counter!(counters, Mperf, mperf);
+    copy_counter!(counters, Cycles, cycles);
+    copy_counter!(counters, RetUops, ret_uops);
+    copy_counter!(counters, DcDemL3, dc_dem_l3);
+    copy_counter!(counters, DcDemDram, dc_dem_dram);
+    copy_counter!(counters, DcHwpfL3, dc_hwpf_l3);
+    copy_counter!(counters, DcHwpfDram, dc_hwpf_dram);
+    copy_counter!(counters, L1DcMiss, l1_dc_miss);
+    copy_counter!(counters, L2DcMiss, l2_dc_miss);
+    copy_counter!(counters, L1IcMiss, l1_ic_miss);
+    copy_counter!(counters, L2IcMiss, l2_ic_miss);
+    copy_counter!(counters, L2PfL3, l2_pf_l3);
+    copy_counter!(counters, L2PfDram, l2_pf_dram);
+    copy_counter!(counters, Branches, branches);
+    copy_counter!(counters, BranchMiss, branch_miss);
+    copy_counter!(counters, L1ItlbHit, l1_itlb_hit);
+    copy_counter!(counters, L1ItlbMissL2Hit, l1_itlb_miss_l2_hit);
+    copy_counter!(counters, L2ItlbMiss, l2_itlb_miss);
+    copy_counter!(counters, L1DtlbMissL2Hit, l1_dtlb_miss_l2_hit);
+    copy_counter!(counters, L2DtlbMiss, l2_dtlb_miss);
+    copy_counter!(counters, DcCrossCcx, dc_cross_ccx);
+    copy_counter!(counters, LocksSerial, locks_serial);
+    copy_counter!(counters, DecUops, dec_uops);
+    copy_counter!(counters, OcUops, oc_uops);
+    copy_counter!(counters, StlfInterlock, stlf_interlock);
+    copy_counter!(counters, MisalAccess, misal_access);
+    // CCX uncore counters cover the whole CCX. Never compare a subset's
+    // core denominator against a full CCX or include an unrelated CCX.
+    if let Some(l3) = l3 {
+        let ccxs: BTreeSet<_> = core.per_cpu.iter().map(|row| row.ccx_id).collect();
+        let full = opts
+            .topology
+            .cpu_ids()
+            .filter(|id| {
+                opts.topology
+                    .ccx_for_cpu(*id)
+                    .is_some_and(|ccx| ccxs.contains(&ccx))
+            })
+            .all(|id| expected.contains(&id));
+        let mut rows = l3.per_ccx.iter().filter(|row| ccxs.contains(&row.ccx_id));
+        if full && rows.clone().count() == ccxs.len() {
+            if let Some(first) = rows.next() {
+                let mut total = first.clone();
+                for row in rows {
+                    total.add_assign(row);
+                }
+                copy_counter!(total, L3Access, l3_access);
+                copy_counter!(total, L3Miss, l3_miss);
+                copy_counter!(total, L3Lat, l3_lat);
+                copy_counter!(total, L3Mtype, l3_mtype);
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn merge_raw_baseline(
+    dst: &mut RawCumulativeCounters,
+    src: &RawCumulativeCounters,
+) -> anyhow::Result<()> {
+    // A counter absent from any constituent interval is unavailable for the
+    // entire window. Clear it permanently instead of presenting partial totals.
+    macro_rules! merge_counter {
+        ($field:ident) => {
+            if dst.has(stringify!($field)) && src.has(stringify!($field)) {
+                let sum = dst
+                    .$field
+                    .checked_add(src.$field)
+                    .context("raw counter overflow")?;
+                checked_raw_count(sum as f64)?;
+                dst.$field = sum;
+            } else {
+                dst.present.remove(stringify!($field));
+                dst.$field = 0;
+            }
+        };
+    }
+    merge_counter!(inst);
+    merge_counter!(aperf);
+    merge_counter!(mperf);
+    merge_counter!(cycles);
+    merge_counter!(ret_uops);
+    merge_counter!(dc_dem_l3);
+    merge_counter!(dc_dem_dram);
+    merge_counter!(dc_hwpf_l3);
+    merge_counter!(dc_hwpf_dram);
+    merge_counter!(l1_dc_miss);
+    merge_counter!(l2_dc_miss);
+    merge_counter!(l1_ic_miss);
+    merge_counter!(l2_ic_miss);
+    merge_counter!(l2_pf_l3);
+    merge_counter!(l2_pf_dram);
+    merge_counter!(branches);
+    merge_counter!(branch_miss);
+    merge_counter!(l1_itlb_hit);
+    merge_counter!(l1_itlb_miss_l2_hit);
+    merge_counter!(l2_itlb_miss);
+    merge_counter!(l1_dtlb_miss_l2_hit);
+    merge_counter!(l2_dtlb_miss);
+    merge_counter!(dc_cross_ccx);
+    merge_counter!(locks_serial);
+    merge_counter!(dec_uops);
+    merge_counter!(oc_uops);
+    merge_counter!(stlf_interlock);
+    merge_counter!(misal_access);
+    merge_counter!(l3_access);
+    merge_counter!(l3_miss);
+    merge_counter!(l3_lat);
+    merge_counter!(l3_mtype);
+    Ok(())
+}
+
 struct WorkerState {
     config: Zen2Config,
     topology: DiscoveredTopology,
@@ -422,17 +755,17 @@ struct WorkerState {
     #[cfg(windows)]
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
-    cumulative: RawCumulativeCounters,
+    baseline_window: BaselineWindow,
+    timed_baseline: Option<TimedBaseline>,
+    baseline_not_before_ms: u64,
+    baseline_ifeo_summary: String,
+    baseline_directory: PathBuf,
     sample_count: u64,
     elapsed_sec: f64,
 }
 
 impl WorkerState {
     fn new(cfg: WorkerConfig) -> Self {
-        let cumulative = RawCumulativeCounters {
-            base_mhz: cfg.config.base_mhz,
-            ..RawCumulativeCounters::default()
-        };
         Self {
             config: cfg.config,
             topology: cfg.topology,
@@ -457,7 +790,11 @@ impl WorkerState {
             #[cfg(windows)]
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
-            cumulative,
+            baseline_window: BaselineWindow::default(),
+            timed_baseline: None,
+            baseline_not_before_ms: epoch_ms(),
+            baseline_ifeo_summary: "Not applicable (system-wide)".into(),
+            baseline_directory: PathBuf::from("baselines"),
             sample_count: 0,
             elapsed_sec: 0.0,
         }
@@ -531,8 +868,200 @@ impl WorkerState {
     fn reset_window(&mut self) {
         self.sample_count = 0;
         self.elapsed_sec = 0.0;
-        self.cumulative = RawCumulativeCounters::default();
-        self.cumulative.base_mhz = self.config.base_mhz;
+        self.reset_baseline_window("measurement window reset");
+    }
+
+    fn reset_baseline_window(&mut self, reason: &str) {
+        if self.baseline_window.snapshot.is_some() {
+            self.critical_events
+                .push_back(WorkerEvent::BaselineMeasurementReset);
+        }
+        self.baseline_window = BaselineWindow::default();
+        self.baseline_not_before_ms = epoch_ms();
+        self.cancel_timed_baseline(reason);
+    }
+
+    fn baseline_notice(&mut self, notice: impl Into<String>) {
+        self.critical_events
+            .push_back(WorkerEvent::StatusNotice(notice.into()));
+    }
+
+    fn cancel_timed_baseline(&mut self, reason: &str) {
+        if self.timed_baseline.take().is_some() {
+            self.critical_events
+                .push_back(WorkerEvent::BaselineCaptureProgress(None));
+            self.baseline_notice(format!("Timed baseline cancelled: {reason}."));
+        }
+    }
+
+    fn replace_baseline(&mut self, baseline: Option<BaselineSnapshot>) {
+        self.baseline = baseline;
+        self.critical_events.push_back(WorkerEvent::BaselineChanged(
+            self.baseline.clone().map(Box::new),
+        ));
+    }
+
+    fn save_baseline(&mut self, snapshot: BaselineSnapshot) {
+        match persist_baseline(&self.baseline_directory, snapshot) {
+            Ok((snapshot, path)) => {
+                self.replace_baseline(Some(snapshot));
+                self.baseline_notice(format!("Pinned and saved {}", path.display()));
+            }
+            Err(error) => self.baseline_notice(format!("Baseline save failed: {error:#}")),
+        }
+    }
+
+    fn pin_baseline(&mut self, note: String) {
+        let Some(mut snapshot) = self.baseline_window.snapshot.clone() else {
+            self.baseline_notice("Cannot pin: no measured PMU window.");
+            return;
+        };
+        if self.no_pmu || !snapshot.is_measured() {
+            self.baseline_notice("Cannot pin: no valid measured PMU window.");
+            return;
+        }
+        snapshot.note = note;
+        self.cancel_timed_baseline("pinning current session");
+        self.save_baseline(snapshot);
+    }
+
+    fn start_timed_baseline(&mut self, seconds: u64, note: String) {
+        if !matches!(seconds, 15 | 30)
+            || self.no_pmu
+            || self.paused
+            || self.coordinator.is_none()
+            || self.waiting_target.is_some()
+        {
+            self.baseline_notice(
+                "Timed baseline needs live PMU sampling and a resolved target (15s or 30s).",
+            );
+            return;
+        }
+        self.cancel_timed_baseline("replaced by a new capture");
+        self.timed_baseline = Some(TimedBaseline::new(seconds, self.interval_sec, note));
+        self.critical_events
+            .push_back(WorkerEvent::BaselineCaptureProgress(Some(seconds)));
+        self.baseline_notice(format!("Capturing {seconds}s of measured PMU intervals."));
+    }
+
+    fn check_timed_baseline_timeout(&mut self) {
+        if self
+            .timed_baseline
+            .as_ref()
+            .is_some_and(|capture| capture.started.elapsed() >= capture.timeout)
+        {
+            self.cancel_timed_baseline("not enough measured PMU intervals before timeout");
+        }
+    }
+
+    fn observe_baseline_sample(&mut self, sample: &PmuSample, affinity: Option<u64>) {
+        let Some(start_ms) = sample
+            .timestamp_ms
+            .checked_sub(sample.interval_sec.saturating_mul(1000))
+        else {
+            self.reset_baseline_window("invalid PMU timestamp");
+            return;
+        };
+        if start_ms < self.baseline_not_before_ms {
+            return;
+        }
+        if self.waiting_target.is_some() {
+            return;
+        }
+        let result = (|| -> anyhow::Result<BaselineSnapshot> {
+            anyhow::ensure!(
+                !self.no_pmu && sample.interval_sec == self.interval_sec,
+                "PMU interval or plan changed"
+            );
+            let topology = self
+                .topology
+                .ccx_topology
+                .clone()
+                .context("missing CPU topology")?;
+            let plan = pack_core_pmcs(&self.enabled_packs)?;
+            let options = CsvSampleOptions {
+                affinity_mask: affinity,
+                base_mhz: self.config.base_mhz,
+                interval_sec: sample.interval_sec as f64,
+                topology,
+            };
+            let core = parse_report_core_csv(
+                sample.raw_csv_core.as_deref().context("missing core CSV")?,
+                &options,
+            )?;
+            let l3 = sample
+                .raw_csv_l3
+                .as_deref()
+                .and_then(|csv| parse_report_l3_csv(csv, core.total.eff_ghz).ok());
+            let counters = raw_baseline_sample(&core, l3.as_ref(), &options)?;
+            let snapshot = BaselineSnapshot {
+                name: "live".into(),
+                elapsed_sec: sample.interval_sec as f64,
+                sample_count: 1,
+                target_name: self.target_name.clone(),
+                affinity_mask: affinity,
+                enabled_packs: plan.effective_packs,
+                core_pmc_slots: plan.core_slots,
+                mux_groups: plan.mux_groups,
+                ifeo_summary: self.baseline_ifeo_summary.clone(),
+                counters,
+                ..BaselineSnapshot::default()
+            };
+            anyhow::ensure!(
+                snapshot.is_measured(),
+                "PMU sample has no valid measured counter evidence"
+            );
+            Ok(snapshot)
+        })();
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.reset_baseline_window(&format!("invalid PMU measurement: {error:#}"));
+                return;
+            }
+        };
+        if self
+            .baseline_window
+            .push(&snapshot, start_ms, sample.timestamp_ms)
+            .is_err()
+        {
+            self.reset_baseline_window("PMU coverage or counter provenance changed");
+            return;
+        }
+        let mut completed = None;
+        if let Some(capture) = &mut self.timed_baseline {
+            if start_ms < capture.not_before_ms {
+                return;
+            }
+            if let Err(error) = capture
+                .window
+                .push(&snapshot, start_ms, sample.timestamp_ms)
+            {
+                self.cancel_timed_baseline(&format!("measurement changed: {error:#}"));
+                return;
+            }
+            let measured = capture
+                .window
+                .snapshot
+                .as_ref()
+                .map_or(0.0, |snapshot| snapshot.elapsed_sec);
+            let remaining = (capture.seconds as f64 - measured).max(0.0).ceil() as u64;
+            if remaining == 0 {
+                completed = capture.window.snapshot.take().map(|mut snapshot| {
+                    snapshot.note = std::mem::take(&mut capture.note);
+                    snapshot
+                });
+            } else {
+                self.critical_events
+                    .push_back(WorkerEvent::BaselineCaptureProgress(Some(remaining)));
+            }
+        }
+        if let Some(snapshot) = completed {
+            self.timed_baseline = None;
+            self.critical_events
+                .push_back(WorkerEvent::BaselineCaptureProgress(None));
+            self.save_baseline(snapshot);
+        }
     }
 
     #[cfg(windows)]
@@ -673,13 +1202,16 @@ impl WorkerState {
                 Ok(token.applied())
             });
         let notice = match result {
-            Ok(mask) => format!(
-                "TID {}: {} applied (G{}:0x{:X}); R restores original",
-                identity.tid,
-                tab_threads::preset_label(preset),
-                mask.group,
-                mask.mask
-            ),
+            Ok(mask) => {
+                self.reset_baseline_window("thread affinity changed");
+                format!(
+                    "TID {}: {} applied (G{}:0x{:X}); R restores original",
+                    identity.tid,
+                    tab_threads::preset_label(preset),
+                    mask.group,
+                    mask.mask
+                )
+            }
             Err(error) => format!("TID {} affinity unchanged: {error}", identity.tid),
         };
         self.critical_events
@@ -694,6 +1226,7 @@ impl WorkerState {
             match token.revert() {
                 Ok(()) => {
                     self.thread_affinities.remove(&identity);
+                    self.reset_baseline_window("thread affinity restored");
                     format!("TID {}: original affinity restored", identity.tid)
                 }
                 Err(SchedulerError::NotFound) => {
@@ -774,11 +1307,50 @@ impl WorkerState {
             self.validate_ifeo_target(&target)?;
             Ok(snapshot)
         });
+        if self.ifeo_target().as_ref() == Some(&target) {
+            let summary = result.as_ref().map_or_else(
+                |_| "IFEO unavailable".to_string(),
+                |snapshot| {
+                    let master = match snapshot.master {
+                        Some(true) => "enabled",
+                        Some(false) => "disabled",
+                        None => "unknown",
+                    };
+                    let mut modules: Vec<_> = snapshot
+                        .modules
+                        .iter()
+                        .map(|module| {
+                            format!(
+                                "{}={}",
+                                module.name,
+                                match module.configured {
+                                    Some(true) => "enabled",
+                                    Some(false) => "disabled",
+                                    None => "unknown",
+                                }
+                            )
+                        })
+                        .collect();
+                    modules.sort();
+                    format!("UseLargePages={master}; DLLs: {}", modules.join(", "))
+                },
+            );
+            if summary != self.baseline_ifeo_summary {
+                self.reset_baseline_window("observed IFEO configuration changed");
+                self.baseline_ifeo_summary = summary;
+            }
+        }
         self.critical_events
             .push_back(WorkerEvent::IfeoLoaded { target, result });
     }
 
     fn publish_target_change(&mut self, target: TargetState) {
+        self.reset_baseline_window("target changed");
+        self.baseline_ifeo_summary = if target.is_attached() {
+            "IFEO unavailable".into()
+        } else {
+            "Not applicable (system-wide)".into()
+        };
         #[cfg(windows)]
         {
             self.reset_thread_sampling();
@@ -951,12 +1523,13 @@ fn telemetry_worker_loop(
     sampler.begin(state.retained_target.as_ref());
     let mut interval_started = Instant::now();
     let mut last_wait_poll = Instant::now() - Duration::from_secs(1);
-    let mut latest_pmu: Option<PmuSample> = None;
+    let mut pending_pmu: VecDeque<PmuSample> = VecDeque::new();
 
     loop {
         if !state.flush_critical_events(&event_tx) {
             break;
         }
+        state.check_timed_baseline_timeout();
         // Handle pending UI commands without blocking the worker for long.
         match cmd_rx.recv_timeout(WORKER_POLL_SLICE) {
             Ok(cmd) => {
@@ -965,6 +1538,11 @@ fn telemetry_worker_loop(
                     WorkerCommand::RefreshIfeo { .. }
                         | WorkerCommand::WriteIfeo(_)
                         | WorkerCommand::RefreshProcesses
+                        | WorkerCommand::PinBaseline { .. }
+                        | WorkerCommand::StartTimedBaseline { .. }
+                        | WorkerCommand::CancelTimedBaseline
+                        | WorkerCommand::LoadBaseline(_)
+                        | WorkerCommand::ClearBaseline
                 );
                 #[cfg(windows)]
                 let control_only = control_only
@@ -980,12 +1558,14 @@ fn telemetry_worker_loop(
                         | WorkerCommand::AttachTarget(_)
                         | WorkerCommand::AttachPid { .. }
                         | WorkerCommand::DetachTarget
+                        | WorkerCommand::SetPaused(_)
+                        | WorkerCommand::ResetWindow
                 );
                 if !handle_worker_command(cmd, &mut state, &event_tx) {
                     break;
                 }
                 if discard_pmu {
-                    latest_pmu = None;
+                    pending_pmu.clear();
                 }
                 if !control_only {
                     sampler = LiveWin32Sampler::new(state.topology.clone());
@@ -1019,7 +1599,7 @@ fn telemetry_worker_loop(
                 state.try_attach(&waiting, &event_tx);
                 if state.target_generation != previous_generation {
                     state.reset_window();
-                    latest_pmu = None;
+                    pending_pmu.clear();
                     sampler = LiveWin32Sampler::new(state.topology.clone());
                     sampler.begin(state.retained_target.as_ref());
                     interval_started = Instant::now();
@@ -1032,11 +1612,13 @@ fn telemetry_worker_loop(
         if let Some(coordinator) = state.coordinator.as_mut() {
             match coordinator.poll_sample() {
                 Ok(Some(sample)) => {
-                    latest_pmu = Some(sample);
+                    pending_pmu.push_back(sample);
                 }
                 Ok(None) => {}
                 Err(err) => {
                     state.stop_pmu();
+                    pending_pmu.clear();
+                    state.reset_baseline_window("PMU collection stopped");
                     if let Some(report) = extract_uprof_contention(&err) {
                         let _ = event_tx.try_send(WorkerEvent::Contention(report));
                     } else {
@@ -1069,7 +1651,7 @@ fn telemetry_worker_loop(
                     "Target {exited_name} exited; returned to SYSTEM-WIDE."
                 )));
                 state.reset_window();
-                latest_pmu = None;
+                pending_pmu.clear();
                 sampler = LiveWin32Sampler::new(state.topology.clone());
                 sampler.begin(None);
                 interval_started = Instant::now();
@@ -1089,7 +1671,11 @@ fn telemetry_worker_loop(
         sampler = LiveWin32Sampler::new(state.topology.clone());
         sampler.begin(state.retained_target.as_ref());
 
-        let pmu_sample = latest_pmu.take();
+        let mut pmu_sample = None;
+        while let Some(sample) = pending_pmu.pop_front() {
+            state.observe_baseline_sample(&sample, win32_result.affinity_mask);
+            pmu_sample = Some(sample);
+        }
         if sampled_os || pmu_sample.is_some() {
             state.sample_count += 1;
             state.elapsed_sec += elapsed.as_secs_f64();
@@ -1137,12 +1723,16 @@ fn handle_worker_command(
     match cmd {
         WorkerCommand::Shutdown => return false,
         WorkerCommand::SetPaused(paused) => {
+            if paused != state.paused {
+                state.reset_baseline_window("sampling pause/resume");
+            }
             state.paused = paused;
             #[cfg(windows)]
             state.reset_thread_sampling();
         }
         WorkerCommand::SetInterval(interval) => {
             if matches!(interval, 1 | 2 | 5) {
+                state.reset_baseline_window("sampling interval changed");
                 state.interval_sec = interval;
                 state.start_pmu_if_enabled(event_tx);
             }
@@ -1185,6 +1775,41 @@ fn handle_worker_command(
         WorkerCommand::ResetWindow => {
             state.reset_window();
         }
+        WorkerCommand::PinBaseline { note } => state.pin_baseline(note),
+        WorkerCommand::StartTimedBaseline { seconds, note } => {
+            state.start_timed_baseline(seconds, note)
+        }
+        WorkerCommand::CancelTimedBaseline => state.cancel_timed_baseline("user request"),
+        WorkerCommand::LoadBaseline(path) => {
+            state.cancel_timed_baseline("loading another baseline");
+            match load_baseline_file(&path) {
+                Ok(mut baseline) => {
+                    if baseline.name.is_empty() {
+                        baseline.name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    let notice = if baseline.is_measured() {
+                        format!("Loaded baseline {}", path.display())
+                    } else {
+                        format!(
+                            "Loaded {} (no valid PMU measurement; deltas unavailable)",
+                            path.display()
+                        )
+                    };
+                    state.replace_baseline(Some(baseline));
+                    state.baseline_notice(notice);
+                }
+                Err(error) => state.baseline_notice(format!("Baseline load failed: {error:#}")),
+            }
+        }
+        WorkerCommand::ClearBaseline => {
+            state.cancel_timed_baseline("clearing baseline");
+            state.replace_baseline(None);
+            state.baseline_notice("Cleared active baseline; saved files retained.");
+        }
         WorkerCommand::RefreshProcesses => {
             state.refresh_processes(true, event_tx);
         }
@@ -1199,6 +1824,7 @@ fn handle_worker_command(
                 .critical_events
                 .push_back(WorkerEvent::IfeoWritten { change, result });
             if succeeded {
+                state.reset_baseline_window("IFEO configuration changed");
                 state.refresh_ifeo(target);
             }
         }
@@ -1356,7 +1982,6 @@ fn build_live_snapshot(
                 }
                 snap.smt_pairs =
                     aggregate_smt_pairs(&parsed_core.per_cpu, &state.topology.smt_pairs);
-                accumulate_core_counters(&mut state.cumulative, &agg.counters);
 
                 if snap.core_metrics.throughput.ipc_valid {
                     diag_input.ipc = snap.core_metrics.throughput.ipc;
@@ -1386,76 +2011,20 @@ fn build_live_snapshot(
         }
     }
 
-    snap.raw_cumulative = state.cumulative.clone();
-    if let (Some(base), Some(plan)) = (state.baseline.as_ref(), plan.as_ref()) {
-        let current_snap = BaselineSnapshot {
-            name: "live".to_string(),
-            elapsed_sec: state.elapsed_sec,
-            sample_count: state.sample_count,
-            enabled_packs: state.enabled_packs.clone(),
-            core_pmc_slots: plan.core_slots,
-            mux_groups: plan.mux_groups,
-            counters: state.cumulative.clone(),
-            ..BaselineSnapshot::default()
-        };
-        if base.is_measured() && current_snap.is_measured() {
-            snap.baseline_diff = Some(compare_baselines(base, &current_snap));
+    if let Some(current) = &state.baseline_window.snapshot {
+        snap.raw_cumulative = current.counters.clone();
+        snap.pmu_sample_count = current.sample_count;
+        snap.pmu_elapsed_sec = current.elapsed_sec;
+        snap.baseline_pin_ready = current.is_measured() && !state.no_pmu;
+        if let Some(base) = &state.baseline {
+            if base.is_measured() && snap.baseline_pin_ready {
+                snap.baseline_diff = Some(compare_baselines(base, current));
+            }
         }
     }
 
     snap.advisor = DiagnosticEngine::evaluate(&diag_input);
     snap
-}
-
-fn accumulate_core_counters(dst: &mut RawCumulativeCounters, src: &CoreCounters) {
-    let mut add = |id: CounterId, name: &str, value: f64, target: &mut u64| {
-        if src.has_counter(id) {
-            if let Ok(raw) = checked_raw_count(value) {
-                *target = target.saturating_add(raw);
-                dst.present.insert(name.to_string());
-            }
-        }
-    };
-    add(CounterId::Inst, "inst", src.inst, &mut dst.inst);
-    add(CounterId::Aperf, "aperf", src.aperf, &mut dst.aperf);
-    add(CounterId::Mperf, "mperf", src.mperf, &mut dst.mperf);
-    add(CounterId::Cycles, "cycles", src.cycles, &mut dst.cycles);
-    add(
-        CounterId::RetUops,
-        "ret_uops",
-        src.ret_uops,
-        &mut dst.ret_uops,
-    );
-    add(
-        CounterId::DcDemL3,
-        "dc_dem_l3",
-        src.dc_dem_l3,
-        &mut dst.dc_dem_l3,
-    );
-    add(
-        CounterId::DcDemDram,
-        "dc_dem_dram",
-        src.dc_dem_dram,
-        &mut dst.dc_dem_dram,
-    );
-    add(
-        CounterId::BranchMiss,
-        "branch_miss",
-        src.branch_miss,
-        &mut dst.branch_miss,
-    );
-    add(
-        CounterId::L2ItlbMiss,
-        "l2_itlb_miss",
-        src.l2_itlb_miss,
-        &mut dst.l2_itlb_miss,
-    );
-    add(
-        CounterId::L2DtlbMiss,
-        "l2_dtlb_miss",
-        src.l2_dtlb_miss,
-        &mut dst.l2_dtlb_miss,
-    );
 }
 
 #[cfg(test)]
@@ -1792,6 +2361,254 @@ mod tests {
             interval_sec: 1,
             baseline: None,
         })
+    }
+
+    fn baseline_fixture_worker(interval: u64) -> WorkerState {
+        let mut state = make_test_worker();
+        state.no_pmu = false;
+        state.interval_sec = interval;
+        state.topology.ccx_topology = Some(
+            zen2top_platform::core::csv_parser::CcxTopology::from_cpu_ccx_pairs(&[
+                (0, 0),
+                (1, 0),
+                (2, 1),
+            ]),
+        );
+        state.baseline_not_before_ms = 0;
+        state.target_name = Some("fixture.exe".into());
+        state.baseline_ifeo_summary = "UseLargePages=enabled; DLLs: fixture.dll=disabled".into();
+        state
+    }
+
+    fn baseline_fixture_sample(timestamp_ms: u64, interval_sec: u64, optional: bool) -> PmuSample {
+        let core = if optional {
+            "cpu,inst,aperf,mperf,cycles,ret_uops,dc_dem_l3,dc_dem_dram,dc_hwpf_l3,dc_hwpf_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_ic_miss,l2_pf_l3,l2_pf_dram,branches,branch_miss,l1_itlb_hit,l1_itlb_miss_l2_hit,l2_itlb_miss,l1_dtlb_miss_l2_hit,l2_dtlb_miss,dc_cross_ccx,locks_serial,dec_uops,oc_uops,stlf_interlock,misal_access\n0,100,200,300,200,40,1,1,1,1,1,1,1,1,1,1,10,1,1,1,1,1,1,1,1,1,1,1,1\n1,200,400,600,400,80,2,2,2,2,2,2,2,2,2,2,20,2,2,2,2,2,2,2,2,2,2,2,2"
+        } else {
+            "cpu,inst,aperf,mperf,branches\n0,100,200,300,10\n1,200,400,600,20"
+        };
+        PmuSample {
+            timestamp_ms,
+            interval_sec,
+            raw_csv_core: Some(core.into()),
+            raw_csv_l3: optional.then(|| {
+                "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,100,10,200,20\n1,900,90,900,90".into()
+            }),
+        }
+    }
+
+    struct BaselineTestDirectory(PathBuf);
+
+    impl BaselineTestDirectory {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("zen2top-baseline-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for BaselineTestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn baseline_fixture_preserves_exact_cpu_scope_and_full_counter_provenance() {
+        let mut state = baseline_fixture_worker(1);
+        state.sample_count = 99; // OS-only ticks cannot count as PMU evidence.
+        state.elapsed_sec = 99.0;
+        state.observe_baseline_sample(&baseline_fixture_sample(1000, 1, true), Some(3));
+        let first = state.baseline_window.snapshot.as_ref().unwrap();
+        assert!(first.is_measured());
+        assert_eq!(first.counters.cpu_ids, BTreeSet::from([0, 1]));
+        assert_eq!(first.counters.present.len(), 32);
+        assert_eq!(first.counters.inst, 300);
+        assert_eq!(
+            first.counters.l3_access, 100,
+            "unrelated CCX must be excluded"
+        );
+        assert_eq!(first.counters.dc_hwpf_dram, 3);
+        assert_eq!(first.counters.misal_access, 3);
+        assert_eq!(first.affinity_mask, Some(3));
+        assert_eq!(first.target_name.as_deref(), Some("fixture.exe"));
+        assert!(first.ifeo_summary.contains("fixture.dll=disabled"));
+
+        state.observe_baseline_sample(&baseline_fixture_sample(2000, 1, false), Some(3));
+        state.observe_baseline_sample(&baseline_fixture_sample(4000, 1, true), Some(3));
+        let total = state.baseline_window.snapshot.as_ref().unwrap();
+        assert_eq!(total.sample_count, 3);
+        assert_eq!(
+            total.elapsed_sec, 3.0,
+            "wall gaps and OS ticks are not measured seconds"
+        );
+        assert_eq!(total.counters.inst, 900);
+        assert_eq!(total.counters.branches, 90);
+        assert_eq!(total.counters.present.len(), 4);
+        assert!(!total.counters.has("branch_miss"));
+        assert!(!total.counters.has("l3_access"));
+        assert_eq!(total.counters.l3_access, 0);
+        assert_eq!(total.counters.misal_access, 0);
+        assert!(total.is_measured());
+    }
+
+    #[test]
+    fn baseline_fixture_rejects_partial_cpu_coverage_and_partial_ccx_l3() {
+        let mut state = baseline_fixture_worker(1);
+        state.observe_baseline_sample(&baseline_fixture_sample(1000, 1, true), Some(1));
+        let partial_ccx = state.baseline_window.snapshot.as_ref().unwrap();
+        assert_eq!(partial_ccx.counters.cpu_ids, BTreeSet::from([0]));
+        assert!(!partial_ccx.counters.has("l3_access"));
+        state.timed_baseline = Some(TimedBaseline::new(15, 1, String::new()));
+        // The requested CPU 2 is missing from this CSV.
+        state.observe_baseline_sample(&baseline_fixture_sample(2000, 1, true), None);
+        assert!(state.baseline_window.snapshot.is_none());
+        assert!(state.timed_baseline.is_none());
+        assert!(state
+            .critical_events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::BaselineCaptureProgress(None))));
+    }
+
+    #[test]
+    fn baseline_timed_capture_measures_only_post_request_intervals_and_saves_both_durations() {
+        for duration in [15, 30] {
+            let directory = BaselineTestDirectory::new();
+            let mut state = baseline_fixture_worker(5);
+            state.baseline_directory = directory.0.clone();
+            state.observe_baseline_sample(&baseline_fixture_sample(5000, 5, true), Some(3));
+            let mut timed = TimedBaseline::new(duration, 5, "timed fixture note".into());
+            timed.not_before_ms = 10_000;
+            state.timed_baseline = Some(timed);
+            state.observe_baseline_sample(&baseline_fixture_sample(10_000, 5, true), Some(3));
+            assert!(state
+                .timed_baseline
+                .as_ref()
+                .unwrap()
+                .window
+                .snapshot
+                .is_none());
+            for idx in 1..=duration / 5 {
+                state.observe_baseline_sample(
+                    &baseline_fixture_sample(10_000 + idx * 5000, 5, true),
+                    Some(3),
+                );
+                if idx < duration / 5 {
+                    assert!(
+                        state.baseline.is_none(),
+                        "must not pin before measured duration"
+                    );
+                    assert!(state.timed_baseline.is_some());
+                }
+            }
+            assert!(state.timed_baseline.is_none());
+            let saved = state.baseline.as_ref().unwrap();
+            assert_eq!(saved.elapsed_sec, duration as f64);
+            assert_eq!(saved.sample_count, duration / 5);
+            assert_eq!(saved.counters.inst, duration / 5 * 300);
+            assert_eq!(saved.note, "timed fixture note");
+            assert_eq!(
+                state
+                    .baseline_window
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .sample_count,
+                duration / 5 + 2
+            );
+            let file = directory.0.join(&saved.name);
+            assert_eq!(load_baseline_file(&file).unwrap(), *saved);
+            assert!(saved.timestamp_utc.ends_with('Z'));
+            assert!(state
+                .critical_events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::BaselineChanged(Some(_)))));
+        }
+    }
+
+    #[test]
+    fn baseline_worker_pin_load_clear_and_pause_are_authoritative() {
+        let directory = BaselineTestDirectory::new();
+        let mut state = baseline_fixture_worker(1);
+        state.baseline_directory = directory.0.clone();
+        let (tx, _rx) = mpsc::sync_channel(4);
+        assert!(handle_worker_command(
+            WorkerCommand::PinBaseline {
+                note: String::new()
+            },
+            &mut state,
+            &tx
+        ));
+        assert!(state.baseline.is_none());
+        state.observe_baseline_sample(&baseline_fixture_sample(1000, 1, true), Some(3));
+        assert!(handle_worker_command(
+            WorkerCommand::PinBaseline {
+                note: "pin fixture".into()
+            },
+            &mut state,
+            &tx
+        ));
+        let pinned = state.baseline.clone().unwrap();
+        let path = directory.0.join(&pinned.name);
+        assert_eq!(load_baseline_file(&path).unwrap(), pinned);
+        // A second pin must never overwrite the first file.
+        state.pin_baseline("second".into());
+        assert_ne!(state.baseline.as_ref().unwrap().name, pinned.name);
+        assert_eq!(load_baseline_file(&path).unwrap().note, "pin fixture");
+        let bad = directory.0.join("bad.json");
+        fs::write(&bad, "{broken").unwrap();
+        let previous = state.baseline.clone();
+        handle_worker_command(WorkerCommand::LoadBaseline(bad), &mut state, &tx);
+        assert_eq!(state.baseline, previous);
+        handle_worker_command(WorkerCommand::LoadBaseline(path.clone()), &mut state, &tx);
+        assert_eq!(state.baseline.as_ref().unwrap(), &pinned);
+        state.timed_baseline = Some(TimedBaseline::new(30, 1, String::new()));
+        handle_worker_command(WorkerCommand::SetPaused(true), &mut state, &tx);
+        assert!(state.timed_baseline.is_none());
+        assert!(state.baseline_window.snapshot.is_none());
+        assert_eq!(state.baseline.as_ref().unwrap(), &pinned);
+        assert!(state
+            .critical_events
+            .iter()
+            .any(|event| matches!(event, WorkerEvent::BaselineMeasurementReset)));
+        handle_worker_command(WorkerCommand::ClearBaseline, &mut state, &tx);
+        assert!(state.baseline.is_none());
+        assert!(path.is_file(), "clear only removes the active baseline");
+    }
+
+    #[test]
+    fn baseline_change_clears_old_diff_and_timed_events_update_ui() {
+        let mut state = baseline_fixture_worker(1);
+        state.observe_baseline_sample(&baseline_fixture_sample(1000, 1, true), Some(3));
+        let baseline = state.baseline_window.snapshot.unwrap();
+        let mut app = make_test_app();
+        app.active_baseline = Some(baseline.clone());
+        app.snapshot.baseline_diff = Some(compare_baselines(&baseline, &baseline));
+        assert!(!app
+            .snapshot
+            .baseline_diff
+            .as_ref()
+            .unwrap()
+            .deltas
+            .is_empty());
+        app.apply_worker_event(WorkerEvent::BaselineChanged(None));
+        assert!(app.active_baseline.is_none());
+        assert!(app.snapshot.baseline_diff.is_none());
+        app.apply_worker_event(WorkerEvent::BaselineCaptureProgress(Some(15)));
+        assert_eq!(app.timed_capture_remaining_sec, Some(15));
+        app.apply_worker_event(WorkerEvent::BaselineCaptureProgress(None));
+        assert_eq!(app.timed_capture_remaining_sec, None);
+        app.snapshot.baseline_pin_ready = true;
+        app.snapshot.pmu_sample_count = 7;
+        app.snapshot.pmu_elapsed_sec = 7.0;
+        app.apply_worker_event(WorkerEvent::BaselineMeasurementReset);
+        assert!(!app.snapshot.baseline_pin_ready);
+        assert_eq!(app.snapshot.pmu_sample_count, 0);
+        assert_eq!(app.snapshot.pmu_elapsed_sec, 0.0);
     }
 
     #[cfg(windows)]

@@ -265,26 +265,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
     match modal {
         ModalKind::ProcessPicker => handle_process_picker(app, key, cmds),
         ModalKind::PackPicker => handle_pack_key(app, key, cmds),
-        ModalKind::Baseline => match key.code {
-            KeyCode::Esc | KeyCode::Char('b') => {
-                app.open_modal = None;
-                true
-            }
-            KeyCode::Char('i') => {
-                cmds.push(app.cycle_interval());
-                true
-            }
-            KeyCode::Char('r') => {
-                cmds.push(WorkerCommand::ResetWindow);
-                app.open_modal = None;
-                true
-            }
-            KeyCode::Char('n') => {
-                cmds.push(app.toggle_no_pmu());
-                true
-            }
-            _ => false,
-        },
+        ModalKind::Baseline => handle_baseline_key(app, key, cmds),
         ModalKind::Help => match key.code {
             KeyCode::Esc | KeyCode::Char('?') => {
                 app.open_modal = None;
@@ -505,19 +486,118 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
     rows
 }
 
+fn handle_baseline_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
+    if let Some(path) = &mut app.baseline_path_input {
+        match key.code {
+            KeyCode::Esc => app.baseline_path_input = None,
+            KeyCode::Backspace => {
+                path.pop();
+            }
+            KeyCode::Enter => {
+                if !path.trim().is_empty() {
+                    cmds.push(WorkerCommand::LoadBaseline(path.trim().into()));
+                    app.baseline_path_input = None;
+                }
+            }
+            KeyCode::Char(ch) if !ch.is_control() && path.len() < 4096 => path.push(ch),
+            _ => {}
+        }
+        return true;
+    }
+    if app.baseline_note_editing {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => app.baseline_note_editing = false,
+            KeyCode::Backspace => {
+                app.baseline_note.pop();
+            }
+            KeyCode::Char(ch) if !ch.is_control() && app.baseline_note.len() < 1024 => {
+                app.baseline_note.push(ch);
+            }
+            _ => {}
+        }
+        return true;
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('b') => app.open_modal = None,
+        KeyCode::Char('S' | 's') => cmds.push(WorkerCommand::PinBaseline {
+            note: app.baseline_note.clone(),
+        }),
+        KeyCode::Char('T' | 't') => cmds.push(WorkerCommand::StartTimedBaseline {
+            seconds: 15,
+            note: app.baseline_note.clone(),
+        }),
+        KeyCode::Char('3') => cmds.push(WorkerCommand::StartTimedBaseline {
+            seconds: 30,
+            note: app.baseline_note.clone(),
+        }),
+        KeyCode::Char('e') => app.baseline_note_editing = true,
+        KeyCode::Char('x') => cmds.push(WorkerCommand::CancelTimedBaseline),
+        KeyCode::Char('l' | 'L') => app.baseline_path_input = Some(String::new()),
+        KeyCode::Char('B') => cmds.push(WorkerCommand::ClearBaseline),
+        KeyCode::Char('i') => cmds.push(app.cycle_interval()),
+        KeyCode::Char('r') => {
+            cmds.push(WorkerCommand::ResetWindow);
+            app.open_modal = None;
+        }
+        KeyCode::Char('n') => cmds.push(app.toggle_no_pmu()),
+        KeyCode::Char(' ') => {
+            app.paused = !app.paused;
+            cmds.push(WorkerCommand::SetPaused(app.paused));
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn baseline_lines(app: &App) -> Vec<Line<'static>> {
     let mut rows = vec![
         Line::from(format!(
-            " Interval: {}s [i] | Reset window [r] | No-PMU [n]",
-            app.interval_sec
+            " [i] Interval {}s | [r] Reset | [n] No-PMU | Space {}",
+            app.interval_sec,
+            if app.paused { "Resume" } else { "Pause" }
         )),
         Line::from(Span::styled(
-            " Pin / timed 15s or 30s / load / clear: unavailable in current worker.",
+            " [S] Pin & save | [T] 15s | [3] 30s | [x] Cancel capture",
             Theme::dim(),
         )),
+        Line::from(" [L] Load JSON | [B] Clear | [e] Note | Esc Close"),
+        Line::from(format!(
+            " Live PMU: {:.1}s / {} samples | {}",
+            app.snapshot.pmu_elapsed_sec,
+            app.snapshot.pmu_sample_count,
+            if app.snapshot.baseline_pin_ready && !app.no_pmu {
+                "ready to pin"
+            } else {
+                "pin unavailable until measured"
+            }
+        )),
     ];
+    if let Some(remaining) = app.timed_capture_remaining_sec {
+        rows.push(Line::from(format!(
+            " Capture: {remaining}s of PMU measurement remaining"
+        )));
+    }
+    if let Some(path) = &app.baseline_path_input {
+        rows.insert(
+            0,
+            Line::from(" Load baseline JSON: Enter load / Esc cancel"),
+        );
+        rows.insert(1, Line::from(format!(" > {path}")));
+    }
+    if app.baseline_note_editing {
+        rows.insert(0, Line::from(" Edit capture note: Enter / Esc finish"));
+        rows.insert(1, Line::from(format!(" > {}", app.baseline_note)));
+    } else if !app.baseline_note.is_empty() {
+        rows.push(Line::from(format!(
+            " Next capture note: {}",
+            app.baseline_note
+        )));
+    }
     let Some(base) = &app.active_baseline else {
         rows.push(Line::from(" Active baseline: none"));
+        if let Some(notice) = &app.status_message {
+            rows.push(Line::from(format!(" Status: {notice}")));
+        }
         return rows;
     };
     rows.push(Line::from(format!(" Active baseline: {}", base.name)));
@@ -532,7 +612,8 @@ fn baseline_lines(app: &App) -> Vec<Line<'static>> {
         }
     )));
     let baseline_plan = pack_core_pmcs(&base.enabled_packs).ok().filter(|plan| {
-        (base.mux_groups == 0 || base.mux_groups == plan.mux_groups)
+        !base.enabled_packs.is_empty()
+            && (base.mux_groups == 0 || base.mux_groups == plan.mux_groups)
             && (base.core_pmc_slots == 0 || base.core_pmc_slots == plan.core_slots)
     });
     match (
@@ -573,6 +654,12 @@ fn baseline_lines(app: &App) -> Vec<Line<'static>> {
             Theme::dim(),
         )));
     }
+    if !base.note.is_empty() {
+        rows.push(Line::from(format!(" Baseline note: {}", base.note)));
+    }
+    if let Some(notice) = &app.status_message {
+        rows.push(Line::from(format!(" Status: {notice}")));
+    }
     rows
 }
 
@@ -584,7 +671,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let popup = if matches!(modal, ModalKind::Help | ModalKind::PmcContention) {
+    let popup = if matches!(
+        modal,
+        ModalKind::Help | ModalKind::PmcContention | ModalKind::Baseline
+    ) {
         centered_rect(90, 90, area)
     } else {
         centered_rect(72, 65, area)
@@ -626,7 +716,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .style(Theme::elev());
 
     let paragraph = Paragraph::new(lines).block(block);
-    if matches!(modal, ModalKind::Help | ModalKind::PmcContention) {
+    if matches!(
+        modal,
+        ModalKind::Help | ModalKind::PmcContention | ModalKind::Baseline
+    ) {
         frame.render_widget(paragraph.wrap(Wrap { trim: false }), popup);
     } else {
         frame.render_widget(paragraph, popup);
@@ -744,7 +837,7 @@ mod pack_picker_tests {
     }
 
     #[test]
-    fn baseline_reports_real_mux_plan_and_unavailable_actions() {
+    fn baseline_reports_real_mux_plan_and_routes_actions() {
         use zen2top_platform::core::baseline::BaselineSnapshot;
         let mut app = app(PresetId::KitchenSink.packs().to_vec());
         app.open_modal = Some(ModalKind::Baseline);
@@ -759,7 +852,44 @@ mod pack_picker_tests {
         let diff = screen(&app);
         assert!(diff.contains("MUX DIFF"));
         assert!(diff.contains("no valid PMU measurement"));
-        assert!(diff.contains("unavailable in current worker"));
+        assert!(diff.contains("pin unavailable until measured"));
+        assert_eq!(
+            key(&mut app, KeyCode::Char('S')),
+            vec![WorkerCommand::PinBaseline {
+                note: String::new()
+            }]
+        );
+        assert_eq!(
+            key(&mut app, KeyCode::Char('T')),
+            vec![WorkerCommand::StartTimedBaseline {
+                seconds: 15,
+                note: String::new()
+            }]
+        );
+        assert_eq!(
+            key(&mut app, KeyCode::Char('3')),
+            vec![WorkerCommand::StartTimedBaseline {
+                seconds: 30,
+                note: String::new()
+            }]
+        );
+        assert_eq!(
+            key(&mut app, KeyCode::Char('x')),
+            vec![WorkerCommand::CancelTimedBaseline]
+        );
+        assert!(key(&mut app, KeyCode::Char('L')).is_empty());
+        for ch in "base.json".chars() {
+            assert!(key(&mut app, KeyCode::Char(ch)).is_empty());
+        }
+        assert!(screen(&app).contains("base.json"));
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            vec![WorkerCommand::LoadBaseline("base.json".into())]
+        );
+        assert_eq!(
+            key(&mut app, KeyCode::Char('B')),
+            vec![WorkerCommand::ClearBaseline]
+        );
         app.active_baseline.as_mut().unwrap().enabled_packs =
             PresetId::KitchenSink.packs().to_vec();
         app.active_baseline.as_mut().unwrap().core_pmc_slots = 24;
@@ -767,6 +897,65 @@ mod pack_picker_tests {
         assert!(!screen(&app).contains("MUX DIFF"));
         assert_eq!(key(&mut app, KeyCode::Char('n')).len(), 1);
         assert!(screen(&app).contains("Mux comparison unavailable"));
+    }
+
+    #[test]
+    fn baseline_renders_measured_window_note_and_capture_progress() {
+        use crate::ui::app::WorkerEvent;
+        use zen2top_platform::core::baseline::{BaselineSnapshot, RawCumulativeCounters};
+        let mut app = app(PresetId::Balanced.packs().to_vec());
+        app.open_modal = Some(ModalKind::Baseline);
+        let plan = app.pack_plan.as_ref().unwrap();
+        let base = BaselineSnapshot {
+            name: "fixture.json".into(),
+            elapsed_sec: 15.0,
+            sample_count: 3,
+            enabled_packs: plan.effective_packs.clone(),
+            core_pmc_slots: plan.core_slots,
+            mux_groups: plan.mux_groups,
+            note: "before".into(),
+            counters: RawCumulativeCounters {
+                inst: 1200,
+                aperf: 2000,
+                present: ["inst".to_string(), "aperf".to_string()]
+                    .into_iter()
+                    .collect(),
+                cpu_ids: [0].into_iter().collect(),
+                ..RawCumulativeCounters::default()
+            },
+            ..BaselineSnapshot::default()
+        };
+        assert!(base.is_measured());
+        app.apply_worker_event(WorkerEvent::BaselineChanged(Some(Box::new(base))));
+        app.snapshot.baseline_pin_ready = true;
+        app.snapshot.pmu_sample_count = 8;
+        app.snapshot.pmu_elapsed_sec = 20.0;
+        app.apply_worker_event(WorkerEvent::BaselineCaptureProgress(Some(10)));
+        app.status_message = Some("Capturing measured intervals.".into());
+        let rendered = screen(&app);
+        assert!(rendered.contains("Active baseline: fixture.json"));
+        assert!(rendered.contains("15.0s | 3 samples | measured"));
+        assert!(rendered.contains("20.0s / 8 samples | ready to pin"));
+        assert!(rendered.contains("Capture: 10s of PMU measurement remaining"));
+        assert!(rendered.contains("Baseline note: before"));
+        assert!(rendered.contains("Capturing measured intervals."));
+        assert!(key(&mut app, KeyCode::Char('e')).is_empty());
+        for ch in "after".chars() {
+            assert!(key(&mut app, KeyCode::Char(ch)).is_empty());
+        }
+        assert!(screen(&app).contains("Edit capture note"));
+        assert!(key(&mut app, KeyCode::Enter).is_empty());
+        assert_eq!(
+            key(&mut app, KeyCode::Char('S')),
+            vec![WorkerCommand::PinBaseline {
+                note: "after".into()
+            }]
+        );
+        assert_eq!(
+            key(&mut app, KeyCode::Char(' ')),
+            vec![WorkerCommand::SetPaused(true)]
+        );
+        assert!(screen(&app).contains("Space Resume"));
     }
 }
 
