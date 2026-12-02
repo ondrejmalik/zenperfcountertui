@@ -179,6 +179,10 @@ pub enum WorkerCommand {
     DetachTarget,
     ResetWindow,
     RefreshProcesses,
+    RefreshIfeo {
+        target: tab_tlb::IfeoTarget,
+    },
+    WriteIfeo(tab_tlb::IfeoChange),
     Shutdown,
 }
 
@@ -189,6 +193,15 @@ pub enum WorkerEvent {
     TargetChanged {
         target: TargetState,
         affinity_mask: Option<u64>,
+        ifeo_target: Option<tab_tlb::IfeoTarget>,
+    },
+    IfeoLoaded {
+        target: tab_tlb::IfeoTarget,
+        result: Result<tab_tlb::IfeoSnapshot, String>,
+    },
+    IfeoWritten {
+        change: tab_tlb::IfeoChange,
+        result: Result<(), String>,
     },
     Processes(Vec<ProcessEntry>),
     Contention(PmcContentionReport),
@@ -223,6 +236,8 @@ pub struct App {
     pub pack_plan: Option<PackPlan>,
     pub target: TargetState,
     pub affinity_mask: Option<u64>,
+    pub ifeo: tab_tlb::IfeoState,
+    target_transition_pending: bool,
     pub logical_cpus: Option<usize>,
     pub cpu_label: String,
     pub active_baseline: Option<BaselineSnapshot>,
@@ -259,6 +274,8 @@ impl App {
             pack_plan,
             target: init.target,
             affinity_mask: None,
+            ifeo: tab_tlb::IfeoState::default(),
+            target_transition_pending: false,
             logical_cpus: init.logical_cpus,
             cpu_label: "Zen 2".to_string(),
             active_baseline: init.active_baseline,
@@ -371,15 +388,30 @@ impl App {
     pub fn apply_worker_event(&mut self, event: WorkerEvent) {
         match event {
             WorkerEvent::Snapshot(snap) => {
-                self.history.push(&snap.core_metrics);
-                self.snapshot = *snap;
+                if !self.target_transition_pending {
+                    self.history.push(&snap.core_metrics);
+                    self.snapshot = *snap;
+                }
             }
             WorkerEvent::TargetChanged {
                 target,
                 affinity_mask,
+                ifeo_target,
             } => {
                 self.target = target;
                 self.affinity_mask = affinity_mask;
+                self.ifeo.set_target(ifeo_target);
+                self.target_transition_pending = false;
+                self.reset_target_observations();
+                if self.open_modal == Some(ModalKind::IfeoConfirm) {
+                    self.open_modal = None;
+                }
+            }
+            WorkerEvent::IfeoLoaded { target, result } => {
+                self.ifeo.apply_loaded(target, result);
+            }
+            WorkerEvent::IfeoWritten { change, result } => {
+                self.ifeo.apply_written(change, result);
             }
             WorkerEvent::Processes(list) => {
                 self.processes = list;
@@ -390,6 +422,31 @@ impl App {
             }
             WorkerEvent::StatusNotice(msg) => {
                 self.status_message = Some(msg);
+            }
+        }
+    }
+
+    fn reset_target_observations(&mut self) {
+        self.snapshot = LiveSnapshot::default();
+        self.history = MetricHistory::new(HISTORY_CAPACITY);
+    }
+
+    /// Picker actions may optimistically change the displayed target. Discard
+    /// any old attachment evidence until the worker reports a new identity.
+    fn invalidate_for_target_commands(&mut self, cmds: &[WorkerCommand]) {
+        if cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                WorkerCommand::AttachTarget(_)
+                    | WorkerCommand::AttachPid { .. }
+                    | WorkerCommand::DetachTarget
+            )
+        }) {
+            self.ifeo.set_target(None);
+            self.target_transition_pending = true;
+            self.reset_target_observations();
+            if self.open_modal == Some(ModalKind::IfeoConfirm) {
+                self.open_modal = None;
             }
         }
     }
@@ -409,9 +466,12 @@ impl App {
 
         // Active modal intercepts input first.
         if self.open_modal.is_some() {
-            if !modals::handle_key(self, key, &mut cmds) && key.code == KeyCode::Esc {
+            if self.open_modal == Some(ModalKind::IfeoConfirm) {
+                tab_tlb::handle_confirm(self, key, &mut cmds);
+            } else if !modals::handle_key(self, key, &mut cmds) && key.code == KeyCode::Esc {
                 self.open_modal = None;
             }
+            self.invalidate_for_target_commands(&cmds);
             return cmds;
         }
 
@@ -471,6 +531,7 @@ impl App {
                 self.affinity_mask = None;
                 self.status_message = Some("Detached -> SYSTEM-WIDE".to_string());
                 cmds.push(WorkerCommand::DetachTarget);
+                self.invalidate_for_target_commands(&cmds);
                 return cmds;
             }
             KeyCode::Char('u') if self.contention.is_some() => {
@@ -484,6 +545,7 @@ impl App {
                 if matches!(self.target, TargetState::Waiting { .. }) {
                     self.target = TargetState::SystemWide;
                     cmds.push(WorkerCommand::DetachTarget);
+                    self.invalidate_for_target_commands(&cmds);
                 }
                 self.status_message = None;
                 return cmds;

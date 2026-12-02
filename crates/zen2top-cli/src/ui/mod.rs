@@ -12,6 +12,7 @@ pub mod tab_threads;
 pub mod tab_tlb;
 
 use std::{
+    collections::VecDeque,
     fs,
     io::{self, Write},
     sync::{
@@ -60,7 +61,10 @@ use zen2top_platform::{
 };
 
 use self::{
-    app::{App, AppInit, LiveSnapshot, ProcessEntry, Tab, TargetState, WorkerCommand, WorkerEvent},
+    app::{
+        App, AppInit, LiveSnapshot, ModalKind, ProcessEntry, Tab, TargetState, WorkerCommand,
+        WorkerEvent,
+    },
     chrome::Theme,
 };
 use crate::Cli;
@@ -117,9 +121,18 @@ impl TerminalGuard {
         })
     }
 
-    pub fn draw(&mut self, app: &App) -> io::Result<()> {
-        self.terminal.draw(|frame| draw_ui(frame, app))?;
-        Ok(())
+    pub fn draw(&mut self, app: &App) -> io::Result<Option<ratatui::layout::Rect>> {
+        let mut visible_confirmation = None;
+        self.terminal.draw(|frame| {
+            let area = frame.area();
+            if app.open_modal == Some(ModalKind::IfeoConfirm)
+                && tab_tlb::confirmation_fits(area, app)
+            {
+                visible_confirmation = Some(area);
+            }
+            draw_ui(frame, app);
+        })?;
+        Ok(visible_confirmation)
     }
 }
 
@@ -200,7 +213,9 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
 
     chrome::render_bottom_chrome(frame, vertical[2], app);
 
-    if app.open_modal.is_some() {
+    if app.open_modal == Some(ModalKind::IfeoConfirm) {
+        tab_tlb::render_confirmation(frame, area, app);
+    } else if app.open_modal.is_some() {
         modals::render(frame, area, app);
     }
 }
@@ -274,7 +289,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
 
     let loop_result = (|| -> anyhow::Result<()> {
         let mut guard = TerminalGuard::enter()?;
-        guard.draw(&app)?;
+        let mut last_confirmation_area = guard.draw(&app)?;
 
         while !app.should_quit {
             let mut dirty = false;
@@ -288,6 +303,21 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             if event::poll(UI_POLL_INTERVAL).context("poll terminal events")? {
                 match event::read().context("read terminal event")? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if app.open_modal == Some(ModalKind::IfeoConfirm)
+                            && matches!(key.code, event::KeyCode::Char('y' | 'Y'))
+                        {
+                            let size = guard
+                                .terminal
+                                .size()
+                                .context("read confirmation viewport")?;
+                            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                            if last_confirmation_area != Some(area)
+                                || !tab_tlb::confirmation_fits(area, &app)
+                            {
+                                last_confirmation_area = guard.draw(&app)?;
+                                continue;
+                            }
+                        }
                         for cmd in app.handle_key(key) {
                             let _ = cmd_tx.send(cmd);
                         }
@@ -301,7 +331,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             }
 
             if dirty && !app.should_quit {
-                guard.draw(&app)?;
+                last_confirmation_area = guard.draw(&app)?;
             }
         }
         Ok(())
@@ -342,6 +372,8 @@ struct WorkerState {
     retained_target: Option<RetainedTarget>,
     target_name: Option<String>,
     waiting_target: Option<String>,
+    target_generation: u64,
+    critical_events: VecDeque<WorkerEvent>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
     cumulative: RawCumulativeCounters,
     sample_count: u64,
@@ -365,6 +397,8 @@ impl WorkerState {
             retained_target: None,
             target_name: None,
             waiting_target: None,
+            target_generation: 0,
+            critical_events: VecDeque::new(),
             coordinator: None,
             cumulative,
             sample_count: 0,
@@ -444,6 +478,74 @@ impl WorkerState {
         self.cumulative.base_mhz = self.config.base_mhz;
     }
 
+    /// Target changes and registry results must not disappear behind a full
+    /// telemetry channel. Retry them in FIFO order without blocking shutdown.
+    fn flush_critical_events(&mut self, event_tx: &SyncSender<WorkerEvent>) -> bool {
+        while let Some(event) = self.critical_events.pop_front() {
+            match event_tx.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(event)) => {
+                    self.critical_events.push_front(event);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        true
+    }
+
+    fn ifeo_target(&self) -> Option<tab_tlb::IfeoTarget> {
+        let retained = self.retained_target.as_ref()?;
+        let name = self.target_name.as_ref()?;
+        // A saturated generation cannot safely identify subsequent attachments.
+        if self.target_generation == u64::MAX || name.is_empty() || name.contains('\u{fffd}') {
+            return None;
+        }
+        Some(tab_tlb::IfeoTarget {
+            pid: retained.pid(),
+            exe_name: name.clone(),
+            generation: self.target_generation,
+        })
+    }
+
+    fn validate_ifeo_target(&self, target: &tab_tlb::IfeoTarget) -> Result<(), String> {
+        if self.ifeo_target().as_ref() != Some(target) {
+            return Err("IFEO target changed; refresh before retrying.".to_string());
+        }
+        let retained = self
+            .retained_target
+            .as_ref()
+            .ok_or_else(|| "No retained IFEO target.".to_string())?;
+        match retained.is_alive() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("IFEO target exited; no write performed.".to_string()),
+            Err(error) => Err(format!("Cannot verify IFEO target: {error:#}")),
+        }
+    }
+
+    fn refresh_ifeo(&mut self, target: tab_tlb::IfeoTarget) {
+        let result = self.validate_ifeo_target(&target).and_then(|()| {
+            let snapshot = tab_tlb::load_ifeo(&target)?;
+            self.validate_ifeo_target(&target)?;
+            Ok(snapshot)
+        });
+        self.critical_events
+            .push_back(WorkerEvent::IfeoLoaded { target, result });
+    }
+
+    fn publish_target_change(&mut self, target: TargetState) {
+        self.target_generation = self.target_generation.saturating_add(1);
+        let ifeo_target = self.ifeo_target();
+        self.critical_events.push_back(WorkerEvent::TargetChanged {
+            target,
+            affinity_mask: None,
+            ifeo_target: ifeo_target.clone(),
+        });
+        if let Some(target) = ifeo_target {
+            self.refresh_ifeo(target);
+        }
+    }
+
     fn try_attach(&mut self, selector: &str, event_tx: &SyncSender<WorkerEvent>) {
         match attach_target(selector) {
             Ok(Some(process)) => {
@@ -454,10 +556,7 @@ impl WorkerState {
                         self.retained_target = Some(retained);
                         self.target_name = Some(name.clone());
                         self.waiting_target = None;
-                        let _ = event_tx.try_send(WorkerEvent::TargetChanged {
-                            target: TargetState::Attached { pid, name },
-                            affinity_mask: None,
-                        });
+                        self.publish_target_change(TargetState::Attached { pid, name });
                     }
                     Err(err) => {
                         let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
@@ -467,15 +566,16 @@ impl WorkerState {
                 }
             }
             Ok(None) => {
+                let changed = self.retained_target.is_some()
+                    || self.waiting_target.as_deref() != Some(selector);
                 self.retained_target = None;
                 self.target_name = None;
                 self.waiting_target = Some(selector.to_string());
-                let _ = event_tx.try_send(WorkerEvent::TargetChanged {
-                    target: TargetState::Waiting {
+                if changed {
+                    self.publish_target_change(TargetState::Waiting {
                         name: selector.to_string(),
-                    },
-                    affinity_mask: None,
-                });
+                    });
+                }
             }
             Err(err) => {
                 let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
@@ -501,15 +601,35 @@ fn telemetry_worker_loop(
     let mut latest_pmu: Option<PmuSample> = None;
 
     loop {
+        if !state.flush_critical_events(&event_tx) {
+            break;
+        }
         // Handle pending UI commands without blocking the worker for long.
         match cmd_rx.recv_timeout(WORKER_POLL_SLICE) {
             Ok(cmd) => {
+                let ifeo_only = matches!(
+                    &cmd,
+                    WorkerCommand::RefreshIfeo { .. } | WorkerCommand::WriteIfeo(_)
+                );
+                let discard_pmu = matches!(
+                    &cmd,
+                    WorkerCommand::ApplyPacks { .. }
+                        | WorkerCommand::SetInterval(_)
+                        | WorkerCommand::AttachTarget(_)
+                        | WorkerCommand::AttachPid { .. }
+                        | WorkerCommand::DetachTarget
+                );
                 if !handle_worker_command(cmd, &mut state, &event_tx) {
                     break;
                 }
-                sampler = LiveWin32Sampler::new(state.topology.clone());
-                sampler.begin(state.retained_target.as_ref());
-                interval_started = Instant::now();
+                if discard_pmu {
+                    latest_pmu = None;
+                }
+                if !ifeo_only {
+                    sampler = LiveWin32Sampler::new(state.topology.clone());
+                    sampler.begin(state.retained_target.as_ref());
+                    interval_started = Instant::now();
+                }
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -525,7 +645,16 @@ fn telemetry_worker_loop(
         if last_wait_poll.elapsed() >= Duration::from_millis(500) {
             if let Some(waiting) = state.waiting_target.clone() {
                 last_wait_poll = Instant::now();
+                let previous_generation = state.target_generation;
                 state.try_attach(&waiting, &event_tx);
+                if state.target_generation != previous_generation {
+                    state.reset_window();
+                    latest_pmu = None;
+                    sampler = LiveWin32Sampler::new(state.topology.clone());
+                    sampler.begin(state.retained_target.as_ref());
+                    interval_started = Instant::now();
+                    continue;
+                }
             }
         }
 
@@ -565,13 +694,16 @@ fn telemetry_worker_loop(
                     .take()
                     .unwrap_or_else(|| format!("PID {}", target.pid()));
                 state.retained_target = None;
-                let _ = event_tx.try_send(WorkerEvent::TargetChanged {
-                    target: TargetState::SystemWide,
-                    affinity_mask: None,
-                });
+                state.publish_target_change(TargetState::SystemWide);
                 let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
                     "Target {exited_name} exited; returned to SYSTEM-WIDE."
                 )));
+                state.reset_window();
+                latest_pmu = None;
+                sampler = LiveWin32Sampler::new(state.topology.clone());
+                sampler.begin(None);
+                interval_started = Instant::now();
+                continue;
             }
         }
 
@@ -592,7 +724,14 @@ fn telemetry_worker_loop(
             state.sample_count += 1;
             state.elapsed_sec += elapsed.as_secs_f64();
             let snapshot = build_live_snapshot(&mut state, win32_result, pmu_sample);
-            let _ = event_tx.try_send(WorkerEvent::Snapshot(Box::new(snapshot)));
+            // A snapshot must never overtake a pending attachment change or
+            // registry result, even if the UI freed a slot during sampling.
+            if !state.flush_critical_events(&event_tx) {
+                break;
+            }
+            if state.critical_events.is_empty() {
+                let _ = event_tx.try_send(WorkerEvent::Snapshot(Box::new(snapshot)));
+            }
         }
     }
 
@@ -623,10 +762,18 @@ fn handle_worker_command(
         }
         WorkerCommand::AttachTarget(selector) => {
             state.reset_window();
+            state.retained_target = None;
+            state.target_name = None;
+            state.waiting_target = None;
+            state.publish_target_change(TargetState::SystemWide);
             state.try_attach(&selector, event_tx);
         }
         WorkerCommand::AttachPid { pid, name } => {
             state.reset_window();
+            state.retained_target = None;
+            state.target_name = None;
+            state.waiting_target = None;
+            state.publish_target_change(TargetState::SystemWide);
             state.try_attach(&pid.to_string(), event_tx);
             if state.retained_target.is_none() {
                 state.try_attach(&name, event_tx);
@@ -637,10 +784,7 @@ fn handle_worker_command(
             state.target_name = None;
             state.waiting_target = None;
             state.reset_window();
-            let _ = event_tx.try_send(WorkerEvent::TargetChanged {
-                target: TargetState::SystemWide,
-                affinity_mask: None,
-            });
+            state.publish_target_change(TargetState::SystemWide);
         }
         WorkerCommand::ResetWindow => {
             state.reset_window();
@@ -648,6 +792,20 @@ fn handle_worker_command(
         WorkerCommand::RefreshProcesses => {
             let list = snapshot_process_list();
             let _ = event_tx.try_send(WorkerEvent::Processes(list));
+        }
+        WorkerCommand::RefreshIfeo { target } => state.refresh_ifeo(target),
+        WorkerCommand::WriteIfeo(change) => {
+            let target = change.target.clone();
+            let result = state.validate_ifeo_target(&target).and_then(|()| {
+                tab_tlb::write_ifeo(&change, || state.validate_ifeo_target(&target))
+            });
+            let succeeded = result.is_ok();
+            state
+                .critical_events
+                .push_back(WorkerEvent::IfeoWritten { change, result });
+            if succeeded {
+                state.refresh_ifeo(target);
+            }
         }
     }
     true
@@ -1221,5 +1379,161 @@ mod tests {
 
         cmd_tx.send(WorkerCommand::Shutdown).expect("send shutdown");
         handle.join().expect("worker should exit cleanly");
+    }
+
+    fn make_test_worker() -> WorkerState {
+        WorkerState::new(WorkerConfig {
+            config: Zen2Config::default(),
+            topology: DiscoveredTopology::default(),
+            enabled_packs: PresetId::Balanced.packs().to_vec(),
+            no_pmu: true,
+            interval_sec: 1,
+            baseline: None,
+        })
+    }
+
+    #[test]
+    fn ifeo_confirmation_routes_through_app_and_invalidates_on_detach() {
+        let mut app = make_test_app();
+        app.active_tab = Tab::Tlb;
+        let identity = tab_tlb::IfeoTarget {
+            pid: 1234,
+            exe_name: "fixture.exe".into(),
+            generation: 1,
+        };
+        app.apply_worker_event(WorkerEvent::TargetChanged {
+            target: TargetState::Attached {
+                pid: identity.pid,
+                name: identity.exe_name.clone(),
+            },
+            affinity_mask: None,
+            ifeo_target: Some(identity.clone()),
+        });
+        app.apply_worker_event(WorkerEvent::IfeoLoaded {
+            target: identity.clone(),
+            result: Ok(tab_tlb::IfeoSnapshot {
+                elevated: true,
+                exe_identity: tab_tlb::ModuleIdentity {
+                    path: "C:\\fixture.exe".into(),
+                    base_address: 0x10000,
+                    size_bytes: 4096,
+                },
+                master: Some(false),
+                modules: Vec::new(),
+            }),
+        });
+        assert!(app.handle_key(key(KeyCode::Char('U'))).is_empty());
+        assert_eq!(app.open_modal, Some(ModalKind::IfeoConfirm));
+        let rendered = render_lines(&app, 100, 24).join("\n");
+        assert!(rendered.contains("HKLM IFEO: fixture.exe"));
+        assert!(rendered.contains("UseLargePages = 1"));
+        assert!(rendered.contains("[y/N]"));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.open_modal, None);
+
+        app.handle_key(key(KeyCode::Char('U')));
+        app.apply_worker_event(WorkerEvent::TargetChanged {
+            target: TargetState::SystemWide,
+            affinity_mask: None,
+            ifeo_target: None,
+        });
+        assert_eq!(app.open_modal, None);
+        assert!(app.ifeo.target().is_none());
+        assert!(app.handle_key(key(KeyCode::Char('y'))).is_empty());
+    }
+
+    #[test]
+    fn ifeo_events_survive_full_channel_and_reject_detached_request() {
+        let mut state = make_test_worker();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.try_send(WorkerEvent::StatusNotice("occupied".into()))
+            .unwrap();
+        state.publish_target_change(TargetState::SystemWide);
+        let stale = tab_tlb::IfeoTarget {
+            pid: 1234,
+            exe_name: "fixture.exe".into(),
+            generation: 1,
+        };
+        state.refresh_ifeo(stale.clone());
+        assert!(state.flush_critical_events(&tx));
+        assert_eq!(state.critical_events.len(), 2);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::StatusNotice(_)
+        ));
+        assert!(state.flush_critical_events(&tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::TargetChanged {
+                target: TargetState::SystemWide,
+                ifeo_target: None,
+                ..
+            }
+        ));
+        assert!(state.flush_critical_events(&tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::IfeoLoaded { target, result: Err(_) } if target == stale
+        ));
+        assert!(state.critical_events.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ifeo_identity_rejects_same_pid_and_name_from_prior_attachment() {
+        let mut state = make_test_worker();
+        let process = attach_target(&std::process::id().to_string())
+            .expect("lookup own process")
+            .expect("own process is running");
+        state.retained_target = Some(RetainedTarget::from_attached(&process).unwrap());
+        state.target_name = Some(process.name);
+        state.target_generation = 2;
+        let current = state.ifeo_target().unwrap();
+        assert!(state.validate_ifeo_target(&current).is_ok());
+        let stale = tab_tlb::IfeoTarget {
+            generation: 1,
+            ..current.clone()
+        };
+        assert!(state.validate_ifeo_target(&stale).is_err());
+        state.retained_target = None;
+        assert!(state.validate_ifeo_target(&current).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ifeo_worker_reads_native_modules_for_own_process_without_writes() {
+        let mut state = make_test_worker();
+        let process = attach_target(&std::process::id().to_string())
+            .expect("lookup own process")
+            .expect("own process is running");
+        state.retained_target = Some(RetainedTarget::from_attached(&process).unwrap());
+        state.target_name = Some(process.name.clone());
+        state.publish_target_change(TargetState::Attached {
+            pid: process.pid,
+            name: process.name,
+        });
+        let (tx, rx) = mpsc::sync_channel(2);
+        assert!(state.flush_critical_events(&tx));
+        let WorkerEvent::TargetChanged {
+            ifeo_target: Some(target),
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected attached identity");
+        };
+        let WorkerEvent::IfeoLoaded {
+            target: observed,
+            result,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected native IFEO read result");
+        };
+        assert_eq!(target, observed);
+        let snapshot = result.expect("read own process's IFEO and modules");
+        assert!(snapshot.exe_identity.path.is_absolute());
+        assert!(snapshot
+            .modules
+            .iter()
+            .any(|module| { module.name.eq_ignore_ascii_case("ntdll.dll") && module.protected }));
     }
 }
