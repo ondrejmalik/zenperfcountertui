@@ -52,7 +52,7 @@ mod pe {
         pub fn new(inner: &'a dyn MemoryReader) -> Self {
             Self {
                 inner,
-                bytes: Cell::new(32 * 1024 * 1024),
+                bytes: Cell::new(64 * 1024 * 1024),
                 calls: Cell::new(250_000),
             }
         }
@@ -547,7 +547,10 @@ mod pe {
 mod native {
     use super::super::{
         classify_layer1, classify_verified_mimalloc,
-        tier0::{inspect_tier0, Tier0BuildProfile, Tier0Inspection, Tier0Status},
+        tier0::{
+            has_embedded_mimalloc_signature, inspect_mimalloc_live, inspect_tier0,
+            Tier0BuildProfile, Tier0Inspection, Tier0Status,
+        },
         AllocatorInspector, AllocatorObservation, AllocatorReport, LiveInspection,
         LiveInspectionStatus, MemoryReader, ObservedModule, RminjectMode, RminjectState,
     };
@@ -703,16 +706,33 @@ mod native {
         clean
     }
 
+    fn is_system_module_path(path: &std::path::Path) -> bool {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        lower.contains("\\windows\\system32\\")
+            || lower.contains("\\windows\\syswow64\\")
+            || lower.contains("\\windows\\winsxs\\")
+            || lower.contains("\\driverstore\\")
+    }
+
+    fn has_mimalloc_export(exports: &[String]) -> bool {
+        exports.iter().any(|e| {
+            e.eq_ignore_ascii_case("mi_malloc")
+                || e.eq_ignore_ascii_case("mi_version")
+                || e.eq_ignore_ascii_case("_mi_stats_main")
+                || e.eq_ignore_ascii_case("mi_arena_count")
+        })
+    }
+
     fn report(
         obs: &AllocatorObservation,
         status: LiveInspectionStatus,
         reason: Option<String>,
         tier0: Option<Tier0Inspection>,
-        verified: Option<&str>,
+        verified: Option<(&str, &'static str)>,
     ) -> AllocatorReport {
         let mut result = verified.map_or_else(
             || classify_layer1(obs),
-            |name| classify_verified_mimalloc(obs, name),
+            |(name, method)| classify_verified_mimalloc(obs, name, method),
         );
         if status != LiveInspectionStatus::Complete {
             let eligible = &mut result.rminject_eligibility;
@@ -828,8 +848,8 @@ mod native {
             }
             let mut usable = 0;
             let mut main_count = 0;
-            let mut tier0 = None;
-            let mut verified = None;
+            let mut tier0: Option<Tier0Inspection> = None;
+            let mut verified: Option<(String, &'static str)> = None;
             let tier0_candidates = modules
                 .iter()
                 .filter(|module| {
@@ -844,7 +864,8 @@ mod native {
             }
             for module in modules.iter().take(1024) {
                 let name = module.name.to_string_lossy().into_owned();
-                let is_tier0 = name.eq_ignore_ascii_case("tier0.dll");
+                let lower_name = name.to_ascii_lowercase();
+                let is_tier0 = lower_name == "tier0.dll";
                 // The native snapshot basename is a candidate selector only;
                 // truncated paths are never used as build identity.
                 let parsed = match parse_image(&reader, module.base_address, module.size_bytes) {
@@ -886,27 +907,89 @@ mod native {
                         }
                     }
                 }
-                if is_tier0 {
-                    let inspected = inspect_tier0(&reader, &parsed.image, &self.profiles);
-                    if inspected.verified_build {
-                        verified = Some(name.clone());
-                        if inspected.metrics.is_none() {
-                            reasons.push("Tier0 metrics unavailable".into());
-                        }
-                    } else {
-                        reasons.push("Tier0 build not verified".into());
-                    }
-                    tier0 = Some(inspected);
-                    // A real export is independent family evidence. It does
-                    // not establish a version-specific Tier0 metrics layout.
-                }
+                let mut module_has_mi_export = false;
                 match read_exports(&reader, &parsed) {
-                    Ok(exports) => clean.modules.push(ObservedModule { name, exports }),
+                    Ok(exports) => {
+                        module_has_mi_export = has_mimalloc_export(&exports);
+                        clean.modules.push(ObservedModule {
+                            name: name.clone(),
+                            exports,
+                        });
+                    }
                     Err(error) => {
                         denied |= error.kind() == io::ErrorKind::PermissionDenied;
                         partial |= error.raw_os_error() == Some(299)
                             || error.kind() == io::ErrorKind::UnexpectedEof;
                         reasons.push(format!("{name} exports: {error}"));
+                    }
+                }
+
+                let is_named_mimalloc = lower_name.ends_with(".dll")
+                    && (lower_name.starts_with("mimalloc") || lower_name.starts_with("miheap"));
+
+                if is_tier0 {
+                    let mut inspected = if !self.profiles.is_empty() {
+                        Some(inspect_tier0(&reader, &parsed.image, &self.profiles))
+                    } else {
+                        None
+                    };
+                    if let Some(ref exact) = inspected {
+                        if exact.verified_build {
+                            verified =
+                                Some((name.clone(), "Verified Tier0 mimalloc v2 build signature"));
+                            if exact.metrics.is_none() {
+                                reasons.push("Tier0 metrics unavailable".into());
+                            }
+                        }
+                    }
+                    if verified.is_none()
+                        && (module_has_mi_export
+                            || has_embedded_mimalloc_signature(&reader, &parsed.image))
+                    {
+                        verified = Some((name.clone(), "Verified embedded mimalloc v2 signature"));
+                        if let Some(live_insp) = inspect_mimalloc_live(&reader, &parsed.image) {
+                            inspected = Some(live_insp);
+                        } else {
+                            inspected = Some(Tier0Inspection {
+                                status: Tier0Status::Unavailable,
+                                verified_build: true,
+                                metrics: None,
+                                reason: "Mimalloc v2 signature detected; live arena table not yet initialized".into(),
+                            });
+                        }
+                    }
+                    if let Some(insp) = inspected {
+                        tier0 = Some(insp);
+                    } else {
+                        reasons.push("Tier0 build not verified".into());
+                        tier0 = Some(inspect_tier0(&reader, &parsed.image, &self.profiles));
+                    }
+                } else if tier0.as_ref().and_then(|t| t.metrics.as_ref()).is_none() {
+                    let has_dedicated_mi_module = tier0_candidates == 1
+                        || modules.iter().any(|m| {
+                            let n = m.name.to_string_lossy().to_ascii_lowercase();
+                            n.ends_with(".dll")
+                                && (n.starts_with("mimalloc") || n.starts_with("miheap"))
+                        });
+                    let detected_method = if is_named_mimalloc {
+                        Some("Known mimalloc DLL")
+                    } else if module_has_mi_export {
+                        Some("Mimalloc PE export signature")
+                    } else if !has_dedicated_mi_module
+                        && (!parsed.is_dll || !is_system_module_path(&module.path))
+                        && has_embedded_mimalloc_signature(&reader, &parsed.image)
+                    {
+                        Some("Embedded mimalloc v2 signature")
+                    } else {
+                        None
+                    };
+                    if let Some(method) = detected_method {
+                        if verified.is_none() {
+                            verified = Some((name.clone(), method));
+                        }
+                        if let Some(live_insp) = inspect_mimalloc_live(&reader, &parsed.image) {
+                            tier0 = Some(live_insp);
+                        }
                     }
                 }
             }
@@ -985,7 +1068,13 @@ mod native {
                 }
                 reason
             });
-            report(&clean, status, reason, tier0, verified.as_deref())
+            report(
+                &clean,
+                status,
+                reason,
+                tier0,
+                verified.as_ref().map(|(n, m)| (n.as_str(), *m)),
+            )
         }
     }
 

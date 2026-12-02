@@ -657,6 +657,364 @@ fn decode_stats(layout: Tier0Layout, bytes: &[u8]) -> io::Result<Tier0GlobalStat
     Ok(result)
 }
 
+const MAX_SIG_SECTION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DATA_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TEXT_SCAN_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Checks read-only non-executable PE sections for the unambiguous upstream
+/// Mimalloc v2 option table signature (`reserve_huge_os_pages` + `allow_large_os_pages`
+/// or `mimalloc: `). Works for both statically linked binaries (`tier0.dll`, Rust
+/// `mimalloc` crate, C++ static builds) and dynamic `mimalloc*.dll`.
+#[cfg(any(windows, test))]
+pub(crate) fn has_embedded_mimalloc_signature(
+    reader: &dyn MemoryReader,
+    image: &MappedImage,
+) -> bool {
+    for section in &image.sections {
+        if section.characteristics & EXECUTE != 0 || section.characteristics & WRITE != 0 {
+            continue;
+        }
+        let len = (section.size as usize).min(MAX_SIG_SECTION_BYTES);
+        if len < 64 {
+            continue;
+        }
+        let Ok(addr) = image.checked_address(section.rva, len) else {
+            continue;
+        };
+        let Ok(bytes) = read(reader, addr, len) else {
+            continue;
+        };
+        if find_subslice(&bytes, b"reserve_huge_os_pages\0").is_some()
+            && (find_subslice(&bytes, b"allow_large_os_pages\0").is_some()
+                || find_subslice(&bytes, b"mimalloc: ").is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Self-validating live Mimalloc v2 arena and `_mi_stats_main` reader for any
+/// x64 Mimalloc v2 module (dynamic `mimalloc*.dll`, Source 2 `tier0.dll`, or
+/// statically linked Mimalloc executables). Every arena pointer must satisfy
+/// all 8 coupled `mi_arena_t` structural and bitmap pointer invariants.
+#[cfg(any(windows, test))]
+pub(crate) fn inspect_mimalloc_live(
+    reader: &dyn MemoryReader,
+    image: &MappedImage,
+) -> Option<Tier0Inspection> {
+    if image.identity.machine != AMD64 || usize::BITS != 64 {
+        return None;
+    }
+
+    // 1. Scan writable .data section(s) for mi_arenas[0] satisfying all coupled invariants.
+    let mut found_layout = Tier0Layout::V224Release;
+    let mut arenas = Vec::new();
+    'data_scan: for section in &image.sections {
+        if section.characteristics & WRITE == 0 || section.characteristics & EXECUTE != 0 {
+            continue;
+        }
+        let len = (section.size as usize).min(MAX_DATA_SCAN_BYTES);
+        if len < 16 {
+            continue;
+        }
+        let Ok(sec_addr) = image.checked_address(section.rva, len) else {
+            continue;
+        };
+        let Ok(sec_bytes) = read(reader, sec_addr, len) else {
+            continue;
+        };
+        let mut off = 0usize;
+        while off + 8 <= sec_bytes.len() {
+            let ptr = u64_at(&sec_bytes, off);
+            if (0x10000..0x0000_7FFF_FFFF_FFFF).contains(&ptr) && (ptr & 7) == 0 {
+                for layout in [Tier0Layout::V224Release, Tier0Layout::V217Release] {
+                    if let Ok((first, _, first_blocks)) =
+                        read_arena(reader, layout, 0, ptr as usize, MAX_TOTAL_BLOCKS)
+                    {
+                        found_layout = layout;
+                        arenas.push(first);
+                        let mut total_blocks = first_blocks;
+                        let max_slots = layout.slots();
+                        for slot in 1..max_slots {
+                            let slot_off = off + slot * 8;
+                            if slot_off + 8 > sec_bytes.len() {
+                                break;
+                            }
+                            let next_ptr = u64_at(&sec_bytes, slot_off);
+                            if next_ptr == 0 {
+                                continue;
+                            }
+                            if !(0x10000..0x0000_7FFF_FFFF_FFFF).contains(&next_ptr)
+                                || (next_ptr & 7) != 0
+                            {
+                                break;
+                            }
+                            if let Ok((arena, _, blocks)) = read_arena(
+                                reader,
+                                layout,
+                                slot,
+                                next_ptr as usize,
+                                MAX_TOTAL_BLOCKS.saturating_sub(total_blocks),
+                            ) {
+                                total_blocks += blocks;
+                                arenas.push(arena);
+                            }
+                        }
+                        break 'data_scan;
+                    }
+                }
+            }
+            off += 8;
+        }
+    }
+
+    // 2. Discover _mi_stats_main via "heap stats\0" -> .text LEA xref -> nearby .data LEA.
+    let global_stats =
+        discover_live_stats(reader, image, found_layout).unwrap_or_else(|| Tier0GlobalStats {
+            format_version: None,
+            collection_note: "Live mimalloc v2 arenas verified; _mi_stats_main symbol not located"
+                .into(),
+            counts: BTreeMap::new(),
+            counters: BTreeMap::new(),
+            malloc_bins: Vec::new(),
+            page_bins: Vec::new(),
+        });
+
+    if arenas.is_empty() && global_stats.counts.is_empty() {
+        return None;
+    }
+
+    Some(Tier0Inspection {
+        status: Tier0Status::Available,
+        verified_build: true,
+        metrics: Some(Tier0Metrics {
+            layout: found_layout,
+            arena_block_bytes: BLOCK_BYTES,
+            arenas,
+            global_stats,
+        }),
+        reason: "Verified live mimalloc v2 arena and global statistics snapshot".into(),
+    })
+}
+
+#[cfg(any(windows, test))]
+fn discover_live_stats(
+    reader: &dyn MemoryReader,
+    image: &MappedImage,
+    arena_layout: Tier0Layout,
+) -> Option<Tier0GlobalStats> {
+    // Locate "heap stats\0" in read-only data sections.
+    let mut heap_stats_rva = None;
+    for section in &image.sections {
+        if section.characteristics & EXECUTE != 0 || section.characteristics & WRITE != 0 {
+            continue;
+        }
+        let len = (section.size as usize).min(MAX_SIG_SECTION_BYTES);
+        let Ok(addr) = image.checked_address(section.rva, len) else {
+            continue;
+        };
+        let Ok(bytes) = read(reader, addr, len) else {
+            continue;
+        };
+        if let Some(pos) = find_subslice(&bytes, b"heap stats\0") {
+            heap_stats_rva = section.rva.checked_add(pos as u32);
+            break;
+        }
+    }
+    let target_rva = heap_stats_rva?;
+
+    // Collect candidate .data RVAs referenced via REX.W LEA near the "heap stats" xref.
+    let mut candidates = Vec::new();
+    for section in &image.sections {
+        if section.characteristics & EXECUTE == 0 {
+            continue;
+        }
+        let len = (section.size as usize).min(MAX_TEXT_SCAN_BYTES);
+        if len < 16 {
+            continue;
+        }
+        let Ok(addr) = image.checked_address(section.rva, len) else {
+            continue;
+        };
+        let Ok(text) = read(reader, addr, len) else {
+            continue;
+        };
+        for i in 0..text.len().saturating_sub(7) {
+            let (b0, b1, b2) = (text[i], text[i + 1], text[i + 2]);
+            if (b0 == 0x48 || b0 == 0x4c) && b1 == 0x8d && (b2 & 0xc7) == 0x05 {
+                let disp = i32::from_le_bytes([text[i + 3], text[i + 4], text[i + 5], text[i + 6]]);
+                let ref_rva = i64::from(section.rva) + (i as i64) + 7 + i64::from(disp);
+                if u32::try_from(ref_rva).ok() == Some(target_rva) {
+                    let lo = i.saturating_sub(0x140);
+                    let hi = (i + 0x140).min(text.len().saturating_sub(7));
+                    for j in lo..hi {
+                        let (c0, c1, c2) = (text[j], text[j + 1], text[j + 2]);
+                        if (c0 == 0x48 || c0 == 0x4c) && c1 == 0x8d && (c2 & 0xc7) == 0x05 {
+                            let d = i32::from_le_bytes([
+                                text[j + 3],
+                                text[j + 4],
+                                text[j + 5],
+                                text[j + 6],
+                            ]);
+                            let cand = i64::from(section.rva) + (j as i64) + 7 + i64::from(d);
+                            if let Ok(cand_rva) = u32::try_from(cand) {
+                                let in_data =
+                                    image.section_for_range(cand_rva, 432).is_some_and(|s| {
+                                        s.characteristics & WRITE != 0
+                                            && s.characteristics & EXECUTE == 0
+                                    });
+                                if in_data && !candidates.contains(&cand_rva) {
+                                    candidates.push(cand_rva);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for cand_rva in candidates {
+        // 1. Try v2.2.4 exact header (version == 1 at offset 0).
+        if let Ok(addr) = image.checked_address(cand_rva, Tier0Layout::V224Release.stats_size()) {
+            if let Ok(bytes) = read(reader, addr, Tier0Layout::V224Release.stats_size()) {
+                if u32_at(&bytes, 0) == 1 {
+                    if let Ok(stats) = decode_stats(Tier0Layout::V224Release, &bytes) {
+                        if stats_plausible(&stats) {
+                            return Some(stats);
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Try v2.2.x compact 24-byte count layout (used by Source 2 tier0.dll & v2.2.x builds).
+        if let Ok(addr) = image.checked_address(cand_rva, 432) {
+            if let Ok(bytes) = read(reader, addr, 432) {
+                if let Some(stats) = decode_stats_v22x_compact(&bytes) {
+                    return Some(stats);
+                }
+            }
+        }
+        // 3. Try v2.1.7 / v2.1.9 legacy 32-byte count layout.
+        let legacy_layout = if arena_layout == Tier0Layout::V217Release {
+            Tier0Layout::V217Release
+        } else {
+            Tier0Layout::V219Release
+        };
+        if let Ok(addr) = image.checked_address(cand_rva, legacy_layout.stats_size()) {
+            if let Ok(bytes) = read(reader, addr, legacy_layout.stats_size()) {
+                if let Ok(stats) = decode_stats(legacy_layout, &bytes) {
+                    if stats_plausible(&stats) {
+                        return Some(stats);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn stats_plausible(stats: &Tier0GlobalStats) -> bool {
+    let check = |key: &str| {
+        stats
+            .counts
+            .get(key)
+            .is_some_and(|c| c.total >= 0 && c.peak >= 0 && c.total >= c.peak)
+    };
+    let positive = stats
+        .counts
+        .get("reserved")
+        .is_some_and(|c| c.total > 0 || c.peak > 0)
+        || stats
+            .counts
+            .get("committed")
+            .is_some_and(|c| c.total > 0 || c.peak > 0)
+        || stats.counts.get("pages").is_some_and(|c| c.total > 0);
+    check("reserved") && check("committed") && positive
+}
+
+/// Decodes Mimalloc v2.2.x compact `_mi_stats_main` (16-byte header + 24-byte
+/// `mi_stat_count_t { total, peak, current }` + 8-byte `mi_stat_counter_t`).
+#[cfg(any(windows, test))]
+fn decode_stats_v22x_compact(bytes: &[u8]) -> Option<Tier0GlobalStats> {
+    if bytes.len() < 432 {
+        return None;
+    }
+    let count_at = |off: usize| Tier0StatCount {
+        total: signed(bytes, off),
+        freed: None,
+        peak: signed(bytes, off + 8),
+        current: signed(bytes, off + 16),
+    };
+    let counter_at = |off: usize| Tier0StatCounter {
+        total: signed(bytes, off),
+        count: None,
+    };
+
+    let reserved = count_at(0x28);
+    let committed = count_at(0x40);
+    let pages = count_at(0x10);
+    // Validate sane non-negative monotonic counts (total >= peak >= 0).
+    let valid_c = |c: &Tier0StatCount| {
+        c.total >= 0 && c.peak >= 0 && c.total >= c.peak && c.peak <= (1i64 << 46)
+    };
+    if !valid_c(&reserved)
+        || !valid_c(&committed)
+        || !valid_c(&pages)
+        || (reserved.total == 0 && committed.total == 0 && pages.total == 0)
+    {
+        return None;
+    }
+
+    let mut counts = BTreeMap::new();
+    counts.insert("pages".into(), pages);
+    counts.insert("reserved".into(), reserved);
+    counts.insert("committed".into(), committed);
+    counts.insert("touched".into(), count_at(0x68));
+    counts.insert("pages_abandoned".into(), count_at(0x80));
+    counts.insert("threads".into(), count_at(0x98));
+    counts.insert("normal".into(), count_at(0xb0));
+    counts.insert("huge".into(), count_at(0xc8));
+    counts.insert("requested".into(), count_at(0xe0));
+    counts.insert("segments".into(), count_at(0x168));
+    counts.insert("segments_abandoned".into(), count_at(0x180));
+    counts.insert("segments_cache".into(), count_at(0x198));
+
+    let mut counters = BTreeMap::new();
+    counters.insert("reset".into(), counter_at(0x58));
+    counters.insert("purged".into(), counter_at(0x60));
+    counters.insert("mmaps".into(), counter_at(0xf8));
+    counters.insert("commits".into(), counter_at(0x100));
+    counters.insert("resets".into(), counter_at(0x108));
+    counters.insert("purges".into(), counter_at(0x110));
+    counters.insert("arenas".into(), counter_at(0x118));
+    counters.insert("huge_count".into(), counter_at(0x128));
+    counters.insert("pages_extended".into(), counter_at(0x148));
+    counters.insert("pages_retire".into(), counter_at(0x150));
+    counters.insert("searches".into(), counter_at(0x158));
+
+    Some(Tier0GlobalStats {
+        format_version: None,
+        collection_note: "Live _mi_stats_main snapshot (mimalloc v2.2.x)".into(),
+        counts,
+        counters,
+        malloc_bins: Vec::new(),
+        page_bins: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

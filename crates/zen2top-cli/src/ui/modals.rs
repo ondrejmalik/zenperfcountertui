@@ -154,6 +154,7 @@ fn handle_process_picker(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerComm
                 ProcessSort::WorkingSet => ProcessSort::Name,
                 ProcessSort::Name => ProcessSort::Cpu,
             };
+            select_first_process(app);
         }
         KeyCode::Char('d') if !editing => detach_process_picker(app, cmds),
         _ => return false,
@@ -820,12 +821,13 @@ pub fn handle_mouse(
                 1
             };
             if usize::from(inner_y) == 0 {
-                // Click on Sort header toggles sort order.
+                // Click on Sort header toggles sort order and jumps to highest entry.
                 app.process_sort = match app.process_sort {
                     ProcessSort::Cpu => ProcessSort::WorkingSet,
                     ProcessSort::WorkingSet => ProcessSort::Name,
                     ProcessSort::Name => ProcessSort::Cpu,
                 };
+                select_first_process(app);
                 return true;
             }
             if usize::from(inner_y) >= header_lines && !entries.is_empty() {
@@ -1255,10 +1257,9 @@ mod process_picker_tests {
             .unwrap();
         assert!(row_17 < row_88);
         assert!(
-            lines[row_88].contains('>'),
-            "sorting preserves PID selection"
+            lines[row_17].contains('>'),
+            "sorting jumps selection to highest row by new sort criteria"
         );
-        press(&mut app, KeyCode::Up);
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             vec![WorkerCommand::AttachPid {
@@ -1330,9 +1331,14 @@ mod process_picker_tests {
         assert_eq!(app.process_selected, Some((20, Some(1020))));
         press(&mut app, KeyCode::Char('s'));
         assert_eq!(app.process_sort, ProcessSort::WorkingSet);
-        assert_eq!(app.process_selected, Some((20, Some(1020))));
+        // PID 15 has the higher working set in `entry()`, so sorting jumps to PID 15.
+        assert_eq!(app.process_selected, Some((15, Some(1015))));
         press(&mut app, KeyCode::Char('s'));
         assert_eq!(app.process_sort, ProcessSort::Name);
+        // Sorting by Name jumps selection to the top item alphabetically ("first.exe").
+        assert_eq!(app.process_selected, Some((15, Some(1015))));
+        // Move down to "second.exe" (PID 20) to verify PID reuse detection on refresh.
+        press(&mut app, KeyCode::Down);
         assert_eq!(app.process_selected, Some((20, Some(1020))));
         let mut reused = entry(20, "second.exe", None);
         reused.creation_time_100ns = Some(99999);

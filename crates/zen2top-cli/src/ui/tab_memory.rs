@@ -187,6 +187,13 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
     if key.code == KeyCode::Char('v') {
         app.mem_show_va_map = !app.mem_show_va_map;
         app.selected_row = 0;
+        app.status_message = Some(if app.mem_show_va_map {
+            "Memory view: Layer 1 OS VA Map (press v for Mimalloc)".into()
+        } else if verified_tier0_metrics(app).is_some() {
+            "Memory view: Mimalloc v2 Huge Arenas (press v for VA Map)".into()
+        } else {
+            "No Mimalloc v2 arenas observed yet (showing Layer 1 VA Map)".into()
+        });
         return true;
     }
     let delta = match key.code {
@@ -692,8 +699,59 @@ fn render_page_faults_graph(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+fn format_signed_int(v: i64) -> String {
+    let neg = v < 0;
+    let digits = v.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    for (idx, ch) in digits.chars().enumerate() {
+        let rem = digits.len() - idx;
+        if idx > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_signed_bytes(v: i64) -> String {
+    let sign = if v < 0 { "-" } else { "" };
+    let abs = v.unsigned_abs() as f64;
+    let mib = abs / 1_048_576.0;
+    if mib >= 1024.0 {
+        format!("{sign}{:.2} GiB", mib / 1024.0)
+    } else if mib >= 0.05 || abs == 0.0 {
+        format!("{sign}{mib:.1} MiB")
+    } else {
+        format!("{sign}{:.1} KiB", abs / 1024.0)
+    }
+}
+
+fn is_byte_stat(name: &str) -> bool {
+    matches!(
+        name,
+        "normal"
+            | "huge"
+            | "large"
+            | "reserved"
+            | "committed"
+            | "touched"
+            | "page_committed"
+            | "reset"
+            | "purged"
+            | "malloc"
+            | "malloc_normal"
+            | "malloc_huge"
+            | "malloc_requested"
+            | "requested"
+    )
+}
+
 fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tier0Metrics) {
     let (left, right) = split_two_graphs(frame, area);
+    let lw = usize::from(left.width);
     let module_name = app
         .snapshot
         .allocator_report
@@ -702,30 +760,33 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
         .unwrap_or("tier0.dll");
 
     // Left pane: Mimalloc v2 Huge Arenas heatmap + summary KV
+    let title = format!(" Mimalloc v2 Huge Arenas ({module_name})");
+    let legend_w = 34usize;
+    let hdr_pad = lw.saturating_sub(title.chars().count() + legend_w);
     let mut left_lines = vec![Line::from(vec![
-        Span::styled(
-            format!(" Mimalloc v2 Huge Arenas ({module_name})"),
-            Theme::bright(),
-        ),
-        Span::styled("  ", Theme::bg()),
+        Span::styled(title, Theme::bright()),
+        Span::raw(" ".repeat(hdr_pad)),
         Span::styled("█", Theme::green()),
         Span::styled(" active ", Theme::dim()),
         Span::styled("▓", Theme::yellow()),
         Span::styled(" dirty ", Theme::dim()),
         Span::styled("░", Theme::muted()),
-        Span::styled(" free  [VA Map: v]", Theme::dim()),
+        Span::styled(" free ", Theme::dim()),
+        Span::styled(" VA Map (v) ", Theme::elev()),
     ])];
 
     let mut total_blocks = 0usize;
     let mut active_blocks = 0usize;
     let mut dirty_blocks = 0usize;
     let mut os_arenas = 0usize;
+    let mut chunk_num = 0usize;
 
     for arena in &metrics.arenas {
         if !arena.allocator_large {
             os_arenas += 1;
         }
         for (chunk_idx, blocks) in arena.chunks.iter().enumerate() {
+            chunk_num += 1;
             let act = blocks.iter().filter(|b| b.in_use).count();
             let dirty = blocks
                 .iter()
@@ -737,13 +798,23 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
             dirty_blocks += dirty;
 
             let tag = if arena.allocator_large {
-                format!(" GB #{chunk_idx}")
+                format!(" GB #{chunk_num:<2}")
             } else {
-                format!(" 4K #{chunk_idx}")
+                format!(" 4K #{chunk_num:<2}")
             };
             let chunk_addr = arena
                 .start
-                .saturating_add((chunk_idx as u64).saturating_mul(32 * MIB));
+                .saturating_add((chunk_idx as u64).saturating_mul(32 * BLOCK_BYTES));
+            let addr_str = format!(" [0x{chunk_addr:012X}]  ");
+            let right_str = format!(
+                "{:>2}/{} ({:>4} MiB, free {:>2}) ",
+                act,
+                blocks.len(),
+                act * 32,
+                free
+            );
+            let used_w = tag.chars().count() + addr_str.len() + blocks.len() + right_str.len();
+            let gap = lw.saturating_sub(used_w).max(2);
             let mut spans = vec![
                 Span::styled(
                     tag,
@@ -753,18 +824,11 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
                         Theme::yellow()
                     },
                 ),
-                Span::styled(format!(" [0x{chunk_addr:012X}] "), Theme::dim()),
+                Span::styled(addr_str, Theme::dim()),
             ];
             spans.extend(blocks.iter().map(block_span));
-            spans.push(Span::styled(
-                format!(
-                    " {:>2}/{} ({} MiB, free {free})",
-                    act,
-                    blocks.len(),
-                    act * 32
-                ),
-                Theme::dim(),
-            ));
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(right_str, Theme::dim()));
             left_lines.push(Line::from(spans));
         }
     }
@@ -786,7 +850,6 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
     } else {
         Theme::red()
     };
-    let lw = usize::from(left.width);
     left_lines.push(Line::styled("─".repeat(lw), Theme::rule()));
     left_lines.push(kv_line(
         lw,
@@ -833,10 +896,6 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
             )
         }],
     ));
-    left_lines.push(Line::styled(
-        " Allocator flags do not prove physical page size.",
-        Theme::dim(),
-    ));
     let left_start = app
         .selected_row
         .min(left_lines.len().saturating_sub(usize::from(left.height)));
@@ -851,7 +910,11 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
     let stats = &metrics.global_stats;
     let right_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(2),
+        ])
         .split(right);
 
     let rw = usize::from(right_chunks[0].width);
@@ -878,65 +941,151 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
     .style(Theme::bg())
     .height(1);
 
-    let mut table_rows: Vec<Row<'static>> = stats
-        .counts
+    let preferred_order = [
+        "normal",
+        "malloc_normal",
+        "huge",
+        "malloc_huge",
+        "reserved",
+        "committed",
+        "touched",
+        "page_committed",
+        "segments",
+        "pages",
+        "threads",
+        "segments_abandoned",
+        "pages_abandoned",
+        "segments_cache",
+    ];
+    let mut ordered_keys: Vec<&String> = preferred_order
         .iter()
-        .map(|(name, count)| {
-            let name_style = if matches!(name.as_str(), "huge" | "committed" | "touched") {
+        .filter_map(|&k| stats.counts.get_key_value(k).map(|(key, _)| key))
+        .collect();
+    for key in stats.counts.keys() {
+        if !ordered_keys.contains(&key) {
+            ordered_keys.push(key);
+        }
+    }
+
+    let table_rows: Vec<Row<'static>> = ordered_keys
+        .into_iter()
+        .filter_map(|name| {
+            let count = stats.counts.get(name)?;
+            let is_bytes = is_byte_stat(name);
+            let fmt_v = |v: i64| {
+                if is_bytes {
+                    format_signed_bytes(v)
+                } else {
+                    format_signed_int(v)
+                }
+            };
+            let display_name = match name.as_str() {
+                "malloc_normal" => "normal",
+                "malloc_huge" => "huge",
+                "page_committed" => "touched",
+                other => other,
+            };
+            let name_style = if matches!(display_name, "huge" | "committed" | "touched") {
                 Theme::cyan()
             } else {
                 Theme::fg_style()
             };
-            let cur_style = if name == "huge" {
+            let cur_style = if display_name == "huge" || display_name == "reserved" {
                 Theme::green().add_modifier(Modifier::BOLD)
             } else {
                 Theme::bright()
             };
-            let freed_str = count.freed.map_or_else(|| "--".into(), |v| v.to_string());
-            Row::new([
-                Cell::from(Line::from(Span::styled(format!(" {name}"), name_style))),
+            let freed_val = count
+                .freed
+                .or_else(|| (count.total >= count.current).then_some(count.total - count.current));
+            let freed_str = freed_val.map_or_else(|| "--".into(), fmt_v);
+            Some(Row::new([
+                Cell::from(Line::from(Span::styled(
+                    format!(" {display_name}"),
+                    name_style,
+                ))),
                 Cell::from(
-                    Line::from(Span::styled(count.peak.to_string(), Theme::dim()))
+                    Line::from(Span::styled(fmt_v(count.peak), Theme::dim()))
                         .alignment(Alignment::Right),
                 ),
                 Cell::from(
-                    Line::from(Span::styled(count.total.to_string(), Theme::dim()))
+                    Line::from(Span::styled(fmt_v(count.total), Theme::dim()))
                         .alignment(Alignment::Right),
                 ),
                 Cell::from(
                     Line::from(Span::styled(freed_str, Theme::dim())).alignment(Alignment::Right),
                 ),
                 Cell::from(
-                    Line::from(Span::styled(format!("{} ", count.current), cur_style))
-                        .alignment(Alignment::Right),
+                    Line::from(Span::styled(
+                        format!("{} ", fmt_v(count.current)),
+                        cur_style,
+                    ))
+                    .alignment(Alignment::Right),
                 ),
-            ])
+            ]))
         })
         .collect();
-    for (name, counter) in &stats.counters {
-        table_rows.push(Row::new([
-            Cell::from(Line::from(Span::styled(format!(" {name}"), Theme::dim()))),
-            Cell::from(Line::from("")),
-            Cell::from(
-                Line::from(Span::styled(counter.total.to_string(), Theme::fg_style()))
-                    .alignment(Alignment::Right),
-            ),
-            Cell::from(Line::from("")),
-            Cell::from(Line::from("")),
-        ]));
-    }
+
     let widths = [
-        Constraint::Percentage(24),
+        Constraint::Percentage(22),
         Constraint::Percentage(19),
+        Constraint::Percentage(20),
         Constraint::Percentage(19),
-        Constraint::Percentage(19),
-        Constraint::Percentage(19),
+        Constraint::Percentage(20),
     ];
     let table = Table::new(table_rows, widths)
         .header(header)
         .column_spacing(1)
         .style(Theme::bg());
     frame.render_widget(table, right_chunks[1]);
+
+    // Bottom footer summary matching prototype ("touched peak: ... │ arenas: ... │ mmaps: ...")
+    render_h_rule(
+        frame,
+        Rect::new(
+            right_chunks[2].x,
+            right_chunks[2].y,
+            right_chunks[2].width,
+            1,
+        ),
+    );
+    if right_chunks[2].height >= 2 {
+        let touched_peak = stats
+            .counts
+            .get("touched")
+            .or_else(|| stats.counts.get("page_committed"))
+            .map(|c| format_signed_bytes(c.peak))
+            .unwrap_or_else(|| "N/A".into());
+        let arenas_n = stats
+            .counters
+            .get("arenas")
+            .or_else(|| stats.counters.get("arena_count"))
+            .map(|c| format_signed_int(c.total))
+            .unwrap_or_else(|| metrics.arenas.len().to_string());
+        let mmaps_n = stats
+            .counters
+            .get("mmaps")
+            .or_else(|| stats.counters.get("mmap_calls"))
+            .map(|c| format_signed_int(c.total))
+            .unwrap_or_else(|| "N/A".into());
+        let foot = Line::from(vec![
+            Span::styled(" touched peak: ", Theme::dim()),
+            Span::styled(touched_peak, Theme::yellow()),
+            Span::styled("   │   arenas: ", Theme::dim()),
+            Span::styled(arenas_n, Theme::fg_style()),
+            Span::styled("   │   mmaps: ", Theme::dim()),
+            Span::styled(mmaps_n, Theme::cyan()),
+        ]);
+        frame.render_widget(
+            Paragraph::new(foot).style(Theme::bg()),
+            Rect::new(
+                right_chunks[2].x,
+                right_chunks[2].y + 1,
+                right_chunks[2].width,
+                1,
+            ),
+        );
+    }
 }
 
 /// Full-width spacious Layer 1 Virtual Memory Backing + VA Region Breakdown matching prototype.

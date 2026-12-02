@@ -1191,17 +1191,21 @@ impl App {
                             .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
                     }
                 } else {
-                    // Attached Memory tab: clicking the Layer header row toggles VA Map (`v`).
+                    // Attached Memory tab: clicking the Layer / Mimalloc header row toggles VA Map (`v`).
                     let top_h = if body.height >= 16 {
-                        10usize
-                    } else if body.height >= 10 {
-                        7usize
+                        ((usize::from(body.height) * 38) / 100).clamp(9, 12)
                     } else {
                         0usize
                     };
-                    if top_h > 0 && body_y == top_h + 1 && body_x + 22 >= usize::from(body.width) {
-                        return self
-                            .handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+                    if top_h > 0 && body_y == top_h + 1 {
+                        let w = usize::from(body.width);
+                        let half = w / 2;
+                        let hit_left_pill = body_x + 16 >= half && body_x <= half;
+                        let hit_right_pill = body_x + 22 >= w;
+                        if hit_left_pill || hit_right_pill {
+                            return self
+                                .handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+                        }
                     }
                 }
             }

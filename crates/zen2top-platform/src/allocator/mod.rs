@@ -309,18 +309,19 @@ pub fn classify_layer1(obs: &AllocatorObservation) -> AllocatorReport {
     classify_hit(obs, detect_kind(obs))
 }
 
-/// Classify a mimalloc module after independent, build-specific signature verification.
+/// Classify a mimalloc module after independent signature verification.
 #[cfg(windows)]
 pub(crate) fn classify_verified_mimalloc(
     obs: &AllocatorObservation,
     name: &str,
+    method: &'static str,
 ) -> AllocatorReport {
     classify_hit(
         obs,
         (
             AllocatorKind::Mimalloc,
             Some(format!("mimalloc ({name})")),
-            "Verified Tier0 mimalloc v2 build signature",
+            method,
             Some(name.to_owned()),
         ),
     )
