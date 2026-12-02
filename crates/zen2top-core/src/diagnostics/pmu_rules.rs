@@ -313,6 +313,15 @@ impl RuleContext<'_> {
         });
         self.findings.last_mut().expect("pushed")
     }
+    fn annotate_partial(&self, mut gain: EstGain) -> EstGain {
+        if self.input.modeled_cpi_partial {
+            if let EstGain::Numeric { detail, .. } = &mut gain {
+                *detail = detail.replace("% visible overlap)", "% visible overlap, partial stack)");
+            }
+        }
+        gain
+    }
+
     fn am(
         &self,
         metric: &str,
@@ -327,14 +336,14 @@ impl RuleContext<'_> {
             && (0.25..10.0).contains(&self.input.actual_cpi)
             && self.input.modeled_cpi > 0.0
         {
-            estimate_amdahl_gain(
+            self.annotate_partial(estimate_amdahl_gain(
                 self.input.actual_cpi,
                 self.input.modeled_cpi,
                 tier_cpi,
                 reduction,
                 kind,
                 assumption,
-            )
+            ))
         } else {
             self.q(
                 "Gain unavailable",
@@ -376,14 +385,14 @@ impl RuleContext<'_> {
             && tier_cpi.is_finite()
             && tier_cpi > 0.0
         {
-            estimate_amdahl_gain(
+            self.annotate_partial(estimate_amdahl_gain(
                 self.input.actual_cpi,
                 self.input.modeled_cpi,
                 tier_cpi,
                 reduction,
                 Mlp,
                 assumption,
-            )
+            ))
         } else {
             self.q(label, detail)
         }
@@ -872,8 +881,10 @@ fn eval_mem_clk(cx: &mut RuleContext<'_>) {
 
 fn eval_uarch(cx: &mut RuleContext<'_>) {
     let i = cx.input;
-    if i.has_metrics(&["dc_cross_ccx_mpki", "locks_serial_mpki"]) && i.has_pack(CrossCcxLocks) {
-        if i.dc_cross_ccx_mpki >= 0.8 {
+    if i.has_pack(CrossCcxLocks) {
+        let has_ccx = i.has_metric("dc_cross_ccx_mpki");
+        let has_locks = i.has_metric("locks_serial_mpki");
+        if has_ccx && i.dc_cross_ccx_mpki >= 0.8 {
             let ccx = i.dc_cross_ccx_mpki;
             let c = (ccx / 1000.0) * i.config.latencies.cross_ccx;
             cx.emit(
@@ -895,25 +906,38 @@ fn eval_uarch(cx: &mut RuleContext<'_>) {
                 ],
             );
         }
-        let both = i.locks_serial_mpki >= 0.5 && i.dc_cross_ccx_mpki >= 0.5;
-        if both || i.locks_serial_mpki >= 1.0 {
-            cx.emit(
-                &LOCKS,
-                if both { Hi } else { Md },
-                0.14,
-                format!(
-                    "Locks {:.2} | CCX {:.2}",
-                    i.locks_serial_mpki, i.dc_cross_ccx_mpki
-                ),
-                EstGain::Qualitative {
-                    label: ("IPC / scaling").into(),
-                    detail: ("Reduces store-buffer drains and lock stalls.").into(),
-                },
-                &[
-                    ("Locks", format!("{:.2}", i.locks_serial_mpki)),
-                    ("Cross-CCX", format!("{:.2}", i.dc_cross_ccx_mpki)),
-                ],
-            );
+        if has_locks {
+            let both = has_ccx && i.locks_serial_mpki >= 0.5 && i.dc_cross_ccx_mpki >= 0.5;
+            if both || i.locks_serial_mpki >= 1.0 {
+                let (key_metric, obs): (String, Vec<(&'static str, String)>) = if has_ccx {
+                    (
+                        format!(
+                            "Locks {:.2} | CCX {:.2}",
+                            i.locks_serial_mpki, i.dc_cross_ccx_mpki
+                        ),
+                        vec![
+                            ("Locks", format!("{:.2}", i.locks_serial_mpki)),
+                            ("Cross-CCX", format!("{:.2}", i.dc_cross_ccx_mpki)),
+                        ],
+                    )
+                } else {
+                    (
+                        format!("Locks {:.2} MPKI", i.locks_serial_mpki),
+                        vec![("Locks", format!("{:.2}", i.locks_serial_mpki))],
+                    )
+                };
+                cx.emit(
+                    &LOCKS,
+                    if both { Hi } else { Md },
+                    0.14,
+                    key_metric,
+                    EstGain::Qualitative {
+                        label: ("IPC / scaling").into(),
+                        detail: ("Reduces store-buffer drains and lock stalls.").into(),
+                    },
+                    &obs,
+                );
+            }
         }
     }
     if i.has_pack(OpCacheDecode) && i.has_metric("opcache_hit_pct") {

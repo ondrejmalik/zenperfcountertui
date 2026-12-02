@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 /// Number of programmable Core PMC counters per hardware mux group on AMD Zen 2.
 pub const CORE_PMC_SLOTS_PER_GROUP: u8 = 6;
 
+/// AMD CPUID display family for Zen 1 / Zen 2 (`0x17`), where `PMCx043` mask `0x04`
+/// (`dc_cross_ccx`) does not exist in silicon and is folded into L3 demand (`0x430243`).
+pub const AMD_FAMILY_ZEN2: u32 = 0x17;
+
+const ZEN2_LOCKS_ONLY_EVENTS: [&str; 1] = ["core/locks_serial=(0x430325)"];
+
 /// Always-on fixed MSRs that do not consume programmable Core PMC slots.
 pub const FREE_BASE_FIXED_MSRS: [&str; 3] = [
     "core/aperf=(aperf)",
@@ -161,14 +167,37 @@ impl MetricPack {
     pub const fn display_name(self) -> &'static str {
         self.definition().display_name
     }
+    pub const fn display_name_for_family(self, cpu_family: Option<u32>) -> &'static str {
+        if matches!(
+            (self, cpu_family),
+            (Self::CrossCcxLocks, Some(AMD_FAMILY_ZEN2))
+        ) {
+            "Serialized Locks (Zen 2)"
+        } else {
+            self.definition().display_name
+        }
+    }
     pub const fn short_name(self) -> &'static str {
         self.definition().short_name
     }
     pub const fn slots(self) -> u8 {
         self.events().len() as u8
     }
+    pub const fn slots_for_family(self, cpu_family: Option<u32>) -> u8 {
+        self.events_for_family(cpu_family).len() as u8
+    }
     pub const fn events(self) -> &'static [&'static str] {
         self.definition().events
+    }
+    pub const fn events_for_family(self, cpu_family: Option<u32>) -> &'static [&'static str] {
+        if matches!(
+            (self, cpu_family),
+            (Self::CrossCcxLocks, Some(AMD_FAMILY_ZEN2))
+        ) {
+            &ZEN2_LOCKS_ONLY_EVENTS
+        } else {
+            self.definition().events
+        }
     }
     pub fn hex_codes(self) -> Vec<&'static str> {
         self.events()
@@ -358,6 +387,8 @@ pub struct PackPlan {
     pub l3_events: Vec<String>,
     pub metric_string: String,
     pub preset_slug: Option<String>,
+    #[serde(default)]
+    pub cpu_family: Option<u32>,
 }
 
 impl PackPlan {
@@ -390,11 +421,16 @@ fn event_hex_code(event: &str) -> &str {
         .expect("canonical Core PMC event has an encoded hex code")
 }
 
-fn push_pack_to_bin(bin: &mut PackBin, pack: MetricPack, auto_padded: bool) {
-    bin.used += pack.slots();
+fn push_pack_to_bin(
+    bin: &mut PackBin,
+    pack: MetricPack,
+    cpu_family: Option<u32>,
+    auto_padded: bool,
+) {
+    bin.used += pack.slots_for_family(cpu_family);
     bin.auto_padded |= auto_padded;
     bin.packs.push(pack);
-    for &metric in pack.events() {
+    for &metric in pack.events_for_family(cpu_family) {
         bin.events.push(PackedEvent {
             pack,
             metric: metric.to_string(),
@@ -404,28 +440,41 @@ fn push_pack_to_bin(bin: &mut PackBin, pack: MetricPack, auto_padded: bool) {
     }
 }
 
-/// Pack a non-empty set of `MetricPack`s into 6-slot Zen 2 Core PMC mux groups using First-Fit Decreasing.
+/// Pack a non-empty set of `MetricPack`s into 6-slot Core PMC mux groups using First-Fit Decreasing.
 pub fn pack_core_pmcs(selected: &[MetricPack]) -> anyhow::Result<PackPlan> {
+    pack_core_pmcs_for_family(selected, None)
+}
+
+/// Pack a non-empty set of `MetricPack`s into 6-slot Core PMC mux groups, omitting
+/// silicon-absent events for the given AMD CPUID `cpu_family` (e.g. `0x430443` on Family `0x17`).
+pub fn pack_core_pmcs_for_family(
+    selected: &[MetricPack],
+    cpu_family: Option<u32>,
+) -> anyhow::Result<PackPlan> {
     let selected_packs = canonical_selection(selected);
     if selected_packs.is_empty() {
         bail!("cannot build Core PMC pack plan from an empty pack selection");
     }
 
-    let requested_slots: u8 = selected_packs.iter().map(|p| p.slots()).sum();
+    let requested_slots: u8 = selected_packs
+        .iter()
+        .map(|p| p.slots_for_family(cpu_family))
+        .sum();
     let mut ffd_order = selected_packs.clone();
     ffd_order.sort_by(|a, b| {
-        b.slots()
-            .cmp(&a.slots())
+        b.slots_for_family(cpu_family)
+            .cmp(&a.slots_for_family(cpu_family))
             .then_with(|| a.canonical_index().cmp(&b.canonical_index()))
     });
 
     let mut bins: Vec<PackBin> = Vec::new();
     for pack in ffd_order {
+        let slots = pack.slots_for_family(cpu_family);
         if let Some(bin) = bins
             .iter_mut()
-            .find(|b| b.used + pack.slots() <= CORE_PMC_SLOTS_PER_GROUP)
+            .find(|b| b.used + slots <= CORE_PMC_SLOTS_PER_GROUP)
         {
-            push_pack_to_bin(bin, pack, false);
+            push_pack_to_bin(bin, pack, cpu_family, false);
         } else {
             let mut bin = PackBin {
                 group: (bins.len() + 1) as u8,
@@ -435,7 +484,7 @@ pub fn pack_core_pmcs(selected: &[MetricPack]) -> anyhow::Result<PackPlan> {
                 packs: Vec::new(),
                 events: Vec::new(),
             };
-            push_pack_to_bin(&mut bin, pack, false);
+            push_pack_to_bin(&mut bin, pack, cpu_family, false);
             bins.push(bin);
         }
     }
@@ -445,7 +494,7 @@ pub fn pack_core_pmcs(selected: &[MetricPack]) -> anyhow::Result<PackPlan> {
         let last_idx = bins.len() - 1;
         for bin in &mut bins[..last_idx] {
             if bin.used == CORE_PMC_SLOTS_PER_GROUP - 1 {
-                push_pack_to_bin(bin, MetricPack::ExactRetiring, true);
+                push_pack_to_bin(bin, MetricPack::ExactRetiring, cpu_family, true);
                 auto_padded_retiring = true;
             }
         }
@@ -496,5 +545,6 @@ pub fn pack_core_pmcs(selected: &[MetricPack]) -> anyhow::Result<PackPlan> {
         l3_events,
         metric_string,
         preset_slug,
+        cpu_family,
     })
 }

@@ -58,7 +58,7 @@ use zen2top_platform::{
             aggregate_smt_pairs, compute_core_metrics, summarize_ccx, CcxSummary, CoreMetrics,
             SmtPair,
         },
-        packs::{pack_core_pmcs, MetricPack, PackPlan},
+        packs::{pack_core_pmcs_for_family, MetricPack, PackPlan},
         HeadlessExitCode,
     },
     headless::map_pmu_diagnostics,
@@ -323,7 +323,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     if let Some(brand) = &topology.cpu_brand {
         app.cpu_label = brand.clone();
     }
-    app.cpu_family = topology.cpu_family;
+    app.set_cpu_family(topology.cpu_family);
 
     let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(WORKER_CHANNEL_BOUND);
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
@@ -954,7 +954,7 @@ impl WorkerState {
             self.pmc_start_failure("CCX topology unavailable; running Win32-only live telemetry.");
             return;
         };
-        let plan = match pack_core_pmcs(&self.enabled_packs) {
+        let plan = match pack_core_pmcs_for_family(&self.enabled_packs, self.topology.cpu_family) {
             Ok(plan) => plan,
             Err(err) => {
                 self.pmc_start_failure(format!("PMU pack plan error: {err:#}"));
@@ -1241,7 +1241,7 @@ impl WorkerState {
                 .ccx_topology
                 .clone()
                 .context("missing CPU topology")?;
-            let plan = pack_core_pmcs(&self.enabled_packs)?;
+            let plan = pack_core_pmcs_for_family(&self.enabled_packs, self.topology.cpu_family)?;
             let options = CsvSampleOptions {
                 affinity_mask: affinity,
                 base_mhz: self.config.base_mhz,
@@ -2264,7 +2264,7 @@ fn build_live_snapshot(
     pmu_held: bool,
 ) -> LiveSnapshot {
     let plan: Option<PackPlan> = (!state.no_pmu)
-        .then(|| pack_core_pmcs(&state.enabled_packs).ok())
+        .then(|| pack_core_pmcs_for_family(&state.enabled_packs, state.topology.cpu_family).ok())
         .flatten();
 
     let mut snap = LiveSnapshot {
@@ -2563,6 +2563,7 @@ fn build_live_snapshot(
                 }
                 let stack = &metrics.cpi_stack;
                 diag_input.modeled_cpi = stack.modeled_cpi;
+                diag_input.modeled_cpi_partial = !stack.modeled_complete;
                 diag_input.ooo_hidden_cpi = stack.hidden_ooo_mlp;
                 diag_input.tier_cpi = TierCpiSummary::from(stack);
                 if stack.modeled_complete || (stack.has_any_valid_tier() && stack.modeled_cpi > 0.0)
@@ -3677,10 +3678,11 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
             .expect("expected icache finding");
         assert!(
             matches!(
-                icache.est_gain,
-                zen2top_platform::core::diagnostics::EstGain::Numeric { .. }
+                &icache.est_gain,
+                zen2top_platform::core::diagnostics::EstGain::Numeric { detail, .. }
+                    if detail.contains("partial stack")
             ),
-            "expected numeric EstGain, got {:?}",
+            "expected numeric EstGain with partial stack note, got {:?}",
             icache.est_gain
         );
         // Bug 5: Window-accumulated hot-core DPC+IRQ is non-zero even though the last 9 ticks were 0.0%.

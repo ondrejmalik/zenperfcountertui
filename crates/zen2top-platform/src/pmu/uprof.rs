@@ -3,7 +3,7 @@
 use super::{PmuBackend, PmuSample};
 use crate::core::{
     csv_parser::{parse_report_core_csv, parse_report_l3_csv, CsvSampleOptions},
-    packs::{pack_core_pmcs, PackPlan, FREE_BASE_L3_EVENTS},
+    packs::{pack_core_pmcs_for_family, PackPlan, FREE_BASE_L3_EVENTS},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 #[cfg(windows)]
@@ -475,7 +475,7 @@ struct CollectorConfig {
 }
 
 fn configs(plan: &PackPlan) -> Result<CollectorConfig> {
-    let plan = pack_core_pmcs(&plan.selected_packs)?;
+    let plan = pack_core_pmcs_for_family(&plan.selected_packs, plan.cpu_family)?;
     let mut groups = Vec::new();
     let mut metrics = vec![
         (
@@ -1172,7 +1172,10 @@ fn read_reports_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{csv_parser::CcxTopology, packs::MetricPack};
+    use crate::core::{
+        csv_parser::CcxTopology,
+        packs::{pack_core_pmcs, MetricPack, AMD_FAMILY_ZEN2},
+    };
 
     fn options(interval: u64) -> CsvSampleOptions {
         CsvSampleOptions {
@@ -1650,5 +1653,19 @@ mod tests {
         assert!(!backend.is_running());
         assert_process_signaled(&handle, true);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn uprof_config_omits_0x430443_for_zen2_family_plans() {
+        let plan = pack_core_pmcs_for_family(
+            &[MetricPack::DcDemand, MetricPack::CrossCcxLocks],
+            Some(AMD_FAMILY_ZEN2),
+        )
+        .unwrap();
+        let cfg = configs(&plan).unwrap();
+        assert!(cfg.core.contains("0x430325"));
+        assert!(!cfg.core.contains("0x430443"));
+        assert!(!cfg.core_counters.contains("dc_cross_ccx"));
+        assert!(cfg.core_counters.contains("locks_serial"));
     }
 }

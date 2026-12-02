@@ -12,7 +12,7 @@ use zen2top_platform::{
         csv_parser::CoreCounters,
         diagnostics::{DiagnosticReport, Severity},
         metrics::{CcxSummary, CoreMetrics, MetricHistory, SmtPair},
-        packs::{pack_core_pmcs, MetricPack, PackPlan, PresetId},
+        packs::{pack_core_pmcs_for_family, MetricPack, PackPlan, PresetId},
     },
     headless::Win32EtwSummary,
     pmu::contention::{EvictionPromptState, PmcContentionReport},
@@ -374,7 +374,7 @@ impl App {
         let pack_plan = if init.no_pmu {
             None
         } else {
-            pack_core_pmcs(&init.enabled_packs).ok()
+            pack_core_pmcs_for_family(&init.enabled_packs, None).ok()
         };
         Self {
             active_tab: Tab::Overview,
@@ -523,13 +523,21 @@ impl App {
         WorkerCommand::SetInterval(self.interval_sec)
     }
 
+    /// Updates the detected CPUID family and refreshes the active Core PMC pack plan.
+    pub fn set_cpu_family(&mut self, cpu_family: Option<u32>) {
+        self.cpu_family = cpu_family;
+        if !self.no_pmu {
+            self.pack_plan = pack_core_pmcs_for_family(&self.enabled_packs, self.cpu_family).ok();
+        }
+    }
+
     /// Toggles `--no-pmu` Win32-only diagnostics mode.
     pub fn toggle_no_pmu(&mut self) -> WorkerCommand {
         self.no_pmu = !self.no_pmu;
         self.pack_plan = if self.no_pmu {
             None
         } else {
-            pack_core_pmcs(&self.enabled_packs).ok()
+            pack_core_pmcs_for_family(&self.enabled_packs, self.cpu_family).ok()
         };
         self.set_status(if self.no_pmu {
             "Switched to No-PMU (Win32-only) mode"

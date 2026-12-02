@@ -9,7 +9,10 @@ use ratatui::{
     Frame,
 };
 use zen2top_platform::{
-    core::packs::{pack_core_pmcs, MetricPack, PresetId, FREE_BASE_L3_EVENTS},
+    core::packs::{
+        pack_core_pmcs, pack_core_pmcs_for_family, MetricPack, PresetId, AMD_FAMILY_ZEN2,
+        FREE_BASE_L3_EVENTS,
+    },
     pmu::contention::{EvictionDecision, PmcOccupantKind},
 };
 
@@ -356,7 +359,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
 const PACK_PICKER_ROWS: usize = MetricPack::ALL.len() + PresetId::ALL.len();
 
 fn apply_pack_selection(app: &mut App, packs: &[MetricPack], cmds: &mut Vec<WorkerCommand>) {
-    match pack_core_pmcs(packs) {
+    match pack_core_pmcs_for_family(packs, app.cpu_family) {
         Ok(plan) => {
             let label = format_plan_top_bar_label(Some(&plan), app.no_pmu);
             app.enabled_packs = plan.selected_packs.clone();
@@ -426,7 +429,7 @@ fn handle_pack_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) 
 }
 
 fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
-    let plan = pack_core_pmcs(&app.enabled_packs).ok();
+    let plan = pack_core_pmcs_for_family(&app.enabled_packs, app.cpu_family).ok();
     let summary_line = match &plan {
         Some(plan) => {
             let mux_style = Theme::mux_style(plan.mux_groups, app.no_pmu);
@@ -531,8 +534,8 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
                 rows.push(Line::from(Span::styled(
                     format!(
                         " {mark} {:<34} {} slot(s)  {:<3}",
-                        pack.display_name(),
-                        pack.slots(),
+                        pack.display_name_for_family(app.cpu_family),
+                        pack.slots_for_family(app.cpu_family),
                         bin_tag
                     ),
                     Theme::selected(),
@@ -541,14 +544,17 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
                 rows.push(Line::from(vec![
                     Span::styled(format!(" {mark} "), mark_style),
                     Span::styled(
-                        format!("{:<34} ", pack.display_name()),
+                        format!("{:<34} ", pack.display_name_for_family(app.cpu_family)),
                         if mark == "[ ]" {
                             Theme::dim()
                         } else {
                             Theme::fg_style()
                         },
                     ),
-                    Span::styled(format!("{} slot(s)  ", pack.slots()), Theme::dim()),
+                    Span::styled(
+                        format!("{} slot(s)  ", pack.slots_for_family(app.cpu_family)),
+                        Theme::dim(),
+                    ),
                     Span::styled(
                         format!("{bin_tag:<3}"),
                         if bin_tag == "--" {
@@ -562,7 +568,8 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
         } else {
             let preset_idx = idx - MetricPack::ALL.len();
             let preset = PresetId::ALL[preset_idx];
-            let preset_plan = preset.plan();
+            let preset_plan = pack_core_pmcs_for_family(preset.packs(), app.cpu_family)
+                .expect("canonical preset contains a nonempty selection");
             let active = plan
                 .as_ref()
                 .is_some_and(|p| p.selected_packs == preset_plan.selected_packs);
@@ -740,11 +747,17 @@ fn baseline_lines(app: &App) -> Vec<Line<'static>> {
             "no valid PMU measurement"
         }
     )));
-    let baseline_plan = pack_core_pmcs(&base.enabled_packs).ok().filter(|plan| {
-        !base.enabled_packs.is_empty()
-            && (base.mux_groups == 0 || base.mux_groups == plan.mux_groups)
-            && (base.core_pmc_slots == 0 || base.core_pmc_slots == plan.core_slots)
-    });
+    let baseline_plan = [app.cpu_family, None, Some(AMD_FAMILY_ZEN2)]
+        .into_iter()
+        .find_map(|fam| {
+            pack_core_pmcs_for_family(&base.enabled_packs, fam)
+                .ok()
+                .filter(|plan| {
+                    !base.enabled_packs.is_empty()
+                        && (base.mux_groups == 0 || base.mux_groups == plan.mux_groups)
+                        && (base.core_pmc_slots == 0 || base.core_pmc_slots == plan.core_slots)
+                })
+        });
     match (
         baseline_plan.as_ref(),
         app.pack_plan.as_ref().filter(|_| !app.no_pmu),

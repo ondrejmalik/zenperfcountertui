@@ -203,6 +203,8 @@ pub struct CaptureRequest {
     pub affinity_mask: Option<u64>,
     /// Explicit discovered/fixture topology; never infer from processor numbering.
     pub topology: Option<CcxTopology>,
+    /// CPUID display family (e.g. `0x17` for Zen 1/2), used to omit silicon-absent events.
+    pub cpu_family: Option<u32>,
     pub smt_pairs: Vec<(usize, usize)>,
     pub timestamp_utc: String,
     pub include_profiler: bool,
@@ -267,7 +269,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         (!req.preset.is_empty()).then_some(req.preset.as_str()),
         req.packs.as_deref(),
     )?;
-    let plan = pack_core_pmcs(&packs)?;
+    let plan = pack_core_pmcs_for_family(&packs, req.cpu_family)?;
     let observation = req.allocator_obs.as_ref();
     let inspector = alloc.unwrap_or(&Layer1AllocatorInspector);
     let allocator_report = observation.map(|o| inspector.inspect(o)).transpose()?;
@@ -432,6 +434,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             cpu_topology,
             ccx_latency,
             modeled_cpi: summary.cpi_stack.modeled_cpi,
+            modeled_cpi_partial: !summary.cpi_stack.modeled_complete,
             ooo_hidden_cpi: summary.cpi_stack.hidden_ooo_mlp,
             avail_phys_pct: win32.free_ram_pct,
             priority_class: win32.priority_class.clone(),

@@ -3,7 +3,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-use crate::packs::{pack_core_pmcs, MetricPack};
+use crate::packs::{pack_core_pmcs, pack_core_pmcs_for_family, MetricPack, AMD_FAMILY_ZEN2};
 
 /// Default AMD Zen 2 nominal base clock used when a baseline payload omits `base_mhz`.
 pub const DEFAULT_BASE_MHZ: f64 = 3800.0;
@@ -383,16 +383,19 @@ impl BaselineSnapshot {
             );
             return Ok(None);
         }
-        let plan = pack_core_pmcs(&self.enabled_packs)?;
-        anyhow::ensure!(
-            self.core_pmc_slots == 0 || self.core_pmc_slots == plan.core_slots,
-            "Baseline core_pmc_slots does not match enabled packs"
-        );
-        anyhow::ensure!(
-            self.mux_groups == 0 || self.mux_groups == plan.mux_groups,
-            "Baseline mux_groups does not match enabled packs"
-        );
-        Ok(Some((plan.core_slots, plan.mux_groups)))
+        let canonical = pack_core_pmcs(&self.enabled_packs)?;
+        let zen2 = pack_core_pmcs_for_family(&self.enabled_packs, Some(AMD_FAMILY_ZEN2))?;
+        let matches_plan = |plan: &crate::packs::PackPlan| {
+            (self.core_pmc_slots == 0 || self.core_pmc_slots == plan.core_slots)
+                && (self.mux_groups == 0 || self.mux_groups == plan.mux_groups)
+        };
+        if matches_plan(&canonical) {
+            Ok(Some((canonical.core_slots, canonical.mux_groups)))
+        } else if matches_plan(&zen2) {
+            Ok(Some((zen2.core_slots, zen2.mux_groups)))
+        } else {
+            anyhow::bail!("Baseline core_pmc_slots or mux_groups do not match enabled packs");
+        }
     }
 
     pub fn is_measured(&self) -> bool {

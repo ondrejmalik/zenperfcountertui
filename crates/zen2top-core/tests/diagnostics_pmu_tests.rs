@@ -1097,3 +1097,63 @@ fn icache_finding_combines_l2_ic_and_l2_ic_l3_tiers_for_gain_and_verdict() {
         other => panic!("expected numeric gain for combined I-cache tiers, got {other:?}"),
     }
 }
+
+#[test]
+fn zen2_locks_only_fires_without_cross_ccx_and_partial_stack_annotates_gain() {
+    // On Zen 2 where 0x430443 is omitted, dc_cross_ccx_mpki is absent: locks still fire,
+    // cross_ccx_cache_bouncing does not fire, and no Verified Healthy check claims Cross-CCX 0.00.
+    let mut input = base_pmu_input(&[MetricPack::CrossCcxLocks, MetricPack::L1L2Ic]);
+    input.available_metrics.retain(|m| m != "dc_cross_ccx_mpki");
+    input.locks_serial_mpki = 1.6;
+    input.l1_ic_miss_mpki = 40.0;
+    input.l2_ic_miss_mpki = 12.0;
+    input.actual_cpi = 1.86;
+    input.modeled_cpi = 2.20;
+    input.modeled_cpi_partial = true;
+    input.tier_cpi.l2_ic = 0.30;
+    input.tier_cpi.l2_ic_l3 = 0.47;
+    input.available_metrics.push("tier_cpi.l2_ic_l3".into());
+
+    let report = DiagnosticEngine::evaluate(&input);
+    let locks = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "uarch.serialized_lock_contention")
+        .expect("locks_serial_mpki should fire even without dc_cross_ccx_mpki");
+    assert!(!locks.key_metric.contains("CCX"));
+    assert!(!report
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "uarch.cross_ccx_cache_bouncing"));
+    assert!(!report
+        .verified_healthy
+        .iter()
+        .any(|h| h.label.contains("Cross-CCX") || h.observed_summary.contains("Cross-CCX")));
+
+    let icache = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "pmu.icache_capacity_pressure")
+        .expect("icache finding should fire");
+    match &icache.est_gain {
+        EstGain::Numeric { detail, .. } => assert!(
+            detail.contains("visible overlap, partial stack)"),
+            "expected partial stack annotation, got: {detail}"
+        ),
+        other => panic!("expected numeric gain, got {other:?}"),
+    }
+
+    input.modeled_cpi_partial = false;
+    let full = DiagnosticEngine::evaluate(&input);
+    let full_icache = full
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "pmu.icache_capacity_pressure")
+        .unwrap();
+    match &full_icache.est_gain {
+        EstGain::Numeric { detail, .. } => {
+            assert!(!detail.contains("partial stack"), "unexpected: {detail}")
+        }
+        other => panic!("expected numeric gain, got {other:?}"),
+    }
+}

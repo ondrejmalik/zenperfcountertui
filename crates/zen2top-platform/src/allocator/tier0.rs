@@ -986,19 +986,22 @@ fn decode_stats_v22x_compact(bytes: &[u8]) -> Option<Tier0GlobalStats> {
     let normal = count_at(0xb0);
     let huge = count_at(0xc8);
     let requested = count_at(0xe0);
+    let segments = count_at(0x168);
+    let peak_mapped = reserved.peak.max(committed.peak);
     // Mimalloc builds with MI_STAT=1 (such as Source 2 tier0.dll) compile out per-allocation
     // normal/requested tracking and omit _mi_stat_decrease_ on huge page frees, causing
     // malloc_huge.{current,peak,total} to grow monotonically without ever decrementing.
+    // Guard with `segments.total > 0 || huge.total > peak_mapped` so a brand-new MI_STAT>=2
+    // process does not false-trigger before its first normal segment or huge free.
     let mi_stat_1 = normal.total == 0
         && normal.peak == 0
         && normal.current == 0
         && requested.total == 0
         && requested.peak == 0
-        && requested.current == 0;
-    let huge_untracked_frees = mi_stat_1
-        && huge.total > 0
-        && huge.current == huge.total
-        && huge.current > reserved.peak.max(committed.peak);
+        && requested.current == 0
+        && (segments.total > 0 || huge.total > peak_mapped);
+    let huge_untracked_frees =
+        mi_stat_1 && huge.total > 0 && huge.current == huge.total && huge.current > peak_mapped;
     let huge_total = huge.total;
 
     let mut counts = BTreeMap::new();
@@ -1015,7 +1018,7 @@ fn decode_stats_v22x_compact(bytes: &[u8]) -> Option<Tier0GlobalStats> {
     } else if !huge_untracked_frees && huge.total > 0 {
         counts.insert("huge".into(), huge);
     }
-    counts.insert("segments".into(), count_at(0x168));
+    counts.insert("segments".into(), segments);
     counts.insert("segments_abandoned".into(), count_at(0x180));
     counts.insert("segments_cache".into(), count_at(0x198));
 
@@ -1424,7 +1427,17 @@ mod tests {
         put_count(&mut buf, 0x28, 8 * gib, 8 * gib, 8 * gib); // reserved
         put_count(&mut buf, 0x40, 8 * gib, 8 * gib, 8 * gib); // committed
         put_count(&mut buf, 0x68, 361 * gib, 8 * gib, 6 * gib); // touched
-                                                                // MI_STAT=1 signature: normal=0, requested=0, huge monotonic 358 GiB without decrements.
+
+        // Fresh process before any segments or huge > reserved: must NOT false-trigger MI_STAT=1.
+        put_count(&mut buf, 0xc8, gib, gib, gib);
+        let fresh = decode_stats_v22x_compact(&buf).expect("valid fresh snapshot");
+        assert!(!fresh.collection_note.contains("MI_STAT=1"));
+        assert!(fresh.counts.contains_key("normal"));
+        assert!(fresh.counts.contains_key("huge"));
+        assert!(fresh.counts.contains_key("requested"));
+
+        // MI_STAT=1 signature: normal=0, requested=0, segments>0, huge monotonic 358 GiB without decrements.
+        put_count(&mut buf, 0x168, 512, 256, 200); // segments
         put_count(&mut buf, 0xc8, 358 * gib, 358 * gib, 358 * gib);
 
         let mi1 = decode_stats_v22x_compact(&buf).expect("valid MI_STAT=1 snapshot");

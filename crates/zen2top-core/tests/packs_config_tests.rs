@@ -366,3 +366,36 @@ fn invalid_configuration_values_are_rejected_with_field_context() {
     assert!(invalid.validate().is_err());
     assert!(to_toml_string(&invalid).is_err());
 }
+
+#[test]
+fn zen2_family_skips_0x430443_making_cross_ccx_locks_one_slot() {
+    use zen2top_core::packs::{pack_core_pmcs_for_family, AMD_FAMILY_ZEN2};
+
+    let balanced_zen2 =
+        pack_core_pmcs_for_family(PresetId::Balanced.packs(), Some(AMD_FAMILY_ZEN2))
+            .expect("Balanced packs cleanly on Zen 2");
+    assert_eq!(balanced_zen2.core_slots, 11);
+    assert_eq!(balanced_zen2.mux_groups, 2);
+    assert!(balanced_zen2
+        .core_events
+        .iter()
+        .any(|e| e.contains("0x430325")));
+    assert!(!balanced_zen2
+        .core_events
+        .iter()
+        .any(|e| e.contains("0x430443") || e.contains("dc_cross_ccx")));
+
+    // Saving 1 slot keeps a 4-pack custom selection in a single 6-slot mux group (100% duty).
+    let custom = [
+        MetricPack::DcDemand,
+        MetricPack::DtlbFull,
+        MetricPack::CrossCcxLocks,
+        MetricPack::ExactRetiring,
+    ];
+    let zen2_plan = pack_core_pmcs_for_family(&custom, Some(AMD_FAMILY_ZEN2)).unwrap();
+    assert_eq!(zen2_plan.core_slots, 6);
+    assert_eq!(zen2_plan.mux_groups, 1);
+    let zen3_plan = pack_core_pmcs_for_family(&custom, Some(0x19)).unwrap();
+    assert_eq!(zen3_plan.core_slots, 7);
+    assert_eq!(zen3_plan.mux_groups, 2);
+}

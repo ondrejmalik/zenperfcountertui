@@ -168,6 +168,8 @@ pub struct DiagnosticInput {
     pub ipc: f64,
     pub actual_cpi: f64,
     pub modeled_cpi: f64,
+    /// `true` when `modeled_cpi` comes from a partial pack preset (some CPI stack tiers disabled).
+    pub modeled_cpi_partial: bool,
     pub ooo_hidden_cpi: f64,
     pub retiring_pct: f64,
     pub retiring_exact: bool,

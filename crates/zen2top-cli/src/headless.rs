@@ -14,7 +14,7 @@ use zen2top_platform::{
         baseline::{deserialize_baseline_json, serialize_baseline_json, BaselineSnapshot},
         config::parse_config,
         csv_parser::CsvSampleOptions,
-        packs::pack_core_pmcs,
+        packs::pack_core_pmcs_for_family,
         HeadlessExitCode,
     },
     headless::{run_headless_capture, HeadlessCaptureReport},
@@ -95,12 +95,17 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             .transpose()?,
         ..Default::default()
     };
+    let discovered = discover_topology();
+    req.topology = discovered.ccx_topology.clone();
+    req.cpu_family = discovered.cpu_family;
+    req.smt_pairs = discovered.smt_pairs.clone();
+
     let interval_sec = req.interval_sec.unwrap_or(1);
     let packs = req.config.resolve_default_packs(
         (!req.preset.is_empty()).then_some(req.preset.as_str()),
         req.packs.as_deref(),
     )?;
-    let plan = pack_core_pmcs(&packs)?;
+    let plan = pack_core_pmcs_for_family(&packs, req.cpu_family)?;
 
     let resolver = cli
         .symbols
@@ -113,10 +118,6 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             Ok::<_, anyhow::Error>(resolver)
         })
         .transpose()?;
-
-    let discovered = discover_topology();
-    req.topology = discovered.ccx_topology.clone();
-    req.smt_pairs = discovered.smt_pairs.clone();
 
     // Never discover or initialize AMDuProfPcm in --no-pmu mode.
     let mut live_pmu_coordinator = if !req.no_pmu {
