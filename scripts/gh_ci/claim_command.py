@@ -118,7 +118,7 @@ def handle_event(
         return 0
     cmd, token = parsed
     item = cfg_mod.api(repo, f"issues/{number}")
-    if item.get("state") != "open":
+    if item.get("state") != "open" and cmd not in {"unclaim", "force-unclaim"}:
         post_reply(repo, number, f"Ignored `/{cmd}`: item #{number} is closed.")
         return 0
 

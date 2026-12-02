@@ -54,7 +54,7 @@ class AutoMergeTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("self-verification rejected", msg)
 
-    def test_independent_pass_and_clean_sync_marker_accepted(self) -> None:
+    def test_sync_marker_cannot_carry_verification_to_new_head(self) -> None:
         comments = [
             self._pass_comment(head=HEAD, session="verif-2222"),
             {
@@ -63,7 +63,10 @@ class AutoMergeTests(unittest.TestCase):
             },
         ]
         ok, _ = auto_merge.check_independent_pass("Session: impl-1111", comments, NEW_HEAD)
-        self.assertTrue(ok)
+        self.assertFalse(ok)
+        self.assertTrue(auto_merge.check_independent_pass(
+            "Session: impl-1111", comments + [self._pass_comment(head=NEW_HEAD)], NEW_HEAD
+        )[0])
 
     def test_protected_path_pauses_with_needs_human(self) -> None:
         pr = self._base_pr()
@@ -76,31 +79,26 @@ class AutoMergeTests(unittest.TestCase):
             return {}
 
         with patch.object(cfg_mod, "api", side_effect=fake_api), \
-             patch.object(cfg_mod, "pages", return_value=[{"filename": ".github/workflows/ci.yml"}]):
+             patch.object(cfg_mod, "pages", return_value=[{"filename": ".github/workflows/ci.yml"}]), \
+             patch.object(auto_merge.roadmap_sync, "sync_roadmap") as sync:
             outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
         self.assertTrue(outcome.startswith("paused:protected"))
         self.assertTrue(any(m == "POST" and p == "issues/42/labels" and fields == {"labels": ["needs-human"]} for m, p, fields in calls))
+        sync.assert_called_once()
 
-    def test_behind_main_updates_branch_and_records_sync_marker(self) -> None:
+    def test_behind_main_requeues_without_bot_push_or_waiting_for_ci(self) -> None:
         pr = self._base_pr(mergeable_state="behind")
-        refreshed = self._base_pr(head={"sha": NEW_HEAD, "ref": "feat/issue-10-topology"}, mergeable_state="clean")
-        pull_calls = [pr, refreshed]
-        posted = []
+        calls = []
 
         def fake_api(repo, path, *, method="GET", fields=None):
+            calls.append((method, path, fields))
             if method == "GET" and path == "pulls/42":
-                return pull_calls.pop(0)
-            if path.startswith("commits/"):
-                return {"check_runs": [
-                    {"id": 1, "name": "verify", "status": "completed", "conclusion": "success"},
-                    {"id": 2, "name": "pr-check", "status": "completed", "conclusion": "success"},
-                ]}
+                return pr
             if path.startswith("compare/"):
                 return {"behind_by": 2}
-            if method == "PUT" and path == "pulls/42/update-branch":
-                return {"message": "Updating"}
-            if method == "POST" and path == "issues/42/comments":
-                posted.append(fields["body"])
+            if method == "POST" and path in {"issues/42/comments", "issues/42/labels"}:
+                return {}
+            if method == "DELETE" and path == "issues/42/labels/agent-verified":
                 return {}
             raise AssertionError((method, path))
 
@@ -112,10 +110,80 @@ class AutoMergeTests(unittest.TestCase):
             return []
 
         with patch.object(cfg_mod, "api", side_effect=fake_api), \
-             patch.object(cfg_mod, "pages", side_effect=fake_pages):
+             patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+             patch.object(auto_merge.roadmap_sync, "sync_roadmap") as sync:
             outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
-        self.assertEqual(outcome, "updated:behind-main")
-        self.assertTrue(any(f"verified_head={HEAD} updated_head={NEW_HEAD}" in b for b in posted))
+        self.assertEqual(outcome, "requeued:behind-main")
+        writes = [call for call in calls if call[0] != "GET"]
+        self.assertIn("pr-ready", writes[0][2]["body"])
+        self.assertEqual(writes[1:], [
+            ("POST", "issues/42/labels", {"labels": ["changes-requested"]}),
+            ("DELETE", "issues/42/labels/agent-verified", None),
+        ])
+        sync.assert_called_once()
+
+    def test_stale_head_requeues_and_dry_run_does_not_mutate(self) -> None:
+        pr = self._base_pr(head={"sha": NEW_HEAD})
+        calls = []
+
+        def fake_api(repo, path, *, method="GET", fields=None):
+            calls.append((method, path, fields))
+            if method == "GET" and path == "pulls/42":
+                return pr
+            if method in {"POST", "DELETE"}:
+                return {}
+            raise AssertionError((method, path))
+
+        def fake_pages(repo, path):
+            if path == "pulls/42/files":
+                return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
+            return [self._pass_comment()]
+
+        with patch.object(cfg_mod, "api", side_effect=fake_api), \
+             patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+             patch.object(auto_merge.roadmap_sync, "sync_roadmap") as sync:
+            cfg = cfg_mod.load_config()
+            self.assertTrue(auto_merge.process_pr(REPO, 42, cfg, dry_run=True).startswith("requeued:verification"))
+            self.assertTrue(all(call[0] == "GET" for call in calls))
+            sync.assert_not_called()
+            self.assertTrue(auto_merge.process_pr(REPO, 42, cfg).startswith("requeued:verification"))
+        self.assertIn(("POST", "issues/42/labels", {"labels": ["changes-requested"]}), calls)
+        self.assertIn(("DELETE", "issues/42/labels/agent-verified", None), calls)
+        sync.assert_called_once()
+
+    def test_missing_or_failed_ci_requeues_only_when_no_required_workflow_is_pending(self) -> None:
+        pr = self._base_pr()
+        for check_runs, workflow_runs, expected in (
+            ([], [], "requeued:ci"),
+            ([], [{"id": 2, "name": "checks", "status": "in_progress"}], "wait:ci"),
+            ([{"id": 1, "name": "verify", "status": "queued"}], [], "wait:ci"),
+            ([{"id": 1, "name": "verify", "status": "completed", "conclusion": "failure"}],
+             [{"id": 3, "name": "checks", "status": "completed"},
+              {"id": 2, "name": "checks", "status": "in_progress"}], "requeued:ci"),
+        ):
+            with self.subTest(expected=expected, check_runs=check_runs, workflow_runs=workflow_runs):
+                def fake_api(repo, path, *, method="GET", fields=None):
+                    if path == "pulls/42":
+                        return pr
+                    if path.startswith("compare/"):
+                        return {"behind_by": 0}
+                    if path.startswith("commits/"):
+                        return {"check_runs": check_runs}
+                    if path.startswith("actions/runs?"):
+                        return {"workflow_runs": workflow_runs}
+                    raise AssertionError((method, path))
+
+                def fake_pages(repo, path):
+                    if path == "pulls/42/files":
+                        return [{"filename": "crates/zen2top-platform/src/win32/topology.rs"}]
+                    return [self._pass_comment()]
+
+                with patch.object(cfg_mod, "api", side_effect=fake_api), \
+                     patch.object(cfg_mod, "pages", side_effect=fake_pages), \
+                     patch.object(auto_merge, "requeue_for_fix") as requeue:
+                    outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
+                self.assertTrue(outcome.startswith(expected), outcome)
+                self.assertEqual(requeue.call_count, int(expected == "requeued:ci"))
 
     def test_happy_path_merges_clean_verified_pr(self) -> None:
         pr = self._base_pr()
@@ -153,7 +221,7 @@ class AutoMergeTests(unittest.TestCase):
              patch.object(auto_merge.roadmap_sync, "sync_roadmap", return_value=0) as mock_sync:
             outcome = auto_merge.process_pr(REPO, 42, cfg_mod.load_config())
         self.assertEqual(outcome, "merged")
-        self.assertEqual(merged_cmds[0], ("pr", "merge", "42", "-R", REPO, "--squash", "--delete-branch"))
+        self.assertEqual(merged_cmds[0], ("pr", "merge", "42", "-R", REPO, "--squash", "--delete-branch", "--match-head-commit", HEAD))
         self.assertEqual(closed_issues, [{"state": "closed", "state_reason": "completed"}])
         mock_sync.assert_called_once()
         _, kwargs = mock_sync.call_args
@@ -194,6 +262,13 @@ class AutoMergeTests(unittest.TestCase):
         _, kwargs = mock_sync.call_args
         self.assertEqual(kwargs.get("exclude_issues"), {10})
         self.assertEqual(kwargs.get("exclude_prs"), {42})
+
+    def test_targeted_merge_rechecks_remaining_queue_without_push_event(self) -> None:
+        prs = [self._base_pr(number=42), self._base_pr(number=44), self._base_pr(number=43)]
+        with patch.object(cfg_mod, "pages", return_value=prs), \
+             patch.object(auto_merge, "process_pr", side_effect=["merged", "requeued:behind-main", "wait:ci"]) as process:
+            auto_merge.run(REPO, 42, cfg=cfg_mod.load_config())
+        self.assertEqual([call.args[1] for call in process.call_args_list], [42, 43, 44])
 
     def test_non_blocking_notes_collected_into_single_backlog_tracker(self) -> None:
         comments = [

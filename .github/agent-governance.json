@@ -29,6 +29,6 @@
     "scripts/ci.py"
   ],
   "freeze_milestone_scope": true,
-  "auto_update_behind_branch": true,
+  "requeue_behind_branch": true,
   "auto_merge_enabled": true
 }
