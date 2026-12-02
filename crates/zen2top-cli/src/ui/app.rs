@@ -1,0 +1,525 @@
+//! Shared TUI application state, live snapshot container, and keyboard dispatcher.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use zen2top_platform::{
+    allocator::AllocatorReport,
+    core::{
+        baseline::{BaselineDiff, BaselineSnapshot, RawCumulativeCounters},
+        config::Zen2Config,
+        csv_parser::CoreCounters,
+        diagnostics::{DiagnosticReport, Severity},
+        metrics::{CcxSummary, CoreMetrics, MetricHistory, SmtPair},
+        packs::{pack_core_pmcs, MetricPack, PackPlan, PresetId},
+    },
+    headless::Win32EtwSummary,
+    pmu::contention::{EvictionPromptState, PmcContentionReport},
+};
+
+use super::{
+    modals, tab_advisor, tab_cache, tab_memory, tab_overview, tab_profiler, tab_threads, tab_tlb,
+};
+
+/// Default history capacity for Braille trend plots (matches HTML prototype `HISTORY_LEN = 220`).
+pub const HISTORY_CAPACITY: usize = 220;
+
+/// Canonical 7-tab positions matching `docs/ARCHITECTURE_RULES.md` §6 and the HTML prototype.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Overview = 1,
+    Cache = 2,
+    Tlb = 3,
+    Memory = 4,
+    Advisor = 5,
+    Threads = 6,
+    Profiler = 7,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 7] = [
+        Self::Overview,
+        Self::Cache,
+        Self::Tlb,
+        Self::Memory,
+        Self::Advisor,
+        Self::Threads,
+        Self::Profiler,
+    ];
+
+    pub const fn number(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Cache => "Cache",
+            Self::Tlb => "TLB",
+            Self::Memory => "Memory",
+            Self::Advisor => "Advisor",
+            Self::Threads => "Threads",
+            Self::Profiler => "Profiler",
+        }
+    }
+
+    pub const fn from_digit(ch: char) -> Option<Self> {
+        match ch {
+            '1' => Some(Self::Overview),
+            '2' => Some(Self::Cache),
+            '3' => Some(Self::Tlb),
+            '4' => Some(Self::Memory),
+            '5' => Some(Self::Advisor),
+            '6' => Some(Self::Threads),
+            '7' => Some(Self::Profiler),
+            _ => None,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Overview => Self::Cache,
+            Self::Cache => Self::Tlb,
+            Self::Tlb => Self::Memory,
+            Self::Memory => Self::Advisor,
+            Self::Advisor => Self::Threads,
+            Self::Threads => Self::Profiler,
+            Self::Profiler => Self::Overview,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Overview => Self::Profiler,
+            Self::Cache => Self::Overview,
+            Self::Tlb => Self::Cache,
+            Self::Memory => Self::Tlb,
+            Self::Advisor => Self::Memory,
+            Self::Threads => Self::Advisor,
+            Self::Profiler => Self::Threads,
+        }
+    }
+}
+
+/// Interactive modal overlays matching the HTML prototype (`#94` implements rich bodies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalKind {
+    ProcessPicker,
+    PackPicker,
+    Baseline,
+    Help,
+    PmcContention,
+    IfeoConfirm,
+    Affinity,
+}
+
+/// Target attachment state shown in Top Chrome Line 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetState {
+    SystemWide,
+    Attached { pid: u32, name: String },
+    Waiting { name: String },
+}
+
+impl TargetState {
+    pub fn is_attached(&self) -> bool {
+        matches!(self, Self::Attached { .. })
+    }
+}
+
+/// Optional non-blocking status banner displayed at the top of the main viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusBanner {
+    PmcLocked { summary: String },
+    BurstActive { label: String, remaining_sec: u64 },
+    WaitingTarget { name: String },
+}
+
+/// Lightweight process entry populated by the background worker for the picker modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub name: String,
+    pub exe_path: Option<String>,
+}
+
+/// One live telemetry snapshot emitted non-blockingly from the background worker.
+#[derive(Debug, Clone, Default)]
+pub struct LiveSnapshot {
+    pub sample_count: u64,
+    pub elapsed_sec: f64,
+    pub eff_ghz: Option<f64>,
+    pub avg_c0_pct: Option<f64>,
+    pub core_counters: CoreCounters,
+    pub core_metrics: CoreMetrics,
+    pub l3_hit_pct: Option<f64>,
+    pub l3_lat_cyc: Option<f64>,
+    pub l3_lat_ns: Option<f64>,
+    pub ccx_summary: Vec<CcxSummary>,
+    pub smt_pairs: Vec<SmtPair>,
+    pub win32_etw: Win32EtwSummary,
+    pub allocator_report: Option<AllocatorReport>,
+    pub advisor: DiagnosticReport,
+    pub baseline_diff: Option<BaselineDiff>,
+    pub raw_cumulative: RawCumulativeCounters,
+}
+
+/// Commands dispatched from the UI thread to the background telemetry worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerCommand {
+    SetPaused(bool),
+    SetInterval(u64),
+    ApplyPacks {
+        packs: Vec<MetricPack>,
+        no_pmu: bool,
+    },
+    AttachTarget(String),
+    AttachPid {
+        pid: u32,
+        name: String,
+    },
+    DetachTarget,
+    ResetWindow,
+    RefreshProcesses,
+    Shutdown,
+}
+
+/// Asynchronous events streamed from the background telemetry worker to the UI thread.
+#[derive(Debug, Clone)]
+pub enum WorkerEvent {
+    Snapshot(Box<LiveSnapshot>),
+    TargetChanged {
+        target: TargetState,
+        affinity_mask: Option<u64>,
+    },
+    Processes(Vec<ProcessEntry>),
+    Contention(PmcContentionReport),
+    StatusNotice(String),
+}
+
+/// Launch parameters assembled from CLI flags before entering the TUI.
+#[derive(Debug, Clone)]
+pub struct AppInit {
+    pub config: Zen2Config,
+    pub enabled_packs: Vec<MetricPack>,
+    pub no_pmu: bool,
+    pub interval_sec: u64,
+    pub target: TargetState,
+    pub logical_cpus: Option<usize>,
+    pub active_baseline: Option<BaselineSnapshot>,
+}
+
+/// Shared TUI state consumed by `chrome`, all 7 `tab_*` modules, and `modals`.
+#[derive(Debug, Clone)]
+pub struct App {
+    pub active_tab: Tab,
+    pub open_modal: Option<ModalKind>,
+    /// Global CCX0/CCX1 + per-core SMT sibling strip visibility (default OFF per AG-06).
+    pub ccx_open: bool,
+    pub paused: bool,
+    pub should_quit: bool,
+    pub no_pmu: bool,
+    pub interval_sec: u64,
+    pub config: Zen2Config,
+    pub enabled_packs: Vec<MetricPack>,
+    pub pack_plan: Option<PackPlan>,
+    pub target: TargetState,
+    pub affinity_mask: Option<u64>,
+    pub logical_cpus: Option<usize>,
+    pub cpu_label: String,
+    pub active_baseline: Option<BaselineSnapshot>,
+    pub contention: Option<PmcContentionReport>,
+    pub eviction_prompt: Option<EvictionPromptState>,
+    pub timed_capture_remaining_sec: Option<u64>,
+    pub burst_remaining: Option<(String, u64)>,
+    pub snapshot: LiveSnapshot,
+    pub history: MetricHistory,
+    pub processes: Vec<ProcessEntry>,
+    pub status_message: Option<String>,
+    pub selected_row: usize,
+    pub filter_text: String,
+    pub help_tab: u8,
+}
+
+impl App {
+    pub fn new(init: AppInit) -> Self {
+        let pack_plan = if init.no_pmu {
+            None
+        } else {
+            pack_core_pmcs(&init.enabled_packs).ok()
+        };
+        Self {
+            active_tab: Tab::Overview,
+            open_modal: None,
+            ccx_open: false,
+            paused: false,
+            should_quit: false,
+            no_pmu: init.no_pmu,
+            interval_sec: init.interval_sec,
+            config: init.config,
+            enabled_packs: init.enabled_packs,
+            pack_plan,
+            target: init.target,
+            affinity_mask: None,
+            logical_cpus: init.logical_cpus,
+            cpu_label: "Zen 2".to_string(),
+            active_baseline: init.active_baseline,
+            contention: None,
+            eviction_prompt: None,
+            timed_capture_remaining_sec: None,
+            burst_remaining: None,
+            snapshot: LiveSnapshot::default(),
+            history: MetricHistory::new(HISTORY_CAPACITY),
+            processes: Vec::new(),
+            status_message: None,
+            selected_row: 0,
+            filter_text: String::new(),
+            help_tab: 1,
+        }
+    }
+
+    /// Returns whether a metric pack is active in the current PMU plan.
+    pub fn has_pack(&self, pack: MetricPack) -> bool {
+        !self.no_pmu
+            && self
+                .pack_plan
+                .as_ref()
+                .is_some_and(|plan| plan.effective_packs.contains(&pack))
+    }
+
+    /// Returns the number of High-severity Advisor findings when the evidence gate has passed.
+    pub fn advisor_high_count(&self) -> usize {
+        if !self.snapshot.advisor.ready {
+            return 0;
+        }
+        self.snapshot
+            .advisor
+            .findings
+            .iter()
+            .filter(|finding| finding.severity == Severity::Hi)
+            .count()
+    }
+
+    /// Returns an optional non-blocking banner if PMCs are locked, a burst is active, or waiting.
+    pub fn status_banner(&self) -> Option<StatusBanner> {
+        if let Some(report) = &self.contention {
+            return Some(StatusBanner::PmcLocked {
+                summary: report.summary.clone(),
+            });
+        }
+        if let Some((label, remaining_sec)) = &self.burst_remaining {
+            return Some(StatusBanner::BurstActive {
+                label: label.clone(),
+                remaining_sec: *remaining_sec,
+            });
+        }
+        if let TargetState::Waiting { name } = &self.target {
+            return Some(StatusBanner::WaitingTarget { name: name.clone() });
+        }
+        None
+    }
+
+    /// Cycles to the next canonical Zen 2 preset (`M` shortcut in prototype).
+    pub fn fast_cycle_preset(&mut self) -> WorkerCommand {
+        let current_slug = self
+            .pack_plan
+            .as_ref()
+            .and_then(|plan| plan.preset_slug.as_deref());
+        let next_idx = current_slug
+            .and_then(|slug| PresetId::ALL.iter().position(|p| p.slug() == slug))
+            .map_or(0, |idx| (idx + 1) % PresetId::ALL.len());
+        let preset = PresetId::ALL[next_idx];
+        self.no_pmu = false;
+        self.enabled_packs = preset.packs().to_vec();
+        self.pack_plan = Some(preset.plan());
+        self.status_message = Some(format!("Switched preset: {}", preset.display_name()));
+        WorkerCommand::ApplyPacks {
+            packs: self.enabled_packs.clone(),
+            no_pmu: false,
+        }
+    }
+
+    /// Cycles the sampling interval through 1s -> 2s -> 5s -> 1s.
+    pub fn cycle_interval(&mut self) -> WorkerCommand {
+        self.interval_sec = match self.interval_sec {
+            1 => 2,
+            2 => 5,
+            _ => 1,
+        };
+        self.status_message = Some(format!("Sampling interval: {}s", self.interval_sec));
+        WorkerCommand::SetInterval(self.interval_sec)
+    }
+
+    /// Toggles `--no-pmu` Win32-only diagnostics mode.
+    pub fn toggle_no_pmu(&mut self) -> WorkerCommand {
+        self.no_pmu = !self.no_pmu;
+        self.pack_plan = if self.no_pmu {
+            None
+        } else {
+            pack_core_pmcs(&self.enabled_packs).ok()
+        };
+        self.status_message = Some(if self.no_pmu {
+            "Switched to No-PMU (Win32-only) mode".to_string()
+        } else {
+            "Hardware PMU collection enabled".to_string()
+        });
+        WorkerCommand::ApplyPacks {
+            packs: self.enabled_packs.clone(),
+            no_pmu: self.no_pmu,
+        }
+    }
+
+    /// Applies an asynchronous event from the background telemetry worker.
+    pub fn apply_worker_event(&mut self, event: WorkerEvent) {
+        match event {
+            WorkerEvent::Snapshot(snap) => {
+                self.history.push(&snap.core_metrics);
+                self.snapshot = *snap;
+            }
+            WorkerEvent::TargetChanged {
+                target,
+                affinity_mask,
+            } => {
+                self.target = target;
+                self.affinity_mask = affinity_mask;
+            }
+            WorkerEvent::Processes(list) => {
+                self.processes = list;
+            }
+            WorkerEvent::Contention(report) => {
+                self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
+                self.contention = Some(report);
+            }
+            WorkerEvent::StatusNotice(msg) => {
+                self.status_message = Some(msg);
+            }
+        }
+    }
+
+    /// Pure keyboard handler returning any background worker commands to dispatch.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Vec<WorkerCommand> {
+        let mut cmds = Vec::new();
+
+        // Always allow Ctrl+C to exit cleanly without stranding raw mode.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.should_quit = true;
+            cmds.push(WorkerCommand::Shutdown);
+            return cmds;
+        }
+
+        // Active modal intercepts input first.
+        if self.open_modal.is_some() {
+            if !modals::handle_key(self, key, &mut cmds) && key.code == KeyCode::Esc {
+                self.open_modal = None;
+            }
+            return cmds;
+        }
+
+        // Global navigation and primary chrome hotkeys (docs/ARCHITECTURE_RULES.md §6).
+        match key.code {
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                cmds.push(WorkerCommand::Shutdown);
+                return cmds;
+            }
+            KeyCode::Char(ch @ '1'..='7') => {
+                if let Some(tab) = Tab::from_digit(ch) {
+                    self.active_tab = tab;
+                    self.selected_row = 0;
+                }
+                return cmds;
+            }
+            KeyCode::Tab => {
+                self.active_tab = self.active_tab.next();
+                self.selected_row = 0;
+                return cmds;
+            }
+            KeyCode::BackTab => {
+                self.active_tab = self.active_tab.prev();
+                self.selected_row = 0;
+                return cmds;
+            }
+            KeyCode::Char('p') => {
+                self.open_modal = Some(ModalKind::ProcessPicker);
+                self.selected_row = 0;
+                cmds.push(WorkerCommand::RefreshProcesses);
+                return cmds;
+            }
+            KeyCode::Char('m') => {
+                self.open_modal = Some(ModalKind::PackPicker);
+                self.selected_row = 0;
+                return cmds;
+            }
+            KeyCode::Char('M') if self.active_tab != Tab::Profiler => {
+                cmds.push(self.fast_cycle_preset());
+                return cmds;
+            }
+            KeyCode::Char('b') => {
+                self.open_modal = Some(ModalKind::Baseline);
+                return cmds;
+            }
+            KeyCode::Char('c') => {
+                self.ccx_open = !self.ccx_open;
+                return cmds;
+            }
+            KeyCode::Char('?') => {
+                self.open_modal = Some(ModalKind::Help);
+                return cmds;
+            }
+            KeyCode::Char('d') => {
+                self.target = TargetState::SystemWide;
+                self.affinity_mask = None;
+                self.status_message = Some("Detached -> SYSTEM-WIDE".to_string());
+                cmds.push(WorkerCommand::DetachTarget);
+                return cmds;
+            }
+            KeyCode::Char('u') if self.contention.is_some() => {
+                if let Some(report) = &self.contention {
+                    self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
+                    self.open_modal = Some(ModalKind::PmcContention);
+                }
+                return cmds;
+            }
+            KeyCode::Esc => {
+                if matches!(self.target, TargetState::Waiting { .. }) {
+                    self.target = TargetState::SystemWide;
+                    cmds.push(WorkerCommand::DetachTarget);
+                }
+                self.status_message = None;
+                return cmds;
+            }
+            _ => {}
+        }
+
+        // Delegate tab-specific keys before global Space/scroll fallbacks so tabs like
+        // Tab 3 (IFEO Space toggle) or Tab 5 (Enter jump) can override cleanly in #90-#93.
+        let consumed = match self.active_tab {
+            Tab::Overview => tab_overview::handle_key(self, key, &mut cmds),
+            Tab::Cache => tab_cache::handle_key(self, key, &mut cmds),
+            Tab::Tlb => tab_tlb::handle_key(self, key, &mut cmds),
+            Tab::Memory => tab_memory::handle_key(self, key, &mut cmds),
+            Tab::Advisor => tab_advisor::handle_key(self, key, &mut cmds),
+            Tab::Threads => tab_threads::handle_key(self, key, &mut cmds),
+            Tab::Profiler => tab_profiler::handle_key(self, key, &mut cmds),
+        };
+        if consumed {
+            return cmds;
+        }
+
+        match key.code {
+            KeyCode::Char(' ') => {
+                self.paused = !self.paused;
+                cmds.push(WorkerCommand::SetPaused(self.paused));
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.selected_row = self.selected_row.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.selected_row = self.selected_row.saturating_sub(1);
+            }
+            _ => {}
+        }
+
+        cmds
+    }
+}

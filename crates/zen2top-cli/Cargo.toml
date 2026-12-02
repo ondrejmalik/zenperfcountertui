@@ -13,5 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
 serde_json.workspace = true
 zen2top-platform = { path = "../zen2top-platform" }

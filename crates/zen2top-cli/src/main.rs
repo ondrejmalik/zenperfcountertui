@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod headless;
+mod ui;
 
 use std::io;
 use std::path::PathBuf;
@@ -115,7 +116,7 @@ fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     if cli.headless {
         return headless::run(cli);
     }
-    anyhow::bail!("Interactive TUI mode is scheduled for v0.3-tui-live. Use --print-presets or --headless --no-pmu.");
+    ui::run(cli)
 }
 
 fn main() -> ExitCode {
