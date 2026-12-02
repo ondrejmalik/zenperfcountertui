@@ -1,4 +1,4 @@
-//! Interactive modal overlays stub renderer & key handler (full interactive flows in `#94`).
+//! Interactive modal overlays and key handling.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -265,8 +265,12 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
                 app.help_tab = 3;
                 true
             }
+            KeyCode::Char('4') => {
+                app.help_tab = 4;
+                true
+            }
             KeyCode::Tab | KeyCode::Right => {
-                app.help_tab = if app.help_tab >= 3 {
+                app.help_tab = if app.help_tab >= 4 {
                     1
                 } else {
                     app.help_tab + 1
@@ -275,7 +279,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
             }
             KeyCode::BackTab | KeyCode::Left => {
                 app.help_tab = if app.help_tab <= 1 {
-                    3
+                    4
                 } else {
                     app.help_tab - 1
                 };
@@ -439,6 +443,77 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
     rows
 }
 
+fn baseline_lines(app: &App) -> Vec<Line<'static>> {
+    let mut rows = vec![
+        Line::from(format!(
+            " Interval: {}s [i] | Reset window [r] | No-PMU [n]",
+            app.interval_sec
+        )),
+        Line::from(Span::styled(
+            " Pin / timed 15s or 30s / load / clear: unavailable in current worker.",
+            Theme::dim(),
+        )),
+    ];
+    let Some(base) = &app.active_baseline else {
+        rows.push(Line::from(" Active baseline: none"));
+        return rows;
+    };
+    rows.push(Line::from(format!(" Active baseline: {}", base.name)));
+    rows.push(Line::from(format!(
+        " {:.1}s | {} samples | {}",
+        base.elapsed_sec,
+        base.sample_count,
+        if base.is_measured() {
+            "measured"
+        } else {
+            "no valid PMU measurement"
+        }
+    )));
+    let baseline_plan = pack_core_pmcs(&base.enabled_packs).ok().filter(|plan| {
+        (base.mux_groups == 0 || base.mux_groups == plan.mux_groups)
+            && (base.core_pmc_slots == 0 || base.core_pmc_slots == plan.core_slots)
+    });
+    match (
+        baseline_plan.as_ref(),
+        app.pack_plan.as_ref().filter(|_| !app.no_pmu),
+    ) {
+        (Some(old), Some(current)) => {
+            rows.push(Line::from(format!(
+                " Baseline: {} slots / {} groups | Current: {} slots / {} groups",
+                old.core_slots, old.mux_groups, current.core_slots, current.mux_groups
+            )));
+            if old.mux_groups != current.mux_groups {
+                rows.push(Line::from(Span::styled(
+                    " MUX DIFF: baseline and current multiplexing differ.",
+                    Theme::yellow(),
+                )));
+            }
+        }
+        _ => rows.push(Line::from(Span::styled(
+            " Mux comparison unavailable: baseline or live PMU plan missing.",
+            Theme::dim(),
+        ))),
+    }
+    if let Some(diff) = app
+        .snapshot
+        .baseline_diff
+        .as_ref()
+        .filter(|d| d.baseline_name == base.name)
+    {
+        rows.push(Line::from(format!(
+            " {} comparable metrics | {} skipped",
+            diff.deltas.len(),
+            diff.skipped_metrics.len()
+        )));
+    } else {
+        rows.push(Line::from(Span::styled(
+            " Live measured comparison unavailable.",
+            Theme::dim(),
+        )));
+    }
+    rows
+}
+
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let Some(modal) = app.open_modal else {
         return;
@@ -460,28 +535,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             render_process_picker(app, popup),
         ),
         ModalKind::PackPicker => (" Metric Pack Picker ", pack_picker_lines(app, popup.height)),
-        ModalKind::Baseline => (
-            " Baseline & Sampler Controls ",
-            vec![
-                Line::from(Span::styled(
-                    format!(
-                        " Interval: {}s [i]   Reset Window [r]   Toggle No-PMU [n]",
-                        app.interval_sec
-                    ),
-                    Theme::fg_style(),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        " Active Baseline: {}",
-                        app.active_baseline
-                            .as_ref()
-                            .map_or("none", |b| b.name.as_str())
-                    ),
-                    Theme::dim(),
-                )),
-            ],
-        ),
-        ModalKind::Help => (" zen2top Help & Reference ", help_lines(app.help_tab)),
+        ModalKind::Baseline => (" Baseline & Sampler Controls ", baseline_lines(app)),
+        ModalKind::Help => (" zen2top Help & Reference ", help_lines(app)),
         ModalKind::PmcContention => (
             " PMC Contention Warning [Default: Cancel] ",
             eviction_lines(app),
@@ -600,6 +655,32 @@ mod pack_picker_tests {
         assert!(screen(&app).contains("Micro-Arch"));
         key(&mut app, KeyCode::Home);
         assert!(screen(&app).contains("D-Cache L3/DRAM Demand"));
+    }
+
+    #[test]
+    fn baseline_reports_real_mux_plan_and_unavailable_actions() {
+        use zen2top_platform::core::baseline::BaselineSnapshot;
+        let mut app = app(PresetId::KitchenSink.packs().to_vec());
+        app.open_modal = Some(ModalKind::Baseline);
+        assert!(screen(&app).contains("Active baseline: none"));
+        app.active_baseline = Some(BaselineSnapshot {
+            name: "reference".into(),
+            enabled_packs: PresetId::TlbOnly.packs().to_vec(),
+            core_pmc_slots: 6,
+            mux_groups: 1,
+            ..BaselineSnapshot::default()
+        });
+        let diff = screen(&app);
+        assert!(diff.contains("MUX DIFF"));
+        assert!(diff.contains("no valid PMU measurement"));
+        assert!(diff.contains("unavailable in current worker"));
+        app.active_baseline.as_mut().unwrap().enabled_packs =
+            PresetId::KitchenSink.packs().to_vec();
+        app.active_baseline.as_mut().unwrap().core_pmc_slots = 24;
+        app.active_baseline.as_mut().unwrap().mux_groups = 4;
+        assert!(!screen(&app).contains("MUX DIFF"));
+        assert_eq!(key(&mut app, KeyCode::Char('n')).len(), 1);
+        assert!(screen(&app).contains("Mux comparison unavailable"));
     }
 }
 
@@ -762,16 +843,18 @@ mod process_picker_tests {
     }
 }
 
-fn help_lines(tab: u8) -> Vec<Line<'static>> {
+fn help_lines(app: &App) -> Vec<Line<'static>> {
+    let tab = app.help_tab;
     let heading = match tab {
         2 => " [2] Zen 2 PMC Hex Codes",
         3 => " [3] Glossary & measurement rules",
+        4 => " [4] Active configuration & thresholds",
         _ => " [1] Keybindings",
     };
     let mut rows = vec![
         Line::from(Span::styled(heading, Theme::bright())),
         Line::from(Span::styled(
-            " 1 Keys / 2 Hex / 3 Glossary | Tab Next | Esc Close",
+            " 1 Keys / 2 Hex / 3 Glossary / 4 Config | Tab Next | Esc Close",
             Theme::dim(),
         )),
     ];
@@ -788,22 +871,27 @@ fn help_lines(tab: u8) -> Vec<Line<'static>> {
             " Ret% = retiring macro-ops relative to 6-wide capacity;",
             " '~' indicates an estimate, exact needs Retiring pack.",
             " CCX = core complex; SMT = simultaneous multithreading.",
-            " TLB = translation lookaside buffer (page translations).",
-            " HWPF = hardware prefetch; demand = requested loads.",
-            " STLF = store-to-load forwarding.",
-            " PMC = programmable performance monitoring counter.",
+            " TLB = translation lookaside buffer; HWPF = hardware prefetch.",
+            " STLF = store-to-load forwarding; PMC = performance monitoring counter.",
             " Mux = rotating atomic packs across six core PMC slots.",
             " 0-Mux = one group; multiple groups reduce coverage.",
             " MUX DIFF = baseline and live mux counts differ.",
             " Exclusive CPI = exclusive MPKI / 1000 × latency cycles;",
             " modeled CPI tiers are not normalized to 100%.",
+            " OoO/MLP = out-of-order work and concurrent memory requests hide stalls.",
+            " Amdahl estimated gain: current CPI / improved CPI − 1; idealized upper bound.",
+        ],
+        4 => &[
+            " Latencies below are assumptions in cycles, not measured counters.",
+            " Practical C++/game workloads often retire ~45–60% (2.5–3.5 IPC).",
+            " Dependency chains and two load / one store ports limit throughput.",
         ],
         _ => &[
             " 1-7 / Tab / Shift+Tab  Switch tabs",
             "   Overview, Cache, TLB, Memory, Advisor, Threads, Profiler",
             " p  Process picker: / filter, s sort, Enter attach",
-            " d  Detach to system-wide",
-            " m  Metric pack / preset picker",
+            " d / Esc in process picker  Detach to system-wide",
+            " m  Metric pack / preset picker: Space/Enter apply; n No-PMU",
             " M  Cycle presets (outside Profiler)",
             " b  Baseline and sampler controls",
             " c  Toggle global CCX/SMT strip",
@@ -827,6 +915,38 @@ fn help_lines(tab: u8) -> Vec<Line<'static>> {
                 pack.hex_codes().join(", ")
             )));
         }
+    }
+    if tab == 4 {
+        let l = &app.config.latencies;
+        let a = &app.config.advisor;
+        rows.extend([
+            Line::from(format!(
+                " Config: {} | base {:.0} MHz | calibrated: {}",
+                app.config.cpu_model, app.config.base_mhz, app.config.calibrated
+            )),
+            Line::from(format!(
+                " L1 hit: {} | L2 hit: {} | L3 hit: {} | Cross-CCX: {}",
+                l.l1_hit, l.l2_hit, l.l3_hit, l.cross_ccx
+            )),
+            Line::from(format!(
+                " Branch mispredict: {} | iTLB walk: {} | dTLB walk: {}",
+                l.branch_mispredict, l.l2_itlb_walk, l.l2_dtlb_walk
+            )),
+            Line::from(format!(
+                " DRAM fallback: {} | lock floor: {} | STLF: {} | line split: {}",
+                l.dram_fallback, l.lock_floor, l.stlf_penalty, l.line_split_penalty
+            )),
+            Line::from(format!(
+                " Estimated retiring: {} macro-ops per instruction",
+                app.config.retiring.uops_per_inst
+            )),
+            Line::from(format!(
+                " Advisor gate: {} samples | C0 >= {}% | Inst/s >= {:.0}",
+                a.min_samples, a.min_avg_c0_pct, a.min_inst_per_sec
+            )),
+            Line::from(" SMT: both siblings >= 15% C0; idle below 2% C0."),
+            Line::from(" Advisor suppresses SMT contention above 85% physical-core load."),
+        ]);
     }
     rows
 }
@@ -1043,7 +1163,16 @@ mod help_eviction_tests {
         assert!(glossary.contains("Glossary"));
         assert!(glossary.contains("MPKI = misses per 1,000 retired instructions"));
         assert!(glossary.contains("modeled CPI tiers are not normalized"));
+        assert!(glossary.contains("OoO/MLP"));
+        assert!(glossary.contains("Amdahl estimated gain"));
         assert!(!glossary.contains("0x43"));
+        app.config.latencies.dram_fallback = 237.5;
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.help_tab, 4);
+        let config = buffer(&app);
+        assert!(config.contains("DRAM fallback: 237.5"));
+        assert!(config.contains("Advisor gate: 10 samples"));
+        press(&mut app, KeyCode::BackTab);
         press(&mut app, KeyCode::BackTab);
         assert_eq!(app.help_tab, 2);
         press(&mut app, KeyCode::Esc);
