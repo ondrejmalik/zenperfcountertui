@@ -187,12 +187,12 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
     if key.code == KeyCode::Char('v') {
         app.mem_show_va_map = !app.mem_show_va_map;
         app.selected_row = 0;
-        app.status_message = Some(if app.mem_show_va_map {
-            "Memory view: Layer 1 OS VA Map (press v for Mimalloc)".into()
+        app.set_status(if app.mem_show_va_map {
+            "Memory view: Layer 1 OS VA Map (press v for Mimalloc)"
         } else if verified_tier0_metrics(app).is_some() {
-            "Memory view: Mimalloc v2 Huge Arenas (press v for VA Map)".into()
+            "Memory view: Mimalloc v2 Huge Arenas (press v for VA Map)"
         } else {
-            "No Mimalloc v2 arenas observed yet (showing Layer 1 VA Map)".into()
+            "No Mimalloc v2 arenas observed yet (showing Layer 1 VA Map)"
         });
         return true;
     }
@@ -251,13 +251,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 Constraint::Min(0),
             ])
             .split(area);
-        let (left, right) = split_two_graphs(frame, chunks[0]);
+        let (left, right) = if chunks[0].width >= 96 {
+            split_two_graphs(frame, chunks[0])
+        } else {
+            let left_w = ((u32::from(chunks[0].width) * 58) / 100).max(42) as u16;
+            let rule_x = chunks[0].x + left_w;
+            let left_r = Rect::new(chunks[0].x, chunks[0].y, left_w, chunks[0].height);
+            let right_r = Rect::new(
+                rule_x + 1,
+                chunks[0].y,
+                chunks[0].width.saturating_sub(left_w + 1),
+                chunks[0].height,
+            );
+            super::chrome::render_v_rule(
+                frame,
+                Rect::new(rule_x, chunks[0].y, 1, chunks[0].height),
+            );
+            (left_r, right_r)
+        };
         render_os_telemetry_panel(frame, left, app);
         render_page_faults_graph(frame, right, app);
         render_h_rule(frame, chunks[1]);
 
-        // Prototype Split-2 Mimalloc v2 Huge Arenas + Heap Stats on wide viewports when verified.
-        if app.target.is_attached() && chunks[2].width >= 115 {
+        // Prototype Mimalloc v2 Huge Arenas + Heap Stats (Split-2 >= 152 cols; stacked on half-screen).
+        if app.target.is_attached()
+            && (chunks[2].width >= 115 || (chunks[2].width >= 76 && chunks[2].width < 100))
+        {
             if !app.mem_show_va_map {
                 if let Some(metrics) = verified_tier0_metrics(app) {
                     render_mimalloc_split(frame, chunks[2], app, metrics);
@@ -750,7 +769,24 @@ fn is_byte_stat(name: &str) -> bool {
 }
 
 fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tier0Metrics) {
-    let (left, right) = split_two_graphs(frame, area);
+    // Side-by-side Split-2 on wide terminals (>= 152 cols); clean vertical stack on half-screen
+    // so the 32-block heatmap and 5-column _mi_stats_main table never clip horizontally.
+    let (left, right) = if area.width >= 152 {
+        split_two_graphs(frame, area)
+    } else {
+        let top_h = ((u32::from(area.height) * 52) / 100)
+            .clamp(6, area.height.saturating_sub(4).max(6) as u32) as u16;
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(top_h),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(area);
+        render_h_rule(frame, split[1]);
+        (split[0], split[2])
+    };
     let lw = usize::from(left.width);
     let module_name = app
         .snapshot
@@ -805,16 +841,24 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
             let chunk_addr = arena
                 .start
                 .saturating_add((chunk_idx as u64).saturating_mul(32 * BLOCK_BYTES));
-            let addr_str = format!(" [0x{chunk_addr:012X}]  ");
-            let right_str = format!(
-                "{:>2}/{} ({:>4} MiB, free {:>2}) ",
-                act,
-                blocks.len(),
-                act * 32,
-                free
-            );
+            let addr_str = if lw >= 90 {
+                format!(" [0x{chunk_addr:012X}]  ")
+            } else {
+                format!(" [0x{chunk_addr:012X}] ")
+            };
+            let right_str = if lw >= 86 {
+                format!(
+                    "{:>2}/{} ({:>4} MiB, free {:>2}) ",
+                    act,
+                    blocks.len(),
+                    act * 32,
+                    free
+                )
+            } else {
+                format!("{:>2}/{} ({:>4}M) ", act, blocks.len(), act * 32)
+            };
             let used_w = tag.chars().count() + addr_str.len() + blocks.len() + right_str.len();
-            let gap = lw.saturating_sub(used_w).max(2);
+            let gap = lw.saturating_sub(used_w).max(1);
             let mut spans = vec![
                 Span::styled(
                     tag,

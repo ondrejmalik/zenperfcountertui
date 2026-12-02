@@ -253,6 +253,7 @@ pub enum WorkerCommand {
         identity: zen2top_platform::win32::threads::ThreadIdentity,
         generation: u64,
     },
+    RunCalibration,
     Shutdown,
 }
 
@@ -292,6 +293,10 @@ pub enum WorkerEvent {
     BaselineChanged(Option<Box<BaselineSnapshot>>),
     BaselineCaptureProgress(Option<u64>),
     BaselineMeasurementReset,
+    Calibrated {
+        config: Box<Zen2Config>,
+        summary: String,
+    },
     StatusNotice(String),
 }
 
@@ -353,6 +358,7 @@ pub struct App {
     pub process_selected: Option<(u32, Option<u64>)>,
     pub process_filter_active: bool,
     pub status_message: Option<String>,
+    pub status_message_at: Option<Instant>,
     pub selected_row: usize,
     pub filter_text: String,
     pub help_tab: u8,
@@ -412,6 +418,7 @@ impl App {
             process_selected: None,
             process_filter_active: false,
             status_message: None,
+            status_message_at: None,
             selected_row: 0,
             filter_text: String::new(),
             help_tab: 1,
@@ -419,6 +426,26 @@ impl App {
             mem_show_va_map: false,
             thread_sort: ThreadSort::default(),
             last_click: None,
+        }
+    }
+
+    /// Sets a transient toast status message that auto-expires after 3.5 seconds.
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_message_at = Some(Instant::now());
+    }
+
+    /// Clears the transient toast after 3.5 seconds. Returns `true` if cleared.
+    pub fn expire_stale_status(&mut self) -> bool {
+        if self
+            .status_message_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(3500))
+        {
+            self.status_message = None;
+            self.status_message_at = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -476,7 +503,7 @@ impl App {
         self.no_pmu = false;
         self.enabled_packs = preset.packs().to_vec();
         self.pack_plan = Some(preset.plan());
-        self.status_message = Some(format!("Switched preset: {}", preset.display_name()));
+        self.set_status(format!("Switched preset: {}", preset.display_name()));
         WorkerCommand::ApplyPacks {
             packs: self.enabled_packs.clone(),
             no_pmu: false,
@@ -490,7 +517,7 @@ impl App {
             2 => 5,
             _ => 1,
         };
-        self.status_message = Some(format!("Sampling interval: {}s", self.interval_sec));
+        self.set_status(format!("Sampling interval: {}s", self.interval_sec));
         WorkerCommand::SetInterval(self.interval_sec)
     }
 
@@ -502,10 +529,10 @@ impl App {
         } else {
             pack_core_pmcs(&self.enabled_packs).ok()
         };
-        self.status_message = Some(if self.no_pmu {
-            "Switched to No-PMU (Win32-only) mode".to_string()
+        self.set_status(if self.no_pmu {
+            "Switched to No-PMU (Win32-only) mode"
         } else {
-            "Hardware PMU collection enabled".to_string()
+            "Hardware PMU collection enabled"
         });
         WorkerCommand::ApplyPacks {
             packs: self.enabled_packs.clone(),
@@ -549,6 +576,13 @@ impl App {
                         self.history
                             .page_faults_per_sec
                             .push_observation(Some(os.hard_page_faults_per_sec));
+                    }
+                    if os.present_etw.frametime_avg_ms.is_finite()
+                        && os.present_etw.frametime_avg_ms > 0.0
+                    {
+                        self.history
+                            .frametime_ms
+                            .push_observation(Some(os.present_etw.frametime_avg_ms));
                     }
                     if let Some(mask) = snap.observed_affinity_mask {
                         self.affinity_mask = Some(mask);
@@ -647,8 +681,12 @@ impl App {
                 self.snapshot.baseline_pin_ready = false;
                 self.snapshot.baseline_diff = None;
             }
+            WorkerEvent::Calibrated { config, summary } => {
+                self.config = *config;
+                self.set_status(summary);
+            }
             WorkerEvent::StatusNotice(msg) => {
-                self.status_message = Some(msg);
+                self.set_status(msg);
             }
         }
     }
@@ -728,6 +766,10 @@ impl App {
         let changed = self.active_tab != tab;
         self.active_tab = tab;
         self.selected_row = 0;
+        if changed {
+            self.status_message = None;
+            self.status_message_at = None;
+        }
         if changed
             && matches!(tab, Tab::Memory | Tab::Threads | Tab::Profiler)
             && self.target == TargetState::SystemWide
@@ -821,6 +863,11 @@ impl App {
                 self.ccx_open = !self.ccx_open;
                 return cmds;
             }
+            KeyCode::Char('K') => {
+                self.set_status("Calibrating host latencies (~1s)...");
+                cmds.push(WorkerCommand::RunCalibration);
+                return cmds;
+            }
             KeyCode::Char('?') => {
                 self.open_modal = Some(ModalKind::Help);
                 self.help_scroll = 0;
@@ -829,7 +876,7 @@ impl App {
             KeyCode::Char('d') => {
                 self.target = TargetState::SystemWide;
                 self.affinity_mask = None;
-                self.status_message = Some("Detached -> SYSTEM-WIDE".to_string());
+                self.set_status("Detached -> SYSTEM-WIDE");
                 cmds.push(WorkerCommand::DetachTarget);
                 self.invalidate_for_target_commands(&cmds);
                 return cmds;

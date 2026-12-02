@@ -1140,24 +1140,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    // ── Full-width 7-column Module Table matching prototype/js/render-tabs.js ──
+    // ── Full-width Module Table matching prototype (7 cols wide; 6 cols compact half-screen) ──
     let table_area = Rect::new(lower.x, y, lower.width, bottom_y - y);
+    let show_base_addr = table_area.width >= 108;
     let visible = usize::from(table_area.height).saturating_sub(1).max(1);
     let start = state.selected.saturating_add(1).saturating_sub(visible);
 
-    let header = Row::new([
+    let mut header_cells = vec![
         Cell::from(Line::from(Span::styled(" Module", Theme::dim()))),
         Cell::from(Line::from(Span::styled("Image", Theme::dim())).alignment(Alignment::Right)),
         Cell::from(Line::from(Span::styled("Page", Theme::dim())).alignment(Alignment::Right)),
         Cell::from(Line::from(Span::styled("IFEO Reg", Theme::dim())).alignment(Alignment::Right)),
         Cell::from(Line::from(Span::styled("Prot", Theme::dim())).alignment(Alignment::Right)),
-        Cell::from(Line::from(Span::styled("Shared", Theme::dim())).alignment(Alignment::Right)),
         Cell::from(
-            Line::from(Span::styled("Base Address ", Theme::dim())).alignment(Alignment::Right),
+            Line::from(Span::styled(
+                if show_base_addr { "Shared" } else { "Shared " },
+                Theme::dim(),
+            ))
+            .alignment(Alignment::Right),
         ),
-    ])
-    .style(Theme::bg())
-    .height(1);
+    ];
+    if show_base_addr {
+        header_cells.push(Cell::from(
+            Line::from(Span::styled("Base Address ", Theme::dim())).alignment(Alignment::Right),
+        ));
+    }
+    let header = Row::new(header_cells).style(Theme::bg()).height(1);
 
     let table_rows: Vec<Row<'static>> = snapshot
         .modules
@@ -1249,10 +1257,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 _ => "-- ".to_string(),
             };
 
-            let row = Row::new([
+            let mut cells = vec![
                 Cell::from(Line::from(mod_spans)),
                 Cell::from(
-                    Line::from(Span::styled(image_text, Theme::fg_style()))
+                    Line::from(Span::styled(image_text, Theme::bright()))
                         .alignment(Alignment::Right),
                 ),
                 Cell::from(
@@ -1265,12 +1273,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                     Line::from(Span::styled(prot_text, prot_style)).alignment(Alignment::Right),
                 ),
                 Cell::from(
-                    Line::from(Span::styled(shared_text, shared_style)).alignment(Alignment::Right),
+                    Line::from(Span::styled(
+                        if show_base_addr {
+                            shared_text.to_string()
+                        } else {
+                            format!("{shared_text} ")
+                        },
+                        shared_style,
+                    ))
+                    .alignment(Alignment::Right),
                 ),
-                Cell::from(
+            ];
+            if show_base_addr {
+                cells.push(Cell::from(
                     Line::from(Span::styled(base_text, Theme::dim())).alignment(Alignment::Right),
-                ),
-            ]);
+                ));
+            }
+            let row = Row::new(cells);
             if selected {
                 row.style(Theme::selected())
             } else {
@@ -1279,15 +1298,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         })
         .collect();
 
-    let widths = [
-        Constraint::Percentage(28),
-        Constraint::Percentage(11),
-        Constraint::Percentage(10),
-        Constraint::Percentage(14),
-        Constraint::Percentage(7),
-        Constraint::Percentage(8),
-        Constraint::Percentage(22),
-    ];
+    let widths: Vec<Constraint> = if show_base_addr {
+        vec![
+            Constraint::Percentage(28),
+            Constraint::Percentage(11),
+            Constraint::Percentage(10),
+            Constraint::Percentage(14),
+            Constraint::Percentage(7),
+            Constraint::Percentage(8),
+            Constraint::Percentage(22),
+        ]
+    } else {
+        vec![
+            Constraint::Percentage(37),
+            Constraint::Percentage(15),
+            Constraint::Percentage(12),
+            Constraint::Percentage(18),
+            Constraint::Percentage(9),
+            Constraint::Percentage(9),
+        ]
+    };
 
     let table = Table::new(table_rows, widths)
         .header(header)

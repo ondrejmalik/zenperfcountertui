@@ -9,6 +9,7 @@ mod native {
     use super::*;
     use crate::ui::{
         app::{ModalKind, TargetState, ThreadSort},
+        braille::{render_braille_plot, BraillePlot},
         chrome::{render_h_rule, Theme},
     };
     use crossterm::event::{KeyCode, KeyModifiers};
@@ -408,10 +409,78 @@ mod native {
         format!("G{}:0x{:X}{smt}", mask.group, mask.mask)
     }
 
-    pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         if area.is_empty() {
             return;
         }
+        let ps = &app.snapshot.win32_etw.present_etw;
+        let has_present = ps.fps.is_finite() && ps.fps > 0.0 && ps.frametime_avg_ms > 0.0;
+
+        // Live DXGI/DxgKrnl ETW Frame Pacing Braille graph at top of Tab 6 when presenting.
+        if has_present && area.height >= 12 {
+            let graph_h = ((u32::from(area.height) * 28) / 100).clamp(5, 8) as u16;
+            let split = Layout::vertical([
+                Constraint::Length(graph_h),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(area);
+            let composed = ps.flip_mode.contains("Composed");
+            let flip_style = if composed {
+                Theme::yellow().add_modifier(Modifier::BOLD)
+            } else {
+                Theme::green()
+            };
+            let low1_style = if ps.frametime_p99_ms >= 16.7 {
+                Theme::yellow()
+            } else {
+                Theme::fg_style()
+            };
+            let low01_style = if ps.frametime_p999_ms >= 25.0 {
+                Theme::red()
+            } else if ps.frametime_p999_ms >= 16.7 {
+                Theme::yellow()
+            } else {
+                Theme::fg_style()
+            };
+            let ft_color = if composed {
+                Theme::YELLOW
+            } else if ps.frametime_p999_ms >= 25.0 {
+                Theme::ORANGE
+            } else {
+                Theme::CYAN
+            };
+            let stats = vec![
+                Span::styled("FPS ", Theme::dim()),
+                Span::styled(format!("{:.1}", ps.fps), Theme::bright()),
+                Span::styled(" │ Avg ", Theme::dim()),
+                Span::styled(format!("{:.1} ms", ps.frametime_avg_ms), Theme::bright()),
+                Span::styled(" │ 1% Low ", Theme::dim()),
+                Span::styled(format!("{:.1} ms", ps.frametime_p99_ms), low1_style),
+                Span::styled(" │ 0.1% Low ", Theme::dim()),
+                Span::styled(format!("{:.1} ms", ps.frametime_p999_ms), low01_style),
+                Span::styled(" │ Flip: ", Theme::dim()),
+                Span::styled(ps.flip_mode.clone(), flip_style),
+            ];
+            render_braille_plot(
+                frame,
+                split[0],
+                BraillePlot {
+                    title: "Frametime (ms)",
+                    stats,
+                    history: &app.history.frametime_ms,
+                    enabled: true,
+                    color: ft_color,
+                    min_val: Some(0.0),
+                    min_span: 4.0,
+                    baseline: None,
+                    axis_decimals: Some(1),
+                },
+            );
+            render_h_rule(frame, split[1]);
+            area = split[2];
+        }
+
         let full = area.width >= 112;
         let medium = area.width >= 75;
         let chunks = Layout::vertical([
@@ -419,7 +488,7 @@ mod native {
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(if full { 1 } else { 3 }),
-            Constraint::Length(1),
+            Constraint::Length(usize::from(!has_present) as u16),
         ])
         .split(area);
         let sort_label = match app.thread_sort {
@@ -502,13 +571,15 @@ mod native {
             frame.render_widget(Paragraph::new(message).style(Theme::dim()), chunks[2]);
         }
 
-        frame.render_widget(
-            Paragraph::new(
-                " Frame pacing: awaiting v0.4 ETW Present data (FPS, 1% / 0.1% lows, Flip mode).",
-            )
-            .style(Theme::dim()),
-            chunks[4],
-        );
+        if !has_present && chunks[4].height > 0 {
+            frame.render_widget(
+                Paragraph::new(
+                    " Frame pacing: awaiting DXGI Present frames (v0.4 ETW Present: FPS, 1% / 0.1% lows, Flip mode).",
+                )
+                .style(Theme::dim()),
+                chunks[4],
+            );
+        }
     }
 
     fn render_table(frame: &mut Frame, area: Rect, app: &App, full: bool, medium: bool) {

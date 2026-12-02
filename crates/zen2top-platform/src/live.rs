@@ -235,6 +235,7 @@ pub struct LiveWin32Sampler {
     ecoqos_active: Option<bool>,
     has_lock_memory_privilege: Option<bool>,
     va_snapshot: Option<VaSnapshot>,
+    present_etw: Option<crate::headless::PresentEtwSummary>,
 }
 
 impl LiveWin32Sampler {
@@ -286,6 +287,7 @@ impl LiveWin32Sampler {
             ecoqos_active: None,
             has_lock_memory_privilege: None,
             va_snapshot: None,
+            present_etw: None,
         }
     }
 
@@ -510,7 +512,10 @@ impl LiveWin32Sampler {
                         *self.wait_reason_counts.entry(reason).or_insert(0) += count;
                     }
                 }
+                self.present_etw = self.native.sample_present_etw(Some(target.pid));
             }
+        } else {
+            self.present_etw = self.native.sample_present_etw(None);
         }
     }
 
@@ -705,6 +710,17 @@ impl LiveWin32Sampler {
             win32.target_user_sec = self.target_user_sec;
             win32.target_sys_sec = self.target_sys_sec;
             win32.target_elapsed_sec = self.target_elapsed_sec;
+
+            if let Some(present) = &self.present_etw {
+                win32.present_etw = present.clone();
+                if present.fps.is_finite() && present.fps > 0.0 {
+                    available.insert("fps".into());
+                    available.insert("frametime_avg_ms".into());
+                }
+                if !present.flip_mode.is_empty() {
+                    available.insert("flip_mode".into());
+                }
+            }
 
             if let Some(va) = &self.va_snapshot {
                 win32.va_map = va.va_map.clone();
@@ -1970,6 +1986,7 @@ mod native {
         pub page_reads: Option<SystemPageReads>,
         thread_sampler: ThreadSampler,
         prev_io: Option<(IoCounters, Instant)>,
+        present_etw: Option<Option<crate::win32::present_etw::PresentEtwMonitor>>,
     }
 
     impl NativeSamplerState {
@@ -1980,7 +1997,22 @@ mod native {
                 page_reads: SystemPageReads::new().ok(),
                 thread_sampler: ThreadSampler::default(),
                 prev_io: None,
+                present_etw: None,
             }
+        }
+
+        pub(super) fn sample_present_etw(
+            &mut self,
+            pid: Option<u32>,
+        ) -> Option<crate::headless::PresentEtwSummary> {
+            let Some(pid) = pid else {
+                self.present_etw = None;
+                return None;
+            };
+            let mon = self
+                .present_etw
+                .get_or_insert_with(crate::win32::present_etw::PresentEtwMonitor::start);
+            mon.as_ref().and_then(|m| m.snapshot(Some(pid)))
         }
 
         pub(super) fn begin(&mut self, target: Option<&RetainedTarget>) {
@@ -1992,6 +2024,7 @@ mod native {
                         self.prev_io = Some((io_counters, Instant::now()));
                     }
                     let _ = self.thread_sampler.sample(target.pid);
+                    let _ = self.sample_present_etw(Some(target.pid));
                 }
             }
         }

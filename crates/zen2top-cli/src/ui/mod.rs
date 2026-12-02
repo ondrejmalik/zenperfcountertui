@@ -276,16 +276,16 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
 
 /// Launches the interactive TUI shell. Never called in `--headless` mode.
 pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
-    let config = cli
-        .config
-        .as_deref()
-        .map(|path| {
-            let text =
-                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-            parse_config(&text).with_context(|| format!("parse {}", path.display()))
-        })
-        .transpose()?
-        .unwrap_or_default();
+    let config = if let Some(path) = cli.config.as_deref() {
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        parse_config(&text).with_context(|| format!("parse {}", path.display()))?
+    } else {
+        let default_path = zen2top_platform::live::resolve_config_path(None);
+        fs::read_to_string(&default_path)
+            .ok()
+            .and_then(|text| parse_config(&text).ok())
+            .unwrap_or_default()
+    };
 
     let enabled_packs = config.resolve_default_packs(
         cli.preset.as_deref(),
@@ -354,6 +354,9 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             // Drain all available background snapshots non-blockingly.
             while let Ok(ev) = event_rx.try_recv() {
                 app.apply_worker_event(ev);
+                dirty = true;
+            }
+            if app.expire_stale_status() {
                 dirty = true;
             }
 
@@ -1800,6 +1803,7 @@ fn telemetry_worker_loop(
                         | WorkerCommand::CancelTimedBaseline
                         | WorkerCommand::LoadBaseline(_)
                         | WorkerCommand::ClearBaseline
+                        | WorkerCommand::RunCalibration
                 );
                 #[cfg(windows)]
                 let control_only = control_only
@@ -2069,6 +2073,34 @@ fn handle_worker_command(
         }
         WorkerCommand::ResetWindow => {
             state.reset_window();
+        }
+        WorkerCommand::RunCalibration => {
+            match zen2top_platform::live::run_calibrate(None, None, &mut io::sink()) {
+                Ok(report) => {
+                    let mut updated = state.config.clone();
+                    if let Err(err) = report.apply_to_config(&mut updated) {
+                        let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                            "Calibration apply failed: {err}"
+                        )));
+                    } else {
+                        let lat = &updated.latencies;
+                        let summary = format!(
+                            "Calibrated: L2 {:.1} / L3 {:.1} / DRAM {:.0} / Br {:.1} cyc (saved)",
+                            lat.l2_hit, lat.l3_hit, lat.dram_fallback, lat.branch_mispredict
+                        );
+                        state.config = updated.clone();
+                        let _ = event_tx.try_send(WorkerEvent::Calibrated {
+                            config: Box::new(updated),
+                            summary,
+                        });
+                    }
+                }
+                Err(err) => {
+                    let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                        "Calibration failed: {err}"
+                    )));
+                }
+            }
         }
         WorkerCommand::PinBaseline { note } => state.pin_baseline(note),
         WorkerCommand::StartTimedBaseline { seconds, note } => {

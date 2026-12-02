@@ -300,35 +300,76 @@ fn finding_details<'a>(finding: &'a Finding, proof: &str) -> Vec<Line<'a>> {
     lines
 }
 
-fn healthy_line(report: &DiagnosticReport) -> Line<'_> {
-    let mut spans = vec![Span::styled(
-        format!(" Verified Healthy ({}): ", report.verified_healthy.len()),
-        Theme::green()
-            .bg(Theme::BG_ELEV)
-            .add_modifier(Modifier::BOLD),
-    )];
-    if report.verified_healthy.is_empty() {
-        spans.push(Span::styled(
-            "No checks verified",
-            Theme::dim().bg(Theme::BG_ELEV),
+/// Builds color-preserving multi-line Verified Healthy rows matching the prototype:
+/// dim header `Verified Healthy (N cleared):`, followed by crisp `✓ Label (metric)`
+/// entries wrapped on whole-item boundaries (never stripping colors or splitting items).
+fn healthy_panel_lines(
+    report: &DiagnosticReport,
+    width: u16,
+    max_lines: usize,
+) -> Vec<Line<'static>> {
+    let w = usize::from(width);
+    if w == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let count = report.verified_healthy.len();
+    let header_text = if count == 0 {
+        " Verified Healthy (0): No checks verified".to_string()
+    } else {
+        format!(" Verified Healthy ({count}) cleared:")
+    };
+    let mut lines = vec![Line::styled(header_text, Theme::dim())];
+    if count == 0 || max_lines == 1 {
+        return lines;
+    }
+
+    let mut cur_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut cur_w: usize = 1;
+    let mut overflowed = false;
+
+    for check in &report.verified_healthy {
+        let label = check.label.clone();
+        let metric = if check.observed_summary.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", check.observed_summary)
+        };
+        let item_w = 2 + label.chars().count() + metric.chars().count(); // "✓ " + label + metric
+        let gap_w = if cur_w > 1 { 3 } else { 0 };
+
+        if cur_w > 1 && cur_w + gap_w + item_w > w {
+            if lines.len() + 1 >= max_lines {
+                overflowed = true;
+                break;
+            }
+            lines.push(Line::from(std::mem::take(&mut cur_spans)));
+            cur_spans.push(Span::raw(" "));
+            cur_w = 1;
+        }
+        if cur_w > 1 {
+            cur_spans.push(Span::raw("   "));
+            cur_w += 3;
+        }
+        cur_spans.push(Span::styled("✓ ", Theme::green()));
+        cur_spans.push(Span::styled(label, Theme::bright()));
+        if !metric.is_empty() {
+            cur_spans.push(Span::styled(metric, Theme::dim()));
+        }
+        cur_w += item_w;
+    }
+    if cur_w > 1 {
+        lines.push(Line::from(cur_spans));
+    }
+    if overflowed {
+        if lines.len() >= max_lines {
+            lines.truncate(max_lines.saturating_sub(1));
+        }
+        lines.push(Line::styled(
+            " … More verified checks; enlarge terminal",
+            Theme::dim(),
         ));
     }
-    for (idx, check) in report.verified_healthy.iter().enumerate() {
-        if idx != 0 {
-            spans.push(Span::styled("   │   ", Theme::muted().bg(Theme::BG_ELEV)));
-        }
-        spans.push(Span::styled(
-            check.label.as_str(),
-            Theme::bright().bg(Theme::BG_ELEV),
-        ));
-        if !check.observed_summary.is_empty() {
-            spans.push(Span::styled(
-                format!(" ({})", check.observed_summary),
-                Theme::cyan().bg(Theme::BG_ELEV),
-            ));
-        }
-    }
-    Line::from(spans).style(Theme::elev())
+    lines
 }
 
 fn finding_short_gain(finding: &Finding) -> String {
@@ -513,23 +554,21 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         render_h_rule(frame, take_rows(&mut area, 1));
     }
 
-    let healthy_styled = healthy_line(report);
-    let healthy_needs_wrap = healthy_styled.width() > usize::from(area.width);
-    let healthy_wrapped = if healthy_needs_wrap {
-        wrap_line(healthy_styled.clone(), area.width)
-            .into_iter()
-            .map(|l| l.style(Theme::elev()))
-            .collect()
+    let max_healthy = if area.height >= 20 {
+        6usize
+    } else if area.height >= 12 {
+        4usize
+    } else if area.height >= 3 || report.findings.is_empty() {
+        2usize
     } else {
-        vec![healthy_styled]
+        0usize
     };
-    let healthy_rows = if area.height >= 3 || report.findings.is_empty() {
-        (healthy_wrapped.len().min(3) as u16)
-            .max(1)
-            .min((area.height / 3).max(1))
+    let healthy_lines = if max_healthy > 0 {
+        healthy_panel_lines(report, area.width, max_healthy)
     } else {
-        0
+        Vec::new()
     };
+    let healthy_rows = (healthy_lines.len() as u16).min((area.height / 3).max(1));
     let healthy_rule_h: u16 = u16::from(healthy_rows > 0 && area.height >= healthy_rows + 6);
     let finding_height = area.height.saturating_sub(healthy_rows + healthy_rule_h);
     if let Some(selected) = selection(app) {
@@ -627,13 +666,11 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             render_h_rule(frame, Rect::new(area.x, bottom_y - 1, area.width, 1));
         }
         let bottom = Rect::new(area.x, bottom_y, area.width, healthy_rows.min(area.height));
-        let healthy = fit_rows(
-            healthy_wrapped,
-            healthy_rows,
-            area.width,
-            " … More verified checks; enlarge terminal",
-        );
-        frame.render_widget(Paragraph::new(healthy).style(Theme::elev()), bottom);
+        let vis: Vec<_> = healthy_lines
+            .into_iter()
+            .take(usize::from(bottom.height))
+            .collect();
+        frame.render_widget(Paragraph::new(vis).style(Theme::bg()), bottom);
     }
 }
 
@@ -737,7 +774,8 @@ mod tests {
             "Why: Measured page walks",
             "Action: Inspect page backing",
             "Cascade: Fewer translation stalls",
-            "Verified Healthy (1): Branches (0.4 MPKI)",
+            "Verified Healthy (1) cleared:",
+            "✓ Branches (0.4 MPKI)",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }

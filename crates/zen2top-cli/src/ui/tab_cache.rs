@@ -323,8 +323,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         .collect();
 
     let table_h = table_lines_needed.min(area.height);
-    let table = Table::new(
-        table_rows,
+    let widths = if area.width >= 104 {
         [
             Constraint::Percentage(24),
             Constraint::Percentage(11),
@@ -333,11 +332,22 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             Constraint::Percentage(11),
             Constraint::Percentage(11),
             Constraint::Percentage(23),
-        ],
-    )
-    .header(header)
-    .column_spacing(1)
-    .style(Theme::bg());
+        ]
+    } else {
+        [
+            Constraint::Percentage(28),
+            Constraint::Percentage(12),
+            Constraint::Percentage(10),
+            Constraint::Percentage(10),
+            Constraint::Percentage(13),
+            Constraint::Percentage(11),
+            Constraint::Percentage(16),
+        ]
+    };
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .column_spacing(1)
+        .style(Theme::bg());
     frame.render_widget(table, take(&mut area, table_h));
 
     // L3 Summary strip

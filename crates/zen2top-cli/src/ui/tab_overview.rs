@@ -1294,10 +1294,18 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             let total_cpu = usr.zip(sys).map(|(u, s)| (u + s).min(100.0));
             left.push(Span::styled(" CPU ", Theme::dim()));
             left.push(Span::styled(fmt_pct(total_cpu), Theme::bright()));
+            left.push(Span::styled(" (usr ", Theme::dim()));
+            left.push(Span::styled(fmt_pct(usr), Theme::fg_style()));
+            left.push(Span::styled(" / sys ", Theme::dim()));
             left.push(Span::styled(
-                format!(" (usr {} / sys {})", fmt_pct(usr), fmt_pct(sys)),
-                Theme::dim(),
+                fmt_pct(sys),
+                if sys.is_some_and(|v| v >= 15.0) {
+                    Theme::yellow().add_modifier(Modifier::BOLD)
+                } else {
+                    Theme::fg_style()
+                },
             ));
+            left.push(Span::styled(")", Theme::dim()));
             if let Some(g) = observed(gpu) {
                 left.push(Span::styled(" │ ", Theme::muted()));
                 left.push(Span::styled("GPU ", Theme::dim()));
@@ -1305,6 +1313,36 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
                     format!("{g:.0}%"),
                     severity_style(g, 97.0, 98.5, false),
                 ));
+            }
+            let ps = &os.present_etw;
+            if ps.fps.is_finite() && ps.fps > 0.0 && ps.frametime_avg_ms > 0.0 {
+                let composed = ps.flip_mode.contains("Composed");
+                left.push(Span::styled(" │ ", Theme::muted()));
+                left.push(Span::styled("FPS ", Theme::dim()));
+                left.push(Span::styled(
+                    format!("{:.1}", ps.fps),
+                    if composed {
+                        Theme::yellow().add_modifier(Modifier::BOLD)
+                    } else {
+                        Theme::green().add_modifier(Modifier::BOLD)
+                    },
+                ));
+                left.push(Span::styled(
+                    format!(" ({:.1} ms", ps.frametime_avg_ms),
+                    Theme::fg_style(),
+                ));
+                if ps.frametime_p99_ms > 0.0 {
+                    left.push(Span::styled(" / 1%L ", Theme::dim()));
+                    left.push(Span::styled(
+                        format!("{:.1} ms", ps.frametime_p99_ms),
+                        if ps.frametime_p99_ms >= 16.7 {
+                            Theme::yellow()
+                        } else {
+                            Theme::dim()
+                        },
+                    ));
+                }
+                left.push(Span::styled(")", Theme::dim()));
             }
             if has("soft_page_faults_per_sec") {
                 left.push(Span::styled(" │ ", Theme::muted()));
@@ -1317,22 +1355,21 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             if let Some(ws) = observed(os.target_ws_mib) {
                 let huge = observed(os.target_huge_mib).unwrap_or(0.0);
                 left.push(Span::styled(" │ ", Theme::muted()));
-                left.push(Span::styled("RAM 2M: ", Theme::dim()));
+                left.push(Span::styled("RAM 2M ", Theme::dim()));
                 left.push(Span::styled(
                     format_mib(huge),
                     if huge > 0.0 {
-                        Theme::green()
+                        Theme::green().add_modifier(Modifier::BOLD)
                     } else {
                         Theme::yellow()
                     },
                 ));
-                left.push(Span::styled(
-                    format!(" / WS: {}", format_mib(ws)),
-                    Theme::dim(),
-                ));
+                left.push(Span::styled(" / 4K ", Theme::dim()));
+                left.push(Span::styled(format_mib(ws), Theme::fg_style()));
             }
             left.push(Span::styled(" │ ", Theme::muted()));
-            left.push(Span::styled(format!("C0 {}", fmt_pct(c0)), Theme::dim()));
+            left.push(Span::styled("C0 ", Theme::dim()));
+            left.push(Span::styled(fmt_pct(c0), Theme::fg_style()));
         }
         _ => {
             let cpus = app
@@ -1544,27 +1581,73 @@ mod tests {
             dram_mpki: Some(2.2),
             ..CcxSummary::default()
         });
+        app.snapshot.ccx_summary.insert(
+            0,
+            CcxSummary {
+                ccx_id: 0,
+                cpu_count: 6,
+                ipc: Some(1.25),
+                dram_mpki: Some(1.8),
+                ..CcxSummary::default()
+            },
+        );
+        app.snapshot.smt_pairs.insert(
+            0,
+            SmtPair {
+                core_index: 0,
+                cpu_a: 0,
+                cpu_b: 1,
+                ipc_a: Some(1.30),
+                ipc_b: Some(0.0),
+                c0_a: Some(72.0),
+                c0_b: Some(1.0),
+                state: SmtPairState::SingleThread,
+            },
+        );
+        app.snapshot.smt_pairs.insert(
+            1,
+            SmtPair {
+                core_index: 1,
+                cpu_a: 2,
+                cpu_b: 3,
+                ipc_a: Some(1.15),
+                ipc_b: Some(0.95),
+                c0_a: Some(60.0),
+                c0_b: Some(30.0),
+                state: SmtPairState::BothActive,
+            },
+        );
         let off = rows(&render_buf(&app, 120, 28)).join("\n");
         assert!(!off.contains("CCX / SMT Strip"));
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         let on_rows = rows(&render_buf(&app, 120, 28));
         let on = on_rows.join("\n");
         assert!(on.contains("CCX / SMT Strip"), "{on}");
+        assert!(on.contains("CCX0"), "{on}");
         assert!(on.contains("CCX1"), "{on}");
-        let p3_line = on_rows.iter().find(|r| r.contains("P3 ")).unwrap();
-        let p4_line = on_rows.iter().find(|r| r.contains("P4 ")).unwrap();
-        assert!(p3_line.contains("1.42(88%) ⇄ 0.80(16%)"), "{p3_line}");
-        assert!(p4_line.contains("idle │ 1.10(40%)"), "{p4_line}");
-        let p3_sep_col = p3_line.chars().position(|c| c == '⇄').unwrap();
-        let p4_sep_col = p4_line
+        let ccx0_line = on_rows.iter().find(|r| r.contains("P0 ")).unwrap();
+        let ccx1_line = on_rows.iter().find(|r| r.contains("P3 ")).unwrap();
+        // Wide 2-row layout: P0 and P1 share Row 1, P3 and P4 share Row 2.
+        assert!(ccx0_line.contains("P1 "), "{ccx0_line}");
+        assert!(ccx1_line.contains("P4 "), "{ccx1_line}");
+        assert!(ccx1_line.contains("1.42(88%) ⇄ 0.80(16%)"), "{ccx1_line}");
+        assert!(ccx1_line.contains("idle │ 1.10(40%)"), "{ccx1_line}");
+        // First core column separators align vertically between Row 1 (P0) and Row 2 (P3).
+        let p0_sep_col = ccx0_line
             .char_indices()
-            .filter(|(_, c)| *c == '│')
-            .map(|(byte_idx, _)| p4_line[..byte_idx].chars().count())
-            .next_back()
+            .filter(|(_, c)| *c == '│' || *c == '⇄')
+            .nth(1)
+            .map(|(byte_idx, _)| ccx0_line[..byte_idx].chars().count())
+            .unwrap();
+        let p3_sep_col = ccx1_line
+            .char_indices()
+            .filter(|(_, c)| *c == '│' || *c == '⇄')
+            .nth(1)
+            .map(|(byte_idx, _)| ccx1_line[..byte_idx].chars().count())
             .unwrap();
         assert_eq!(
-            p3_sep_col, p4_sep_col,
-            "SMT separators must align vertically"
+            p0_sep_col, p3_sep_col,
+            "Wide 2-row SMT separators must align vertically across CCX rows"
         );
         render_buf(&app, 40, 8);
     }

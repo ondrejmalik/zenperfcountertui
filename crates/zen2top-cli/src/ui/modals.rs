@@ -644,6 +644,10 @@ fn handle_baseline_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerComman
             app.open_modal = None;
         }
         KeyCode::Char('n') => cmds.push(app.toggle_no_pmu()),
+        KeyCode::Char('c' | 'C') => {
+            app.set_status("Calibrating host latencies (~1s)...");
+            cmds.push(WorkerCommand::RunCalibration);
+        }
         KeyCode::Char(' ') => {
             app.paused = !app.paused;
             cmds.push(WorkerCommand::SetPaused(app.paused));
@@ -654,9 +658,29 @@ fn handle_baseline_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerComman
 }
 
 fn baseline_lines(app: &App) -> Vec<Line<'static>> {
+    let lat = &app.config.latencies;
+    let cal_line = if app.config.calibrated {
+        Line::from(vec![
+            Span::styled(" Host latencies: ", Theme::dim()),
+            Span::styled("CALIBRATED", Theme::green()),
+            Span::styled(
+                format!(
+                    " (L2 {:.1} / L3 {:.1} / DRAM {:.0} / Br {:.1} cyc)",
+                    lat.l2_hit, lat.l3_hit, lat.dram_fallback, lat.branch_mispredict
+                ),
+                Theme::fg_style(),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" Host latencies: ", Theme::dim()),
+            Span::styled("uncalibrated defaults", Theme::yellow()),
+            Span::styled(" — press [C] to calibrate (~1s)", Theme::dim()),
+        ])
+    };
     let mut rows = vec![
         Line::from(format!(
-            " [i] Interval {}s | [r] Reset | [n] No-PMU | Space {}",
+            " [i] Interval {}s | [r] Reset | [n] No-PMU | [C] Calibrate | Space {}",
             app.interval_sec,
             if app.paused { "Resume" } else { "Pause" }
         )),
@@ -665,6 +689,7 @@ fn baseline_lines(app: &App) -> Vec<Line<'static>> {
             Theme::dim(),
         )),
         Line::from(" [L] Load JSON | [B] Clear | [e] Note | Esc Close"),
+        cal_line,
         Line::from(format!(
             " Live PMU: {:.1}s / {} samples | {}",
             app.snapshot.pmu_elapsed_sec,
