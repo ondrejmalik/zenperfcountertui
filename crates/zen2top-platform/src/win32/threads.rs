@@ -4,8 +4,9 @@
 //! separately through an identity-checked thread handle. No target is paused.
 
 use super::{handle::SafeHandle, topology::GroupMask};
+use crate::live::DiscoveredTopology;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::c_void,
     io,
     mem::size_of,
@@ -18,6 +19,9 @@ const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc000_0004_u32 as i32;
 const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
 const THREAD_SET_INFORMATION: u32 = 0x0020;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
 const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 const PROCESS_SET_INFORMATION: u32 = 0x0200;
 const PROCESS_POWER_THROTTLING: u32 = 4;
@@ -157,6 +161,10 @@ unsafe extern "system" {
     fn OpenThread(access: u32, inherit: i32, tid: u32) -> RawHandle;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
     fn GetProcessIdOfThread(thread: RawHandle) -> u32;
+    fn GetThreadDescription(thread: RawHandle, description: *mut *mut u16) -> i32;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    fn GetActiveProcessorGroupCount() -> u16;
     fn GetThreadTimes(
         thread: RawHandle,
         creation: *mut FileTime,
@@ -305,6 +313,10 @@ impl ThreadTimes {
 #[derive(Debug)]
 pub struct ThreadSample {
     pub identity: ThreadIdentity,
+    /// Native scheduler start address, zero if Windows does not supply one.
+    pub start_address: usize,
+    /// Optional native thread name. Missing or inaccessible names remain absent.
+    pub description: Option<String>,
     pub times: ThreadTimes,
     /// None for a newly observed thread or a discontinuity.
     pub cpu_delta: Option<ThreadTimes>,
@@ -354,8 +366,14 @@ impl ThreadSampler {
             };
             let previous = self.previous.get(&identity);
             let state = ThreadState::from(thread.thread_state);
+            let (affinity, description) = match open_thread(identity, false) {
+                Ok(handle) => (thread_affinity(&handle), thread_description(&handle)),
+                Err(error) => (Err(error), None),
+            };
             samples.push(ThreadSample {
                 identity,
+                start_address: thread.start_address,
+                description,
                 times,
                 cpu_delta: previous.and_then(|old| times.delta_since(old.times)),
                 priority: thread.priority,
@@ -366,7 +384,7 @@ impl ThreadSampler {
                 context_switches: counters.switches,
                 context_switch_delta: previous
                     .map(|old| counters.switches.wrapping_sub(old.switches)),
-                affinity: open_thread(identity, false).and_then(|handle| thread_affinity(&handle)),
+                affinity,
             });
             next.insert(identity, counters);
         }
@@ -485,6 +503,13 @@ fn parse_target_threads(mut bytes: &[u8], pid: u32) -> io::Result<Vec<SystemThre
 pub fn open_thread(identity: ThreadIdentity, control: bool) -> Result<SafeHandle, SchedulerError> {
     let access =
         THREAD_QUERY_LIMITED_INFORMATION | if control { THREAD_SET_INFORMATION } else { 0 };
+    open_thread_with_access(identity, access)
+}
+
+fn open_thread_with_access(
+    identity: ThreadIdentity,
+    access: u32,
+) -> Result<SafeHandle, SchedulerError> {
     // SAFETY: Access is limited to the requested query/control rights.
     let raw = unsafe { OpenThread(access, 0, identity.tid) };
     // SAFETY: OpenThread returns a uniquely owned CloseHandle-compatible handle or null.
@@ -517,6 +542,37 @@ pub fn open_thread(identity: ThreadIdentity, control: bool) -> Result<SafeHandle
         return Err(SchedulerError::NotFound);
     }
     Ok(handle)
+}
+
+/// Read an optional native thread name using the retained query handle.
+pub fn thread_description(thread: &SafeHandle) -> Option<String> {
+    struct LocalString(*mut u16);
+    impl Drop for LocalString {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: GetThreadDescription allocates this string with
+                // LocalAlloc and transfers ownership to its caller.
+                unsafe { LocalFree(self.0.cast()) };
+            }
+        }
+    }
+
+    let mut name = LocalString(ptr::null_mut());
+    // SAFETY: The thread handle is retained and the output pointer is writable.
+    let status = unsafe { GetThreadDescription(thread.as_raw_handle(), &mut name.0) };
+    if status < 0 || name.0.is_null() {
+        return None;
+    }
+    // SAFETY: On success Windows returns a NUL-terminated UTF-16 string,
+    // owned by name until the copied Rust string is constructed.
+    let text = unsafe {
+        let mut len = 0;
+        while *name.0.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(name.0, len))
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 /// Query the primary-group affinity without changing target scheduling.
@@ -552,6 +608,207 @@ pub fn set_thread_affinity(
         return Err(last_error(Operation::Affinity));
     }
     Ok(previous.into())
+}
+
+/// Topology-derived presets for a selected thread. SingleCore includes the
+/// eligible siblings of one physical core; PhysicalOnly selects one per core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffinityPreset {
+    Ccx0,
+    Ccx1,
+    PhysicalOnly,
+    SingleCore,
+}
+
+/// Compute a preset in native group coordinates, intersecting with the process
+/// eligibility mask. Missing mappings are errors, never guessed CPU numbers.
+pub fn affinity_preset_mask(
+    topology: &DiscoveredTopology,
+    allowed: GroupMask,
+    preset: AffinityPreset,
+) -> Result<GroupMask, SchedulerError> {
+    if allowed.mask == 0 {
+        return Err(SchedulerError::InvalidAffinity);
+    }
+    if topology.group_cpu_to_logical.is_empty()
+        || topology
+            .group_cpu_to_logical
+            .keys()
+            .any(|&(group, _)| group != allowed.group)
+    {
+        return Err(SchedulerError::Unsupported);
+    }
+
+    let mut remaining = allowed.mask;
+    let mut mask = 0usize;
+    let mut cores = BTreeMap::<u32, usize>::new();
+    while remaining != 0 {
+        let bit = remaining.trailing_zeros() as u8;
+        let native_bit = 1usize << bit;
+        remaining &= remaining - 1;
+        let logical = topology
+            .group_cpu_to_logical
+            .get(&(allowed.group, bit))
+            .ok_or(SchedulerError::Unsupported)?;
+        match preset {
+            AffinityPreset::Ccx0 | AffinityPreset::Ccx1 => {
+                let ccx = topology
+                    .ccx_topology
+                    .as_ref()
+                    .and_then(|ccx| ccx.ccx_for_cpu(*logical))
+                    .ok_or(SchedulerError::Unsupported)?;
+                let requested = usize::from(preset == AffinityPreset::Ccx1);
+                if ccx == requested {
+                    mask |= native_bit;
+                }
+            }
+            AffinityPreset::PhysicalOnly | AffinityPreset::SingleCore => {
+                let core = topology
+                    .cpu_to_physical_core
+                    .get(logical)
+                    .ok_or(SchedulerError::Unsupported)?;
+                *cores.entry(*core).or_default() |= native_bit;
+            }
+        }
+    }
+    match preset {
+        AffinityPreset::PhysicalOnly => {
+            for siblings in cores.values() {
+                mask |= siblings & siblings.wrapping_neg();
+            }
+        }
+        AffinityPreset::SingleCore => {
+            mask = cores.first_key_value().map_or(0, |(_, &siblings)| siblings);
+        }
+        AffinityPreset::Ccx0 | AffinityPreset::Ccx1 => {}
+    }
+    if !valid_affinity_mask(mask, allowed.mask) {
+        return Err(SchedulerError::InvalidAffinity);
+    }
+    Ok(GroupMask {
+        group: allowed.group,
+        mask,
+    })
+}
+
+fn require_single_group() -> Result<(), SchedulerError> {
+    // SAFETY: This parameterless API returns the active processor group count.
+    if unsafe { GetActiveProcessorGroupCount() } != 1 {
+        return Err(SchedulerError::Unsupported);
+    }
+    Ok(())
+}
+
+fn require_live_thread(thread: &SafeHandle) -> Result<(), SchedulerError> {
+    // SAFETY: The control handle has SYNCHRONIZE access, and zero timeout
+    // checks the exact retained thread object without blocking.
+    match unsafe { WaitForSingleObject(thread.as_raw_handle(), 0) } {
+        WAIT_TIMEOUT => Ok(()),
+        WAIT_OBJECT_0 => Err(SchedulerError::NotFound),
+        _ => Err(last_error(Operation::Query)),
+    }
+}
+
+fn eligible_preset(
+    thread: &SafeHandle,
+    process: &SafeHandle,
+    topology: &DiscoveredTopology,
+    preset: AffinityPreset,
+) -> Result<GroupMask, SchedulerError> {
+    require_single_group()?;
+    require_live_thread(thread)?;
+    let current = thread_affinity(thread)?;
+    let process = process_affinity(process)?;
+    if current.group != 0 || !valid_affinity_mask(process.process_mask, process.system_mask) {
+        return Err(SchedulerError::Unsupported);
+    }
+    let requested = affinity_preset_mask(
+        topology,
+        GroupMask {
+            group: current.group,
+            mask: process.process_mask,
+        },
+        preset,
+    )?;
+    require_live_thread(thread)?;
+    Ok(requested)
+}
+
+/// Retains the exact thread lifetime and its original affinity across repeated
+/// confirmed preset changes. Dropping this token closes handles only; callers
+/// explicitly revert on request or before detaching from the target.
+#[derive(Debug)]
+pub struct ThreadAffinityRevert {
+    identity: ThreadIdentity,
+    thread: SafeHandle,
+    process: SafeHandle,
+    original: GroupMask,
+    applied: GroupMask,
+}
+
+impl ThreadAffinityRevert {
+    pub fn identity(&self) -> ThreadIdentity {
+        self.identity
+    }
+
+    pub fn original(&self) -> GroupMask {
+        self.original
+    }
+
+    pub fn applied(&self) -> GroupMask {
+        self.applied
+    }
+
+    /// Apply another explicitly confirmed preset without replacing the first
+    /// original mask. A failed operation leaves the revert token intact.
+    pub fn apply_preset(
+        &mut self,
+        topology: &DiscoveredTopology,
+        preset: AffinityPreset,
+    ) -> Result<(), SchedulerError> {
+        let requested = eligible_preset(&self.thread, &self.process, topology, preset)?;
+        set_thread_affinity(&self.thread, requested)?;
+        self.applied = requested;
+        Ok(())
+    }
+
+    /// Restore the exact original affinity on the retained thread object.
+    /// The caller can discard the token after success or target termination.
+    pub fn revert(&self) -> Result<(), SchedulerError> {
+        require_live_thread(&self.thread)?;
+        require_single_group()?;
+        set_thread_affinity(&self.thread, self.original)?;
+        Ok(())
+    }
+}
+
+/// Apply an explicitly confirmed preset to one identity-checked thread. The
+/// original mask comes from the successful native mutation itself. Multi-group
+/// hosts are unsupported because Windows cannot report a restorable original
+/// cross-group affinity through Get/SetThreadGroupAffinity.
+pub fn apply_thread_affinity_preset(
+    identity: ThreadIdentity,
+    topology: &DiscoveredTopology,
+    preset: AffinityPreset,
+) -> Result<ThreadAffinityRevert, SchedulerError> {
+    require_single_group()?;
+    let thread = open_thread_with_access(
+        identity,
+        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION | SYNCHRONIZE,
+    )?;
+    require_live_thread(&thread)?;
+    let process = open_scheduler_process(identity.pid, false)?;
+    // The thread must still be live after opening the PID, ensuring that the
+    // retained process belongs to its original process lifetime.
+    let applied = eligible_preset(&thread, &process, topology, preset)?;
+    let original = set_thread_affinity(&thread, applied)?;
+    Ok(ThreadAffinityRevert {
+        identity,
+        thread,
+        process,
+        original,
+        applied,
+    })
 }
 
 /// Opens a process with the rights required by these scheduler APIs. Callers
@@ -806,6 +1063,78 @@ mod tests {
     }
 
     #[test]
+    fn affinity_presets_follow_native_topology_and_process_eligibility() {
+        use crate::core::csv_parser::CcxTopology;
+
+        // Sparse native IDs, nonadjacent siblings and unrelated flat IDs.
+        let mut topology = DiscoveredTopology {
+            group_cpu_to_logical: [((0, 1), 20), ((0, 4), 9), ((0, 6), 30), ((0, 9), 3)]
+                .into_iter()
+                .collect(),
+            cpu_to_physical_core: [(20, 7), (9, 2), (30, 7), (3, 2)].into_iter().collect(),
+            ccx_topology: Some(CcxTopology::from_cpu_ccx_pairs(&[
+                (20, 0),
+                (30, 0),
+                (9, 1),
+                (3, 1),
+            ])),
+            ..Default::default()
+        };
+        let allowed = GroupMask {
+            group: 0,
+            mask: (1 << 1) | (1 << 4) | (1 << 6) | (1 << 9),
+        };
+        for (preset, expected) in [
+            (AffinityPreset::Ccx0, (1 << 1) | (1 << 6)),
+            (AffinityPreset::Ccx1, (1 << 4) | (1 << 9)),
+            (AffinityPreset::PhysicalOnly, (1 << 1) | (1 << 4)),
+            (AffinityPreset::SingleCore, (1 << 4) | (1 << 9)),
+        ] {
+            assert_eq!(
+                affinity_preset_mask(&topology, allowed, preset).unwrap(),
+                GroupMask {
+                    group: 0,
+                    mask: expected
+                },
+            );
+        }
+        let restricted = GroupMask {
+            group: 0,
+            mask: (1 << 6) | (1 << 9),
+        };
+        assert_eq!(
+            affinity_preset_mask(&topology, restricted, AffinityPreset::PhysicalOnly).unwrap(),
+            restricted,
+        );
+        assert!(matches!(
+            affinity_preset_mask(
+                &topology,
+                GroupMask {
+                    group: 0,
+                    mask: 1 << 6
+                },
+                AffinityPreset::Ccx1
+            ),
+            Err(SchedulerError::InvalidAffinity)
+        ));
+        topology.ccx_topology = None;
+        assert!(matches!(
+            affinity_preset_mask(&topology, allowed, AffinityPreset::Ccx0),
+            Err(SchedulerError::Unsupported)
+        ));
+        topology.cpu_to_physical_core.remove(&20);
+        assert!(matches!(
+            affinity_preset_mask(&topology, allowed, AffinityPreset::PhysicalOnly),
+            Err(SchedulerError::Unsupported)
+        ));
+        topology.group_cpu_to_logical.insert((1, 0), 50);
+        assert!(matches!(
+            affinity_preset_mask(&topology, restricted, AffinityPreset::SingleCore),
+            Err(SchedulerError::Unsupported)
+        ));
+    }
+
+    #[test]
     fn malformed_snapshot_rejected() {
         assert!(parse_target_threads(&[0; 8], 1).is_err());
         let mut bytes = vec![0; size_of::<SystemProcess>()];
@@ -825,11 +1154,14 @@ mod tests {
         }
         let (id_tx, id_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            // SAFETY: The API takes no parameters and returns the calling TID.
-            id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
-            let _ = stop_rx.recv_timeout(Duration::from_secs(30));
-        });
+        let worker = std::thread::Builder::new()
+            .name("zen2top-affinity-test-λ".into())
+            .spawn(move || {
+                // SAFETY: The API takes no parameters and returns the calling TID.
+                id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+                let _ = stop_rx.recv_timeout(Duration::from_secs(30));
+            })
+            .unwrap();
         let tid = id_rx.recv().unwrap();
         let pid = std::process::id();
         let mut sampler = ThreadSampler::default();
@@ -840,6 +1172,11 @@ mod tests {
             .unwrap();
         assert!(sample.cpu_delta.is_none());
         assert!(sample.times.total_100ns() < u64::MAX);
+        assert_ne!(sample.start_address, 0);
+        assert_eq!(
+            sample.description.as_deref(),
+            Some("zen2top-affinity-test-λ")
+        );
         let affinity = *sample.affinity.as_ref().unwrap();
         assert_ne!(affinity.mask, 0);
         let identity = sample.identity;
@@ -854,15 +1191,49 @@ mod tests {
             ),
             Err(SchedulerError::NotFound)
         ));
-        let single = GroupMask {
-            group: affinity.group,
-            mask: affinity.mask & affinity.mask.wrapping_neg(),
+        let topology = crate::live::discover_topology();
+        let sandbox = if require_single_group().is_ok() {
+            let single = GroupMask {
+                group: affinity.group,
+                mask: affinity.mask & affinity.mask.wrapping_neg(),
+            };
+            let previous = set_thread_affinity(&handle, single).unwrap();
+            let observed = thread_affinity(&handle).unwrap();
+            set_thread_affinity(&handle, previous).unwrap();
+            assert_eq!(observed, single);
+            assert_eq!(thread_affinity(&handle).unwrap(), affinity);
+
+            let mut sandbox =
+                apply_thread_affinity_preset(identity, &topology, AffinityPreset::SingleCore)
+                    .unwrap();
+            assert_eq!(sandbox.identity(), identity);
+            assert_eq!(sandbox.original(), affinity);
+            assert_eq!(thread_affinity(&handle).unwrap(), sandbox.applied());
+            sandbox
+                .apply_preset(&topology, AffinityPreset::PhysicalOnly)
+                .unwrap();
+            assert_eq!(sandbox.original(), affinity);
+            assert_eq!(thread_affinity(&handle).unwrap(), sandbox.applied());
+            let last_applied = sandbox.applied();
+            assert!(matches!(
+                sandbox.apply_preset(&DiscoveredTopology::default(), AffinityPreset::SingleCore),
+                Err(SchedulerError::Unsupported)
+            ));
+            assert_eq!(sandbox.applied(), last_applied);
+            assert_eq!(thread_affinity(&handle).unwrap(), last_applied);
+            sandbox.revert().unwrap();
+            assert_eq!(thread_affinity(&handle).unwrap(), affinity);
+            Some(sandbox)
+        } else {
+            // A cross-group default cannot be restored by the primary-group API.
+            // Assert refusal and leave the controlled thread's affinity untouched.
+            assert!(matches!(
+                apply_thread_affinity_preset(identity, &topology, AffinityPreset::SingleCore),
+                Err(SchedulerError::Unsupported)
+            ));
+            assert_eq!(thread_affinity(&handle).unwrap(), affinity);
+            None
         };
-        let previous = set_thread_affinity(&handle, single).unwrap();
-        let observed = thread_affinity(&handle).unwrap();
-        set_thread_affinity(&handle, previous).unwrap();
-        assert_eq!(observed, single);
-        assert_eq!(thread_affinity(&handle).unwrap(), affinity);
         let second = sampler.sample(pid).unwrap();
         let sample = second
             .iter()
@@ -872,13 +1243,20 @@ mod tests {
         assert!(sample.context_switch_delta.is_some());
         stop_tx.send(()).unwrap();
         worker.join().unwrap();
+        if let Some(sandbox) = sandbox {
+            assert!(matches!(sandbox.revert(), Err(SchedulerError::NotFound)));
+        }
         assert!(sampler
             .sample(pid)
             .unwrap()
             .iter()
             .all(|sample| sample.identity != identity));
         let process = open_scheduler_process(pid, false).unwrap();
-        assert_ne!(process_affinity(&process).unwrap().process_mask, 0);
+        match process_affinity(&process) {
+            Ok(affinity) => assert_ne!(affinity.process_mask, 0),
+            Err(SchedulerError::Unsupported) if require_single_group().is_err() => {}
+            Err(error) => panic!("unexpected own-process affinity query error: {error}"),
+        }
         assert_ne!(process_priority(&process).unwrap(), 0);
         assert!(matches!(
             process_ecoqos(&process),

@@ -69,6 +69,12 @@ use self::{
 };
 use crate::Cli;
 
+#[cfg(windows)]
+use zen2top_platform::win32::threads::{
+    apply_thread_affinity_preset, AffinityPreset, SchedulerError, ThreadAffinityRevert,
+    ThreadIdentity, ThreadSampler,
+};
+
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WORKER_POLL_SLICE: Duration = Duration::from_millis(50);
 const WORKER_CHANNEL_BOUND: usize = 32;
@@ -125,14 +131,21 @@ impl TerminalGuard {
         let mut visible_confirmation = None;
         self.terminal.draw(|frame| {
             let area = frame.area();
-            if app.open_modal == Some(ModalKind::IfeoConfirm)
-                && tab_tlb::confirmation_fits(area, app)
-            {
+            if confirmation_fits(area, app) {
                 visible_confirmation = Some(area);
             }
             draw_ui(frame, app);
         })?;
         Ok(visible_confirmation)
+    }
+}
+
+fn confirmation_fits(area: ratatui::layout::Rect, app: &App) -> bool {
+    match app.open_modal {
+        Some(ModalKind::IfeoConfirm) => tab_tlb::confirmation_fits(area, app),
+        #[cfg(windows)]
+        Some(ModalKind::Affinity) => tab_threads::confirmation_fits(area, app),
+        _ => false,
     }
 }
 
@@ -216,6 +229,11 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
     if app.open_modal == Some(ModalKind::IfeoConfirm) {
         tab_tlb::render_confirmation(frame, area, app);
     } else if app.open_modal.is_some() {
+        #[cfg(windows)]
+        if app.open_modal == Some(ModalKind::Affinity) {
+            tab_threads::render_affinity_modal(frame, area, app);
+            return;
+        }
         modals::render(frame, area, app);
     }
 }
@@ -303,8 +321,10 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             if event::poll(UI_POLL_INTERVAL).context("poll terminal events")? {
                 match event::read().context("read terminal event")? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        if app.open_modal == Some(ModalKind::IfeoConfirm)
-                            && matches!(key.code, event::KeyCode::Char('y' | 'Y'))
+                        if matches!(
+                            app.open_modal,
+                            Some(ModalKind::IfeoConfirm | ModalKind::Affinity)
+                        ) && matches!(key.code, event::KeyCode::Char('y' | 'Y'))
                         {
                             let size = guard
                                 .terminal
@@ -312,7 +332,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                                 .context("read confirmation viewport")?;
                             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
                             if last_confirmation_area != Some(area)
-                                || !tab_tlb::confirmation_fits(area, &app)
+                                || !confirmation_fits(area, &app)
                             {
                                 last_confirmation_area = guard.draw(&app)?;
                                 continue;
@@ -374,6 +394,12 @@ struct WorkerState {
     waiting_target: Option<String>,
     target_generation: u64,
     critical_events: VecDeque<WorkerEvent>,
+    #[cfg(windows)]
+    thread_sampler: ThreadSampler,
+    #[cfg(windows)]
+    thread_sample_at: Option<Instant>,
+    #[cfg(windows)]
+    thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
     cumulative: RawCumulativeCounters,
     sample_count: u64,
@@ -399,6 +425,12 @@ impl WorkerState {
             waiting_target: None,
             target_generation: 0,
             critical_events: VecDeque::new(),
+            #[cfg(windows)]
+            thread_sampler: ThreadSampler::default(),
+            #[cfg(windows)]
+            thread_sample_at: None,
+            #[cfg(windows)]
+            thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
             cumulative,
             sample_count: 0,
@@ -478,6 +510,194 @@ impl WorkerState {
         self.cumulative.base_mhz = self.config.base_mhz;
     }
 
+    #[cfg(windows)]
+    fn reset_thread_sampling(&mut self) {
+        self.thread_sampler = ThreadSampler::default();
+        self.thread_sample_at = None;
+    }
+
+    #[cfg(windows)]
+    fn sample_threads(&mut self) -> tab_threads::ThreadView {
+        use zen2top_platform::win32::modules::enumerate_modules;
+
+        let Some(target) = self.retained_target.as_ref() else {
+            self.reset_thread_sampling();
+            return tab_threads::ThreadView::default();
+        };
+        let pid = target.pid();
+        let mut view = tab_threads::ThreadView {
+            pid: Some(pid),
+            generation: self.target_generation,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let elapsed = self
+            .thread_sample_at
+            .map(|prev| now.duration_since(prev).as_secs_f64());
+        let observed = match target.is_alive() {
+            Ok(true) => self
+                .thread_sampler
+                .sample(pid)
+                .map_err(|error| error.to_string()),
+            Ok(false) => Err("Target exited".into()),
+            Err(error) => Err(format!("Cannot verify target: {error:#}")),
+        };
+        let samples = match observed {
+            Ok(samples) => samples,
+            Err(error) => {
+                view.error = Some(error);
+                self.reset_thread_sampling();
+                return view;
+            }
+        };
+        let modules = if samples
+            .iter()
+            .any(|row| row.description.is_none() && row.start_address != 0)
+        {
+            enumerate_modules(pid).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // PID-based snapshots are accepted only while the original retained process is alive.
+        if !matches!(target.is_alive(), Ok(true)) {
+            view.error = Some("Target exited or cannot be verified".into());
+            self.reset_thread_sampling();
+            return view;
+        }
+        self.thread_sample_at = Some(now);
+        let elapsed = elapsed.filter(|seconds| *seconds > 0.0 && seconds.is_finite());
+        for sample in samples {
+            let (affinity, affinity_error) = match sample.affinity {
+                Ok(mask) if mask.mask != 0 => (Some(mask), None),
+                Ok(_) => (None, Some("Empty affinity mask".into())),
+                Err(error) => (None, Some(error.to_string())),
+            };
+            let name = sample.description.or_else(|| {
+                modules.iter().find_map(|module| {
+                    let offset = sample.start_address.checked_sub(module.base_address)?;
+                    (offset < module.size_bytes as usize)
+                        .then(|| format!("{}+0x{offset:X}", module.name.to_string_lossy()))
+                })
+            });
+            view.rows.push(tab_threads::ThreadRow {
+                identity: sample.identity,
+                cpu_pct: elapsed
+                    .zip(sample.cpu_delta)
+                    .map(|(seconds, delta)| delta.total_100ns() as f64 / (seconds * 100_000.0)),
+                switches_per_sec: elapsed
+                    .zip(sample.context_switch_delta)
+                    .map(|(seconds, delta)| f64::from(delta) / seconds),
+                state: sample.state,
+                wait_reason: sample.wait_reason,
+                start_address: (sample.start_address != 0).then_some(sample.start_address),
+                name,
+                affinity,
+                affinity_error,
+                smt_eligible: affinity.and_then(|mask| smt_eligible(&self.topology, mask)),
+            });
+        }
+        view.rows
+            .sort_unstable_by_key(|row| (row.identity.tid, row.identity.creation_time_100ns));
+        view
+    }
+
+    #[cfg(windows)]
+    fn validate_thread_target(
+        &self,
+        identity: ThreadIdentity,
+        generation: u64,
+    ) -> Result<(), String> {
+        let target = self.retained_target.as_ref().ok_or("No attached target")?;
+        if generation == u64::MAX
+            || generation != self.target_generation
+            || target.pid() != identity.pid
+        {
+            return Err("Target changed; select a current thread before retrying".into());
+        }
+        match target.is_alive() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("Target exited".into()),
+            Err(error) => Err(format!("Cannot verify target: {error:#}")),
+        }
+    }
+
+    #[cfg(windows)]
+    fn apply_thread_preset(
+        &mut self,
+        identity: ThreadIdentity,
+        generation: u64,
+        preset: AffinityPreset,
+    ) {
+        let result = self
+            .validate_thread_target(identity, generation)
+            .and_then(|()| {
+                let token = match self.thread_affinities.entry(identity) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        let token = entry.into_mut();
+                        token
+                            .apply_preset(&self.topology, preset)
+                            .map_err(|error| error.to_string())?;
+                        token
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let token = apply_thread_affinity_preset(identity, &self.topology, preset)
+                            .map_err(|error| error.to_string())?;
+                        entry.insert(token)
+                    }
+                };
+                Ok(token.applied())
+            });
+        let notice = match result {
+            Ok(mask) => format!(
+                "TID {}: {} applied (G{}:0x{:X}); R restores original",
+                identity.tid,
+                tab_threads::preset_label(preset),
+                mask.group,
+                mask.mask
+            ),
+            Err(error) => format!("TID {} affinity unchanged: {error}", identity.tid),
+        };
+        self.critical_events
+            .push_back(WorkerEvent::StatusNotice(notice));
+    }
+
+    #[cfg(windows)]
+    fn revert_thread_preset(&mut self, identity: ThreadIdentity, generation: u64) {
+        let notice = if let Err(error) = self.validate_thread_target(identity, generation) {
+            format!("TID {} revert refused: {error}", identity.tid)
+        } else if let Some(token) = self.thread_affinities.get(&identity) {
+            match token.revert() {
+                Ok(()) => {
+                    self.thread_affinities.remove(&identity);
+                    format!("TID {}: original affinity restored", identity.tid)
+                }
+                Err(SchedulerError::NotFound) => {
+                    self.thread_affinities.remove(&identity);
+                    format!("TID {} exited; no affinity to restore", identity.tid)
+                }
+                Err(error) => format!("TID {} revert failed: {error}", identity.tid),
+            }
+        } else {
+            format!("TID {} has no saved affinity", identity.tid)
+        };
+        self.critical_events
+            .push_back(WorkerEvent::StatusNotice(notice));
+    }
+
+    #[cfg(windows)]
+    fn restore_thread_affinities(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        self.thread_affinities
+            .retain(|identity, token| match token.revert() {
+                Ok(()) | Err(SchedulerError::NotFound) => false,
+                Err(error) => {
+                    errors.push(format!("TID {} restore failed: {error}", identity.tid));
+                    true
+                }
+            });
+        errors
+    }
+
     /// Target changes and registry results must not disappear behind a full
     /// telemetry channel. Retry them in FIFO order without blocking shutdown.
     fn flush_critical_events(&mut self, event_tx: &SyncSender<WorkerEvent>) -> bool {
@@ -534,6 +754,14 @@ impl WorkerState {
     }
 
     fn publish_target_change(&mut self, target: TargetState) {
+        #[cfg(windows)]
+        {
+            self.reset_thread_sampling();
+            for error in self.restore_thread_affinities() {
+                self.critical_events
+                    .push_back(WorkerEvent::StatusNotice(error));
+            }
+        }
         self.target_generation = self.target_generation.saturating_add(1);
         let ifeo_target = self.ifeo_target();
         self.critical_events.push_back(WorkerEvent::TargetChanged {
@@ -586,6 +814,30 @@ impl WorkerState {
     }
 }
 
+#[cfg(windows)]
+fn smt_eligible(
+    topology: &DiscoveredTopology,
+    affinity: zen2top_platform::win32::topology::GroupMask,
+) -> Option<bool> {
+    let mut mask = affinity.mask;
+    let mut cores = std::collections::BTreeSet::new();
+    let mut unknown = false;
+    while mask != 0 {
+        let bit = mask.trailing_zeros() as u8;
+        mask &= mask - 1;
+        match topology
+            .group_cpu_to_logical
+            .get(&(affinity.group, bit))
+            .and_then(|cpu| topology.cpu_to_physical_core.get(cpu))
+        {
+            Some(core) if !cores.insert(*core) => return Some(true),
+            Some(_) => {}
+            None => unknown = true,
+        }
+    }
+    (!unknown && affinity.mask != 0).then_some(false)
+}
+
 fn telemetry_worker_loop(
     cfg: WorkerConfig,
     cmd_rx: Receiver<WorkerCommand>,
@@ -607,10 +859,17 @@ fn telemetry_worker_loop(
         // Handle pending UI commands without blocking the worker for long.
         match cmd_rx.recv_timeout(WORKER_POLL_SLICE) {
             Ok(cmd) => {
-                let ifeo_only = matches!(
+                let control_only = matches!(
                     &cmd,
                     WorkerCommand::RefreshIfeo { .. } | WorkerCommand::WriteIfeo(_)
                 );
+                #[cfg(windows)]
+                let control_only = control_only
+                    || matches!(
+                        &cmd,
+                        WorkerCommand::ApplyThreadAffinity { .. }
+                            | WorkerCommand::RevertThreadAffinity { .. }
+                    );
                 let discard_pmu = matches!(
                     &cmd,
                     WorkerCommand::ApplyPacks { .. }
@@ -625,7 +884,7 @@ fn telemetry_worker_loop(
                 if discard_pmu {
                     latest_pmu = None;
                 }
-                if !ifeo_only {
+                if !control_only {
                     sampler = LiveWin32Sampler::new(state.topology.clone());
                     sampler.begin(state.retained_target.as_ref());
                     interval_started = Instant::now();
@@ -732,9 +991,24 @@ fn telemetry_worker_loop(
             if state.critical_events.is_empty() {
                 let _ = event_tx.try_send(WorkerEvent::Snapshot(Box::new(snapshot)));
             }
+        } else {
+            #[cfg(windows)]
+            if state.retained_target.is_some() {
+                let view = state.sample_threads();
+                if !state.flush_critical_events(&event_tx) {
+                    break;
+                }
+                if state.critical_events.is_empty() {
+                    let _ = event_tx.try_send(WorkerEvent::ThreadsObserved(view));
+                }
+            }
         }
     }
 
+    #[cfg(windows)]
+    for error in state.restore_thread_affinities() {
+        eprintln!("Affinity sandbox cleanup: {error}");
+    }
     state.stop_pmu();
 }
 
@@ -747,6 +1021,8 @@ fn handle_worker_command(
         WorkerCommand::Shutdown => return false,
         WorkerCommand::SetPaused(paused) => {
             state.paused = paused;
+            #[cfg(windows)]
+            state.reset_thread_sampling();
         }
         WorkerCommand::SetInterval(interval) => {
             if matches!(interval, 1 | 2 | 5) {
@@ -807,6 +1083,21 @@ fn handle_worker_command(
                 state.refresh_ifeo(target);
             }
         }
+        #[cfg(windows)]
+        WorkerCommand::ApplyThreadAffinity {
+            identity,
+            generation,
+            preset,
+        } => {
+            state.apply_thread_preset(identity, generation, preset);
+        }
+        #[cfg(windows)]
+        WorkerCommand::RevertThreadAffinity {
+            identity,
+            generation,
+        } => {
+            state.revert_thread_preset(identity, generation);
+        }
     }
     true
 }
@@ -864,6 +1155,8 @@ fn build_live_snapshot(
         elapsed_sec: state.elapsed_sec,
         avg_c0_pct: win32.avg_c0_override_pct,
         win32_etw: win32.win32_etw,
+        #[cfg(windows)]
+        thread_view: state.sample_threads(),
         ..LiveSnapshot::default()
     };
 
@@ -1390,6 +1683,84 @@ mod tests {
             interval_sec: 1,
             baseline: None,
         })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn affinity_worker_rejects_stale_generation_and_restores_on_detach() {
+        use zen2top_platform::win32::threads::{open_thread, thread_affinity};
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let fixture = std::thread::Builder::new()
+            .name("zen2top-affinity-fixture".into())
+            .spawn(move || {
+                ready_tx.send(()).unwrap();
+                let _ = stop_rx.recv_timeout(Duration::from_secs(30));
+            })
+            .unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut state = make_test_worker();
+        state.topology = discover_topology();
+        let process = attach_target(&std::process::id().to_string())
+            .unwrap()
+            .unwrap();
+        state.retained_target = Some(RetainedTarget::from_attached(&process).unwrap());
+        state.target_name = Some(process.name);
+        state.target_generation = 2;
+        let view = state.sample_threads();
+        assert!(view.error.is_none(), "{:?}", view.error);
+        let identity = view
+            .rows
+            .iter()
+            .find(|row| row.name.as_deref() == Some("zen2top-affinity-fixture"))
+            .expect("native fixture thread")
+            .identity;
+        let handle = open_thread(identity, false).unwrap();
+        let original = thread_affinity(&handle).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let apply = |generation| WorkerCommand::ApplyThreadAffinity {
+            identity,
+            generation,
+            preset: AffinityPreset::SingleCore,
+        };
+        assert!(handle_worker_command(apply(1), &mut state, &tx));
+        assert!(state.thread_affinities.is_empty());
+        assert_eq!(thread_affinity(&handle).unwrap(), original);
+        assert!(
+            matches!(state.critical_events.pop_front(), Some(WorkerEvent::StatusNotice(message)) if message.contains("Target changed"))
+        );
+        assert!(handle_worker_command(apply(2), &mut state, &tx));
+        if let Some(token) = state.thread_affinities.get(&identity) {
+            assert_eq!(thread_affinity(&handle).unwrap(), token.applied());
+            assert!(handle_worker_command(
+                WorkerCommand::RevertThreadAffinity {
+                    identity,
+                    generation: 2
+                },
+                &mut state,
+                &tx
+            ));
+            assert_eq!(thread_affinity(&handle).unwrap(), original);
+            assert!(state.thread_affinities.is_empty());
+            assert!(handle_worker_command(apply(2), &mut state, &tx));
+            assert!(state.thread_affinities.contains_key(&identity));
+        } else {
+            assert_eq!(thread_affinity(&handle).unwrap(), original);
+            assert!(
+                matches!(state.critical_events.back(), Some(WorkerEvent::StatusNotice(message)) if message.contains("affinity unchanged"))
+            );
+        }
+        assert!(handle_worker_command(
+            WorkerCommand::DetachTarget,
+            &mut state,
+            &tx
+        ));
+        assert!(state.thread_affinities.is_empty());
+        assert_eq!(thread_affinity(&handle).unwrap(), original);
+        assert!(state.sample_threads().rows.is_empty());
+        stop_tx.send(()).unwrap();
+        fixture.join().unwrap();
     }
 
     #[test]

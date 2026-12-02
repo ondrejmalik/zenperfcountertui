@@ -160,6 +160,8 @@ pub struct LiveSnapshot {
     pub advisor: DiagnosticReport,
     pub baseline_diff: Option<BaselineDiff>,
     pub raw_cumulative: RawCumulativeCounters,
+    #[cfg(windows)]
+    pub thread_view: tab_threads::ThreadView,
 }
 
 /// Commands dispatched from the UI thread to the background telemetry worker.
@@ -183,6 +185,17 @@ pub enum WorkerCommand {
         target: tab_tlb::IfeoTarget,
     },
     WriteIfeo(tab_tlb::IfeoChange),
+    #[cfg(windows)]
+    ApplyThreadAffinity {
+        identity: zen2top_platform::win32::threads::ThreadIdentity,
+        generation: u64,
+        preset: tab_threads::AffinityPreset,
+    },
+    #[cfg(windows)]
+    RevertThreadAffinity {
+        identity: zen2top_platform::win32::threads::ThreadIdentity,
+        generation: u64,
+    },
     Shutdown,
 }
 
@@ -190,6 +203,8 @@ pub enum WorkerCommand {
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     Snapshot(Box<LiveSnapshot>),
+    #[cfg(windows)]
+    ThreadsObserved(tab_threads::ThreadView),
     TargetChanged {
         target: TargetState,
         affinity_mask: Option<u64>,
@@ -237,6 +252,8 @@ pub struct App {
     pub target: TargetState,
     pub affinity_mask: Option<u64>,
     pub ifeo: tab_tlb::IfeoState,
+    #[cfg(windows)]
+    pub affinity_dialog: Option<tab_threads::AffinityDialog>,
     target_transition_pending: bool,
     pub logical_cpus: Option<usize>,
     pub cpu_label: String,
@@ -275,6 +292,8 @@ impl App {
             target: init.target,
             affinity_mask: None,
             ifeo: tab_tlb::IfeoState::default(),
+            #[cfg(windows)]
+            affinity_dialog: None,
             target_transition_pending: false,
             logical_cpus: init.logical_cpus,
             cpu_label: "Zen 2".to_string(),
@@ -393,6 +412,12 @@ impl App {
                     self.snapshot = *snap;
                 }
             }
+            #[cfg(windows)]
+            WorkerEvent::ThreadsObserved(view) => {
+                if !self.target_transition_pending {
+                    self.snapshot.thread_view = view;
+                }
+            }
             WorkerEvent::TargetChanged {
                 target,
                 affinity_mask,
@@ -429,6 +454,13 @@ impl App {
     fn reset_target_observations(&mut self) {
         self.snapshot = LiveSnapshot::default();
         self.history = MetricHistory::new(HISTORY_CAPACITY);
+        #[cfg(windows)]
+        {
+            self.affinity_dialog = None;
+            if self.open_modal == Some(ModalKind::Affinity) {
+                self.open_modal = None;
+            }
+        }
     }
 
     /// Picker actions may optimistically change the displayed target. Discard
@@ -466,6 +498,11 @@ impl App {
 
         // Active modal intercepts input first.
         if self.open_modal.is_some() {
+            #[cfg(windows)]
+            if self.open_modal == Some(ModalKind::Affinity) {
+                tab_threads::handle_affinity_modal(self, key, &mut cmds);
+                return cmds;
+            }
             if self.open_modal == Some(ModalKind::IfeoConfirm) {
                 tab_tlb::handle_confirm(self, key, &mut cmds);
             } else if !modals::handle_key(self, key, &mut cmds) && key.code == KeyCode::Esc {
