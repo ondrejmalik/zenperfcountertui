@@ -482,12 +482,18 @@ struct TimedBaseline {
 
 impl TimedBaseline {
     fn new(seconds: u64, interval: u64, note: String) -> Self {
+        // Live uProf runs last 2 * interval + 1 seconds, but partial rows can
+        // leave only one complete interval per report. Allow one extra run for
+        // the in-flight pre-request measurement, plus the backend's 10s report
+        // grace and a sampling interval for delivery of each batch. This is a
+        // wall-clock ceiling, not the amount of measured PMU time to save.
+        let runs = seconds.div_ceil(interval) + 1;
+        let run_budget = 2 * interval + 1 + 10 + interval;
         Self {
             seconds,
             not_before_ms: epoch_ms(),
             started: Instant::now(),
-            // Bounded allowance for the first complete sample and backend gaps.
-            timeout: Duration::from_secs(seconds + 2 * interval + 10),
+            timeout: Duration::from_secs(runs * run_budget + 10),
             window: BaselineWindow::default(),
             note,
         }
@@ -1120,11 +1126,11 @@ impl WorkerState {
         self.baseline_notice(format!("Capturing {seconds}s of measured PMU intervals."));
     }
 
-    fn check_timed_baseline_timeout(&mut self) {
+    fn check_timed_baseline_timeout(&mut self, now: Instant) {
         if self
             .timed_baseline
             .as_ref()
-            .is_some_and(|capture| capture.started.elapsed() >= capture.timeout)
+            .is_some_and(|capture| now.duration_since(capture.started) >= capture.timeout)
         {
             self.cancel_timed_baseline("not enough measured PMU intervals before timeout");
         }
@@ -1705,7 +1711,7 @@ fn telemetry_worker_loop(
         if !state.flush_critical_events(&event_tx) {
             break;
         }
-        state.check_timed_baseline_timeout();
+        state.check_timed_baseline_timeout(Instant::now());
         // Handle pending UI commands without blocking the worker for long.
         match cmd_rx.recv_timeout(WORKER_POLL_SLICE) {
             Ok(cmd) => {
@@ -2733,6 +2739,76 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, WorkerEvent::BaselineChanged(Some(_)))));
         }
+    }
+
+    #[test]
+    fn baseline_timed_capture_survives_partial_uprof_reports_and_worker_delivery() {
+        // uprof.rs records [0, 2002, 3522] ms at the 2s interval: one
+        // full sample and a 1520ms tail. Model repeated nominal 5s runs,
+        // including a worker poll delay and an in-flight pre-request run.
+        for duration in [15_u64, 30] {
+            let directory = BaselineTestDirectory::new();
+            let mut state = baseline_fixture_worker(2);
+            state.baseline_directory = directory.0.clone();
+            let mut capture = TimedBaseline::new(duration, 2, String::new());
+            capture.not_before_ms = 10_000;
+            let started = capture.started;
+            let not_before = capture.not_before_ms;
+            state.timed_baseline = Some(capture);
+            let first_arrival = 2_020;
+            let cadence = 5_050;
+            let sample_tail = 1_520;
+            let samples = duration.div_ceil(2);
+            for idx in 0..=samples {
+                let wall_ms = first_arrival + idx * cadence;
+                state.check_timed_baseline_timeout(started + Duration::from_millis(wall_ms));
+                assert!(
+                    state.timed_baseline.is_some(),
+                    "expired before report {idx}"
+                );
+                state.observe_baseline_sample(
+                    &baseline_fixture_sample(not_before + wall_ms - sample_tail, 2, true),
+                    Some(3),
+                );
+                if idx < samples {
+                    assert!(state.baseline.is_none());
+                    let measured = state
+                        .timed_baseline
+                        .as_ref()
+                        .unwrap()
+                        .window
+                        .snapshot
+                        .as_ref();
+                    assert_eq!(measured.map_or(0, |snapshot| snapshot.sample_count), idx);
+                }
+            }
+            assert!(state.timed_baseline.is_none());
+            let saved = state.baseline.as_ref().unwrap();
+            assert_eq!(saved.elapsed_sec, (samples * 2) as f64);
+            assert_eq!(saved.sample_count, samples);
+            assert_eq!(saved.counters.inst, samples * 300);
+            assert_eq!(
+                load_baseline_file(&directory.0.join(&saved.name)).unwrap(),
+                *saved
+            );
+        }
+    }
+
+    #[test]
+    fn baseline_timed_capture_without_reports_expires_at_bounded_deadline() {
+        let mut state = baseline_fixture_worker(2);
+        let capture = TimedBaseline::new(30, 2, String::new());
+        let deadline = capture.started + capture.timeout;
+        state.timed_baseline = Some(capture);
+        state.check_timed_baseline_timeout(deadline - Duration::from_millis(1));
+        assert!(state.timed_baseline.is_some());
+        state.check_timed_baseline_timeout(deadline);
+        assert!(state.timed_baseline.is_none());
+        assert!(state.baseline.is_none());
+        assert!(state.critical_events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::StatusNotice(message) if message.contains("before timeout")
+        )));
     }
 
     #[test]
