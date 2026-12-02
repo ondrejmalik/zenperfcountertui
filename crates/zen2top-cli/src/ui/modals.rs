@@ -5,10 +5,13 @@ use ratatui::{
     layout::Rect,
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
-use zen2top_platform::core::packs::{pack_core_pmcs, MetricPack, PresetId};
+use zen2top_platform::{
+    core::packs::{pack_core_pmcs, MetricPack, PresetId, FREE_BASE_L3_EVENTS},
+    pmu::contention::{EvictionDecision, PmcOccupantKind},
+};
 
 use super::{
     app::{App, ModalKind, ProcessEntry, TargetState, WorkerCommand},
@@ -262,9 +265,26 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
                 app.help_tab = 3;
                 true
             }
+            KeyCode::Tab | KeyCode::Right => {
+                app.help_tab = if app.help_tab >= 3 {
+                    1
+                } else {
+                    app.help_tab + 1
+                };
+                true
+            }
+            KeyCode::BackTab | KeyCode::Left => {
+                app.help_tab = if app.help_tab <= 1 {
+                    3
+                } else {
+                    app.help_tab - 1
+                };
+                true
+            }
             _ => false,
         },
-        ModalKind::PmcContention | ModalKind::IfeoConfirm | ModalKind::Affinity => match key.code {
+        ModalKind::PmcContention => handle_eviction_key(app, key.code),
+        ModalKind::IfeoConfirm | ModalKind::Affinity => match key.code {
             // Default-No safe dismissal for confirmation modals (AG-08 / AG-10).
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                 app.open_modal = None;
@@ -427,7 +447,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let popup = centered_rect(72, 65, area);
+    let popup = if matches!(modal, ModalKind::Help | ModalKind::PmcContention) {
+        centered_rect(90, 90, area)
+    } else {
+        centered_rect(72, 65, area)
+    };
     frame.render_widget(Clear, popup);
 
     let (title, lines) = match modal {
@@ -457,47 +481,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 )),
             ],
         ),
-        ModalKind::Help => {
-            let heading = match app.help_tab {
-                2 => "[2] Zen 2 PMC Hex Codes (kept out of main views per AG-06)",
-                3 => "[3] Architecture & Layer Rules",
-                _ => "[1] Controls, Formulas & Thresholds",
-            };
-            let mut rows = vec![Line::from(Span::styled(
-                format!(" {heading}  (1/2/3 switch │ Esc Close)"),
-                Theme::bright(),
-            ))];
-            if app.help_tab == 2 {
-                for pack in MetricPack::ALL {
-                    rows.push(Line::from(Span::styled(
-                        format!(" {:<28} {}", pack.short_name(), pack.hex_codes().join(", ")),
-                        Theme::dim(),
-                    )));
-                }
-            } else {
-                rows.push(Line::from(Span::styled(
-                    " 1-7/Tab Tabs │ p Process │ m Packs │ b Baseline │ c CCX │ Space Pause │ d Detach │ q Quit",
-                    Theme::fg_style(),
-                )));
-            }
-            (" zen2top Help & Reference ", rows)
-        }
-        ModalKind::PmcContention => {
-            let summary = app
-                .eviction_prompt
-                .as_ref()
-                .map_or("PMC hardware occupied.", |p| p.report().summary.as_str());
-            (
-                " PMC Contention Warning [Default: Cancel] ",
-                vec![
-                    Line::from(Span::styled(format!(" {summary}"), Theme::red())),
-                    Line::from(Span::styled(
-                        " Default-No safeguard active: press N or Esc to cancel safely.",
-                        Theme::dim(),
-                    )),
-                ],
-            )
-        }
+        ModalKind::Help => (" zen2top Help & Reference ", help_lines(app.help_tab)),
+        ModalKind::PmcContention => (
+            " PMC Contention Warning [Default: Cancel] ",
+            eviction_lines(app),
+        ),
         ModalKind::IfeoConfirm => (
             " Confirm IFEO Registry Write [Default: Cancel] ",
             vec![Line::from(Span::styled(
@@ -520,7 +508,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .border_style(Style::default().fg(Theme::BORDER))
         .style(Theme::elev());
 
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
+    let paragraph = Paragraph::new(lines).block(block);
+    if matches!(modal, ModalKind::Help | ModalKind::PmcContention) {
+        frame.render_widget(paragraph.wrap(Wrap { trim: false }), popup);
+    } else {
+        frame.render_widget(paragraph, popup);
+    }
 }
 
 #[cfg(test)]
@@ -766,5 +759,374 @@ mod process_picker_tests {
             assert!(app.filter_text.is_empty());
             assert!(app.open_modal.is_none());
         }
+    }
+}
+
+fn help_lines(tab: u8) -> Vec<Line<'static>> {
+    let heading = match tab {
+        2 => " [2] Zen 2 PMC Hex Codes",
+        3 => " [3] Glossary & measurement rules",
+        _ => " [1] Keybindings",
+    };
+    let mut rows = vec![
+        Line::from(Span::styled(heading, Theme::bright())),
+        Line::from(Span::styled(
+            " 1 Keys / 2 Hex / 3 Glossary | Tab Next | Esc Close",
+            Theme::dim(),
+        )),
+    ];
+    let entries: &[&str] = match tab {
+        2 => &[
+            " Fixed MSRs: aperf, mperf, irperf (0 core slots)",
+            " CCX L3 counters occupy a separate hardware domain.",
+        ],
+        3 => &[
+            " IPC = retired instructions / active cycles (aperf).",
+            " CPI = active cycles / retired instructions.",
+            " C0% = percentage of time a core is active.",
+            " MPKI = misses per 1,000 retired instructions.",
+            " Ret% = retiring macro-ops relative to 6-wide capacity;",
+            " '~' indicates an estimate, exact needs Retiring pack.",
+            " CCX = core complex; SMT = simultaneous multithreading.",
+            " TLB = translation lookaside buffer (page translations).",
+            " HWPF = hardware prefetch; demand = requested loads.",
+            " STLF = store-to-load forwarding.",
+            " PMC = programmable performance monitoring counter.",
+            " Mux = rotating atomic packs across six core PMC slots.",
+            " 0-Mux = one group; multiple groups reduce coverage.",
+            " MUX DIFF = baseline and live mux counts differ.",
+            " Exclusive CPI = exclusive MPKI / 1000 × latency cycles;",
+            " modeled CPI tiers are not normalized to 100%.",
+        ],
+        _ => &[
+            " 1-7 / Tab / Shift+Tab  Switch tabs",
+            "   Overview, Cache, TLB, Memory, Advisor, Threads, Profiler",
+            " p  Process picker: / filter, s sort, Enter attach",
+            " d  Detach to system-wide",
+            " m  Metric pack / preset picker",
+            " M  Cycle presets (outside Profiler)",
+            " b  Baseline and sampler controls",
+            " c  Toggle global CCX/SMT strip",
+            " Space  Pause/resume where not used by current tab",
+            " ↑/↓  Navigate rows",
+            " u  Open PMC contention warning when locked",
+            " ?  Help     Esc  Close modal     q  Quit",
+            " Ctrl+C  Quit from any screen",
+        ],
+    };
+    rows.extend(entries.iter().map(|entry| Line::from(*entry)));
+    if tab == 2 {
+        for event in FREE_BASE_L3_EVENTS {
+            rows.push(Line::from(format!(" {event}")));
+        }
+        for pack in MetricPack::ALL {
+            rows.push(Line::from(format!(
+                " {:<13} {} slot(s)  {}",
+                pack.short_name(),
+                pack.slots(),
+                pack.hex_codes().join(", ")
+            )));
+        }
+    }
+    rows
+}
+
+fn handle_eviction_key(app: &mut App, key: KeyCode) -> bool {
+    match key {
+        KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+            if let Some(prompt) = &mut app.eviction_prompt {
+                prompt.set_confirm(false);
+            }
+            app.open_modal = None;
+        }
+        KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+            if let Some(prompt) = &mut app.eviction_prompt {
+                prompt.toggle_choice();
+            }
+        }
+        KeyCode::Char('y' | 'Y') => {
+            if let Some(prompt) = &mut app.eviction_prompt {
+                prompt.set_confirm(true);
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(prompt) = &mut app.eviction_prompt {
+                app.status_message = match prompt.resolve_interactive() {
+                    EvictionDecision::Declined => None,
+                    EvictionDecision::RefusedCriticalProcess => {
+                        Some("Eviction refused: critical OS process.".to_string())
+                    }
+                    EvictionDecision::RefusedUnsafeOccupant => {
+                        Some("Eviction refused: no safely identified occupant.".to_string())
+                    }
+                    EvictionDecision::ConfirmedEvict => {
+                        // The worker has no eviction command yet. Never perform eviction
+                        // on the render/input thread or claim that the hardware is unlocked.
+                        Some("Eviction unavailable: worker does not support it.".to_string())
+                    }
+                    _ => Some("Eviction unavailable: no valid confirmation.".to_string()),
+                };
+                prompt.set_confirm(false);
+            }
+            app.open_modal = None;
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn eviction_lines(app: &App) -> Vec<Line<'static>> {
+    let mut rows = vec![Line::from(Span::styled(
+        " Hardware PMCs are locked.",
+        Theme::red(),
+    ))];
+    let Some(prompt) = &app.eviction_prompt else {
+        rows.push(Line::from(" No contention report. Esc to close."));
+        return rows;
+    };
+    let report = prompt.report();
+    let selected = prompt.selected_confirm();
+    rows.push(Line::from(vec![
+        Span::styled(
+            if selected {
+                "  No / Cancel  "
+            } else {
+                " [No / Cancel] "
+            },
+            if selected {
+                Theme::fg_style()
+            } else {
+                Theme::selected()
+            },
+        ),
+        Span::styled(
+            if selected {
+                " [Yes / Evict] "
+            } else {
+                "  Yes / Evict  "
+            },
+            if selected {
+                Theme::selected()
+            } else {
+                Theme::fg_style()
+            },
+        ),
+    ]));
+    rows.push(Line::from(Span::styled(
+        " ←/→ or Tab select | Enter accept | N/Esc cancel",
+        Theme::dim(),
+    )));
+    rows.push(Line::from(" Eviction execution is unavailable in this UI."));
+    rows.push(Line::from(format!(" {}", report.summary)));
+    let eligible = prompt.evictable_occupants();
+    for occupant in &report.occupants {
+        let label = match occupant.kind {
+            PmcOccupantKind::CompetingProcess => format!(
+                " Process {} (PID {})",
+                occupant.name,
+                occupant
+                    .pid
+                    .map_or_else(|| "unknown".to_string(), |pid| pid.to_string())
+            ),
+            PmcOccupantKind::EtwPmcSession => format!(
+                " ETW session {}",
+                occupant.session_name.as_deref().unwrap_or(&occupant.name)
+            ),
+            PmcOccupantKind::UnknownProtectedHolder => {
+                format!(" Unknown/protected holder: {}", occupant.name)
+            }
+        };
+        let eligibility = if eligible.contains(&occupant) {
+            "eligible"
+        } else {
+            "refused"
+        };
+        rows.push(Line::from(format!("{label} [{eligibility}]")));
+        if let Some(path) = &occupant.path {
+            rows.push(Line::from(format!("   Path: {path}")));
+        }
+        if let Some(reason) = &occupant.refusal_reason {
+            rows.push(Line::from(format!("   {reason}")));
+        }
+    }
+    if report.occupants.is_empty() {
+        rows.push(Line::from(" No identified occupants; eviction refused."));
+    }
+    rows.push(Line::from(format!(" {}", report.remediation)));
+    rows
+}
+
+#[cfg(test)]
+mod help_eviction_tests {
+    use super::*;
+    use crate::ui::app::{AppInit, WorkerEvent};
+    use crossterm::event::KeyModifiers;
+    use ratatui::{backend::TestBackend, Terminal};
+    use zen2top_platform::{
+        core::{config::Zen2Config, packs::PresetId},
+        pmu::contention::{classify_occupant, PmcContentionReport, PmcOccupant},
+    };
+
+    fn app() -> App {
+        App::new(AppInit {
+            config: Zen2Config::default(),
+            enabled_packs: PresetId::Full.packs().to_vec(),
+            no_pmu: false,
+            interval_sec: 1,
+            target: TargetState::SystemWide,
+            logical_cpus: Some(12),
+            active_baseline: None,
+        })
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        assert!(app
+            .handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+            .is_empty());
+    }
+
+    fn buffer(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..24)
+            .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn contention(app: &mut App, occupants: Vec<PmcOccupant>) {
+        app.apply_worker_event(WorkerEvent::Contention(PmcContentionReport {
+            detected: true,
+            occupants,
+            summary: "Another collector owns the hardware PMCs".into(),
+            remediation: "Close the competing collector before retrying.".into(),
+        }));
+        press(app, KeyCode::Char('u'));
+    }
+
+    fn process(name: &str, pid: u32) -> PmcOccupant {
+        classify_occupant(
+            PmcOccupantKind::CompetingProcess,
+            name,
+            Some(pid),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn help_renders_keys_all_hex_codes_and_glossary_with_navigation() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('?'));
+        let keys = buffer(&app);
+        assert!(keys.contains("Keybindings"));
+        assert!(keys.contains("Process picker: / filter, s sort, Enter attach"));
+        assert!(keys.contains("Ctrl+C"));
+        assert!(!keys.contains("0x43"));
+        press(&mut app, KeyCode::Char('2'));
+        let hex = buffer(&app);
+        assert!(hex.contains("Zen 2 PMC Hex Codes"));
+        for pack in MetricPack::ALL {
+            for code in pack.hex_codes() {
+                assert!(hex.contains(code), "Missing {code} from help");
+            }
+        }
+        for event in FREE_BASE_L3_EVENTS {
+            assert!(hex.contains(event), "Missing {event} from help");
+        }
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.help_tab, 3);
+        let glossary = buffer(&app);
+        assert!(glossary.contains("Glossary"));
+        assert!(glossary.contains("MPKI = misses per 1,000 retired instructions"));
+        assert!(glossary.contains("modeled CPI tiers are not normalized"));
+        assert!(!glossary.contains("0x43"));
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.help_tab, 2);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.open_modal, None);
+    }
+
+    #[test]
+    fn eviction_renders_exact_occupants_and_default_no_then_keeps_contention() {
+        let mut app = app();
+        contention(
+            &mut app,
+            vec![
+                process("collector.exe", 4123),
+                classify_occupant(
+                    PmcOccupantKind::EtwPmcSession,
+                    "ETW collector",
+                    None,
+                    None,
+                    Some("SHS-session-123".into()),
+                ),
+            ],
+        );
+        let warning = buffer(&app);
+        assert!(warning.contains("[No / Cancel]"));
+        assert!(warning.contains("Process collector.exe (PID 4123) [eligible]"));
+        assert!(warning.contains("ETW session SHS-session-123 [eligible]"));
+        assert!(warning.contains("Eviction execution is unavailable"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.open_modal, None);
+        assert!(app.contention.is_some());
+        assert!(app.eviction_prompt.as_ref().unwrap().is_default_no());
+
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Right);
+        assert!(app.eviction_prompt.as_ref().unwrap().selected_confirm());
+        assert!(buffer(&app).contains("[Yes / Evict]"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.open_modal, None);
+        assert!(app.contention.is_some());
+        assert!(app.eviction_prompt.as_ref().unwrap().is_default_no());
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("unavailable"));
+    }
+
+    #[test]
+    fn eviction_refuses_critical_and_unknown_occupants_and_cancels_selection() {
+        let mut app = app();
+        contention(&mut app, vec![process("winlogon.exe", 55)]);
+        assert!(buffer(&app).contains("Process winlogon.exe (PID 55) [refused]"));
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("critical OS process"));
+        assert!(app.contention.is_some());
+        contention(
+            &mut app,
+            vec![classify_occupant(
+                PmcOccupantKind::UnknownProtectedHolder,
+                "unknown holder",
+                None,
+                None,
+                None,
+            )],
+        );
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.eviction_prompt.as_ref().unwrap().selected_confirm());
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.open_modal, None);
+        assert!(app.eviction_prompt.as_ref().unwrap().is_default_no());
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("no safely identified"));
+        assert!(app.contention.is_some());
     }
 }
