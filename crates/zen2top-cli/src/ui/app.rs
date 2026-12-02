@@ -212,6 +212,13 @@ pub enum WorkerCommand {
     LoadBaseline(std::path::PathBuf),
     ClearBaseline,
     RefreshProcesses,
+    ConfirmPmcEviction {
+        generation: u64,
+        prompt: EvictionPromptState,
+    },
+    RetryPmc {
+        generation: u64,
+    },
     RefreshIfeo {
         target: tab_tlb::IfeoTarget,
     },
@@ -251,7 +258,18 @@ pub enum WorkerEvent {
         result: Result<(), String>,
     },
     Processes(Vec<ProcessEntry>),
-    Contention(PmcContentionReport),
+    Contention {
+        generation: u64,
+        report: PmcContentionReport,
+    },
+    PmcRecovery {
+        generation: u64,
+        acquired: bool,
+        message: String,
+    },
+    PmcRetrying {
+        generation: u64,
+    },
     BaselineChanged(Option<Box<BaselineSnapshot>>),
     BaselineCaptureProgress(Option<u64>),
     BaselineMeasurementReset,
@@ -296,6 +314,13 @@ pub struct App {
     pub active_baseline: Option<BaselineSnapshot>,
     pub contention: Option<PmcContentionReport>,
     pub eviction_prompt: Option<EvictionPromptState>,
+    pub pmc_generation: u64,
+    pub eviction_available: bool,
+    pub eviction_pending: bool,
+    pub eviction_page: usize,
+    pub eviction_seen_pages: usize,
+    pub eviction_viewport: Option<ratatui::layout::Rect>,
+    pub eviction_confirm_visible: bool,
     pub timed_capture_remaining_sec: Option<u64>,
     pub baseline_path_input: Option<String>,
     pub baseline_note: String,
@@ -345,6 +370,13 @@ impl App {
             active_baseline: init.active_baseline,
             contention: None,
             eviction_prompt: None,
+            pmc_generation: 0,
+            eviction_available: false,
+            eviction_pending: false,
+            eviction_page: 0,
+            eviction_seen_pages: 0,
+            eviction_viewport: None,
+            eviction_confirm_visible: false,
             timed_capture_remaining_sec: None,
             baseline_path_input: None,
             baseline_note: String::new(),
@@ -499,9 +531,48 @@ impl App {
                     modals::update_processes(self, list);
                 }
             }
-            WorkerEvent::Contention(report) => {
-                self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
-                self.contention = Some(report);
+            WorkerEvent::Contention { generation, report } => {
+                if generation > self.pmc_generation {
+                    self.pmc_generation = generation;
+                    self.eviction_available = true;
+                    self.eviction_pending = false;
+                    self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
+                    self.contention = Some(report);
+                    self.reset_eviction_review();
+                }
+            }
+            WorkerEvent::PmcRecovery {
+                generation,
+                acquired,
+                message,
+            } => {
+                if generation >= self.pmc_generation {
+                    self.pmc_generation = generation;
+                    self.eviction_available = false;
+                    self.eviction_pending = false;
+                    self.eviction_prompt = None;
+                    self.reset_eviction_review();
+                    if self.open_modal == Some(ModalKind::PmcContention) {
+                        self.open_modal = None;
+                    }
+                    if acquired {
+                        self.contention = None;
+                    }
+                    self.status_message = Some(message);
+                }
+            }
+            WorkerEvent::PmcRetrying { generation } => {
+                if generation > self.pmc_generation {
+                    self.pmc_generation = generation;
+                    self.eviction_available = false;
+                    self.eviction_pending = true;
+                    self.eviction_prompt = None;
+                    self.reset_eviction_review();
+                    if self.open_modal == Some(ModalKind::PmcContention) {
+                        self.open_modal = None;
+                    }
+                    self.status_message = Some("Retrying PMC acquisition without eviction.".into());
+                }
             }
             WorkerEvent::BaselineChanged(baseline) => {
                 self.active_baseline = baseline.map(|baseline| *baseline);
@@ -520,6 +591,16 @@ impl App {
             WorkerEvent::StatusNotice(msg) => {
                 self.status_message = Some(msg);
             }
+        }
+    }
+
+    pub fn reset_eviction_review(&mut self) {
+        self.eviction_page = 0;
+        self.eviction_seen_pages = 0;
+        self.eviction_viewport = None;
+        self.eviction_confirm_visible = false;
+        if let Some(prompt) = &mut self.eviction_prompt {
+            prompt.set_confirm(false);
         }
     }
 
@@ -685,8 +766,12 @@ impl App {
                 return cmds;
             }
             KeyCode::Char('u') if self.contention.is_some() => {
+                if self.eviction_pending {
+                    return cmds;
+                }
                 if let Some(report) = &self.contention {
                     self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
+                    self.reset_eviction_review();
                     self.open_modal = Some(ModalKind::PmcContention);
                 }
                 return cmds;

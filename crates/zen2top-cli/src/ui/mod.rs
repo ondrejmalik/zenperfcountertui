@@ -59,7 +59,11 @@ use zen2top_platform::{
     live::{
         discover_topology, discover_uprof_pcm, DiscoveredTopology, LiveWin32Sampler, RetainedTarget,
     },
-    pmu::{uprof::UprofBackend, PmuCoordinator, PmuSample},
+    pmu::{
+        contention::{EvictionDecision, EvictionPromptState},
+        uprof::UprofBackend,
+        PmuBackend, PmuCoordinator, PmuSample,
+    },
 };
 
 use self::{
@@ -129,15 +133,19 @@ impl TerminalGuard {
         })
     }
 
-    pub fn draw(&mut self, app: &App) -> io::Result<Option<ratatui::layout::Rect>> {
+    pub fn draw(&mut self, app: &mut App) -> io::Result<Option<ratatui::layout::Rect>> {
         let mut visible_confirmation = None;
         self.terminal.draw(|frame| {
             let area = frame.area();
+            modals::prepare_eviction_view(area, app);
             if confirmation_fits(area, app) {
                 visible_confirmation = Some(area);
             }
             draw_ui(frame, app);
         })?;
+        if let Some(area) = app.eviction_viewport {
+            modals::note_eviction_rendered(area, app);
+        }
         Ok(visible_confirmation)
     }
 }
@@ -310,7 +318,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
 
     let loop_result = (|| -> anyhow::Result<()> {
         let mut guard = TerminalGuard::enter()?;
-        let mut last_confirmation_area = guard.draw(&app)?;
+        let mut last_confirmation_area = guard.draw(&mut app)?;
 
         while !app.should_quit {
             let mut dirty = false;
@@ -336,7 +344,23 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                                 || last_confirmation_area != Some(area)
                                 || !modals::process_picker_fits(area, &app)
                             {
-                                last_confirmation_area = guard.draw(&app)?;
+                                last_confirmation_area = guard.draw(&mut app)?;
+                                continue;
+                            }
+                        }
+                        if app.open_modal == Some(ModalKind::PmcContention)
+                            && key.code == event::KeyCode::Enter
+                            && app
+                                .eviction_prompt
+                                .as_ref()
+                                .is_some_and(|p| p.selected_confirm())
+                        {
+                            let size =
+                                guard.terminal.size().context("read PMC warning viewport")?;
+                            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                            if app.eviction_viewport != Some(area) || !app.eviction_confirm_visible
+                            {
+                                last_confirmation_area = guard.draw(&mut app)?;
                                 continue;
                             }
                         }
@@ -353,7 +377,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                             if last_confirmation_area != Some(area)
                                 || !confirmation_fits(area, &app)
                             {
-                                last_confirmation_area = guard.draw(&app)?;
+                                last_confirmation_area = guard.draw(&mut app)?;
                                 continue;
                             }
                         }
@@ -370,7 +394,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             }
 
             if dirty && !app.should_quit {
-                last_confirmation_area = guard.draw(&app)?;
+                last_confirmation_area = guard.draw(&mut app)?;
             }
         }
         Ok(())
@@ -760,6 +784,11 @@ struct WorkerState {
     baseline_not_before_ms: u64,
     baseline_ifeo_summary: String,
     baseline_directory: PathBuf,
+    pmc_generation: u64,
+    pmc_locked: bool,
+    pmc_polling: bool,
+    pending_contention: Option<anyhow::Error>,
+    recovery_sample: Option<PmuSample>,
     sample_count: u64,
     elapsed_sec: f64,
 }
@@ -795,43 +824,72 @@ impl WorkerState {
             baseline_not_before_ms: epoch_ms(),
             baseline_ifeo_summary: "Not applicable (system-wide)".into(),
             baseline_directory: PathBuf::from("baselines"),
+            pmc_generation: 0,
+            pmc_locked: false,
+            pmc_polling: false,
+            pending_contention: None,
+            recovery_sample: None,
             sample_count: 0,
             elapsed_sec: 0.0,
         }
     }
 
-    fn stop_pmu(&mut self) {
-        if let Some(mut coordinator) = self.coordinator.take() {
-            let _ = coordinator.stop();
+    fn stop_pmu(&mut self) -> anyhow::Result<()> {
+        self.pmc_polling = false;
+        self.pending_contention = None;
+        if let Some(coordinator) = &mut self.coordinator {
+            coordinator.stop()?;
         }
+        self.coordinator = None;
+        Ok(())
     }
 
-    fn start_pmu_if_enabled(&mut self, event_tx: &SyncSender<WorkerEvent>) {
-        self.stop_pmu();
+    fn start_pmu_if_enabled(&mut self, _event_tx: &SyncSender<WorkerEvent>) {
+        self.recovery_sample = None;
+        if self.pmc_locked {
+            self.pmc_generation += 1;
+            if !self.no_pmu {
+                self.critical_events.push_back(WorkerEvent::PmcRetrying {
+                    generation: self.pmc_generation,
+                });
+            }
+        }
+        if let Err(err) = self.stop_pmu() {
+            let message = format!("PMC cleanup failed; restart refused: {err:#}");
+            if self.pmc_locked {
+                self.publish_pmc_recovery(false, message);
+            } else {
+                self.critical_events
+                    .push_back(WorkerEvent::StatusNotice(message));
+            }
+            return;
+        }
         if self.no_pmu {
+            if self.pmc_locked {
+                self.publish_pmc_recovery(
+                    false,
+                    "No-PMU selected; previous hardware lock remains unverified.",
+                );
+            }
             return;
         }
         let Some(ccx_topology) = self.topology.ccx_topology.clone() else {
-            let _ = event_tx.try_send(WorkerEvent::StatusNotice(
-                "CCX topology unavailable; running Win32-only live telemetry.".to_string(),
-            ));
+            self.pmc_start_failure("CCX topology unavailable; running Win32-only live telemetry.");
             return;
         };
         let plan = match pack_core_pmcs(&self.enabled_packs) {
             Ok(plan) => plan,
             Err(err) => {
-                let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                    "PMU pack plan error: {err:#}"
-                )));
+                self.pmc_start_failure(format!("PMU pack plan error: {err:#}"));
                 return;
             }
         };
         let uprof_exe = match discover_uprof_pcm() {
             Ok(path) => path,
             Err(_) => {
-                let _ = event_tx.try_send(WorkerEvent::StatusNotice(
-                    "AMDuProfPcm.exe not found; degraded to Win32-only telemetry.".to_string(),
-                ));
+                self.pmc_start_failure(
+                    "AMDuProfPcm.exe not found; degraded to Win32-only telemetry.",
+                );
                 return;
             }
         };
@@ -844,23 +902,141 @@ impl WorkerState {
         match UprofBackend::new(uprof_exe, &plan, options, self.interval_sec) {
             Ok(backend) => {
                 let mut coordinator = PmuCoordinator::new(backend);
-                match coordinator.start() {
-                    Ok(()) => self.coordinator = Some(coordinator),
-                    Err(err) => {
-                        if let Some(report) = extract_uprof_contention(&err) {
-                            let _ = event_tx.try_send(WorkerEvent::Contention(report));
-                        } else {
-                            let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                                "PMU start degraded to Win32-only: {err:#}"
-                            )));
-                        }
-                    }
+                let result = coordinator.start();
+                self.coordinator = Some(coordinator);
+                if let Err(err) = result {
+                    self.record_pmc_failure(err, "PMU start");
+                } else {
+                    self.pmc_polling = true;
                 }
             }
             Err(err) => {
-                let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                    "PMU init degraded to Win32-only: {err:#}"
-                )));
+                self.pmc_start_failure(format!("PMU init degraded to Win32-only: {err:#}"));
+            }
+        }
+    }
+
+    fn pmc_start_failure(&mut self, message: impl Into<String>) {
+        if self.pmc_locked {
+            self.publish_pmc_recovery(false, message);
+        } else {
+            self.critical_events
+                .push_back(WorkerEvent::StatusNotice(message.into()));
+        }
+    }
+
+    fn publish_pmc_recovery(&mut self, acquired: bool, message: impl Into<String>) {
+        if acquired {
+            self.pmc_locked = false;
+        }
+        self.critical_events.push_back(WorkerEvent::PmcRecovery {
+            generation: self.pmc_generation,
+            acquired,
+            message: message.into(),
+        });
+    }
+
+    fn record_pmc_failure(&mut self, err: anyhow::Error, context: &str) {
+        self.reset_baseline_window("PMU collection stopped");
+        self.recovery_sample = None;
+        self.pmc_polling = false;
+        if let Some(report) = extract_uprof_contention(&err) {
+            self.pmc_locked = true;
+            self.pmc_generation += 1;
+            // Keep the original discovery evidence and the same stopped coordinator.
+            if let Some(coordinator) = &mut self.coordinator {
+                if let Err(stop_err) = coordinator.stop() {
+                    self.critical_events
+                        .push_back(WorkerEvent::StatusNotice(format!(
+                        "PCM cleanup failed: {stop_err:#}. Eviction requires a successful stop."
+                    )));
+                }
+            }
+            self.pending_contention = Some(err);
+            self.critical_events.push_back(WorkerEvent::Contention {
+                generation: self.pmc_generation,
+                report,
+            });
+        } else {
+            let mut message = format!("{context} degraded to Win32-only: {err:#}");
+            if let Err(cleanup) = self.stop_pmu() {
+                message.push_str(&format!("; PCM cleanup failed: {cleanup:#}"));
+            }
+            if self.pmc_locked {
+                self.publish_pmc_recovery(false, message);
+            } else {
+                self.critical_events
+                    .push_back(WorkerEvent::StatusNotice(message));
+            }
+        }
+    }
+
+    fn pmc_confirmation_matches(
+        &self,
+        generation: u64,
+        prompt: &EvictionPromptState,
+        retained_report: Option<&zen2top_platform::pmu::contention::PmcContentionReport>,
+    ) -> bool {
+        !self.no_pmu
+            && self.pmc_locked
+            && generation == self.pmc_generation
+            && retained_report == Some(prompt.report())
+            && prompt.resolve_interactive() == EvictionDecision::ConfirmedEvict
+    }
+
+    fn record_pmc_recovery_sample(&mut self, sample: PmuSample, message: &str) {
+        self.pmc_polling = true;
+        self.recovery_sample = Some(sample);
+        self.publish_pmc_recovery(true, message);
+    }
+
+    fn confirm_pmc_eviction(&mut self, generation: u64, prompt: EvictionPromptState) {
+        let report = self
+            .pending_contention
+            .as_ref()
+            .and_then(extract_uprof_contention);
+        if !self.pmc_confirmation_matches(generation, &prompt, report.as_ref()) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            // Consume the authorization before attempting any side effects.
+            self.reset_baseline_window("PMC recovery restarted sampling");
+            let error = self.pending_contention.take().expect("checked contention");
+            self.pmc_generation += 1;
+            let result = (|| {
+                let original = error
+                    .chain()
+                    .find_map(|cause| {
+                        cause.downcast_ref::<zen2top_platform::pmu::uprof::UprofContentionError>()
+                    })
+                    .context("original PMC discovery missing")?;
+                let coordinator = self
+                    .coordinator
+                    .as_mut()
+                    .context("PCM coordinator missing")?;
+                anyhow::ensure!(!coordinator.is_burst_active(), "PMC burst active");
+                coordinator.stop()?;
+                coordinator
+                    .backend_mut()
+                    .resume_after_confirmed_eviction(original, &prompt, false)
+            })();
+            match result {
+                Ok((EvictionDecision::ConfirmedEvict, Some(sample))) => {
+                    self.record_pmc_recovery_sample(
+                        sample,
+                        "PMC eviction completed; hardware sampling resumed.",
+                    );
+                }
+                Ok((decision, _)) => {
+                    let mut message =
+                        format!("PMC recovery refused: {decision:?}. Retry or choose No-PMU.");
+                    if let Err(cleanup) = self.stop_pmu() {
+                        message.push_str(&format!("; PCM cleanup failed: {cleanup:#}"));
+                    }
+                    self.publish_pmc_recovery(false, message);
+                }
+                Err(err) => self.record_pmc_failure(err, "PMC eviction/reacquisition"),
             }
         }
     }
@@ -929,7 +1105,7 @@ impl WorkerState {
         if !matches!(seconds, 15 | 30)
             || self.no_pmu
             || self.paused
-            || self.coordinator.is_none()
+            || !self.pmc_polling
             || self.waiting_target.is_some()
         {
             self.baseline_notice(
@@ -1566,6 +1742,7 @@ fn telemetry_worker_loop(
                 }
                 if discard_pmu {
                     pending_pmu.clear();
+                    state.recovery_sample = None;
                 }
                 if !control_only {
                     sampler = LiveWin32Sampler::new(state.topology.clone());
@@ -1600,6 +1777,7 @@ fn telemetry_worker_loop(
                 if state.target_generation != previous_generation {
                     state.reset_window();
                     pending_pmu.clear();
+                    state.recovery_sample = None;
                     sampler = LiveWin32Sampler::new(state.topology.clone());
                     sampler.begin(state.retained_target.as_ref());
                     interval_started = Instant::now();
@@ -1609,22 +1787,31 @@ fn telemetry_worker_loop(
         }
 
         // Poll active PMU backend non-blockingly.
-        if let Some(coordinator) = state.coordinator.as_mut() {
-            match coordinator.poll_sample() {
-                Ok(Some(sample)) => {
-                    pending_pmu.push_back(sample);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    state.stop_pmu();
-                    pending_pmu.clear();
-                    state.reset_baseline_window("PMU collection stopped");
-                    if let Some(report) = extract_uprof_contention(&err) {
-                        let _ = event_tx.try_send(WorkerEvent::Contention(report));
-                    } else {
-                        let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                            "PMU poll degraded to Win32-only: {err:#}"
-                        )));
+        if state.pmc_polling && state.recovery_sample.is_none() {
+            if let Some(coordinator) = state.coordinator.as_mut() {
+                match coordinator.poll_sample() {
+                    Ok(Some(sample)) => {
+                        if state.pmc_locked {
+                            state.record_pmc_recovery_sample(
+                                sample,
+                                "PMC hardware sampling resumed.",
+                            );
+                            pending_pmu.clear();
+                        } else {
+                            pending_pmu.push_back(sample);
+                        }
+                    }
+                    Ok(None) if state.pmc_locked && !coordinator.backend().is_running() => {
+                        pending_pmu.clear();
+                        state.record_pmc_failure(
+                            anyhow::anyhow!("PCM collector ended before acquisition was confirmed"),
+                            "PMU poll",
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        pending_pmu.clear();
+                        state.record_pmc_failure(err, "PMU poll");
                     }
                 }
             }
@@ -1652,6 +1839,7 @@ fn telemetry_worker_loop(
                 )));
                 state.reset_window();
                 pending_pmu.clear();
+                state.recovery_sample = None;
                 sampler = LiveWin32Sampler::new(state.topology.clone());
                 sampler.begin(None);
                 interval_started = Instant::now();
@@ -1671,6 +1859,9 @@ fn telemetry_worker_loop(
         sampler = LiveWin32Sampler::new(state.topology.clone());
         sampler.begin(state.retained_target.as_ref());
 
+        if let Some(sample) = state.recovery_sample.take() {
+            pending_pmu.push_front(sample);
+        }
         let mut pmu_sample = None;
         while let Some(sample) = pending_pmu.pop_front() {
             state.observe_baseline_sample(&sample, win32_result.affinity_mask);
@@ -1706,7 +1897,9 @@ fn telemetry_worker_loop(
     for error in state.restore_thread_affinities() {
         eprintln!("Affinity sandbox cleanup: {error}");
     }
-    state.stop_pmu();
+    if let Err(err) = state.stop_pmu() {
+        eprintln!("PCM cleanup failed: {err:#}");
+    }
 }
 
 fn handle_worker_command(
@@ -1812,6 +2005,15 @@ fn handle_worker_command(
         }
         WorkerCommand::RefreshProcesses => {
             state.refresh_processes(true, event_tx);
+        }
+        WorkerCommand::ConfirmPmcEviction { generation, prompt } => {
+            state.confirm_pmc_eviction(generation, prompt);
+        }
+        WorkerCommand::RetryPmc { generation } => {
+            if state.pmc_locked && generation == state.pmc_generation && !state.no_pmu {
+                state.reset_baseline_window("PMC retry restarted sampling");
+                state.start_pmu_if_enabled(event_tx);
+            }
         }
         WorkerCommand::RefreshIfeo { target } => state.refresh_ifeo(target),
         WorkerCommand::WriteIfeo(change) => {
@@ -2224,12 +2426,15 @@ mod tests {
     #[test]
     fn pmc_contention_banner_and_default_no_modal_render_cleanly() {
         let mut app = make_test_app();
-        app.apply_worker_event(WorkerEvent::Contention(PmcContentionReport {
-            detected: true,
-            occupants: Vec::new(),
-            summary: "SHS-2026 ETW session holds PMCs".to_string(),
-            remediation: "logman stop SHS-2026 -ets".to_string(),
-        }));
+        app.apply_worker_event(WorkerEvent::Contention {
+            generation: 1,
+            report: PmcContentionReport {
+                detected: true,
+                occupants: Vec::new(),
+                summary: "SHS-2026 ETW session holds PMCs".to_string(),
+                remediation: "logman stop SHS-2026 -ets".to_string(),
+            },
+        });
 
         let lines = render_lines(&app, 120, 24);
         assert!(lines[0].contains("PMC LOCKED"));
@@ -2609,6 +2814,89 @@ mod tests {
         assert!(!app.snapshot.baseline_pin_ready);
         assert_eq!(app.snapshot.pmu_sample_count, 0);
         assert_eq!(app.snapshot.pmu_elapsed_sec, 0.0);
+    }
+
+    #[test]
+    fn pmc_worker_requires_exact_generation_report_and_explicit_confirmation() {
+        use zen2top_platform::pmu::contention::{classify_occupant, PmcOccupantKind};
+        let mut state = make_test_worker();
+        state.pmc_locked = true;
+        state.no_pmu = false;
+        state.pmc_generation = 5;
+        let report = PmcContentionReport {
+            detected: true,
+            occupants: vec![classify_occupant(
+                PmcOccupantKind::CompetingProcess,
+                "fixture-collector.exe",
+                Some(1234),
+                None,
+                None,
+            )],
+            summary: "Fixture contention".into(),
+            remediation: "Retry safely".into(),
+        };
+        let mut prompt = EvictionPromptState::new(report.clone());
+        assert!(!state.pmc_confirmation_matches(5, &prompt, Some(&report)));
+        prompt.set_confirm(true);
+        assert!(state.pmc_confirmation_matches(5, &prompt, Some(&report)));
+        assert!(!state.pmc_confirmation_matches(4, &prompt, Some(&report)));
+        assert!(!state.pmc_confirmation_matches(5, &prompt, None));
+        let mut changed = report.clone();
+        changed.occupants[0].pid = Some(4321);
+        assert!(!state.pmc_confirmation_matches(5, &prompt, Some(&changed)));
+        // Even a matching UI prompt cannot act without the original platform error.
+        state.confirm_pmc_eviction(5, prompt.clone());
+        assert_eq!(state.pmc_generation, 5);
+        assert!(state.pmc_locked);
+        state.no_pmu = true;
+        assert!(!state.pmc_confirmation_matches(5, &prompt, Some(&report)));
+    }
+
+    #[test]
+    fn pmc_recovery_status_is_fifo_and_first_sample_is_retained() {
+        let mut state = make_test_worker();
+        state.pmc_generation = 3;
+        state.pmc_locked = true;
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(WorkerEvent::StatusNotice("queued earlier".into()))
+            .unwrap();
+        state.publish_pmc_recovery(false, "Acquisition not yet confirmed");
+        assert!(state.pmc_locked);
+        assert!(state.flush_critical_events(&tx));
+        assert_eq!(state.critical_events.len(), 1);
+        let sample = PmuSample {
+            timestamp_ms: 123,
+            raw_csv_core: Some("fixture sample".into()),
+            raw_csv_l3: None,
+            interval_sec: 1,
+        };
+        state.record_pmc_recovery_sample(sample.clone(), "Sample acquired");
+        assert!(!state.pmc_locked);
+        assert_eq!(state.recovery_sample.as_ref(), Some(&sample));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::StatusNotice(_)
+        ));
+        assert!(state.flush_critical_events(&tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::PmcRecovery {
+                generation: 3,
+                acquired: false,
+                ..
+            }
+        ));
+        assert!(state.flush_critical_events(&tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerEvent::PmcRecovery {
+                generation: 3,
+                acquired: true,
+                ..
+            }
+        ));
+        assert_eq!(state.recovery_sample.take(), Some(sample));
+        assert!(state.recovery_sample.is_none());
     }
 
     #[cfg(windows)]

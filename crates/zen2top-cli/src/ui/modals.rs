@@ -330,7 +330,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
             }
             _ => false,
         },
-        ModalKind::PmcContention => handle_eviction_key(app, key.code),
+        ModalKind::PmcContention => handle_eviction_key(app, key.code, cmds),
         ModalKind::IfeoConfirm | ModalKind::Affinity => match key.code {
             // Default-No safe dismissal for confirmation modals (AG-08 / AG-10).
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -691,7 +691,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ModalKind::Help => (" zen2top Help & Reference ", help_view(app)),
         ModalKind::PmcContention => (
             " PMC Contention Warning [Default: Cancel] ",
-            eviction_lines(app),
+            eviction_page(app, popup).0,
         ),
         ModalKind::IfeoConfirm => (
             " Confirm IFEO Registry Write [Default: Cancel] ",
@@ -716,10 +716,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .style(Theme::elev());
 
     let paragraph = Paragraph::new(lines).block(block);
-    if matches!(
-        modal,
-        ModalKind::Help | ModalKind::PmcContention | ModalKind::Baseline
-    ) {
+    if matches!(modal, ModalKind::Help | ModalKind::Baseline) {
         frame.render_widget(paragraph.wrap(Wrap { trim: false }), popup);
     } else {
         frame.render_widget(paragraph, popup);
@@ -1274,26 +1271,73 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
     rows
 }
 
-fn handle_eviction_key(app: &mut App, key: KeyCode) -> bool {
+fn handle_eviction_key(app: &mut App, key: KeyCode, cmds: &mut Vec<WorkerCommand>) -> bool {
     match key {
         KeyCode::Esc | KeyCode::Char('n' | 'N') => {
-            if let Some(prompt) = &mut app.eviction_prompt {
-                prompt.set_confirm(false);
-            }
+            app.reset_eviction_review();
             app.open_modal = None;
         }
-        KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
-            if let Some(prompt) = &mut app.eviction_prompt {
-                prompt.toggle_choice();
+        KeyCode::Char('r' | 'R') => {
+            if app.no_pmu {
+                if pack_core_pmcs(&app.enabled_packs).is_err() {
+                    app.status_message = Some("Select a Core PMC pack before retrying.".into());
+                    return true;
+                }
+                cmds.push(app.toggle_no_pmu());
+            } else {
+                cmds.push(WorkerCommand::RetryPmc {
+                    generation: app.pmc_generation,
+                });
             }
+            app.eviction_pending = true;
+            app.eviction_available = false;
+            app.reset_eviction_review();
+            app.open_modal = None;
+        }
+        KeyCode::Char('w' | 'W') => {
+            if !app.no_pmu {
+                cmds.push(app.toggle_no_pmu());
+                app.eviction_pending = true;
+            }
+            app.eviction_available = false;
+            app.reset_eviction_review();
+            app.open_modal = None;
+        }
+        KeyCode::Down | KeyCode::PageDown => {
+            if let Some(area) = app.eviction_viewport {
+                let (_, count, _) = eviction_page(app, centered_rect(90, 90, area));
+                let next = app.eviction_page.saturating_add(1);
+                if next < count && next <= app.eviction_seen_pages {
+                    app.eviction_page = next;
+                    app.eviction_confirm_visible = false;
+                }
+            }
+        }
+        KeyCode::Up | KeyCode::PageUp => {
+            app.eviction_page = app.eviction_page.saturating_sub(1);
+            app.eviction_confirm_visible = false;
+        }
+        KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+            if app.eviction_available && !app.no_pmu {
+                if let Some(prompt) = &mut app.eviction_prompt {
+                    prompt.toggle_choice();
+                }
+            }
+            app.eviction_confirm_visible = false;
         }
         KeyCode::Char('y' | 'Y') => {
-            if let Some(prompt) = &mut app.eviction_prompt {
-                prompt.set_confirm(true);
+            if app.eviction_available && !app.no_pmu {
+                if let Some(prompt) = &mut app.eviction_prompt {
+                    prompt.set_confirm(true);
+                }
             }
+            app.eviction_confirm_visible = false;
         }
         KeyCode::Enter => {
-            if let Some(prompt) = &mut app.eviction_prompt {
+            if let Some(prompt) = &app.eviction_prompt {
+                if prompt.selected_confirm() && !app.eviction_confirm_visible {
+                    return true;
+                }
                 app.status_message = match prompt.resolve_interactive() {
                     EvictionDecision::Declined => None,
                     EvictionDecision::RefusedCriticalProcess => {
@@ -1302,15 +1346,21 @@ fn handle_eviction_key(app: &mut App, key: KeyCode) -> bool {
                     EvictionDecision::RefusedUnsafeOccupant => {
                         Some("Eviction refused: no safely identified occupant.".to_string())
                     }
-                    EvictionDecision::ConfirmedEvict => {
-                        // The worker has no eviction command yet. Never perform eviction
-                        // on the render/input thread or claim that the hardware is unlocked.
-                        Some("Eviction unavailable: worker does not support it.".to_string())
+                    EvictionDecision::ConfirmedEvict
+                        if app.eviction_available && !app.no_pmu && !app.eviction_pending =>
+                    {
+                        cmds.push(WorkerCommand::ConfirmPmcEviction {
+                            generation: app.pmc_generation,
+                            prompt: prompt.clone(),
+                        });
+                        app.eviction_pending = true;
+                        app.eviction_available = false;
+                        Some("PMC eviction requested; waiting for acquisition evidence.".into())
                     }
                     _ => Some("Eviction unavailable: no valid confirmation.".to_string()),
                 };
-                prompt.set_confirm(false);
             }
+            app.reset_eviction_review();
             app.open_modal = None;
         }
         _ => return false,
@@ -1318,16 +1368,174 @@ fn handle_eviction_key(app: &mut App, key: KeyCode) -> bool {
     true
 }
 
-fn eviction_lines(app: &App) -> Vec<Line<'static>> {
+/// Clear selection and review credit when the report or terminal geometry changes.
+pub fn prepare_eviction_view(area: Rect, app: &mut App) {
+    if app.open_modal == Some(ModalKind::PmcContention) && app.eviction_viewport != Some(area) {
+        app.reset_eviction_review();
+        app.eviction_viewport = Some(area);
+    }
+}
+
+/// Credit only pages actually drawn successfully, in order, and a visible Yes choice.
+pub fn note_eviction_rendered(area: Rect, app: &mut App) {
+    if app.open_modal != Some(ModalKind::PmcContention) || app.eviction_viewport != Some(area) {
+        return;
+    }
+    let (_, count, valid) = eviction_page(app, centered_rect(90, 90, area));
+    if valid && app.eviction_page == app.eviction_seen_pages {
+        app.eviction_seen_pages += 1;
+    }
+    app.eviction_confirm_visible = valid
+        && app.eviction_seen_pages >= count
+        && app.eviction_available
+        && !app.no_pmu
+        && !app.eviction_pending
+        && app
+            .eviction_prompt
+            .as_ref()
+            .is_some_and(|p| p.selected_confirm());
+}
+
+/// Exact occupant text must not contain terminal control characters or invisible
+/// Unicode. ASCII escapes also make the wrapping/pagination width deterministic.
+fn identity_text(value: &str) -> String {
+    value.chars().flat_map(char::escape_default).collect()
+}
+
+fn eviction_details(app: &App) -> Vec<String> {
+    let Some(prompt) = &app.eviction_prompt else {
+        return vec![" No contention report. Esc to close.".into()];
+    };
+    let report = prompt.report();
+    let mut rows = vec![
+        " Impact: stopping collectors interrupts their recording.".into(),
+        " Terminating a process can lose its unsaved work.".into(),
+        " Methods: TerminateProcess for processes; ControlTraceW for ETW sessions.".into(),
+        " Only eligible occupants can be evicted; protected/ambiguous holders are refused.".into(),
+        " Identity text uses escapes for non-ASCII/control characters and backslashes.".into(),
+        format!(" {}", identity_text(&report.summary)),
+    ];
+    let mut proposed = prompt.clone();
+    proposed.set_confirm(true);
+    if proposed.resolve_interactive() == EvictionDecision::RefusedCriticalProcess {
+        rows.push(" Critical OS process present; the entire eviction is refused.".into());
+    }
+    let eligible = if proposed.resolve_interactive() == EvictionDecision::ConfirmedEvict {
+        prompt.evictable_occupants()
+    } else {
+        Vec::new()
+    };
+    for occupant in &report.occupants {
+        let label = match occupant.kind {
+            PmcOccupantKind::CompetingProcess => format!(
+                " Process {} (PID {})",
+                identity_text(&occupant.name),
+                occupant
+                    .pid
+                    .map_or_else(|| "unknown".to_string(), |pid| pid.to_string())
+            ),
+            PmcOccupantKind::EtwPmcSession => format!(
+                " ETW session {}",
+                occupant
+                    .session_name
+                    .as_deref()
+                    .map_or_else(|| "(missing identity)".into(), identity_text)
+            ),
+            PmcOccupantKind::UnknownProtectedHolder => {
+                format!(
+                    " Unknown/protected holder: {}",
+                    identity_text(&occupant.name)
+                )
+            }
+        };
+        let is_eligible = eligible.contains(&occupant);
+        rows.push(format!(
+            "{label} [{}]",
+            if is_eligible { "eligible" } else { "refused" }
+        ));
+        if occupant.kind != PmcOccupantKind::CompetingProcess {
+            if let Some(pid) = occupant.pid {
+                rows.push(format!("   PID: {pid}"));
+            }
+            if occupant.kind == PmcOccupantKind::EtwPmcSession {
+                rows.push(format!("   Name: {}", identity_text(&occupant.name)));
+            }
+        }
+        if let Some(path) = &occupant.path {
+            rows.push(format!("   Path: {}", identity_text(path)));
+        } else if occupant.kind == PmcOccupantKind::CompetingProcess {
+            rows.push("   Path: unavailable".into());
+        }
+        if occupant.kind != PmcOccupantKind::EtwPmcSession {
+            if let Some(session) = &occupant.session_name {
+                rows.push(format!("   Session: {}", identity_text(session)));
+            }
+        }
+        if let Some(reason) = &occupant.refusal_reason {
+            rows.push(format!("   {}", identity_text(reason)));
+        }
+        if is_eligible {
+            rows.push(match occupant.kind {
+                PmcOccupantKind::CompetingProcess => {
+                    "   Method: terminate exact process (TerminateProcess).".into()
+                }
+                PmcOccupantKind::EtwPmcSession => {
+                    "   Method: stop exact ETW session (ControlTraceW).".into()
+                }
+                PmcOccupantKind::UnknownProtectedHolder => "   Method: none.".into(),
+            });
+        } else {
+            rows.push("   Method: none (refused).".into());
+        }
+    }
+    if report.occupants.is_empty() {
+        rows.push(" No identified occupants; eviction refused.".into());
+    }
+    rows.push(format!(" {}", identity_text(&report.remediation)));
+    rows
+}
+
+fn eviction_page(app: &App, popup: Rect) -> (Vec<Line<'static>>, usize, bool) {
+    let width = usize::from(popup.width.saturating_sub(2));
+    let height = usize::from(popup.height.saturating_sub(2));
+    if width < 46 || height < 7 {
+        return (
+            vec![
+                Line::from(" PMC locked; enlarge terminal."),
+                Line::from(" R Retry | W No-PMU | Esc"),
+            ],
+            0,
+            false,
+        );
+    }
+    let Some(prompt) = &app.eviction_prompt else {
+        return (
+            vec![Line::from(" No contention report. Esc to close.")],
+            0,
+            false,
+        );
+    };
+    let mut details = Vec::new();
+    for line in eviction_details(app) {
+        // All detail lines are ASCII; do not truncate even very long identities.
+        for chunk in line.as_bytes().chunks(width) {
+            details.push(Line::from(String::from_utf8_lossy(chunk).into_owned()));
+        }
+    }
+    let capacity = height - 5;
+    let count = details.len().div_ceil(capacity).max(1);
+    let page = app.eviction_page.min(count - 1);
+    let seen = app
+        .eviction_seen_pages
+        .max(if page == app.eviction_seen_pages {
+            page + 1
+        } else {
+            0
+        });
     let mut rows = vec![Line::from(Span::styled(
         " Hardware PMCs are locked.",
         Theme::red(),
     ))];
-    let Some(prompt) = &app.eviction_prompt else {
-        rows.push(Line::from(" No contention report. Esc to close."));
-        return rows;
-    };
-    let report = prompt.report();
     let selected = prompt.selected_confirm();
     rows.push(Line::from(vec![
         Span::styled(
@@ -1355,48 +1563,19 @@ fn eviction_lines(app: &App) -> Vec<Line<'static>> {
             },
         ),
     ]));
-    rows.push(Line::from(Span::styled(
-        " ←/→ or Tab select | Enter accept | N/Esc cancel",
-        Theme::dim(),
-    )));
-    rows.push(Line::from(" Eviction execution is unavailable in this UI."));
-    rows.push(Line::from(format!(" {}", report.summary)));
-    let eligible = prompt.evictable_occupants();
-    for occupant in &report.occupants {
-        let label = match occupant.kind {
-            PmcOccupantKind::CompetingProcess => format!(
-                " Process {} (PID {})",
-                occupant.name,
-                occupant
-                    .pid
-                    .map_or_else(|| "unknown".to_string(), |pid| pid.to_string())
-            ),
-            PmcOccupantKind::EtwPmcSession => format!(
-                " ETW session {}",
-                occupant.session_name.as_deref().unwrap_or(&occupant.name)
-            ),
-            PmcOccupantKind::UnknownProtectedHolder => {
-                format!(" Unknown/protected holder: {}", occupant.name)
-            }
-        };
-        let eligibility = if eligible.contains(&occupant) {
-            "eligible"
-        } else {
-            "refused"
-        };
-        rows.push(Line::from(format!("{label} [{eligibility}]")));
-        if let Some(path) = &occupant.path {
-            rows.push(Line::from(format!("   Path: {path}")));
-        }
-        if let Some(reason) = &occupant.refusal_reason {
-            rows.push(Line::from(format!("   {reason}")));
-        }
-    }
-    if report.occupants.is_empty() {
-        rows.push(Line::from(" No identified occupants; eviction refused."));
-    }
-    rows.push(Line::from(format!(" {}", report.remediation)));
-    rows
+    rows.push(Line::from(" Y/Tab select | Enter accept | N/Esc cancel"));
+    rows.push(Line::from(" R Retry (no eviction) | W No-PMU"));
+    let status = if !app.eviction_available || app.no_pmu {
+        "Eviction unavailable; retry first."
+    } else if seen < count {
+        "Review every page before Yes."
+    } else {
+        "All details displayed."
+    };
+    // Keep the page indicator and review status visible within the narrowest accepted width.
+    rows.push(Line::from(format!(" {}/{} ↑↓ | {status}", page + 1, count)));
+    rows.extend(details.into_iter().skip(page * capacity).take(capacity));
+    (rows, count, true)
 }
 
 #[cfg(test)]
@@ -1441,13 +1620,31 @@ mod help_eviction_tests {
     }
 
     fn contention(app: &mut App, occupants: Vec<PmcOccupant>) {
-        app.apply_worker_event(WorkerEvent::Contention(PmcContentionReport {
-            detected: true,
-            occupants,
-            summary: "Another collector owns the hardware PMCs".into(),
-            remediation: "Close the competing collector before retrying.".into(),
-        }));
+        app.apply_worker_event(WorkerEvent::Contention {
+            generation: app.pmc_generation + 1,
+            report: PmcContentionReport {
+                detected: true,
+                occupants,
+                summary: "Another collector owns the hardware PMCs".into(),
+                remediation: "Close the competing collector before retrying.".into(),
+            },
+        });
         press(app, KeyCode::Char('u'));
+    }
+
+    fn render_eviction(app: &mut App, width: u16, height: u16) -> String {
+        let area = Rect::new(0, 0, width, height);
+        prepare_eviction_view(area, app);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), app))
+            .unwrap();
+        note_eviction_rendered(area, app);
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn process(name: &str, pid: u32) -> PmcOccupant {
@@ -1544,37 +1741,66 @@ mod help_eviction_tests {
                 ),
             ],
         );
-        let warning = buffer(&app);
+        let warning = render_eviction(&mut app, 120, 24);
         assert!(warning.contains("[No / Cancel]"));
         assert!(warning.contains("Process collector.exe (PID 4123) [eligible]"));
         assert!(warning.contains("ETW session SHS-session-123 [eligible]"));
-        assert!(warning.contains("Eviction execution is unavailable"));
+        assert!(warning.contains("TerminateProcess"));
+        assert!(warning.contains("ControlTraceW"));
+        assert!(warning.contains("lose its unsaved work"));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.open_modal, None);
         assert!(app.contention.is_some());
         assert!(app.eviction_prompt.as_ref().unwrap().is_default_no());
 
         press(&mut app, KeyCode::Char('u'));
+        render_eviction(&mut app, 120, 24);
         press(&mut app, KeyCode::Right);
         assert!(app.eviction_prompt.as_ref().unwrap().selected_confirm());
-        assert!(buffer(&app).contains("[Yes / Evict]"));
-        press(&mut app, KeyCode::Enter);
+        assert!(render_eviction(&mut app, 120, 24).contains("[Yes / Evict]"));
+        let generation = app.pmc_generation;
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(&cmds[..], [WorkerCommand::ConfirmPmcEviction { generation: g, prompt }]
+            if *g == generation && prompt.selected_confirm() && Some(prompt.report()) == app.contention.as_ref())
+        );
         assert_eq!(app.open_modal, None);
         assert!(app.contention.is_some());
         assert!(app.eviction_prompt.as_ref().unwrap().is_default_no());
-        assert!(app
-            .status_message
-            .as_deref()
-            .unwrap()
-            .contains("unavailable"));
+        assert!(app.eviction_pending);
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.open_modal, None);
+        app.apply_worker_event(WorkerEvent::PmcRecovery {
+            generation: generation + 1,
+            acquired: false,
+            message: "Recovery failed".into(),
+        });
+        assert!(app.contention.is_some());
+        assert!(!app.eviction_pending);
+        assert!(!app.eviction_available);
+        app.apply_worker_event(WorkerEvent::PmcRecovery {
+            generation,
+            acquired: true,
+            message: "Stale success".into(),
+        });
+        assert!(app.contention.is_some());
+        app.apply_worker_event(WorkerEvent::PmcRecovery {
+            generation: generation + 1,
+            acquired: true,
+            message: "Hardware sample acquired".into(),
+        });
+        assert!(app.contention.is_none());
     }
 
     #[test]
     fn eviction_refuses_critical_and_unknown_occupants_and_cancels_selection() {
         let mut app = app();
         contention(&mut app, vec![process("winlogon.exe", 55)]);
-        assert!(buffer(&app).contains("Process winlogon.exe (PID 55) [refused]"));
+        assert!(
+            render_eviction(&mut app, 120, 24).contains("Process winlogon.exe (PID 55) [refused]")
+        );
         press(&mut app, KeyCode::Char('y'));
+        render_eviction(&mut app, 120, 24);
         press(&mut app, KeyCode::Enter);
         assert!(app
             .status_message
@@ -1592,19 +1818,87 @@ mod help_eviction_tests {
                 None,
             )],
         );
+        render_eviction(&mut app, 120, 24);
         press(&mut app, KeyCode::Char('y'));
         assert!(app.eviction_prompt.as_ref().unwrap().selected_confirm());
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.open_modal, None);
         assert!(app.eviction_prompt.as_ref().unwrap().is_default_no());
         press(&mut app, KeyCode::Char('u'));
+        render_eviction(&mut app, 120, 24);
         press(&mut app, KeyCode::Char('y'));
+        render_eviction(&mut app, 120, 24);
         press(&mut app, KeyCode::Enter);
         assert!(app
             .status_message
             .as_deref()
             .unwrap()
             .contains("no safely identified"));
+        assert!(app.contention.is_some());
+    }
+
+    #[test]
+    fn eviction_requires_rendering_all_pages_and_new_warning_after_resize_or_replacement() {
+        let mut app = app();
+        contention(
+            &mut app,
+            (1..=12)
+                .map(|pid| process(&format!("collector-{pid}.exe"), pid))
+                .collect(),
+        );
+        render_eviction(&mut app, 80, 14);
+        press(&mut app, KeyCode::Char('y'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.open_modal, Some(ModalKind::PmcContention));
+        assert!(!app.eviction_confirm_visible);
+        render_eviction(&mut app, 80, 14);
+        let mut pages = Vec::new();
+        let (_, count, _) = eviction_page(&app, centered_rect(90, 90, Rect::new(0, 0, 80, 14)));
+        assert!(count > 1);
+        for _ in 1..count {
+            press(&mut app, KeyCode::Down);
+            pages.push(render_eviction(&mut app, 80, 14));
+        }
+        assert!(pages.iter().any(|page| page.contains("collector-12.exe")));
+        assert!(app.eviction_confirm_visible);
+        render_eviction(&mut app, 70, 14);
+        assert!(!app.eviction_confirm_visible);
+        assert!(app.eviction_prompt.as_ref().unwrap().is_default_no());
+        press(&mut app, KeyCode::Char('y'));
+        contention(&mut app, vec![process("new-collector.exe", 99)]);
+        assert!(app.eviction_prompt.as_ref().unwrap().is_default_no());
+        assert!(!app.eviction_confirm_visible);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.open_modal, None);
+        assert!(!app.eviction_pending);
+    }
+
+    #[test]
+    fn eviction_retry_and_no_pmu_emit_only_safe_commands() {
+        let mut app = app();
+        contention(&mut app, Vec::new());
+        let generation = app.pmc_generation;
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert_eq!(cmds, vec![WorkerCommand::RetryPmc { generation }]);
+        assert!(app.eviction_pending);
+        app.apply_worker_event(WorkerEvent::PmcRetrying {
+            generation: generation + 1,
+        });
+        assert!(app.eviction_pending);
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.open_modal, None);
+        app.apply_worker_event(WorkerEvent::PmcRecovery {
+            generation: generation + 1,
+            acquired: false,
+            message: "Retry failed".into(),
+        });
+        press(&mut app, KeyCode::Char('u'));
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert!(matches!(
+            &cmds[..],
+            [WorkerCommand::ApplyPacks { no_pmu: true, .. }]
+        ));
+        assert!(app.no_pmu);
         assert!(app.contention.is_some());
     }
 }
