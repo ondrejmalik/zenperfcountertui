@@ -1,6 +1,6 @@
 //! Interactive modal overlays stub renderer & key handler (full interactive flows in `#94`).
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::Rect,
     style::Style,
@@ -11,9 +11,211 @@ use ratatui::{
 use zen2top_platform::core::packs::{pack_core_pmcs, MetricPack, PresetId};
 
 use super::{
-    app::{App, ModalKind, TargetState, WorkerCommand},
+    app::{App, ModalKind, ProcessEntry, TargetState, WorkerCommand},
     chrome::{centered_rect, Theme},
 };
+
+fn fuzzy_match(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    let mut text = text.chars();
+    query.chars().all(|needle| text.any(|ch| ch == needle))
+}
+
+fn process_filter(app: &App) -> &str {
+    app.filter_text
+        .strip_prefix('/')
+        .unwrap_or(&app.filter_text)
+}
+
+fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
+    let query = process_filter(app).trim().to_lowercase();
+    app.processes
+        .iter()
+        .filter(|entry| {
+            query.is_empty()
+                || fuzzy_match(&entry.name, &query)
+                || fuzzy_match(&entry.pid.to_string(), &query)
+                || entry
+                    .exe_path
+                    .as_deref()
+                    .is_some_and(|path| fuzzy_match(path, &query))
+        })
+        .collect()
+}
+
+fn process_selection(app: &App, count: usize) -> usize {
+    app.selected_row.min(count.saturating_sub(1))
+}
+
+fn process_name_key(entry: &ProcessEntry) -> (String, u32) {
+    (entry.name.to_lowercase(), entry.pid)
+}
+
+fn process_sorted_by_pid(app: &App) -> bool {
+    app.processes.is_sorted_by_key(|entry| entry.pid)
+        && !app.processes.is_sorted_by_key(process_name_key)
+}
+
+fn handle_process_picker(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
+    // The leading slash indicates active text entry; the retained query is
+    // still applied after leaving text entry. App opens the picker with row 0.
+    let editing = app.filter_text.starts_with('/');
+    match key.code {
+        KeyCode::Esc => {
+            detach_process_picker(app, cmds);
+        }
+        KeyCode::Char('/') => {
+            if editing {
+                app.filter_text.remove(0);
+            } else {
+                app.filter_text.insert(0, '/');
+            }
+        }
+        KeyCode::Backspace if editing => {
+            if app.filter_text.len() > 1 {
+                app.filter_text.pop();
+                app.selected_row = 0;
+            }
+        }
+        KeyCode::Down | KeyCode::Up | KeyCode::Home | KeyCode::End => {
+            let count = filtered_processes(app).len();
+            let selected = process_selection(app, count);
+            app.selected_row = match key.code {
+                KeyCode::Down => selected.saturating_add(1).min(count.saturating_sub(1)),
+                KeyCode::Up => selected.saturating_sub(1),
+                KeyCode::Home => 0,
+                KeyCode::End => count.saturating_sub(1),
+                _ => unreachable!(),
+            };
+        }
+        KeyCode::Enter => {
+            let rows = filtered_processes(app);
+            if let Some(entry) = rows.get(process_selection(app, rows.len())) {
+                let cmd = WorkerCommand::AttachPid {
+                    pid: entry.pid,
+                    name: entry.name.clone(),
+                };
+                app.open_modal = None;
+                app.filter_text.clear();
+                app.selected_row = 0;
+                // Only TargetChanged from the background worker confirms attachment.
+                cmds.push(cmd);
+            }
+        }
+        KeyCode::Char(ch)
+            if editing
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && !ch.is_control() =>
+        {
+            app.filter_text.push(ch);
+            app.selected_row = 0;
+        }
+        KeyCode::Char('j') if !editing => {
+            let count = filtered_processes(app).len();
+            app.selected_row = process_selection(app, count)
+                .saturating_add(1)
+                .min(count.saturating_sub(1));
+        }
+        KeyCode::Char('k') if !editing => {
+            app.selected_row =
+                process_selection(app, filtered_processes(app).len()).saturating_sub(1);
+        }
+        KeyCode::Char('s') if !editing => {
+            let rows = filtered_processes(app);
+            let pid = rows
+                .get(process_selection(app, rows.len()))
+                .map(|entry| entry.pid);
+            if process_sorted_by_pid(app) {
+                app.processes.sort_by_key(process_name_key);
+            } else {
+                app.processes.sort_by_key(|entry| entry.pid);
+            }
+            app.selected_row = filtered_processes(app)
+                .iter()
+                .position(|entry| Some(entry.pid) == pid)
+                .unwrap_or(0);
+        }
+        KeyCode::Char('d') if !editing => detach_process_picker(app, cmds),
+        _ => return false,
+    }
+    true
+}
+
+fn detach_process_picker(app: &mut App, cmds: &mut Vec<WorkerCommand>) {
+    app.target = TargetState::SystemWide;
+    app.affinity_mask = None;
+    app.status_message = Some("Detached -> SYSTEM-WIDE".to_string());
+    app.open_modal = None;
+    app.filter_text.clear();
+    app.selected_row = 0;
+    cmds.push(WorkerCommand::DetachTarget);
+}
+
+fn render_process_picker(app: &App, popup: Rect) -> Vec<Line<'static>> {
+    let entries = filtered_processes(app);
+    let selected = process_selection(app, entries.len());
+    let editing = app.filter_text.starts_with('/');
+    let sort = if process_sorted_by_pid(app) {
+        "PID"
+    } else {
+        "Name"
+    };
+    let mut rows = vec![Line::from(Span::styled(
+        format!(
+            " {}{}  Sort: {sort}  {}/{}",
+            if editing { "/" } else { "Filter: " },
+            process_filter(app),
+            entries.get(selected).map_or(0, |_| selected + 1),
+            entries.len()
+        ),
+        Theme::bright(),
+    ))];
+    let inner_height = usize::from(popup.height.saturating_sub(2));
+    if inner_height >= 3 {
+        rows.push(Line::from(Span::styled(
+            if editing {
+                " / Finish filter │ ↑↓ Select │ Enter Attach │ Esc Detach"
+            } else {
+                " / Filter │ s Sort │ ↑↓ Select │ Enter Attach │ d/Esc Detach"
+            },
+            Theme::dim(),
+        )));
+    }
+    let capacity = inner_height.saturating_sub(rows.len());
+    if entries.is_empty() {
+        rows.push(Line::from(Span::styled(
+            if app.processes.is_empty() {
+                " No process snapshot entries available."
+            } else {
+                " No matching processes."
+            },
+            Theme::dim(),
+        )));
+    } else {
+        // Keep the same clamped selection visible at any popup height.
+        let start = selected.saturating_sub(capacity.saturating_sub(1));
+        for (idx, entry) in entries.iter().enumerate().skip(start).take(capacity) {
+            let marker = if idx == selected { ">" } else { " " };
+            let style = if idx == selected {
+                Theme::selected()
+            } else {
+                Theme::fg_style()
+            };
+            rows.push(Line::from(Span::styled(
+                format!(
+                    "{marker} {:>6}  {:<28} {}",
+                    entry.pid,
+                    entry.name,
+                    entry.exe_path.as_deref().unwrap_or("")
+                ),
+                style,
+            )));
+        }
+    }
+    rows
+}
 
 pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
     let Some(modal) = app.open_modal else {
@@ -21,45 +223,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
     };
 
     match modal {
-        ModalKind::ProcessPicker => match key.code {
-            KeyCode::Esc => {
-                app.open_modal = None;
-                app.filter_text.clear();
-                true
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !app.processes.is_empty() {
-                    app.selected_row = (app.selected_row + 1).min(app.processes.len() - 1);
-                }
-                true
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.selected_row = app.selected_row.saturating_sub(1);
-                true
-            }
-            KeyCode::Char('d') => {
-                app.target = TargetState::SystemWide;
-                app.affinity_mask = None;
-                app.open_modal = None;
-                cmds.push(WorkerCommand::DetachTarget);
-                true
-            }
-            KeyCode::Enter => {
-                if let Some(proc_entry) = app.processes.get(app.selected_row).cloned() {
-                    app.target = TargetState::Attached {
-                        pid: proc_entry.pid,
-                        name: proc_entry.name.clone(),
-                    };
-                    app.open_modal = None;
-                    cmds.push(WorkerCommand::AttachPid {
-                        pid: proc_entry.pid,
-                        name: proc_entry.name,
-                    });
-                }
-                true
-            }
-            _ => false,
-        },
+        ModalKind::ProcessPicker => handle_process_picker(app, key, cmds),
         ModalKind::PackPicker => handle_pack_key(app, key, cmds),
         ModalKind::Baseline => match key.code {
             KeyCode::Esc | KeyCode::Char('b') => {
@@ -267,38 +431,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Clear, popup);
 
     let (title, lines) = match modal {
-        ModalKind::ProcessPicker => {
-            let mut rows = vec![Line::from(Span::styled(
-                format!(
-                    " Filter: /{}   Enter Attach │ d System-Wide │ Esc Close",
-                    app.filter_text
-                ),
-                Theme::dim(),
-            ))];
-            if app.processes.is_empty() {
-                rows.push(Line::from(Span::styled(
-                    " Loading Win32 Toolhelp32 process snapshot...",
-                    Theme::dim(),
-                )));
-            } else {
-                for (idx, proc_entry) in app.processes.iter().take(12).enumerate() {
-                    let style = if idx == app.selected_row {
-                        Theme::selected()
-                    } else {
-                        Theme::fg_style()
-                    };
-                    let path_hint = proc_entry.exe_path.as_deref().unwrap_or("");
-                    rows.push(Line::from(Span::styled(
-                        format!(
-                            " {:>6}  {:<28} {}",
-                            proc_entry.pid, proc_entry.name, path_hint
-                        ),
-                        style,
-                    )));
-                }
-            }
-            (" Attach Process (Toolhelp32) ", rows)
-        }
+        ModalKind::ProcessPicker => (
+            " Attach Process (Toolhelp32) ",
+            render_process_picker(app, popup),
+        ),
         ModalKind::PackPicker => (" Metric Pack Picker ", pack_picker_lines(app, popup.height)),
         ModalKind::Baseline => (
             " Baseline & Sampler Controls ",
@@ -471,5 +607,164 @@ mod pack_picker_tests {
         assert!(screen(&app).contains("Micro-Arch"));
         key(&mut app, KeyCode::Home);
         assert!(screen(&app).contains("D-Cache L3/DRAM Demand"));
+    }
+}
+
+#[cfg(test)]
+mod process_picker_tests {
+    use super::*;
+    use crate::ui::app::{AppInit, WorkerEvent};
+    use ratatui::{backend::TestBackend, Terminal};
+    use zen2top_platform::core::{config::Zen2Config, packs::PresetId};
+
+    fn picker(entries: Vec<ProcessEntry>) -> App {
+        let mut app = App::new(AppInit {
+            config: Zen2Config::default(),
+            enabled_packs: PresetId::Full.packs().to_vec(),
+            no_pmu: false,
+            interval_sec: 1,
+            target: TargetState::SystemWide,
+            logical_cpus: Some(12),
+            active_baseline: None,
+        });
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)),
+            vec![WorkerCommand::RefreshProcesses]
+        );
+        app.apply_worker_event(WorkerEvent::Processes(entries));
+        app
+    }
+
+    fn entry(pid: u32, name: &str, path: Option<&str>) -> ProcessEntry {
+        ProcessEntry {
+            pid,
+            name: name.into(),
+            exe_path: path.map(str::to_owned),
+        }
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> Vec<WorkerCommand> {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn screen(app: &App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn fuzzy_filter_and_attach_use_the_same_sorted_visible_rows() {
+        let mut app = picker(vec![
+            entry(400, "chrome.exe", None),
+            entry(88, "game.exe", Some(r"C:\\Games\\game.exe")),
+            entry(17, "game.exe", Some(r"D:\\Games\\game.exe")),
+            entry(1, "service.exe", None),
+        ]);
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "GmE".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('s'));
+        let lines = screen(&app, 120, 24);
+        assert!(!lines.iter().any(|line| line.contains("chrome.exe")));
+        assert!(!lines.iter().any(|line| line.contains("service.exe")));
+        let row_17 = lines
+            .iter()
+            .position(|line| line.contains("17  game.exe"))
+            .unwrap();
+        let row_88 = lines
+            .iter()
+            .position(|line| line.contains("88  game.exe"))
+            .unwrap();
+        assert!(row_17 < row_88);
+        assert!(
+            lines[row_88].contains('>'),
+            "sorting preserves PID selection"
+        );
+        press(&mut app, KeyCode::Up);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            vec![WorkerCommand::AttachPid {
+                pid: 17,
+                name: "game.exe".into(),
+            }]
+        );
+        assert_eq!(
+            app.target,
+            TargetState::SystemWide,
+            "await worker confirmation"
+        );
+        assert!(app.open_modal.is_none());
+    }
+
+    #[test]
+    fn selected_row_scrolls_with_actual_popup_height() {
+        let mut app = picker(
+            (1..=24)
+                .map(|pid| entry(pid, &format!("proc-{pid:02}.exe"), None))
+                .collect(),
+        );
+        press(&mut app, KeyCode::End);
+        let lines = screen(&app, 76, 12);
+        assert!(lines
+            .iter()
+            .any(|line| line.contains(">     24  proc-24.exe")));
+        assert!(!lines.iter().any(|line| line.contains("proc-01.exe")));
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            vec![WorkerCommand::AttachPid {
+                pid: 24,
+                name: "proc-24.exe".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn empty_filter_never_attaches_and_backspace_edits_literal_hotkeys() {
+        let mut app = picker(vec![entry(9, "disk.exe", None)]);
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "diskz".chars() {
+            assert!(press(&mut app, KeyCode::Char(ch)).is_empty());
+        }
+        assert!(screen(&app, 90, 20)
+            .iter()
+            .any(|line| line.contains("No matching processes")));
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
+        assert_eq!(app.open_modal, Some(ModalKind::ProcessPicker));
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            vec![WorkerCommand::AttachPid {
+                pid: 9,
+                name: "disk.exe".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn both_detach_keys_clear_filter_target_and_affinity() {
+        for code in [KeyCode::Char('d'), KeyCode::Esc] {
+            let mut app = picker(vec![entry(2, "game.exe", None)]);
+            app.target = TargetState::Attached {
+                pid: 2,
+                name: "game.exe".into(),
+            };
+            app.affinity_mask = Some(3);
+            press(&mut app, KeyCode::Char('/'));
+            press(&mut app, KeyCode::Char('g'));
+            press(&mut app, KeyCode::Char('/'));
+            assert_eq!(press(&mut app, code), vec![WorkerCommand::DetachTarget]);
+            assert_eq!(app.target, TargetState::SystemWide);
+            assert!(app.affinity_mask.is_none());
+            assert!(app.filter_text.is_empty());
+            assert!(app.open_modal.is_none());
+        }
     }
 }
