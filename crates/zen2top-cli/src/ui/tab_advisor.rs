@@ -9,12 +9,12 @@ use ratatui::{
     Frame,
 };
 use zen2top_platform::core::diagnostics::{
-    Confidence, DiagnosticReport, EstGain, Finding, Severity,
+    ActionScope, Confidence, DiagnosticReport, EstGain, Finding, Severity,
 };
 
 use super::{
     app::{App, Tab, WorkerCommand},
-    chrome::{render_h_rule, Theme},
+    chrome::{format_plan_top_bar_label, render_h_rule, Theme},
 };
 
 fn report_available(report: &DiagnosticReport) -> bool {
@@ -171,8 +171,32 @@ fn severity(severity: Severity) -> (&'static str, Style) {
     match severity {
         Severity::Hi => ("HI", Theme::red()),
         Severity::Md => ("MD", Theme::yellow()),
-        Severity::Lo => ("LO", Theme::fg_style()),
+        Severity::Lo => ("LO", Theme::cyan()),
         Severity::Info => ("INFO", Theme::dim()),
+    }
+}
+
+fn scope_style(scope: ActionScope) -> Style {
+    match scope {
+        ActionScope::OsTui | ActionScope::OsHw => Theme::cyan(),
+        ActionScope::HwBios | ActionScope::HwCode => Theme::yellow(),
+        ActionScope::CodeBuild | ActionScope::CodeOs => Style::default().fg(Theme::MAGENTA),
+    }
+}
+
+fn verdict_style(report: &DiagnosticReport, available: bool) -> Style {
+    if !available {
+        return Theme::dim();
+    }
+    if report.findings.is_empty()
+        || report.verdict_id.contains("healthy")
+        || report.verdict_id.contains("core_exec")
+    {
+        Theme::green()
+    } else if report.findings.iter().any(|f| f.severity == Severity::Hi) {
+        Theme::red()
+    } else {
+        Theme::yellow()
     }
 }
 
@@ -180,19 +204,38 @@ fn finding_row<'a>(finding: &'a Finding, proof: &str, selected: bool) -> Line<'a
     let (level, color) = severity(finding.severity);
     let marker = if selected { " > " } else { "   " };
     let primary = if finding.is_primary_anchor { ">> " } else { "" };
+    if selected {
+        let mut text = format!(
+            "{marker}{level:<4} {} {primary}{}",
+            finding.scope.label(),
+            finding.title
+        );
+        if !finding.key_metric.is_empty() && !proof.contains(&finding.key_metric) {
+            text.push_str(&format!(" — {}", finding.key_metric));
+        }
+        return Line::from(Span::styled(text, Theme::selected()));
+    }
     let mut spans = vec![
-        Span::raw(marker),
+        Span::styled(marker, Theme::dim()),
         Span::styled(format!("{level:<4} "), color),
-        Span::raw(finding.scope.label()),
-        Span::raw(format!(" {primary}{}", finding.title)),
+        Span::styled(finding.scope.label(), scope_style(finding.scope)),
+        Span::styled(
+            format!(" {primary}{}", finding.title),
+            if finding.is_primary_anchor {
+                Theme::bright()
+            } else {
+                Theme::fg_style()
+            },
+        ),
     ];
     // The primary winning evidence is already above the list.
     if !finding.key_metric.is_empty() && !proof.contains(&finding.key_metric) {
-        spans.push(Span::raw(format!(" — {}", finding.key_metric)));
+        spans.push(Span::styled(
+            format!(" — {}", finding.key_metric),
+            Theme::dim(),
+        ));
     }
-    let style = if selected {
-        Theme::selected()
-    } else if finding.is_primary_anchor {
+    let style = if finding.is_primary_anchor {
         Theme::row_hi()
     } else {
         Theme::fg_style()
@@ -227,8 +270,16 @@ fn finding_details<'a>(finding: &'a Finding, proof: &str) -> Vec<Line<'a>> {
         },
     );
     let mut lines = vec![
-        labelled(" Confidence: ", format!("{confidence}  │  {jump}")),
-        labelled(" Est. Gain: ", gain),
+        Line::from(vec![
+            Span::styled(" Confidence: ", Theme::dim()),
+            Span::styled(confidence, Theme::bright()),
+            Span::styled("  │  ", Theme::muted()),
+            Span::styled(jump, Theme::cyan()),
+        ]),
+        Line::from(vec![
+            Span::styled(" Est. Gain: ", Theme::dim()),
+            Span::styled(gain, Theme::green()),
+        ]),
         labelled(
             " Why: ",
             if finding.why == proof {
@@ -237,7 +288,10 @@ fn finding_details<'a>(finding: &'a Finding, proof: &str) -> Vec<Line<'a>> {
                 finding.why.as_str()
             },
         ),
-        labelled(" Action: ", finding.action.as_str()),
+        Line::from(vec![
+            Span::styled(" Action: ", Theme::dim()),
+            Span::styled(finding.action.as_str(), Theme::fg_style()),
+        ]),
         labelled(" Cascade: ", finding.cascade.as_str()),
     ];
     if let Some(note) = &finding.profiler_note {
@@ -258,9 +312,12 @@ fn healthy_line(report: &DiagnosticReport) -> Line<'_> {
         if idx != 0 {
             spans.push(Span::styled("  │  ", Theme::dim()));
         }
-        spans.push(Span::raw(check.label.as_str()));
+        spans.push(Span::styled(check.label.as_str(), Theme::green()));
         if !check.observed_summary.is_empty() {
-            spans.push(Span::raw(format!(" ({})", check.observed_summary)));
+            spans.push(Span::styled(
+                format!(" ({})", check.observed_summary),
+                Theme::dim(),
+            ));
         }
     }
     Line::from(spans)
@@ -293,12 +350,23 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         )
     };
 
-    let header = Line::from(vec![
-        Span::styled(" Advisor", Theme::bright()),
-        Span::styled(" │ ", Theme::muted()),
-        Span::styled(verdict, Theme::bright()),
-    ]);
-    draw_lines(frame, take_rows(&mut area, 1), vec![header]);
+    let plan_label = format_plan_top_bar_label(app.pack_plan.as_ref(), app.no_pmu);
+    let mut header_spans = vec![
+        Span::styled(" PRIMARY VERDICT: ", Theme::dim()),
+        Span::styled(verdict, verdict_style(report, available)),
+    ];
+    if area.width >= 60 {
+        header_spans.push(Span::styled("  │  ", Theme::muted()));
+        header_spans.push(Span::styled(
+            format!("{} samples │ {plan_label}", app.snapshot.pmu_sample_count),
+            Theme::dim(),
+        ));
+    }
+    draw_lines(
+        frame,
+        take_rows(&mut area, 1),
+        vec![Line::from(header_spans)],
+    );
     let proof_lines = wrap_line(labelled(" Proof: ", proof.as_str()), area.width);
     // Reserve room for a selected finding even when the proof wraps in a short terminal.
     let proof_limit = if available && !report.findings.is_empty() && area.height > 1 {
@@ -351,11 +419,24 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
                 .flat_map(|line| wrap_line(line, area.width))
                 .collect();
             let detail_rows = details.len();
+            let show_header = finding_height >= 8 && area.width >= 50;
+            let header_h: u16 = u16::from(show_header);
+            let usable_height = finding_height.saturating_sub(header_h);
             // Always retain one visible finding row, and reserve the rest for its explanation.
-            let list_rows = finding_height
+            let list_rows = usable_height
                 .saturating_sub(detail_rows.min(usize::from(u16::MAX)) as u16)
                 .max(1)
                 .min(report.findings.len().min(usize::from(u16::MAX)) as u16);
+            if show_header {
+                draw_lines(
+                    frame,
+                    take_rows(&mut area, 1),
+                    vec![Line::styled(
+                        "   SEV  SCOPE         FINDING & METRIC",
+                        Theme::dim(),
+                    )],
+                );
+            }
             let list_len = usize::from(list_rows);
             let start = selected
                 .saturating_sub(list_len - 1)
@@ -379,7 +460,11 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
                     .map(|(idx, finding)| finding_row(finding, &proof, idx + start == selected)),
             );
             draw_lines(frame, take_rows(&mut area, list_rows), rows);
-            let detail_height = finding_height - list_rows;
+            let mut detail_height = usable_height - list_rows;
+            if detail_height >= 7 {
+                render_h_rule(frame, take_rows(&mut area, 1));
+                detail_height -= 1;
+            }
             let details = fit_rows(
                 details,
                 detail_height,

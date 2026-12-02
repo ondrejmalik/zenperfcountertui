@@ -16,7 +16,8 @@ use zen2top_platform::core::{
 
 use super::{
     app::{App, ModalKind, WorkerCommand},
-    chrome::{render_h_rule, Theme},
+    braille::{render_braille_plot, split_two_graphs, BraillePlot},
+    chrome::{format_delta_span, render_h_rule, Theme},
 };
 
 /// Identity of one UI attachment. The worker must also verify the retained
@@ -659,53 +660,113 @@ fn metric(value: Option<f64>, decimals: usize) -> String {
         .map_or_else(|| "N/A".into(), |v| format!("{v:.decimals$}"))
 }
 
-fn tlb_lines(app: &App) -> Vec<Line<'static>> {
+fn baseline_value(app: &App, metric_name: &str) -> Option<f64> {
+    app.snapshot
+        .baseline_diff
+        .as_ref()?
+        .deltas
+        .iter()
+        .find(|d| d.key == metric_name)
+        .map(|d| d.baseline)
+        .filter(|v| v.is_finite())
+}
+
+fn itlb_metrics(app: &App) -> (Option<f64>, Option<f64>) {
     let c = &app.snapshot.core_counters;
     let inst = observed(c, CounterId::Inst, c.inst);
-    let mut lines = Vec::new();
-    if app.has_pack(MetricPack::ItlbFull) {
-        let hit = observed(c, CounterId::L1ItlbHit, c.l1_itlb_hit);
-        let l2_hit = observed(c, CounterId::L1ItlbMissL2Hit, c.l1_itlb_miss_l2_hit);
-        let walk = observed(c, CounterId::L2ItlbMiss, c.l2_itlb_miss);
-        let mpki = walk
+    let hit = observed(c, CounterId::L1ItlbHit, c.l1_itlb_hit);
+    let l2_hit = observed(c, CounterId::L1ItlbMissL2Hit, c.l1_itlb_miss_l2_hit);
+    let walk = observed(c, CounterId::L2ItlbMiss, c.l2_itlb_miss);
+    let mpki = walk
+        .zip(inst)
+        .and_then(|(w, i)| checked_ratio(w, i))
+        .map(|r| r * 1000.0);
+    let miss_pct = hit
+        .zip(l2_hit)
+        .zip(walk)
+        .and_then(|((h, m), w)| checked_ratio(m + w, h + m + w))
+        .map(|r| r * 100.0);
+    (mpki, miss_pct)
+}
+
+fn dtlb_metrics(app: &App) -> (Option<f64>, Option<f64>) {
+    let c = &app.snapshot.core_counters;
+    let inst = observed(c, CounterId::Inst, c.inst);
+    let l2_hit = observed(c, CounterId::L1DtlbMissL2Hit, c.l1_dtlb_miss_l2_hit);
+    let walk = observed(c, CounterId::L2DtlbMiss, c.l2_dtlb_miss);
+    let to_mpki = |value: Option<f64>| {
+        value
             .zip(inst)
-            .and_then(|(w, i)| checked_ratio(w, i))
-            .map(|r| r * 1000.0);
-        let miss_pct = hit
-            .zip(l2_hit)
-            .zip(walk)
-            .and_then(|((h, m), w)| checked_ratio(m + w, h + m + w))
-            .map(|r| r * 100.0);
-        lines.push(Line::from(format!(
-            " iTLB L2 walks {} MPKI │ L1 miss {}%",
-            metric(mpki, 3),
-            metric(miss_pct, 2)
-        )));
+            .and_then(|(n, i)| checked_ratio(n, i))
+            .map(|r| r * 1000.0)
+    };
+    // No L1 dTLB access denominator exists in this pack. Report MPKI,
+    // never infer an L1 miss percentage from instruction count.
+    (to_mpki(walk), to_mpki(l2_hit))
+}
+
+fn build_itlb_plot<'a>(app: &'a App) -> BraillePlot<'a> {
+    let (mpki, miss_pct) = itlb_metrics(app);
+    let base = baseline_value(app, "l2_itlb_mpki");
+    let mut stats = vec![
+        Span::styled(format!("{} MPKI", metric(mpki, 3)), Theme::cyan()),
+        Span::styled(" │ ", Theme::muted()),
+        Span::styled(
+            format!("L1 miss {}%", metric(miss_pct, 2)),
+            Theme::fg_style(),
+        ),
+    ];
+    if let Some(avg) = app.history.l2_itlb_mpki.mean() {
+        stats.push(Span::styled(" │ ", Theme::muted()));
+        stats.push(Span::styled(format!("avg {avg:.3}"), Theme::dim()));
     }
-    if app.has_pack(MetricPack::DtlbFull) {
-        let l2_hit = observed(c, CounterId::L1DtlbMissL2Hit, c.l1_dtlb_miss_l2_hit);
-        let walk = observed(c, CounterId::L2DtlbMiss, c.l2_dtlb_miss);
-        let mpki = |value: Option<f64>| {
-            value
-                .zip(inst)
-                .and_then(|(n, i)| checked_ratio(n, i))
-                .map(|r| r * 1000.0)
-        };
-        // No L1 dTLB access denominator exists in this pack. Report MPKI,
-        // never infer an L1 miss percentage from instruction count.
-        lines.push(Line::from(format!(
-            " dTLB L2 walks {} MPKI │ L1 misses hitting L2 {} MPKI",
-            metric(mpki(walk), 3),
-            metric(mpki(l2_hit), 3)
-        )));
+    if base.is_some() {
+        stats.push(Span::styled(" ", Theme::bg()));
+        stats.push(format_delta_span(mpki, base, false));
     }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " Press m to enable iTLB / dTLB packs",
+    BraillePlot {
+        title: "iTLB L2 walks",
+        stats,
+        history: &app.history.l2_itlb_mpki,
+        enabled: !app.no_pmu,
+        color: Theme::CYAN,
+        min_val: Some(0.0),
+        min_span: 0.2,
+        baseline: base,
+        axis_decimals: Some(2),
+    }
+}
+
+fn build_dtlb_plot<'a>(app: &'a App) -> BraillePlot<'a> {
+    let (walk_mpki, l1_to_l2_mpki) = dtlb_metrics(app);
+    let base = baseline_value(app, "l2_dtlb_mpki");
+    let mut stats = vec![
+        Span::styled(format!("{} MPKI", metric(walk_mpki, 3)), Theme::fg_style()),
+        Span::styled(" │ ", Theme::muted()),
+        Span::styled(
+            format!("L1 misses hitting L2 {} MPKI", metric(l1_to_l2_mpki, 3)),
             Theme::dim(),
-        )));
+        ),
+    ];
+    if let Some(avg) = app.history.l2_dtlb_mpki.mean() {
+        stats.push(Span::styled(" │ ", Theme::muted()));
+        stats.push(Span::styled(format!("avg {avg:.3}"), Theme::dim()));
     }
-    lines
+    if base.is_some() {
+        stats.push(Span::styled(" ", Theme::bg()));
+        stats.push(format_delta_span(walk_mpki, base, false));
+    }
+    BraillePlot {
+        title: "dTLB L2 walks",
+        stats,
+        history: &app.history.l2_dtlb_mpki,
+        enabled: !app.no_pmu,
+        color: Theme::BLUE,
+        min_val: Some(0.0),
+        min_span: 0.5,
+        baseline: base,
+        axis_decimals: Some(2),
+    }
 }
 
 fn flag(value: Option<bool>) -> &'static str {
@@ -720,12 +781,22 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let mut lines = vec![Line::from(Span::styled(
-        " TLB & Large Pages",
-        Theme::bright(),
-    ))];
-    lines.extend(tlb_lines(app));
-    if app.target.is_attached() {
+
+    let has_itlb = app.has_pack(MetricPack::ItlbFull);
+    let has_dtlb = app.has_pack(MetricPack::DtlbFull);
+
+    // Top TLB Braille graph band (only active packs rendered; no disabled "--" walls).
+    let graph_h: u16 = if !has_itlb && !has_dtlb {
+        2
+    } else if area.height >= 18 {
+        ((area.height as u32 * 28) / 100).clamp(5, 9) as u16
+    } else if area.height >= 12 {
+        4
+    } else {
+        2
+    };
+
+    let backing_lines = if app.target.is_attached() {
         let win32 = &app.snapshot.win32_etw;
         let va = &win32.va_map;
         if win32
@@ -733,64 +804,136 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             .iter()
             .any(|m| m == "jit_exec_4k_mib")
         {
-            lines.push(Line::from(format!(
-                " Image backing: 2 MiB {:.1} MiB │ 4 KiB {:.1} MiB",
-                va.image_2m_mib, va.image_4k_mib
-            )));
-            lines.push(Line::from(format!(
-                " Private JIT backing: 2 MiB {:.1} MiB │ 4 KiB {:.1} MiB",
-                va.jit_2m_mib, va.jit_4k_mib
-            )));
+            vec![Line::from(vec![
+                Span::styled(" Image backing: ", Theme::dim()),
+                Span::styled(format!("2 MiB {:.1} MiB", va.image_2m_mib), Theme::cyan()),
+                Span::styled(" │ ", Theme::muted()),
+                Span::styled(
+                    format!("4 KiB {:.1} MiB", va.image_4k_mib),
+                    Theme::fg_style(),
+                ),
+                Span::styled("   Private JIT: ", Theme::dim()),
+                Span::styled(format!("2 MiB {:.1} MiB", va.jit_2m_mib), Theme::cyan()),
+                Span::styled(" │ ", Theme::muted()),
+                Span::styled(format!("4 KiB {:.1} MiB", va.jit_4k_mib), Theme::fg_style()),
+            ])]
         } else {
-            lines.push(Line::from(" Page backing not yet measured."));
+            vec![Line::styled(
+                " Page backing not yet measured.",
+                Theme::dim(),
+            )]
         }
-    }
+    } else {
+        Vec::new()
+    };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(lines.len() as u16),
+            Constraint::Length(graph_h),
             Constraint::Length(1),
+            Constraint::Length(backing_lines.len() as u16),
             Constraint::Min(0),
         ])
         .split(area);
-    frame.render_widget(Paragraph::new(lines).style(Theme::bg()), chunks[0]);
+
+    if !has_itlb && !has_dtlb {
+        let empty = vec![
+            Line::from(Span::styled(" TLB & Large Pages", Theme::bright())),
+            Line::from(Span::styled(
+                " Press m to enable iTLB / dTLB packs",
+                Theme::dim(),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(empty).style(Theme::bg()), chunks[0]);
+    } else if has_itlb && has_dtlb && chunks[0].width >= 56 {
+        let (left, right) = split_two_graphs(frame, chunks[0]);
+        render_braille_plot(frame, left, build_itlb_plot(app));
+        render_braille_plot(frame, right, build_dtlb_plot(app));
+    } else if has_itlb && has_dtlb {
+        let mid = chunks[0].height / 2;
+        let top = Rect::new(chunks[0].x, chunks[0].y, chunks[0].width, mid.max(1));
+        let bot = Rect::new(
+            chunks[0].x,
+            chunks[0].y + top.height,
+            chunks[0].width,
+            chunks[0].height.saturating_sub(top.height),
+        );
+        render_braille_plot(frame, top, build_itlb_plot(app));
+        if bot.height > 0 {
+            render_braille_plot(frame, bot, build_dtlb_plot(app));
+        }
+    } else if has_itlb {
+        render_braille_plot(frame, chunks[0], build_itlb_plot(app));
+    } else {
+        render_braille_plot(frame, chunks[0], build_dtlb_plot(app));
+    }
+
     render_h_rule(frame, chunks[1]);
+    if !backing_lines.is_empty() {
+        frame.render_widget(Paragraph::new(backing_lines).style(Theme::bg()), chunks[2]);
+    }
 
     let state = &app.ifeo;
     let mut rows = Vec::new();
     if !app.target.is_attached() {
-        rows.push(Line::from(
+        rows.push(Line::styled(
             " Attach a target (p) to inspect PE modules and IFEO.",
+            Theme::dim(),
         ));
     } else {
-        rows.push(Line::from(Span::styled(
-            " IFEO LargePageDLLs / UseLargePages",
-            Theme::bright(),
-        )));
+        rows.push(Line::from(vec![
+            Span::styled(" IFEO LargePageDLLs / UseLargePages", Theme::bright()),
+            Span::styled("  │  ", Theme::muted()),
+            Span::styled(
+                "Configured intent; actual per-DLL page backing unknown.",
+                Theme::dim(),
+            ),
+        ]));
         if let Some(error) = &state.error {
             rows.push(Line::from(Span::styled(format!(" {error}"), Theme::red())));
         }
         if state.loading {
-            rows.push(Line::from(if state.readback {
-                " IFEO write succeeded; reading back registry settings…"
-            } else {
-                " Reading loaded modules and registry settings…"
-            }));
+            rows.push(Line::styled(
+                if state.readback {
+                    " IFEO write succeeded; reading back registry settings…"
+                } else {
+                    " Reading loaded modules and registry settings…"
+                },
+                Theme::dim(),
+            ));
         } else if let Some(snapshot) = &state.snapshot {
             let master_pending = state
                 .pending
                 .iter()
                 .any(|(setting, _)| setting == &IfeoSetting::Master);
-            rows.push(Line::from(format!(
-                " {} │ UseLargePages: {}{}",
-                state.target().map_or("", |t| t.exe_name.as_str()),
-                flag(snapshot.master),
-                if master_pending {
-                    " (pending restart*)"
-                } else {
-                    ""
-                },
-            )));
+            let master_style = match snapshot.master {
+                Some(true) => Theme::cyan(),
+                Some(false) => Theme::dim(),
+                None => Theme::muted(),
+            };
+            let mut summary_spans = vec![
+                Span::styled(
+                    format!(" {} ", state.target().map_or("", |t| t.exe_name.as_str())),
+                    Theme::bright(),
+                ),
+                Span::styled("│ ", Theme::muted()),
+                Span::styled("UseLargePages: ", Theme::dim()),
+                Span::styled(flag(snapshot.master), master_style),
+            ];
+            if master_pending {
+                summary_spans.push(Span::styled(" (pending restart*)", Theme::yellow()));
+            }
+            summary_spans.push(Span::styled("  │  ", Theme::muted()));
+            summary_spans.push(Span::styled(
+                format!(
+                    "↑/↓ Select │ Space/Enter DLL │ U Master │ s Sort: {} │ r Refresh",
+                    if state.sort_by_name { "name" } else { "size" }
+                ),
+                Theme::dim(),
+            ));
+            rows.push(Line::from(summary_spans));
+
             if !snapshot.elevated {
                 rows.push(Line::from(Span::styled(
                     " Administrator required; settings are read-only.",
@@ -798,16 +941,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 )));
             }
             if state.writing.is_some() {
-                rows.push(Line::from(" Applying confirmed change…"));
+                rows.push(Line::styled(" Applying confirmed change…", Theme::yellow()));
             }
-            rows.push(Line::from(format!(
-                " ↑/↓ Select │ Space/Enter DLL │ U Master │ s Sort: {} │ r Refresh",
-                if state.sort_by_name { "name" } else { "size" },
-            )));
-            rows.push(Line::from(
-                " Configured intent; actual per-DLL page backing unknown.",
+
+            rows.push(Line::styled(
+                format!("   {:>9} {:>12}  {}", "IFEO REG", "IMAGE SIZE", "MODULE"),
+                Theme::dim(),
             ));
-            let visible = usize::from(chunks[2].height).saturating_sub(rows.len());
+
+            let visible = usize::from(chunks[3].height).saturating_sub(rows.len());
             let start = state.selected.saturating_add(1).saturating_sub(visible);
             for (idx, module) in snapshot
                 .modules
@@ -819,48 +961,76 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 let pending = state.pending.iter().any(|(setting, _)| {
                     matches!(setting, IfeoSetting::Dll(name) if name.eq_ignore_ascii_case(&module.name))
                 });
-                let configured = if pending {
+                let (configured, reg_style) = if pending {
                     if module.configured == Some(true) {
-                        "-> 2MiB*"
+                        ("-> 2MiB*", Theme::yellow())
                     } else {
-                        "-> 4KiB*"
+                        ("-> 4KiB*", Theme::yellow())
                     }
                 } else {
-                    flag(module.configured)
+                    match module.configured {
+                        Some(true) => ("1", Theme::cyan()),
+                        Some(false) => ("0", Theme::dim()),
+                        None => ("unset", Theme::muted()),
+                    }
                 };
                 let size = if module.size_bytes == 0 {
                     "not loaded".into()
                 } else {
                     format!("{:.1} MiB", f64::from(module.size_bytes) / 1_048_576.0)
                 };
-                let mark = if idx == state.selected { ">" } else { " " };
+                let selected = idx == state.selected;
+                let mark = if selected { ">" } else { " " };
                 let protected = if module.protected { " [OS/DRV]" } else { "" };
                 let unverified = if module.observation == ModuleObservation::Unverified {
                     " [unverified]"
                 } else {
                     ""
                 };
-                rows.push(Line::from(Span::styled(
-                    format!(
-                        " {mark} {configured:>9} {size:>12}  {}{protected}{unverified}",
-                        module.name
-                    ),
-                    if idx == state.selected {
-                        Theme::selected()
-                    } else {
-                        Theme::fg_style()
-                    },
-                )));
+                if selected {
+                    rows.push(Line::from(Span::styled(
+                        format!(
+                            " {mark} {configured:>9} {size:>12}  {}{protected}{unverified}",
+                            module.name
+                        ),
+                        Theme::selected(),
+                    )));
+                } else {
+                    let mut spans = vec![
+                        Span::styled(format!(" {mark} "), Theme::dim()),
+                        Span::styled(format!("{configured:>9}"), reg_style),
+                        Span::styled(format!(" {size:>12}  "), Theme::dim()),
+                        Span::styled(
+                            module.name.clone(),
+                            if module.protected {
+                                Theme::dim()
+                            } else {
+                                Theme::fg_style()
+                            },
+                        ),
+                    ];
+                    if !protected.is_empty() {
+                        spans.push(Span::styled(protected, Theme::muted()));
+                    }
+                    if !unverified.is_empty() {
+                        spans.push(Span::styled(unverified, Theme::yellow()));
+                    }
+                    rows.push(Line::from(spans));
+                }
             }
         } else if state.target.is_some() {
-            rows.push(Line::from(" Press r to refresh IFEO settings."));
+            rows.push(Line::styled(
+                " Press r to refresh IFEO settings.",
+                Theme::dim(),
+            ));
         } else {
-            rows.push(Line::from(
+            rows.push(Line::styled(
                 " IFEO unavailable: attached image identity is unverified.",
+                Theme::dim(),
             ));
         }
     }
-    frame.render_widget(Paragraph::new(rows).style(Theme::bg()), chunks[2]);
+    frame.render_widget(Paragraph::new(rows).style(Theme::bg()), chunks[3]);
 }
 
 #[cfg(test)]
@@ -965,8 +1135,9 @@ mod tests {
         .into_iter()
         .collect();
         let text = buffer(&itlb, false);
-        assert!(text.contains("iTLB L2 walks 1.000 MPKI"));
-        assert!(text.contains("L1 miss 10.00%"));
+        assert!(text.contains("iTLB L2 walks"), "{text}");
+        assert!(text.contains("1.000 MPKI"), "{text}");
+        assert!(text.contains("L1 miss 10.00%"), "{text}");
         assert!(!text.contains("dTLB L2 walks"));
         let mut dtlb = app(vec![MetricPack::DtlbFull]);
         let counters = &mut dtlb.snapshot.core_counters;
@@ -981,8 +1152,9 @@ mod tests {
         .into_iter()
         .collect();
         let text = buffer(&dtlb, false);
-        assert!(text.contains("dTLB L2 walks 1.000 MPKI"));
-        assert!(text.contains("L1 misses hitting L2 5.000 MPKI"));
+        assert!(text.contains("dTLB L2 walks"), "{text}");
+        assert!(text.contains("1.000 MPKI"), "{text}");
+        assert!(text.contains("L1 misses hitting L2 5.000 MPKI"), "{text}");
         assert!(!text.contains("iTLB L2 walks"));
         assert!(!text.contains("0x"));
     }

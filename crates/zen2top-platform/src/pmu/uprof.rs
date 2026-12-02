@@ -517,11 +517,16 @@ fn render_config(
     metrics: &[(String, String, String)],
 ) -> String {
     let mut out = format!("Arch, ZN\nSection, {section}\n");
+    // AMDuProfPcm 6.0 expects each group's Value declarations immediately
+    // following its group header; grouping all headers before all Values causes
+    // uProf to duplicate groups (turning 3-Mux into 5-Mux and 4-Mux into 7-Mux).
     for (group, codes) in groups {
         let _ = writeln!(out, "{codes}, {group}");
-    }
-    for (name, code, group) in metrics {
-        let _ = writeln!(out, "Value, v_{name}, {group}, {code}");
+        for (name, code, metric_group) in metrics {
+            if metric_group == group {
+                let _ = writeln!(out, "Value, v_{name}, {metric_group}, {code}");
+            }
+        }
     }
     for (name, _, _) in metrics {
         let _ = writeln!(out, "Formula, {name}, {name}, v_{name}");
@@ -1039,9 +1044,15 @@ fn read_reports(
         .as_u64()
         .context("PCM session missing actual log interval")?;
     let nominal_ms = interval_sec * 1000;
+    let mux_period_ms = session["predefined_values"]["event_sets_per_pmu"]["core"]
+        .as_u64()
+        .zip(session["predefined_values"]["mux_intervals_per_pmu"]["core"].as_u64())
+        .map(|(sets, mux_ms)| sets.saturating_mul(mux_ms).min(128))
+        .unwrap_or(0);
+    let max_interval_delta = interval_tolerance(nominal_ms).max(mux_period_ms);
     ensure!(
-        interval_ms.abs_diff(nominal_ms) <= interval_tolerance(nominal_ms),
-        "PCM driver log interval differs from requested interval"
+        interval_ms.abs_diff(nominal_ms) <= max_interval_delta,
+        "PCM driver log interval ({interval_ms} ms) differs from requested interval ({nominal_ms} ms, tolerance {max_interval_delta} ms)"
     );
     ensure!(
         profile["duration"].as_u64() == Some(expected_duration_sec),
@@ -1191,6 +1202,11 @@ mod tests {
         assert!(core.contains("Value, v_aperf, core_group1, 0xfffffffe"));
         assert!(core.contains("Value, v_mperf, core_group1, 0xfffffffd"));
         assert!(core.contains("Formula, branch_miss, branch_miss, v_branch_miss"));
+        // Each group's Values must immediately follow its header before the next group header.
+        let g1_pos = core.find(", core_group1\n").unwrap();
+        let g2_pos = core.find(", core_group2\n").unwrap();
+        let inst_pos = core.find("Value, v_inst, core_group1").unwrap();
+        assert!(g1_pos < inst_pos && inst_pos < g2_pos);
         assert!(l3.contains("0xFF0F00000040FF04"));
         assert!(l3.contains("Formula, l3_mtype, l3_mtype, v_l3_mtype"));
     }

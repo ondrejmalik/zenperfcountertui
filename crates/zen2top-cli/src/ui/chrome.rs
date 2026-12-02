@@ -8,7 +8,10 @@ use ratatui::{
     widgets::Paragraph,
     Frame,
 };
-use zen2top_platform::core::packs::{resolve_preset, PackPlan};
+use zen2top_platform::core::{
+    metrics::{SmtPairState, SMT_IDLE_C0_PCT},
+    packs::{resolve_preset, MetricPack, PackPlan},
+};
 
 use super::app::{App, StatusBanner, Tab, TargetState};
 
@@ -30,6 +33,8 @@ impl Theme {
     pub const YELLOW: Color = Color::Rgb(0xdf, 0xb0, 0x52);
     pub const RED: Color = Color::Rgb(0xe0, 0x64, 0x64);
     pub const CYAN: Color = Color::Rgb(0x5f, 0xb4, 0xc9);
+    pub const BLUE: Color = Color::Rgb(0x6b, 0x96, 0xd6);
+    pub const MAGENTA: Color = Color::Rgb(0xb3, 0x80, 0xd6);
     pub const ORANGE: Color = Color::Rgb(0xd9, 0x8d, 0x59);
 
     pub fn bg() -> Style {
@@ -416,6 +421,95 @@ pub fn render_h_rule(frame: &mut Frame, area: Rect) {
     );
 }
 
+/// Renders a single-column thin vertical separator (`│`) matching `.v-rule` in the prototype.
+pub fn render_v_rule(frame: &mut Frame, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let lines: Vec<Line<'static>> = (0..area.height)
+        .map(|_| Line::from(Span::styled("│", Theme::rule())))
+        .collect();
+    frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+}
+
+/// Severity-colored style matching `prototype/js/utils.js` (`severityClass`).
+pub fn severity_style(val: f64, warn: f64, crit: f64, higher_is_better: bool) -> Style {
+    if !val.is_finite() {
+        return Theme::dim();
+    }
+    if higher_is_better {
+        if val <= crit {
+            Theme::red()
+        } else if val <= warn {
+            Theme::yellow()
+        } else {
+            Theme::green()
+        }
+    } else if val >= crit {
+        Theme::red()
+    } else if val >= warn {
+        Theme::yellow()
+    } else {
+        Theme::fg_style()
+    }
+}
+
+/// Plain right-aligned `% vs BASE` delta span matching `fmtDeltaPct` in the prototype.
+pub fn format_delta_span(
+    live: Option<f64>,
+    base: Option<f64>,
+    higher_is_better: bool,
+) -> Span<'static> {
+    let (Some(live), Some(base)) = (
+        live.filter(|v| v.is_finite()),
+        base.filter(|v| v.is_finite() && *v > 1e-9),
+    ) else {
+        return Span::styled("--", Theme::muted());
+    };
+    let pct = ((live - base) / base) * 100.0;
+    if !pct.is_finite() {
+        return Span::styled("--", Theme::muted());
+    }
+    let sign = if pct >= 0.0 { "+" } else { "" };
+    let text = format!("{sign}{pct:.1}%");
+    let style = if pct.abs() < 1.0 {
+        Theme::dim()
+    } else if (pct > 0.0) == higher_is_better {
+        Theme::green()
+    } else {
+        Theme::red()
+    };
+    Span::styled(text, style)
+}
+
+/// Compact human-readable event rate matching `fmtRate` in the prototype.
+pub fn format_rate(v: f64) -> String {
+    if !v.is_finite() || v < 0.0 {
+        return "N/A".into();
+    }
+    if v >= 1e9 {
+        format!("{:.2}G/s", v / 1e9)
+    } else if v >= 1e6 {
+        format!("{:.1}M/s", v / 1e6)
+    } else if v >= 1e3 {
+        format!("{:.1}k/s", v / 1e3)
+    } else {
+        format!("{v:.0}/s")
+    }
+}
+
+/// Compact MiB / GiB formatter matching `fmtMiB` in the prototype.
+pub fn format_mib(mib: f64) -> String {
+    if !mib.is_finite() || mib < 0.0 {
+        return "N/A".into();
+    }
+    if mib >= 1024.0 {
+        format!("{:.2} GiB", mib / 1024.0)
+    } else {
+        format!("{mib:.1} MiB")
+    }
+}
+
 /// Renders a subtle 1-line toast in the bottom-right above the bottom chrome bar.
 pub fn render_toast(frame: &mut Frame, area: Rect, message: &str) {
     if area.width < 12 || area.height == 0 {
@@ -428,6 +522,147 @@ pub fn render_toast(frame: &mut Frame, area: Rect, message: &str) {
     let rect = Rect::new(x, area.y, width, 1);
     let style = Style::default().fg(Theme::FG_BRIGHT).bg(Theme::BG_SELECT);
     frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), rect);
+}
+
+/// Height of the global CCX0/CCX1 + SMT sibling strip when toggled ON (`c`).
+pub fn ccx_strip_height(app: &App) -> u16 {
+    if app.no_pmu {
+        return 2;
+    }
+    let ccx_rows = app.snapshot.ccx_summary.len().max(1);
+    (ccx_rows + 1).clamp(3, 5) as u16
+}
+
+/// Renders the global CCX0 vs CCX1 + physical-core SMT sibling strip above any active tab.
+pub fn render_ccx_strip(frame: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    if app.no_pmu {
+        let lines = vec![
+            Line::styled(" CCX / SMT Strip", Theme::bright()),
+            Line::styled(" PMU disabled: CCX and SMT metrics N/A", Theme::dim()),
+        ];
+        frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+        return;
+    }
+
+    let fmt_opt = |v: Option<f64>, prec: usize, suffix: &str| {
+        v.filter(|x| x.is_finite() && *x >= 0.0)
+            .map_or_else(|| "N/A".to_string(), |x| format!("{x:.prec$}{suffix}"))
+    };
+    let has_dram = app.has_pack(MetricPack::DcDemand);
+
+    // Build left CCX table lines.
+    let mut left_lines = vec![Line::styled(
+        format!(
+            " {:<4} {:>4} {:>5} {:>5} {:>7} {:>7} {:>6} {:>4}",
+            "CCX", "CPUs", "IPC", "GHz", "L3 Hit", "L3 Lat", "DRAM", "C0%"
+        ),
+        Theme::dim(),
+    )];
+    if app.snapshot.ccx_summary.is_empty() {
+        left_lines.push(Line::styled(" CCX counters N/A", Theme::dim()));
+    } else {
+        for ccx in &app.snapshot.ccx_summary {
+            let ipc_style = ccx
+                .ipc
+                .map_or_else(Theme::dim, |v| severity_style(v, 0.80, 0.55, true));
+            let lat_style = ccx
+                .l3_lat_cyc
+                .map_or_else(Theme::dim, |v| severity_style(v, 220.0, 270.0, false));
+            let dram_str = if has_dram {
+                fmt_opt(ccx.dram_mpki, 2, "")
+            } else {
+                "--".to_string()
+            };
+            left_lines.push(Line::from(vec![
+                Span::styled(format!(" CCX{:<1} ", ccx.ccx_id), Theme::bright()),
+                Span::styled(format!("{:>3}T ", ccx.cpu_count), Theme::dim()),
+                Span::styled(format!("{:>5} ", fmt_opt(ccx.ipc, 2, "")), ipc_style),
+                Span::styled(
+                    format!("{:>5} ", fmt_opt(ccx.eff_ghz, 2, "")),
+                    Theme::fg_style(),
+                ),
+                Span::styled(
+                    format!("{:>7} ", fmt_opt(ccx.l3_hit_pct, 1, "%")),
+                    Theme::fg_style(),
+                ),
+                Span::styled(
+                    format!("{:>7} ", fmt_opt(ccx.l3_lat_ns, 0, " ns")),
+                    lat_style,
+                ),
+                Span::styled(
+                    format!("{:>6} ", dram_str),
+                    if has_dram {
+                        Theme::fg_style()
+                    } else {
+                        Theme::muted()
+                    },
+                ),
+                Span::styled(format!("{:>4}", fmt_opt(ccx.c0_pct, 0, "%")), Theme::dim()),
+            ]));
+        }
+    }
+
+    // Build right SMT sibling lines.
+    let mut right_lines = vec![Line::styled(" CCX / SMT Strip  IPC(C0%)", Theme::bright())];
+    if app.snapshot.smt_pairs.is_empty() {
+        right_lines.push(Line::styled(" SMT sibling counters N/A", Theme::dim()));
+    } else {
+        let fmt_sib = |ipc: Option<f64>, c0: Option<f64>| -> Span<'static> {
+            if c0.is_some_and(|v| v.is_finite() && v < SMT_IDLE_C0_PCT) {
+                Span::styled("idle", Theme::muted())
+            } else {
+                let ipc_s = fmt_opt(ipc, 2, "");
+                let c0_s = fmt_opt(c0, 0, "%");
+                let st = ipc
+                    .filter(|v| *v >= 1.25)
+                    .map_or_else(Theme::fg_style, |_| Theme::green());
+                Span::styled(format!("{ipc_s}({c0_s})"), st)
+            }
+        };
+        let per_row = (app.snapshot.smt_pairs.len().div_ceil(2)).max(1);
+        for chunk in app.snapshot.smt_pairs.chunks(per_row) {
+            let mut spans = vec![Span::styled(" ", Theme::bg())];
+            for (idx, pair) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled("  ", Theme::bg()));
+                }
+                let sep = if pair.state == SmtPairState::BothActive {
+                    Span::styled("⇄", Theme::yellow().add_modifier(Modifier::BOLD))
+                } else {
+                    Span::styled("│", Theme::muted())
+                };
+                spans.push(Span::styled(
+                    format!("P{} ", pair.core_index),
+                    Theme::bright(),
+                ));
+                spans.push(fmt_sib(pair.ipc_a, pair.c0_a));
+                spans.push(sep);
+                spans.push(fmt_sib(pair.ipc_b, pair.c0_b));
+            }
+            right_lines.push(Line::from(spans));
+        }
+    }
+
+    if area.width >= 96 {
+        let left_w = 50u16.min(area.width / 2);
+        let left_rect = Rect::new(area.x, area.y, left_w, area.height);
+        let rule_rect = Rect::new(area.x + left_w, area.y, 1, area.height);
+        let right_rect = Rect::new(
+            area.x + left_w + 1,
+            area.y,
+            area.width.saturating_sub(left_w + 1),
+            area.height,
+        );
+        frame.render_widget(Paragraph::new(left_lines).style(Theme::bg()), left_rect);
+        render_v_rule(frame, rule_rect);
+        frame.render_widget(Paragraph::new(right_lines).style(Theme::bg()), right_rect);
+    } else {
+        left_lines.extend(right_lines);
+        frame.render_widget(Paragraph::new(left_lines).style(Theme::bg()), area);
+    }
 }
 
 /// Computes a centered rectangle for modal overlays.

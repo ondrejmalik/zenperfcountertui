@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use zen2top_platform::{
     allocator::AllocatorReport,
     core::{
-        baseline::{BaselineDiff, BaselineSnapshot, RawCumulativeCounters},
+        baseline::{BaselineDiff, BaselineSnapshot, DerivedBaselineRates, RawCumulativeCounters},
         config::Zen2Config,
         csv_parser::CoreCounters,
         diagnostics::{DiagnosticReport, Severity},
@@ -158,11 +158,22 @@ pub enum ProcessSort {
     Name,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThreadSort {
+    #[default]
+    Cpu,
+    CtxSw,
+    Tid,
+}
+
 /// One live telemetry snapshot emitted non-blockingly from the background worker.
 #[derive(Debug, Clone, Default)]
 pub struct LiveSnapshot {
     pub sample_count: u64,
     pub elapsed_sec: f64,
+    /// `true` on OS-only ticks that hold the most recent valid PMU reading
+    /// between completed AMDuProfPcm batches so the UI never flashes `Unavailable`.
+    pub pmu_held: bool,
     pub eff_ghz: Option<f64>,
     pub avg_c0_pct: Option<f64>,
     pub core_counters: CoreCounters,
@@ -170,16 +181,21 @@ pub struct LiveSnapshot {
     pub l3_hit_pct: Option<f64>,
     pub l3_lat_cyc: Option<f64>,
     pub l3_lat_ns: Option<f64>,
+    pub l3_access: Option<f64>,
+    pub l3_miss: Option<f64>,
+    pub l3_interval_sec: f64,
     pub ccx_summary: Vec<CcxSummary>,
     pub smt_pairs: Vec<SmtPair>,
     pub win32_etw: Win32EtwSummary,
     pub allocator_report: Option<AllocatorReport>,
     pub advisor: DiagnosticReport,
     pub baseline_diff: Option<BaselineDiff>,
+    pub cumulative_rates: Option<DerivedBaselineRates>,
     pub raw_cumulative: RawCumulativeCounters,
     pub pmu_sample_count: u64,
     pub pmu_elapsed_sec: f64,
     pub baseline_pin_ready: bool,
+    pub observed_affinity_mask: Option<u64>,
     #[cfg(windows)]
     pub thread_view: tab_threads::ThreadView,
 }
@@ -338,6 +354,8 @@ pub struct App {
     pub filter_text: String,
     pub help_tab: u8,
     pub help_scroll: usize,
+    pub mem_show_va_map: bool,
+    pub thread_sort: ThreadSort,
 }
 
 impl App {
@@ -394,6 +412,8 @@ impl App {
             filter_text: String::new(),
             help_tab: 1,
             help_scroll: 0,
+            mem_show_va_map: true,
+            thread_sort: ThreadSort::default(),
         }
     }
 
@@ -493,7 +513,41 @@ impl App {
         match event {
             WorkerEvent::Snapshot(snap) => {
                 if !self.target_transition_pending && self.sampling_changes_pending == 0 {
-                    self.history.push(&snap.core_metrics);
+                    if !snap.pmu_held {
+                        self.history.push(&snap.core_metrics);
+                        let active_packs = self
+                            .pack_plan
+                            .as_ref()
+                            .map_or(self.enabled_packs.as_slice(), |p| {
+                                p.effective_packs.as_slice()
+                            });
+                        self.history.push_pmu_extended(
+                            snap.l3_lat_ns,
+                            &snap.core_counters,
+                            active_packs,
+                        );
+                    }
+                    let os = &snap.win32_etw;
+                    let has_soft = os
+                        .available_metrics
+                        .iter()
+                        .any(|m| m == "soft_page_faults_per_sec");
+                    let has_hard = os
+                        .available_metrics
+                        .iter()
+                        .any(|m| m == "hard_page_faults_per_sec");
+                    if has_soft {
+                        self.history
+                            .page_faults_per_sec
+                            .push_observation(Some(os.soft_page_faults_per_sec));
+                    } else if has_hard {
+                        self.history
+                            .page_faults_per_sec
+                            .push_observation(Some(os.hard_page_faults_per_sec));
+                    }
+                    if let Some(mask) = snap.observed_affinity_mask {
+                        self.affinity_mask = Some(mask);
+                    }
                     self.snapshot = *snap;
                 }
             }

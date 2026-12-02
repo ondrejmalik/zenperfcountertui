@@ -396,6 +396,18 @@ impl RingBuffer {
         self.data.back().copied().flatten()
     }
 
+    pub fn mean(&self) -> Option<f64> {
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for v in self.data.iter().copied().flatten() {
+            if v.is_finite() {
+                sum += v;
+                count += 1;
+            }
+        }
+        (count > 0).then_some(sum / count as f64)
+    }
+
     /// Iterates oldest to newest.
     pub fn iter(&self) -> impl Iterator<Item = Option<f64>> + '_ {
         self.data.iter().copied()
@@ -410,7 +422,7 @@ impl RingBuffer {
     }
 }
 
-/// Rolling plot history for the headline metrics.
+/// Rolling plot history for headline, cache, TLB, micro-arch, and OS metrics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricHistory {
     pub ipc: RingBuffer,
@@ -418,6 +430,18 @@ pub struct MetricHistory {
     pub retiring_pct: RingBuffer,
     pub actual_cpi: RingBuffer,
     pub modeled_cpi: RingBuffer,
+    pub top_stall_mpki: RingBuffer,
+    pub dram_mpki: RingBuffer,
+    pub l3_lat_ns: RingBuffer,
+    pub l2_itlb_mpki: RingBuffer,
+    pub l2_dtlb_mpki: RingBuffer,
+    pub page_faults_per_sec: RingBuffer,
+    pub dc_cross_ccx_mpki: RingBuffer,
+    pub locks_serial_mpki: RingBuffer,
+    pub stlf_interlock_mpki: RingBuffer,
+    pub misal_access_mpki: RingBuffer,
+    pub legacy_decode_pct: RingBuffer,
+    pub opcache_hit_pct: RingBuffer,
 }
 
 impl MetricHistory {
@@ -428,6 +452,18 @@ impl MetricHistory {
             retiring_pct: RingBuffer::new(cap),
             actual_cpi: RingBuffer::new(cap),
             modeled_cpi: RingBuffer::new(cap),
+            top_stall_mpki: RingBuffer::new(cap),
+            dram_mpki: RingBuffer::new(cap),
+            l3_lat_ns: RingBuffer::new(cap),
+            l2_itlb_mpki: RingBuffer::new(cap),
+            l2_dtlb_mpki: RingBuffer::new(cap),
+            page_faults_per_sec: RingBuffer::new(cap),
+            dc_cross_ccx_mpki: RingBuffer::new(cap),
+            locks_serial_mpki: RingBuffer::new(cap),
+            stlf_interlock_mpki: RingBuffer::new(cap),
+            misal_access_mpki: RingBuffer::new(cap),
+            legacy_decode_pct: RingBuffer::new(cap),
+            opcache_hit_pct: RingBuffer::new(cap),
         }
     }
 
@@ -451,6 +487,84 @@ impl MetricHistory {
                 .modeled_complete
                 .then_some(m.cpi_stack.modeled_cpi),
         );
+        let stack = &m.cpi_stack;
+        let top_mpki = [
+            stack.dram,
+            stack.l3_hit,
+            stack.l2_dc,
+            stack.l2_ic,
+            stack.branch,
+            stack.l2_dtlb,
+            stack.l2_itlb,
+        ]
+        .into_iter()
+        .filter(|t| t.valid && t.cpi.is_finite() && t.mpki.is_finite())
+        .max_by(|a, b| a.cpi.total_cmp(&b.cpi))
+        .map(|t| t.mpki);
+        self.top_stall_mpki.push_observation(top_mpki);
+        self.dram_mpki
+            .push_observation(stack.dram.valid.then_some(stack.dram.mpki));
+        self.l2_itlb_mpki
+            .push_observation(stack.l2_itlb.valid.then_some(stack.l2_itlb.mpki));
+        self.l2_dtlb_mpki
+            .push_observation(stack.l2_dtlb.valid.then_some(stack.l2_dtlb.mpki));
+    }
+
+    /// Appends extended live series (L3 latency and micro-arch metrics) aligned with one PMU sample.
+    pub fn push_pmu_extended(
+        &mut self,
+        l3_lat_ns: Option<f64>,
+        counters: &CoreCounters,
+        active_packs: &[MetricPack],
+    ) {
+        self.l3_lat_ns.push_observation(l3_lat_ns);
+        let inst = observed_count(counters, CounterId::Inst, counters.inst).filter(|v| *v > 0.0);
+        let mpki = |pack: MetricPack, id: CounterId, val: f64| {
+            if !active_packs.contains(&pack) {
+                return None;
+            }
+            observed_count(counters, id, val)
+                .zip(inst)
+                .and_then(|(v, i)| checked_ratio(v * 1000.0, i))
+        };
+        self.dc_cross_ccx_mpki.push_observation(mpki(
+            MetricPack::CrossCcxLocks,
+            CounterId::DcCrossCcx,
+            counters.dc_cross_ccx,
+        ));
+        self.locks_serial_mpki.push_observation(mpki(
+            MetricPack::CrossCcxLocks,
+            CounterId::LocksSerial,
+            counters.locks_serial,
+        ));
+        self.stlf_interlock_mpki.push_observation(mpki(
+            MetricPack::StlfSplits,
+            CounterId::StlfInterlock,
+            counters.stlf_interlock,
+        ));
+        self.misal_access_mpki.push_observation(mpki(
+            MetricPack::StlfSplits,
+            CounterId::MisalAccess,
+            counters.misal_access,
+        ));
+        let (opcache_hit, legacy_decode) = if active_packs.contains(&MetricPack::OpCacheDecode) {
+            let oc = observed_count(counters, CounterId::OcUops, counters.oc_uops);
+            let dec = observed_count(counters, CounterId::DecUops, counters.dec_uops);
+            match oc
+                .zip(dec)
+                .and_then(|(o, d)| checked_ratio(o * 100.0, o + d))
+            {
+                Some(hit) => (
+                    Some(hit.clamp(0.0, 100.0)),
+                    Some((100.0 - hit).clamp(0.0, 100.0)),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        self.opcache_hit_pct.push_observation(opcache_hit);
+        self.legacy_decode_pct.push_observation(legacy_decode);
     }
 }
 

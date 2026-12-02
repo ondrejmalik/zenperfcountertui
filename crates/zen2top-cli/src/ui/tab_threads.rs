@@ -8,15 +8,16 @@ use ratatui::{layout::Rect, Frame};
 mod native {
     use super::*;
     use crate::ui::{
-        app::{ModalKind, TargetState},
+        app::{ModalKind, TargetState, ThreadSort},
         chrome::{render_h_rule, Theme},
     };
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::{
         layout::{Constraint, Layout},
+        style::Modifier,
         text::{Line, Span},
         widgets::{
-            Block, Borders, Clear, HighlightSpacing, Paragraph, Row, Table, TableState, Wrap,
+            Block, Borders, Cell, Clear, HighlightSpacing, Paragraph, Row, Table, TableState, Wrap,
         },
     };
     pub use zen2top_platform::win32::threads::AffinityPreset;
@@ -98,6 +99,30 @@ mod native {
             .map_or(&[], |view| view.rows.as_slice())
     }
 
+    fn sorted_rows(app: &App) -> Vec<&ThreadRow> {
+        let mut list: Vec<&ThreadRow> = rows(app).iter().collect();
+        let cmp_opt_desc = |a: Option<f64>, b: Option<f64>| {
+            let av = a.filter(|v| v.is_finite());
+            let bv = b.filter(|v| v.is_finite());
+            match (av, bv) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        };
+        list.sort_by(|a, b| match app.thread_sort {
+            ThreadSort::Cpu => cmp_opt_desc(a.cpu_pct, b.cpu_pct)
+                .then_with(|| cmp_opt_desc(a.switches_per_sec, b.switches_per_sec))
+                .then_with(|| a.identity.tid.cmp(&b.identity.tid)),
+            ThreadSort::CtxSw => cmp_opt_desc(a.switches_per_sec, b.switches_per_sec)
+                .then_with(|| cmp_opt_desc(a.cpu_pct, b.cpu_pct))
+                .then_with(|| a.identity.tid.cmp(&b.identity.tid)),
+            ThreadSort::Tid => a.identity.tid.cmp(&b.identity.tid),
+        });
+        list
+    }
+
     fn selected_index(app: &App) -> Option<usize> {
         rows(app)
             .len()
@@ -106,7 +131,8 @@ mod native {
     }
 
     fn selected_thread(app: &App) -> Option<&ThreadRow> {
-        rows(app).get(selected_index(app)?)
+        let idx = selected_index(app)?;
+        sorted_rows(app).get(idx).copied()
     }
 
     fn current_thread(app: &App, identity: ThreadIdentity, generation: u64) -> Option<&ThreadRow> {
@@ -143,6 +169,14 @@ mod native {
             }
             KeyCode::Home => app.selected_row = 0,
             KeyCode::End => app.selected_row = rows(app).len().saturating_sub(1),
+            KeyCode::Char('s') => {
+                app.thread_sort = match app.thread_sort {
+                    ThreadSort::Cpu => ThreadSort::CtxSw,
+                    ThreadSort::CtxSw => ThreadSort::Tid,
+                    ThreadSort::Tid => ThreadSort::Cpu,
+                };
+                app.selected_row = 0;
+            }
             KeyCode::Char('a') => {
                 if let Some(row) = selected_thread(app) {
                     if row.affinity.is_some() {
@@ -384,12 +418,27 @@ mod native {
             Constraint::Length(1),
         ])
         .split(area);
+        let sort_label = match app.thread_sort {
+            ThreadSort::Cpu => "CPU%",
+            ThreadSort::CtxSw => "CtxSw/s",
+            ThreadSort::Tid => "TID",
+        };
+        let mut header_spans = match &app.target {
+            TargetState::Attached { pid, name } => vec![
+                Span::styled(format!(" {name}"), Theme::bright()),
+                Span::styled(format!(" ({pid})"), Theme::dim()),
+                Span::styled(" │ ", Theme::muted()),
+                Span::styled(format!("{} threads", rows(app).len()), Theme::cyan()),
+            ],
+            _ => vec![Span::styled(" Threads & Frames", Theme::bright())],
+        };
+        header_spans.extend([
+            Span::styled(" │ ", Theme::muted()),
+            Span::styled(format!("Sort: {sort_label} (s)"), Theme::fg_style()),
+            Span::styled(" │ ↑/↓ Select  a Affinity  R Revert", Theme::dim()),
+        ]);
         frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" Threads & Frames", Theme::bright()),
-                Span::styled(" │ ↑/↓ Select  a Affinity  R Revert", Theme::dim()),
-            ]))
-            .style(Theme::bg()),
+            Paragraph::new(Line::from(header_spans)).style(Theme::bg()),
             chunks[0],
         );
         render_h_rule(frame, chunks[1]);
@@ -481,22 +530,61 @@ mod native {
             headers.push("Primary affinity");
             widths.push(Constraint::Length(25));
         }
-        let table_rows = rows(app).iter().map(|row| {
+        let sorted = sorted_rows(app);
+        let table_rows = sorted.into_iter().map(|row| {
+            let cpu_style = match row.cpu_pct.filter(|v| v.is_finite()) {
+                Some(v) if v >= 40.0 => Theme::yellow().add_modifier(Modifier::BOLD),
+                Some(v) if v >= 10.0 => Theme::cyan(),
+                Some(v) if v > 0.0 => Theme::fg_style(),
+                _ => Theme::dim(),
+            };
+            let state_style = match row.state {
+                ThreadState::Running => Theme::green(),
+                ThreadState::Ready | ThreadState::Standby | ThreadState::DeferredReady => {
+                    Theme::cyan()
+                }
+                ThreadState::Waiting => Theme::dim(),
+                _ => Theme::fg_style(),
+            };
+            let affinity_cell = if let Some(mask) = row.affinity {
+                let mut spans = vec![Span::styled(
+                    format!("G{}:0x{:X}", mask.group, mask.mask),
+                    Theme::fg_style(),
+                )];
+                match row.smt_eligible {
+                    Some(true) => spans.push(Span::styled(
+                        " ⇄",
+                        Theme::yellow().add_modifier(Modifier::BOLD),
+                    )),
+                    Some(false) => {}
+                    None => spans.push(Span::styled(" SMT?", Theme::dim())),
+                }
+                Cell::from(Line::from(spans))
+            } else {
+                Cell::from(Span::styled(affinity_label(row), Theme::dim()))
+            };
             let mut cells = vec![
-                row.identity.tid.to_string(),
-                rate(row.cpu_pct, 1),
-                rate(row.switches_per_sec, 0),
-                state_label(row),
+                Cell::from(Span::styled(row.identity.tid.to_string(), Theme::dim())),
+                Cell::from(Span::styled(rate(row.cpu_pct, 1), cpu_style)),
+                Cell::from(Span::styled(
+                    rate(row.switches_per_sec, 0),
+                    Theme::fg_style(),
+                )),
+                Cell::from(Span::styled(state_label(row), state_style)),
             ];
             if full {
-                cells.extend([address_label(row), name_label(row), affinity_label(row)]);
+                cells.extend([
+                    Cell::from(Span::styled(address_label(row), Theme::dim())),
+                    Cell::from(Span::styled(name_label(row), Theme::fg_style())),
+                    affinity_cell,
+                ]);
             } else if medium {
-                cells.push(affinity_label(row));
+                cells.push(affinity_cell);
             }
             Row::new(cells)
         });
         let table = Table::new(table_rows, widths)
-            .header(Row::new(headers).style(Theme::bright()))
+            .header(Row::new(headers).style(Theme::dim()))
             .column_spacing(1)
             .style(Theme::bg())
             .row_highlight_style(Theme::selected())
@@ -789,6 +877,7 @@ mod native {
             handle_affinity_modal(&mut app, key(KeyCode::Char('3')), &mut commands);
             handle_affinity_modal(&mut app, key(KeyCode::Enter), &mut commands);
             assert!(commands.is_empty());
+            app.snapshot.thread_view.rows[1].cpu_pct = Some(80.0);
             app.snapshot.thread_view.rows.swap(0, 1);
             handle_affinity_modal(&mut app, key(KeyCode::Char('y')), &mut commands);
             assert_eq!(

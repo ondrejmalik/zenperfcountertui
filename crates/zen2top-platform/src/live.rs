@@ -44,6 +44,7 @@ pub struct DiscoveredTopology {
     pub ccx_topology: Option<CcxTopology>,
     pub smt_pairs: Vec<(usize, usize)>,
     pub logical_cpus: Option<usize>,
+    pub cpu_brand: Option<String>,
     pub cpu_to_physical_core: BTreeMap<usize, u32>,
     pub group_cpu_to_logical: BTreeMap<(u16, u8), usize>,
     pub warnings: Vec<String>,
@@ -202,12 +203,21 @@ pub struct LiveWin32Sampler {
     gpu_count: u64,
     hard_fault_sum: f64,
     hard_fault_count: u64,
+    soft_fault_delta: u64,
+    soft_fault_elapsed_sec: f64,
+    soft_fault_intervals: u64,
+    prev_page_faults: Option<(u32, Instant)>,
     had_target: bool,
     ws_mib: Option<f64>,
     peak_ws_mib: Option<f64>,
+    private_ws_mib: Option<f64>,
+    commit_mib: Option<f64>,
+    peak_commit_mib: Option<f64>,
+    page_faults_total: Option<u64>,
     io_read_bytes: f64,
     io_read_ops: f64,
     io_write_bytes: f64,
+    io_write_ops: f64,
     io_elapsed_sec: f64,
     io_intervals: u64,
     ctx_sw_total: u64,
@@ -240,12 +250,21 @@ impl LiveWin32Sampler {
             gpu_count: 0,
             hard_fault_sum: 0.0,
             hard_fault_count: 0,
+            soft_fault_delta: 0,
+            soft_fault_elapsed_sec: 0.0,
+            soft_fault_intervals: 0,
+            prev_page_faults: None,
             had_target: false,
             ws_mib: None,
             peak_ws_mib: None,
+            private_ws_mib: None,
+            commit_mib: None,
+            peak_commit_mib: None,
+            page_faults_total: None,
             io_read_bytes: 0.0,
             io_read_ops: 0.0,
             io_write_bytes: 0.0,
+            io_write_ops: 0.0,
             io_elapsed_sec: 0.0,
             io_intervals: 0,
             ctx_sw_total: 0,
@@ -274,6 +293,9 @@ impl LiveWin32Sampler {
             self.native.begin(target);
             if let Some(target) = target {
                 self.sample_target_static_metadata(target);
+                if target.is_alive().unwrap_or(false) {
+                    self.record_target_memory(target);
+                }
             }
         }
     }
@@ -304,15 +326,63 @@ impl LiveWin32Sampler {
                 self.va_snapshot = native::capture_va_snapshot(&target.inner);
             }
             if self.ws_mib.is_none() && target.is_alive().unwrap_or(false) {
-                if let Some((ws, peak)) = native::query_target_memory(&target.inner) {
-                    self.ws_mib = Some(ws);
-                    self.peak_ws_mib = Some(peak);
-                }
+                self.record_target_memory(target);
             }
         }
         #[cfg(not(windows))]
         {
             let _ = target;
+        }
+    }
+
+    /// Refreshes the target's virtual address map while preserving any previous
+    /// complete snapshot if the new scan fails or is incomplete.
+    pub fn refresh_va_map(&mut self, target: &RetainedTarget) {
+        self.had_target = true;
+        #[cfg(windows)]
+        {
+            if target.is_alive().unwrap_or(false) {
+                if let Some(fresh) = native::capture_va_snapshot(&target.inner) {
+                    if fresh.complete || self.va_snapshot.is_none() {
+                        self.va_snapshot = Some(fresh);
+                    }
+                }
+                self.record_target_memory(target);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target;
+        }
+    }
+
+    #[cfg(windows)]
+    fn record_target_memory(&mut self, target: &RetainedTarget) {
+        if let Some(mem) = native::query_target_memory_detail(&target.inner) {
+            let now = Instant::now();
+            self.ws_mib = Some(mem.ws_mib);
+            self.peak_ws_mib = Some(
+                self.peak_ws_mib
+                    .map_or(mem.peak_ws_mib, |old| old.max(mem.peak_ws_mib)),
+            );
+            self.private_ws_mib = Some(mem.private_mib);
+            self.commit_mib = Some(mem.commit_mib);
+            self.peak_commit_mib = Some(
+                self.peak_commit_mib
+                    .map_or(mem.peak_commit_mib, |old| old.max(mem.peak_commit_mib)),
+            );
+            self.page_faults_total = Some(u64::from(mem.page_fault_count));
+            if let Some((prev_count, prev_at)) =
+                self.prev_page_faults.replace((mem.page_fault_count, now))
+            {
+                let secs = now.saturating_duration_since(prev_at).as_secs_f64();
+                if secs > 0.0 {
+                    let delta = mem.page_fault_count.wrapping_sub(prev_count);
+                    self.soft_fault_delta = self.soft_fault_delta.saturating_add(u64::from(delta));
+                    self.soft_fault_elapsed_sec += secs;
+                    self.soft_fault_intervals += 1;
+                }
+            }
         }
     }
 
@@ -398,14 +468,12 @@ impl LiveWin32Sampler {
         if let Some(target) = target {
             if target.is_alive().unwrap_or(false) {
                 self.sample_target_static_metadata(target);
-                if let Some((ws, peak)) = native::query_target_memory(&target.inner) {
-                    self.ws_mib = Some(ws);
-                    self.peak_ws_mib = Some(self.peak_ws_mib.map_or(peak, |old| old.max(peak)));
-                }
+                self.record_target_memory(target);
                 if let Some(io_delta) = self.native.sample_target_io(&target.inner) {
                     self.io_read_bytes += io_delta.read_bytes;
                     self.io_read_ops += io_delta.read_ops;
                     self.io_write_bytes += io_delta.write_bytes;
+                    self.io_write_ops += io_delta.write_ops;
                     self.io_elapsed_sec += io_delta.elapsed_sec;
                     self.io_intervals += 1;
                 }
@@ -427,7 +495,14 @@ impl LiveWin32Sampler {
 
     /// Builds the final `Win32EtwSummary` and optional `AllocatorObservation`.
     /// Only metrics genuinely measured in completed intervals are listed in `available_metrics`.
-    pub fn finalize(self) -> LiveWin32Result {
+    pub fn finalize(mut self) -> LiveWin32Result {
+        self.take_interval_result()
+    }
+
+    /// Emits the current interval's `LiveWin32Result` and resets per-interval
+    /// accumulators while retaining persistent native delta baselines (PDH, IO,
+    /// page faults, sys_perf, threads) and cached VA/static target metadata.
+    pub fn take_interval_result(&mut self) -> LiveWin32Result {
         let mut win32 = Win32EtwSummary {
             logical_cpus: self.topology.logical_cpus,
             ..Default::default()
@@ -544,6 +619,12 @@ impl LiveWin32Sampler {
                 available.insert("hard_page_faults_per_sec".into());
             }
 
+            if self.soft_fault_intervals > 0 && self.soft_fault_elapsed_sec > 0.0 {
+                win32.soft_page_faults_per_sec =
+                    self.soft_fault_delta as f64 / self.soft_fault_elapsed_sec;
+                available.insert("soft_page_faults_per_sec".into());
+            }
+
             if self.free_ram_count > 0 {
                 win32.free_ram_pct =
                     (self.free_ram_pct_sum / self.free_ram_count as f64).clamp(0.0, 100.0);
@@ -560,9 +641,11 @@ impl LiveWin32Sampler {
                 win32.disk_read_mb_s = (self.io_read_bytes / self.io_elapsed_sec) / MB;
                 win32.disk_read_iops = self.io_read_ops / self.io_elapsed_sec;
                 win32.disk_write_mb_s = (self.io_write_bytes / self.io_elapsed_sec) / MB;
+                win32.disk_write_iops = self.io_write_ops / self.io_elapsed_sec;
                 available.insert("disk_read_mb_s".into());
                 available.insert("disk_read_iops".into());
                 available.insert("disk_write_mb_s".into());
+                available.insert("disk_write_iops".into());
             }
 
             if self.ctx_intervals > 0 && self.ctx_elapsed_sec > 0.0 {
@@ -586,12 +669,17 @@ impl LiveWin32Sampler {
                 available.insert("top_wait_reason".into());
             }
 
-            if let Some(priority) = self.priority_class {
+            if let Some(priority) = self.priority_class.clone() {
                 win32.priority_class = priority;
                 available.insert("priority_class".into());
             }
 
             win32.ecoqos_active = self.ecoqos_active;
+            win32.target_ws_mib = self.ws_mib;
+            win32.target_private_ws_mib = self.private_ws_mib;
+            win32.target_commit_mib = self.commit_mib;
+            win32.target_peak_commit_mib = self.peak_commit_mib;
+            win32.target_page_faults_total = self.page_faults_total;
 
             if let Some(va) = &self.va_snapshot {
                 win32.va_map = va.va_map.clone();
@@ -631,12 +719,40 @@ impl LiveWin32Sampler {
             None
         };
 
+        let completed_intervals = self.completed_intervals;
+        // Reset only per-interval sums; preserve delta handles and cached VA/static metadata.
+        self.completed_intervals = 0;
+        self.cpu_accums.clear();
+        self.free_ram_pct_sum = 0.0;
+        self.free_ram_count = 0;
+        self.commit_pct_sum = 0.0;
+        self.commit_count = 0;
+        self.gpu_sum = 0.0;
+        self.gpu_count = 0;
+        self.hard_fault_sum = 0.0;
+        self.hard_fault_count = 0;
+        self.soft_fault_delta = 0;
+        self.soft_fault_elapsed_sec = 0.0;
+        self.soft_fault_intervals = 0;
+        self.io_read_bytes = 0.0;
+        self.io_read_ops = 0.0;
+        self.io_write_bytes = 0.0;
+        self.io_write_ops = 0.0;
+        self.io_elapsed_sec = 0.0;
+        self.io_intervals = 0;
+        self.ctx_sw_total = 0;
+        self.ctx_elapsed_sec = 0.0;
+        self.ctx_intervals = 0;
+        self.thread_obs_total = 0;
+        self.thread_sync_wait_obs = 0;
+        self.wait_reason_counts.clear();
+
         LiveWin32Result {
             win32_etw: win32,
             avg_c0_override_pct,
             affinity_mask: self.affinity_mask,
             allocator_obs,
-            completed_intervals: self.completed_intervals,
+            completed_intervals,
         }
     }
 }
@@ -1668,9 +1784,55 @@ mod native {
             ccx_topology,
             smt_pairs,
             logical_cpus,
+            cpu_brand: detect_cpu_brand(),
             cpu_to_physical_core,
             group_cpu_to_logical,
             warnings: topo.warnings.clone(),
+        }
+    }
+
+    fn detect_cpu_brand() -> Option<String> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+            if max_ext < 0x8000_0004 {
+                return None;
+            }
+            let mut bytes = [0u8; 48];
+            for (idx, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
+                .into_iter()
+                .enumerate()
+            {
+                let res = std::arch::x86_64::__cpuid(leaf);
+                let base = idx * 16;
+                bytes[base..base + 4].copy_from_slice(&res.eax.to_le_bytes());
+                bytes[base + 4..base + 8].copy_from_slice(&res.ebx.to_le_bytes());
+                bytes[base + 8..base + 12].copy_from_slice(&res.ecx.to_le_bytes());
+                bytes[base + 12..base + 16].copy_from_slice(&res.edx.to_le_bytes());
+            }
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            let raw = std::str::from_utf8(&bytes[..end]).ok()?.trim();
+            let compact = raw
+                .strip_prefix("AMD ")
+                .unwrap_or(raw)
+                .split(" 6-Core")
+                .next()
+                .unwrap_or(raw)
+                .split(" 8-Core")
+                .next()
+                .unwrap_or(raw)
+                .split(" 12-Core")
+                .next()
+                .unwrap_or(raw)
+                .split(" 16-Core")
+                .next()
+                .unwrap_or(raw)
+                .trim();
+            (!compact.is_empty()).then(|| compact.to_owned())
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            None
         }
     }
 
@@ -1766,6 +1928,7 @@ mod native {
         pub read_bytes: f64,
         pub read_ops: f64,
         pub write_bytes: f64,
+        pub write_ops: f64,
         pub elapsed_sec: f64,
     }
 
@@ -1822,6 +1985,7 @@ mod native {
                 read_bytes: rates.read_bytes_per_sec * secs,
                 read_ops: rates.read_operations_per_sec * secs,
                 write_bytes: rates.write_bytes_per_sec * secs,
+                write_ops: rates.write_operations_per_sec * secs,
                 elapsed_sec: secs,
             })
         }
@@ -1867,12 +2031,27 @@ mod native {
         }
     }
 
-    pub(super) fn query_target_memory(target: &NativeTargetHandles) -> Option<(f64, f64)> {
+    pub(super) struct TargetMemoryDetail {
+        pub ws_mib: f64,
+        pub peak_ws_mib: f64,
+        pub private_mib: f64,
+        pub commit_mib: f64,
+        pub peak_commit_mib: f64,
+        pub page_fault_count: u32,
+    }
+
+    pub(super) fn query_target_memory_detail(
+        target: &NativeTargetHandles,
+    ) -> Option<TargetMemoryDetail> {
         let mem = process_memory(target.best_handle()).ok()?;
-        Some((
-            mem.working_set_bytes as f64 / MIB,
-            mem.peak_working_set_bytes as f64 / MIB,
-        ))
+        Some(TargetMemoryDetail {
+            ws_mib: mem.working_set_bytes as f64 / MIB,
+            peak_ws_mib: mem.peak_working_set_bytes as f64 / MIB,
+            private_mib: mem.private_bytes as f64 / MIB,
+            commit_mib: mem.pagefile_usage_bytes as f64 / MIB,
+            peak_commit_mib: mem.peak_pagefile_usage_bytes as f64 / MIB,
+            page_fault_count: mem.page_fault_count,
+        })
     }
 
     pub(super) fn query_target_affinity(target: &NativeTargetHandles) -> Option<u64> {
@@ -2575,6 +2754,7 @@ mod tests {
             ccx_topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0), (1, 0)])),
             smt_pairs: vec![(0, 1)],
             logical_cpus: Some(2),
+            cpu_brand: None,
             cpu_to_physical_core: BTreeMap::from([(0, 0), (1, 0)]),
             group_cpu_to_logical: BTreeMap::from([((0, 0), 0), ((0, 1), 1)]),
             warnings: Vec::new(),

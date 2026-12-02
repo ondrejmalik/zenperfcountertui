@@ -1,0 +1,294 @@
+//! Colored 2x4 subpixel Unicode Braille time-series graph matching `prototype/js/braille.js`.
+
+use ratatui::{
+    layout::Rect,
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
+    Frame,
+};
+use zen2top_platform::core::metrics::RingBuffer;
+
+use super::chrome::{render_v_rule, Theme};
+
+/// 2x4 subpixel Braille dot bitmasks (`[row 0..4][col 0..2]`).
+const BRAILLE_BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+
+pub struct BraillePlot<'a> {
+    pub title: &'a str,
+    pub stats: Vec<Span<'static>>,
+    pub history: &'a RingBuffer,
+    pub enabled: bool,
+    pub color: Color,
+    pub min_val: Option<f64>,
+    pub min_span: f64,
+    pub baseline: Option<f64>,
+    pub axis_decimals: Option<usize>,
+}
+
+/// Splits an area into two side-by-side graph regions separated by a thin `│` rule.
+pub fn split_two_graphs(frame: &mut Frame, area: Rect) -> (Rect, Rect) {
+    if area.width < 5 || area.height == 0 {
+        let half = area.width / 2;
+        return (
+            Rect::new(area.x, area.y, half, area.height),
+            Rect::new(area.x + half, area.y, area.width - half, area.height),
+        );
+    }
+    let left_w = (area.width.saturating_sub(3)) / 2;
+    let right_w = area.width.saturating_sub(left_w + 3);
+    let left = Rect::new(area.x, area.y, left_w, area.height);
+    let rule = Rect::new(area.x + left_w + 1, area.y, 1, area.height);
+    let right = Rect::new(area.x + left_w + 3, area.y, right_w, area.height);
+    render_v_rule(frame, rule);
+    (left, right)
+}
+
+fn format_axis(value: f64, decimals: Option<usize>) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    if let Some(d) = decimals {
+        return format!("{value:.d$}");
+    }
+    if value >= 1000.0 {
+        format!("{:.1}k", value / 1000.0)
+    } else if value >= 100.0 {
+        format!("{value:.0}")
+    } else if value >= 10.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// Renders a borderless 1-line header + Y-axis + connected 2x4 Unicode Braille line plot.
+pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    // Line 0: Header (` Title` on left, stats right-aligned)
+    let header_area = Rect::new(area.x, area.y, area.width, 1);
+    render_plot_header(frame, header_area, plot.title, plot.stats);
+    if area.height < 2 {
+        return;
+    }
+
+    let body_area = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let rows = usize::from(body_area.height);
+    let total_w = usize::from(body_area.width);
+    let show_axis = total_w >= 14;
+    let axis_w = if show_axis { 6usize } else { 0usize };
+    let cols = total_w.saturating_sub(if show_axis { axis_w + 1 } else { 0 });
+    if cols == 0 || rows == 0 {
+        return;
+    }
+
+    let pix_w = cols * 2;
+    let pix_h = rows * 4;
+    let skip = plot.history.len().saturating_sub(pix_w);
+    let samples: Vec<Option<f64>> = plot
+        .history
+        .iter()
+        .skip(skip)
+        .map(|v| {
+            if plot.enabled {
+                v.filter(|x| x.is_finite() && *x >= 0.0)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut data_min = f64::INFINITY;
+    let mut data_max = f64::NEG_INFINITY;
+    for value in samples.iter().flatten().copied() {
+        data_min = data_min.min(value);
+        data_max = data_max.max(value);
+    }
+    let has_data = data_min.is_finite() && data_max.is_finite();
+    if !has_data {
+        return;
+    }
+
+    let baseline = plot.baseline.filter(|b| b.is_finite() && *b >= 0.0);
+    let mut min_val = plot.min_val.unwrap_or(data_min).min(data_min);
+    let mut max_val = data_max;
+    if let Some(b) = baseline {
+        min_val = min_val.min(b);
+        max_val = max_val.max(b);
+    }
+    let min_span = plot.min_span.max(0.05);
+    let pad = ((max_val - min_val) * 0.14).max(min_span);
+    let lo = (min_val - pad * 0.5).max(0.0);
+    let hi = max_val + pad;
+    let span = (hi - lo).max(1e-6);
+
+    let mut grid = vec![0u8; rows * cols];
+    let mut base_grid = vec![0u8; rows * cols];
+
+    let set_pix = |target: &mut [u8], px: usize, py: usize| {
+        if px < pix_w && py < pix_h {
+            let cx = px >> 1;
+            let cy = py >> 2;
+            target[cy * cols + cx] |= BRAILLE_BITS[py & 3][px & 1];
+        }
+    };
+
+    if let Some(b) = baseline {
+        let norm = ((b - lo) / span).clamp(0.0, 1.0);
+        let by = ((1.0 - norm) * (pix_h - 1) as f64).round() as usize;
+        for px in (0..pix_w).step_by(4) {
+            set_pix(&mut base_grid, px, by);
+        }
+    }
+
+    let x_offset = pix_w.saturating_sub(samples.len());
+    let mut prev: Option<(usize, usize)> = None;
+    for (i, sample) in samples.into_iter().enumerate() {
+        let Some(value) = sample else {
+            prev = None;
+            continue;
+        };
+        let px = x_offset + i;
+        let norm = ((value - lo) / span).clamp(0.0, 1.0);
+        let py = ((1.0 - norm) * (pix_h - 1) as f64).round() as usize;
+        set_pix(&mut grid, px, py);
+        if let Some((prev_x, prev_y)) = prev {
+            let dx = px as isize - prev_x as isize;
+            let dy = py as isize - prev_y as isize;
+            let steps = dx.unsigned_abs().max(dy.unsigned_abs());
+            if steps > 1 {
+                for s in 1..steps {
+                    let frac = s as f64 / steps as f64;
+                    let ix = (prev_x as f64 + dx as f64 * frac).round() as usize;
+                    let iy = (prev_y as f64 + dy as f64 * frac).round() as usize;
+                    set_pix(&mut grid, ix, iy);
+                }
+            }
+        }
+        prev = Some((px, py));
+    }
+
+    let series_style = Style::default().fg(plot.color).bg(Theme::BG);
+    let base_style = Theme::muted().bg(Theme::BG);
+    let axis_style = Theme::muted().bg(Theme::BG);
+    let hi_label = format_axis(hi, plot.axis_decimals);
+    let mid_label = format_axis((hi + lo) * 0.5, plot.axis_decimals);
+    let lo_label = format_axis(lo, plot.axis_decimals);
+    let mid_row = rows / 2;
+
+    let mut rendered = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let mut spans = Vec::with_capacity(4);
+        if show_axis {
+            let label = if r == 0 {
+                hi_label.as_str()
+            } else if r == rows - 1 {
+                lo_label.as_str()
+            } else if rows >= 3 && r == mid_row {
+                mid_label.as_str()
+            } else {
+                ""
+            };
+            spans.push(Span::styled(format!("{label:>axis_w$} "), axis_style));
+        }
+
+        // Coalesce consecutive cells with the same style so we emit minimal spans.
+        let mut run = String::with_capacity(cols);
+        let mut run_kind = 0u8; // 0 = empty, 1 = series, 2 = baseline
+        let flush = |spans: &mut Vec<Span<'static>>, run: &mut String, kind: u8| {
+            if run.is_empty() {
+                return;
+            }
+            let style = match kind {
+                1 => series_style,
+                2 => base_style,
+                _ => Theme::bg(),
+            };
+            spans.push(Span::styled(std::mem::take(run), style));
+        };
+        for c in 0..cols {
+            let m = grid[r * cols + c];
+            let b = base_grid[r * cols + c];
+            let (ch, kind) = if m != 0 {
+                (char::from_u32(0x2800 + u32::from(m | b)).unwrap_or(' '), 1)
+            } else if b != 0 {
+                (char::from_u32(0x2800 + u32::from(b)).unwrap_or(' '), 2)
+            } else {
+                (' ', 0)
+            };
+            if kind != run_kind {
+                flush(&mut spans, &mut run, run_kind);
+                run_kind = kind;
+            }
+            run.push(ch);
+        }
+        flush(&mut spans, &mut run, run_kind);
+        rendered.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(rendered).style(Theme::bg()), body_area);
+}
+
+fn render_plot_header(frame: &mut Frame, area: Rect, title: &str, stats: Vec<Span<'static>>) {
+    let total_w = usize::from(area.width);
+    let left_text = format!(" {title}");
+    let left_w = left_text.chars().count();
+    let stats_w: usize = stats.iter().map(|s| s.content.chars().count()).sum();
+    let mut spans = vec![Span::styled(left_text, Theme::bright())];
+    if left_w + stats_w + 2 <= total_w {
+        let gap = total_w - left_w - stats_w - 1;
+        spans.push(Span::styled(" ".repeat(gap), Theme::bg()));
+        spans.extend(stats);
+    } else if left_w + 1 < total_w {
+        spans.push(Span::styled(" ", Theme::bg()));
+        spans.extend(stats);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(Theme::bg()), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn braille_plot_interpolates_lines_and_leaves_missing_columns_blank() {
+        let mut hist = RingBuffer::new(32);
+        hist.push(1.0);
+        hist.push_observation(None);
+        hist.push_observation(None);
+        hist.push(0.0);
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_braille_plot(
+                    frame,
+                    frame.area(),
+                    BraillePlot {
+                        title: "IPC",
+                        stats: vec![Span::styled("1.00", Theme::green())],
+                        history: &hist,
+                        enabled: true,
+                        color: Theme::GREEN,
+                        min_val: Some(0.0),
+                        min_span: 0.15,
+                        baseline: Some(0.5),
+                        axis_decimals: Some(2),
+                    },
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = (0..8)
+            .map(|y| (0..40).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("IPC"));
+        assert!(text.contains("1.00"));
+        // Verify Braille glyphs exist and axis labels rendered.
+        assert!(text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)));
+    }
+}

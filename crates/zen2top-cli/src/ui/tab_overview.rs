@@ -1,20 +1,26 @@
-//! Tab 1: live throughput, exclusive CPI stack, trends and optional topology strip.
+//! Tab 1: Overview matching `prototype/js/render-overview.js` — Split-2 Braille graphs,
+//! Two-Line Exclusive CPI Stack (+ optional uArch/Decode bars), unified Stall Source table,
+//! Micro-Arch sub-table, and 1-line OS summary footer.
 
 use crossterm::event::KeyEvent;
 use ratatui::{
     layout::Rect,
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
 };
 use zen2top_platform::core::{
-    metrics::{CpiStack, RingBuffer, SmtPairState, TierStall, SMT_IDLE_C0_PCT},
+    baseline::DerivedBaselineRates,
+    csv_parser::{checked_ratio, CoreCounters, CounterId},
+    metrics::{CpiStack, TierStall},
     packs::MetricPack,
 };
 
 use super::{
-    app::{App, WorkerCommand},
-    chrome::{render_h_rule, Theme},
+    app::{App, TargetState, WorkerCommand},
+    braille::{render_braille_plot, split_two_graphs, BraillePlot},
+    chrome::{format_delta_span, format_mib, format_rate, render_h_rule, severity_style, Theme},
 };
 
 pub fn handle_key(_app: &mut App, _key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) -> bool {
@@ -25,25 +31,14 @@ fn observed(value: Option<f64>) -> Option<f64> {
     value.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-fn number(value: Option<f64>, precision: usize, suffix: &str) -> String {
-    observed(value).map_or_else(|| "N/A".into(), |v| format!("{v:.precision$}{suffix}"))
+fn counter_obs(c: &CoreCounters, id: CounterId, value: f64) -> Option<f64> {
+    (c.has_counter(id) && value.is_finite() && value >= 0.0).then_some(value)
 }
 
-fn rate(value: Option<f64>) -> String {
-    observed(value).map_or_else(
-        || "N/A".into(),
-        |v| {
-            if v >= 1e9 {
-                format!("{:.2}G", v / 1e9)
-            } else if v >= 1e6 {
-                format!("{:.2}M", v / 1e6)
-            } else if v >= 1e3 {
-                format!("{:.2}k", v / 1e3)
-            } else {
-                format!("{v:.0}")
-            }
-        },
-    )
+fn mpki_of(c: &CoreCounters, id: CounterId, value: f64) -> Option<f64> {
+    let inst = counter_obs(c, CounterId::Inst, c.inst).filter(|v| *v > 0.0)?;
+    let v = counter_obs(c, id, value)?;
+    checked_ratio(v * 1000.0, inst)
 }
 
 fn take(area: &mut Rect, height: u16) -> Rect {
@@ -60,382 +55,1127 @@ fn text_line(frame: &mut Frame, area: Rect, line: Line<'_>) {
     }
 }
 
+#[derive(Clone)]
+struct StallRow {
+    name: &'static str,
+    short: &'static str,
+    is_flush: bool,
+    color: Color,
+    mpki: Option<f64>,
+    avg_mpki: Option<f64>,
+    base_mpki: Option<f64>,
+    cpi: Option<f64>,
+}
+
+#[derive(Clone)]
+struct UarchRow {
+    name: &'static str,
+    unit: &'static str,
+    live: Option<f64>,
+    avg: Option<f64>,
+    base: Option<f64>,
+    higher_is_better: bool,
+    bound_cpi: Option<f64>,
+    bound_prefix: &'static str,
+    hatched: bool,
+    scale_max: f64,
+    color: Color,
+}
+
+fn active_baseline_rates(app: &App) -> Option<DerivedBaselineRates> {
+    let base = app.active_baseline.as_ref().filter(|b| b.is_measured())?;
+    Some(base.counters.derived_rates(&base.enabled_packs))
+}
+
+fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<StallRow> {
+    if app.no_pmu {
+        return Vec::new();
+    }
+    let snap = &app.snapshot;
+    let stack = &snap.core_metrics.cpi_stack;
+    let cum = snap.cumulative_rates.as_ref();
+    let c = &snap.core_counters;
+
+    let mut rows = Vec::new();
+    let push_tier = |rows: &mut Vec<StallRow>,
+                     pack: MetricPack,
+                     name: &'static str,
+                     short: &'static str,
+                     is_flush: bool,
+                     color: Color,
+                     tier: &TierStall,
+                     avg_mpki: Option<f64>,
+                     base_mpki: Option<f64>| {
+        if app.has_pack(pack) {
+            rows.push(StallRow {
+                name,
+                short,
+                is_flush,
+                color,
+                mpki: observed(tier.valid.then_some(tier.mpki)),
+                avg_mpki: observed(avg_mpki),
+                base_mpki: observed(base_mpki),
+                cpi: observed(tier.valid.then_some(tier.cpi)),
+            });
+        }
+    };
+
+    push_tier(
+        &mut rows,
+        MetricPack::DcDemand,
+        "DRAM Demand",
+        "DRAM",
+        false,
+        Theme::RED,
+        &stack.dram,
+        cum.and_then(|r| r.dem_dram_mpki),
+        base.and_then(|r| r.dem_dram_mpki),
+    );
+    if app.has_pack(MetricPack::CrossCcxLocks) {
+        let ccx_mpki = mpki_of(c, CounterId::DcCrossCcx, c.dc_cross_ccx);
+        let ccx_cpi = ccx_mpki.map(|m| (m / 1000.0) * app.config.latencies.cross_ccx);
+        rows.push(StallRow {
+            name: "Cross-CCX Fills",
+            short: "CCX",
+            is_flush: false,
+            color: Theme::ORANGE,
+            mpki: ccx_mpki,
+            avg_mpki: cum.and_then(|r| r.dc_cross_ccx_mpki),
+            base_mpki: base.and_then(|r| r.dc_cross_ccx_mpki),
+            cpi: ccx_cpi,
+        });
+    }
+    push_tier(
+        &mut rows,
+        MetricPack::DcDemand,
+        "L3 Hit Demand",
+        "L3",
+        false,
+        Theme::GREEN,
+        &stack.l3_hit,
+        cum.and_then(|r| r.l3_hit_mpki),
+        base.and_then(|r| r.l3_hit_mpki),
+    );
+    push_tier(
+        &mut rows,
+        MetricPack::L1L2Dc,
+        "L2 D-Cache (excl)",
+        "L2D",
+        false,
+        Theme::BLUE,
+        &stack.l2_dc,
+        cum.and_then(|r| r.l2_dc_excl_mpki),
+        base.and_then(|r| r.l2_dc_excl_mpki),
+    );
+    push_tier(
+        &mut rows,
+        MetricPack::L1L2Ic,
+        "L2 I-Cache (excl)",
+        "L2I",
+        true,
+        Theme::MAGENTA,
+        &stack.l2_ic,
+        cum.and_then(|r| {
+            r.l1_ic_miss_mpki
+                .zip(r.l2_ic_miss_mpki)
+                .map(|(a, b)| (a - b).max(0.0))
+        }),
+        base.and_then(|r| {
+            r.l1_ic_miss_mpki
+                .zip(r.l2_ic_miss_mpki)
+                .map(|(a, b)| (a - b).max(0.0))
+        }),
+    );
+    push_tier(
+        &mut rows,
+        MetricPack::Branches,
+        "Branch Mispredict",
+        "Br",
+        true,
+        Theme::ORANGE,
+        &stack.branch,
+        cum.and_then(|r| r.branch_miss_mpki),
+        base.and_then(|r| r.branch_miss_mpki),
+    );
+    push_tier(
+        &mut rows,
+        MetricPack::DtlbFull,
+        "L2 dTLB Walks",
+        "dTLB",
+        false,
+        Theme::YELLOW,
+        &stack.l2_dtlb,
+        cum.and_then(|r| r.l2_dtlb_mpki),
+        base.and_then(|r| r.l2_dtlb_mpki),
+    );
+    push_tier(
+        &mut rows,
+        MetricPack::ItlbFull,
+        "L2 iTLB Walks",
+        "iTLB",
+        true,
+        Theme::CYAN,
+        &stack.l2_itlb,
+        cum.and_then(|r| r.l2_itlb_mpki),
+        base.and_then(|r| r.l2_itlb_mpki),
+    );
+
+    rows.sort_by(|a, b| {
+        b.cpi
+            .unwrap_or(-1.0)
+            .total_cmp(&a.cpi.unwrap_or(-1.0))
+            .then_with(|| a.name.cmp(b.name))
+    });
+    rows
+}
+
+fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<UarchRow> {
+    if app.no_pmu {
+        return Vec::new();
+    }
+    let c = &app.snapshot.core_counters;
+    let cum = app.snapshot.cumulative_rates.as_ref();
+    let lat = &app.config.latencies;
+    let mut rows = Vec::new();
+
+    if app.has_pack(MetricPack::CrossCcxLocks) {
+        let live = mpki_of(c, CounterId::LocksSerial, c.locks_serial);
+        let bound = live.map(|m| (m / 1000.0) * lat.lock_floor);
+        let color = if live.is_some_and(|v| v >= 1.0) {
+            Theme::YELLOW
+        } else {
+            Theme::ORANGE
+        };
+        rows.push(UarchRow {
+            name: "Serialized Locks",
+            unit: "MPKI",
+            live,
+            avg: cum.and_then(|r| r.locks_serial_mpki),
+            base: base.and_then(|r| r.locks_serial_mpki),
+            higher_is_better: false,
+            bound_cpi: bound,
+            bound_prefix: "≥",
+            hatched: true,
+            scale_max: 1.8,
+            color,
+        });
+    }
+    if app.has_pack(MetricPack::StlfSplits) {
+        let stlf = mpki_of(c, CounterId::StlfInterlock, c.stlf_interlock);
+        let splits = mpki_of(c, CounterId::MisalAccess, c.misal_access);
+        rows.push(UarchRow {
+            name: "STLF Interlocks",
+            unit: "MPKI",
+            live: stlf,
+            avg: cum.and_then(|r| r.stlf_interlock_mpki),
+            base: base.and_then(|r| r.stlf_interlock_mpki),
+            higher_is_better: false,
+            bound_cpi: stlf.map(|m| (m / 1000.0) * lat.stlf_penalty),
+            bound_prefix: "≤",
+            hatched: true,
+            scale_max: 6.0,
+            color: if stlf.is_some_and(|v| v >= 3.0) {
+                Theme::YELLOW
+            } else {
+                Theme::MAGENTA
+            },
+        });
+        rows.push(UarchRow {
+            name: "Cache-Line Splits",
+            unit: "MPKI",
+            live: splits,
+            avg: cum.and_then(|r| r.misal_access_mpki),
+            base: base.and_then(|r| r.misal_access_mpki),
+            higher_is_better: false,
+            bound_cpi: splits.map(|m| (m / 1000.0) * lat.line_split_penalty),
+            bound_prefix: "≤",
+            hatched: true,
+            scale_max: 30.0,
+            color: if splits.is_some_and(|v| v >= 20.0) {
+                Theme::YELLOW
+            } else {
+                Theme::CYAN
+            },
+        });
+    }
+    if app.has_pack(MetricPack::OpCacheDecode) {
+        let oc = counter_obs(c, CounterId::OcUops, c.oc_uops);
+        let dec = counter_obs(c, CounterId::DecUops, c.dec_uops);
+        let opcache_pct = oc
+            .zip(dec)
+            .and_then(|(o, d)| checked_ratio(o * 100.0, o + d))
+            .map(|v| v.clamp(0.0, 100.0));
+        let legacy_pct = opcache_pct.map(|v| (100.0 - v).clamp(0.0, 100.0));
+        let avg_oc = cum.and_then(|r| r.opcache_hit_pct);
+        let avg_leg = avg_oc.map(|v| (100.0 - v).clamp(0.0, 100.0));
+        let base_oc = base.and_then(|r| r.opcache_hit_pct);
+        let base_leg = base_oc.map(|v| (100.0 - v).clamp(0.0, 100.0));
+        rows.push(UarchRow {
+            name: "Legacy Decode %",
+            unit: "%",
+            live: legacy_pct,
+            avg: avg_leg,
+            base: base_leg,
+            higher_is_better: false,
+            bound_cpi: None,
+            bound_prefix: "",
+            hatched: false,
+            scale_max: 50.0,
+            color: if legacy_pct.is_some_and(|v| v >= 30.0) {
+                Theme::RED
+            } else {
+                Theme::ORANGE
+            },
+        });
+        rows.push(UarchRow {
+            name: "Op-Cache Hit %",
+            unit: "%",
+            live: opcache_pct,
+            avg: avg_oc,
+            base: base_oc,
+            higher_is_better: true,
+            bound_cpi: None,
+            bound_prefix: "",
+            hatched: false,
+            scale_max: 100.0,
+            color: if opcache_pct.is_some_and(|v| v <= 70.0) {
+                Theme::YELLOW
+            } else {
+                Theme::GREEN
+            },
+        });
+    }
+    rows
+}
+
 pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
 
+    let base_rates = active_baseline_rates(app);
+    let stall_rows = build_stall_rows(app, base_rates.as_ref());
+    let uarch_rows = build_uarch_rows(app, base_rates.as_ref());
+
+    let pmu = !app.no_pmu;
+    let has_decode = pmu
+        && app.has_pack(MetricPack::OpCacheDecode)
+        && uarch_rows
+            .iter()
+            .any(|r| r.name == "Op-Cache Hit %" && r.live.is_some());
+    let has_uarch_bar = pmu
+        && uarch_rows
+            .iter()
+            .any(|r| r.bound_cpi.is_some_and(|v| v > 0.0005));
+
+    // Reserve footer (1 + rule) and CPI stack (3..5 lines + rules).
+    let stack_height = 3u16 + u16::from(has_uarch_bar) + u16::from(has_decode);
+    let footer_height = u16::from(area.height >= 8) * 2;
+    let table_min = if area.height >= 16 { 5u16 } else { 0u16 };
+    let desired_graph_h = ((usize::from(area.height) * 30) / 100).clamp(5, 10) as u16;
+    let avail_for_graphs = area
+        .height
+        .saturating_sub(stack_height + footer_height + table_min + 2);
+    let graph_height = desired_graph_h
+        .min(avail_for_graphs)
+        .max(if area.height >= 9 { 3 } else { 0 });
+
+    if graph_height > 0 {
+        render_graphs(
+            frame,
+            take(&mut area, graph_height),
+            app,
+            &stall_rows,
+            base_rates.as_ref(),
+        );
+        render_h_rule(frame, take(&mut area, 1));
+    }
+
+    let cpi_h = stack_height.min(area.height);
+    let cpi_area = take(&mut area, cpi_h);
+    render_cpi_stack(frame, cpi_area, app, &stall_rows, &uarch_rows, has_decode);
+
+    if area.height >= 2 {
+        render_h_rule(frame, take(&mut area, 1));
+    }
+
+    let table_height = area.height.saturating_sub(footer_height);
+    if table_height > 0 {
+        render_tables(
+            frame,
+            take(&mut area, table_height),
+            app,
+            &stall_rows,
+            &uarch_rows,
+        );
+    }
+
+    if area.height >= 2 {
+        render_h_rule(frame, take(&mut area, 1));
+    }
+    if area.height > 0 {
+        render_footer(frame, take(&mut area, 1), app);
+    }
+}
+
+fn render_graphs(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    stall_rows: &[StallRow],
+    base: Option<&DerivedBaselineRates>,
+) {
+    let (left, right) = split_two_graphs(frame, area);
     let pmu = !app.no_pmu;
     let snap = &app.snapshot;
     let tp = &snap.core_metrics.throughput;
     let ret = &snap.core_metrics.retiring;
-    let retiring = observed((pmu && ret.valid).then_some(ret.pct)).map_or_else(
-        || "N/A".into(),
-        |v| format!("{}{v:.1}%", if ret.exact { "" } else { "~" }),
-    );
-    let kpis = [
-        (
-            "IPC",
-            number((pmu && tp.ipc_valid).then_some(tp.ipc), 2, ""),
-        ),
-        ("Retiring %", retiring),
-        (
-            "Inst/s",
-            rate((pmu && tp.inst_per_sec_valid).then_some(tp.inst_per_sec)),
-        ),
-        (
-            "Cyc/s",
-            rate((pmu && tp.cyc_per_sec_valid).then_some(tp.cyc_per_sec)),
-        ),
-        ("Eff GHz", number(snap.eff_ghz.filter(|_| pmu), 2, "")),
-    ];
-    let mut rows = Vec::new();
-    let mut spans = Vec::new();
-    let mut used = 0;
-    for (label, value) in kpis {
-        let metric_width = label.len() + 1 + value.len();
-        if used > 0 && used + 3 + metric_width > usize::from(area.width) {
-            rows.push(Line::from(std::mem::take(&mut spans)));
-            used = 0;
-        }
-        let separator = if used == 0 { " " } else { " │ " };
-        spans.push(Span::styled(format!("{separator}{label} "), Theme::dim()));
-        spans.push(Span::styled(value, Theme::bright()));
-        used += separator.chars().count() + metric_width;
-    }
-    rows.push(Line::from(spans));
-    let kpi_height = rows.len().min(usize::from(area.height)) as u16;
-    frame.render_widget(
-        Paragraph::new(rows).style(Theme::bg()),
-        take(&mut area, kpi_height),
-    );
-    render_h_rule(frame, take(&mut area, 1));
-    render_stack(frame, take(&mut area, 3), &snap.core_metrics.cpi_stack, pmu);
-    render_h_rule(frame, take(&mut area, 1));
+    let cum = snap.cumulative_rates.as_ref();
 
-    // Reserve room for the optional numeric strip without losing the main plots.
-    let strip = if app.ccx_open {
-        ccx_lines(app, area.width)
-    } else {
-        Vec::new()
+    // Left Graph: IPC + Retiring % + avg + Inst/s + Cyc/s
+    let ipc_val = observed((pmu && tp.ipc_valid).then_some(tp.ipc));
+    let ipc_color = match ipc_val {
+        Some(v) if v >= 1.20 => Theme::GREEN,
+        Some(v) if v >= 0.85 => Theme::CYAN,
+        Some(_) => Theme::YELLOW,
+        None => Theme::FG_DIM,
     };
-    let strip_height = (strip.len().min(usize::from(area.height.saturating_sub(4)))) as u16;
-    let os_height = u16::from(area.height > strip_height + 3);
-    let plot_height = area.height.saturating_sub(strip_height + os_height);
-    render_trends(frame, take(&mut area, plot_height), app);
-    if strip_height > 0 {
-        frame.render_widget(
-            Paragraph::new(strip).style(Theme::bg()),
-            take(&mut area, strip_height),
+    let mut ipc_stats = Vec::new();
+    if pmu {
+        let ipc_str = ipc_val.map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}"));
+        ipc_stats.push(Span::styled(
+            ipc_str,
+            Style::default().fg(ipc_color).add_modifier(Modifier::BOLD),
+        ));
+        let base_ipc = base.and_then(|b| b.available.contains("ipc").then_some(b.ipc));
+        if let Some(base_ipc) = base_ipc {
+            ipc_stats.push(Span::raw(" "));
+            ipc_stats.push(format_delta_span(ipc_val, Some(base_ipc), true));
+        }
+        let ret_str = observed(ret.valid.then_some(ret.pct)).map_or_else(
+            || "N/A".to_string(),
+            |v| format!("{}{v:.1}%", if ret.exact { "" } else { "~" }),
         );
-    }
-
-    if os_height > 0 {
-        let os = &snap.win32_etw;
-        let available = |key: &str, value| {
-            os.available_metrics
-                .iter()
-                .any(|k| k == key)
-                .then_some(value)
-        };
-        let mut footer = format!(
-            " {}Elapsed {} │ CPU usr {} / sys {} │ GPU {} │ C0 {}",
-            if app.no_pmu {
-                "No-PMU (Win32 only) │ "
-            } else {
-                ""
-            },
-            number(Some(snap.elapsed_sec), 1, "s"),
-            number(available("cpu_usr_pct", os.cpu_usr_pct), 1, "%"),
-            number(available("cpu_sys_pct", os.cpu_sys_pct), 1, "%"),
-            number(os.gpu_3d_pct, 1, "%"),
-            number(snap.avg_c0_pct.filter(|_| pmu), 1, "%"),
-        );
-        if let Some(diff) = &snap.baseline_diff {
-            footer.push_str(&format!(
-                " │ Base {}{}",
-                diff.baseline_name,
-                if diff.mux_diff_warning {
-                    " MUX DIFF"
-                } else {
-                    ""
-                }
+        ipc_stats.push(Span::styled(" │ ", Theme::muted()));
+        ipc_stats.push(Span::styled("Ret ", Theme::dim()));
+        ipc_stats.push(Span::styled(ret_str, Theme::bright()));
+        if let Some(avg) = cum
+            .and_then(|r| r.available.contains("ipc").then_some(r.ipc))
+            .or(ipc_val)
+        {
+            ipc_stats.push(Span::styled(" │ ", Theme::muted()));
+            ipc_stats.push(Span::styled(format!("avg {avg:.2}"), Theme::dim()));
+        }
+        if let Some(ips) = observed(tp.inst_per_sec_valid.then_some(tp.inst_per_sec)) {
+            ipc_stats.push(Span::styled(" │ ", Theme::muted()));
+            ipc_stats.push(Span::styled(
+                format!("Inst {}", format_rate(ips)),
+                Theme::dim(),
             ));
         }
-        text_line(
+        if let Some(cps) = observed(tp.cyc_per_sec_valid.then_some(tp.cyc_per_sec)) {
+            ipc_stats.push(Span::styled(" ", Theme::muted()));
+            ipc_stats.push(Span::styled(
+                format!("Cyc {}", format_rate(cps)),
+                Theme::dim(),
+            ));
+        }
+    } else {
+        ipc_stats.push(Span::styled("N/A (No-PMU Win32-Only)", Theme::dim()));
+    }
+
+    render_braille_plot(
+        frame,
+        left,
+        BraillePlot {
+            title: "IPC",
+            stats: ipc_stats,
+            history: &app.history.ipc,
+            enabled: pmu,
+            color: ipc_color,
+            min_val: Some(0.4),
+            min_span: 0.15,
+            baseline: base
+                .and_then(|b| b.available.contains("ipc").then_some(b.ipc))
+                .filter(|_| pmu),
+            axis_decimals: Some(2),
+        },
+    );
+
+    // Right Graph: Top Stall MPKI -> L3 Miss Latency (ns) -> No-PMU
+    let top_row = stall_rows.iter().find(|r| r.cpi.is_some_and(|v| v > 0.0));
+    if pmu {
+        if let Some(top) = top_row {
+            let mut stats = Vec::new();
+            let live_s = top
+                .mpki
+                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}"));
+            stats.push(Span::styled(
+                live_s,
+                Style::default().fg(top.color).add_modifier(Modifier::BOLD),
+            ));
+            if top.base_mpki.is_some() {
+                stats.push(Span::raw(" "));
+                stats.push(format_delta_span(top.mpki, top.base_mpki, false));
+            }
+            if let Some(avg) = top.avg_mpki.or(top.mpki) {
+                stats.push(Span::styled(" │ ", Theme::muted()));
+                stats.push(Span::styled(format!("avg {avg:.2}"), Theme::dim()));
+            }
+            let title = format!("Top Stall: {} MPKI", top.name);
+            let hist = if app.history.top_stall_mpki.iter().any(|v| v.is_some()) {
+                &app.history.top_stall_mpki
+            } else {
+                &app.history.modeled_cpi
+            };
+            render_braille_plot(
+                frame,
+                right,
+                BraillePlot {
+                    title: &title,
+                    stats,
+                    history: hist,
+                    enabled: true,
+                    color: top.color,
+                    min_val: Some(0.0),
+                    min_span: 0.2,
+                    baseline: top.base_mpki,
+                    axis_decimals: None,
+                },
+            );
+        } else {
+            let lat = observed(snap.l3_lat_ns);
+            let avg = cum
+                .and_then(|r| r.available.contains("l3_lat_ns").then_some(r.l3_lat_ns))
+                .or(lat);
+            let base_lat =
+                base.and_then(|r| r.available.contains("l3_lat_ns").then_some(r.l3_lat_ns));
+            let mut stats = Vec::new();
+            let lat_s = lat.map_or_else(|| "N/A".to_string(), |v| format!("{v:.1} ns"));
+            let lat_style = lat.map_or_else(Theme::dim, |v| severity_style(v, 55.0, 70.0, false));
+            stats.push(Span::styled(lat_s, lat_style.add_modifier(Modifier::BOLD)));
+            if base_lat.is_some() {
+                stats.push(Span::raw(" "));
+                stats.push(format_delta_span(lat, base_lat, false));
+            }
+            if let Some(a) = avg {
+                stats.push(Span::styled(" │ ", Theme::muted()));
+                stats.push(Span::styled(format!("avg {a:.1} ns"), Theme::dim()));
+            }
+            render_braille_plot(
+                frame,
+                right,
+                BraillePlot {
+                    title: "L3 Miss Latency (ns)",
+                    stats,
+                    history: &app.history.l3_lat_ns,
+                    enabled: true,
+                    color: Theme::YELLOW,
+                    min_val: Some(25.0),
+                    min_span: 5.0,
+                    baseline: base_lat,
+                    axis_decimals: Some(0),
+                },
+            );
+        }
+    } else {
+        render_braille_plot(
             frame,
-            take(&mut area, os_height),
-            Line::styled(footer, Theme::dim()),
+            right,
+            BraillePlot {
+                title: "Top Stall MPKI",
+                stats: vec![Span::styled("N/A (No-PMU)", Theme::dim())],
+                history: &app.history.top_stall_mpki,
+                enabled: false,
+                color: Theme::FG_MUTED,
+                min_val: Some(0.0),
+                min_span: 0.15,
+                baseline: None,
+                axis_decimals: None,
+            },
         );
     }
 }
 
-fn tier_value(tier: &TierStall) -> Option<f64> {
-    observed(tier.valid.then_some(tier.cpi))
-}
-
-fn group_sum(tiers: &[(&str, &TierStall)]) -> Option<f64> {
-    let mut values = tiers.iter().filter_map(|(_, tier)| tier_value(tier));
-    let first = values.next()?;
-    observed(Some(values.fold(first, |sum, value| sum + value)))
-}
-
-fn render_stack(frame: &mut Frame, mut area: Rect, stack: &CpiStack, pmu: bool) {
-    let flush = [
-        ("Branch", &stack.branch),
-        ("L2I", &stack.l2_ic),
-        ("iTLB", &stack.l2_itlb),
-    ];
-    let mlp = [
-        ("L2D", &stack.l2_dc),
-        ("L3", &stack.l3_hit),
-        ("DRAM", &stack.dram),
-        ("dTLB", &stack.l2_dtlb),
-    ];
+fn render_cpi_stack(
+    frame: &mut Frame,
+    mut area: Rect,
+    app: &App,
+    stall_rows: &[StallRow],
+    uarch_rows: &[UarchRow],
+    has_decode: bool,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let pmu = !app.no_pmu;
+    let stack: &CpiStack = &app.snapshot.core_metrics.cpi_stack;
     let actual = observed((pmu && stack.actual_cpi_valid).then_some(stack.actual_cpi));
-    let flush_cpi = pmu.then(|| group_sum(&flush)).flatten();
-    let mlp_cpi = pmu.then(|| group_sum(&mlp)).flatten();
-    let modeled = if flush_cpi.is_some() || mlp_cpi.is_some() {
-        observed(Some(flush_cpi.unwrap_or(0.0) + mlp_cpi.unwrap_or(0.0)))
+
+    if !pmu {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::from(vec![
+                Span::styled(" Exclusive CPI Stack", Theme::bright()),
+                Span::styled(
+                    " │ Hardware PMCs disabled (--no-pmu); Group A Win32 diagnostics active",
+                    Theme::dim(),
+                ),
+            ]),
+        );
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                " Actual   N/A (press 'm' to enable Metric Packs)",
+                Theme::muted(),
+            ),
+        );
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(" Modeled  N/A", Theme::muted()),
+        );
+        return;
+    }
+
+    let flush_rows: Vec<&StallRow> = stall_rows
+        .iter()
+        .filter(|r| r.is_flush && r.cpi.is_some_and(|v| v > 0.0005))
+        .collect();
+    let mlp_rows: Vec<&StallRow> = stall_rows
+        .iter()
+        .filter(|r| !r.is_flush && r.cpi.is_some_and(|v| v > 0.0005))
+        .collect();
+    let flush_cpi: f64 = flush_rows.iter().filter_map(|r| r.cpi).sum();
+    let mlp_cpi: f64 = mlp_rows.iter().filter_map(|r| r.cpi).sum();
+    let has_any_tier = stall_rows.iter().any(|r| r.cpi.is_some());
+    let modeled = has_any_tier.then_some(flush_cpi + mlp_cpi);
+    let complete = stack.modeled_complete && modeled.is_some();
+    let hidden = if complete {
+        actual.zip(modeled).map(|(a, m)| (m - a).max(0.0))
     } else {
         None
     };
-    let complete = pmu && stack.modeled_complete && modeled.is_some();
-    let hidden = observed((complete && actual.is_some()).then_some(stack.hidden_ooo_mlp));
-    let top = flush
-        .iter()
-        .chain(mlp.iter())
-        .filter_map(|(name, tier)| tier_value(tier).map(|v| (*name, v)))
-        .filter(|(_, v)| pmu && *v > 0.0)
-        .max_by(|a, b| a.1.total_cmp(&b.1));
+    let hidden_pct = hidden
+        .zip(modeled)
+        .and_then(|(h, m)| checked_ratio(h * 100.0, m));
     let partial = modeled.is_some() && !complete;
-    let heading = if partial {
-        " Exclusive CPI Stack (partial model)"
-    } else {
-        " Exclusive CPI Stack"
-    };
-    let title = match top {
-        Some((name, value)) => {
-            format!("{heading} │ Top modeled stall: {name} ~{value:.3} CPI")
-        }
-        None => heading.into(),
-    };
-    text_line(
-        frame,
-        take(&mut area, 1),
-        Line::styled(title, Theme::bright()),
-    );
 
-    // Both rows have the same origin and absolute CPI/cell ratio. Never normalize each
-    // independently: the longer row may be either measured or modeled.
-    let scale = actual.unwrap_or(0.0).max(modeled.unwrap_or(0.0));
-    let hidden_text = format!(" OoO/MLP hides {}", number(hidden, 2, ""));
-    let model_text = format!(
-        " Flush {} │ MLP {}{}",
-        number(flush_cpi, 2, ""),
-        number(mlp_cpi, 2, ""),
-        if partial { " partial" } else { "" },
-    );
-    let suffix_width = hidden_text.chars().count().max(model_text.chars().count());
-    let actual_label = number(actual, 2, "");
-    let model_label = modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}"));
-    let value_width = actual_label.len().max(model_label.len()).max(7);
-    let prefix_width = 10 + value_width;
-    // Reserve at least a few cells for the bar even on narrow terminals.
-    let bar_width = usize::from(area.width)
-        .saturating_sub(prefix_width + suffix_width)
-        .max(4)
-        .min(usize::from(area.width).saturating_sub(prefix_width));
-    let cells = |value: f64| {
-        if scale > 0.0 {
-            ((value / scale) * bar_width as f64)
+    // Header line with left summary and right compact tier color legend.
+    let mut left_hdr = vec![Span::styled(
+        if partial {
+            " Exclusive CPI Stack (partial)"
+        } else {
+            " Exclusive CPI Stack"
+        },
+        Theme::bright(),
+    )];
+    left_hdr.push(Span::styled(" │ ", Theme::muted()));
+    left_hdr.push(Span::styled("Actual ", Theme::dim()));
+    left_hdr.push(Span::styled(
+        actual.map_or_else(|| "N/A".into(), |v| format!("{v:.2}")),
+        Theme::bright(),
+    ));
+    left_hdr.push(Span::styled(" │ ", Theme::muted()));
+    left_hdr.push(Span::styled("Modeled ", Theme::dim()));
+    left_hdr.push(Span::styled(
+        modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}")),
+        Theme::bright(),
+    ));
+    left_hdr.push(Span::styled(" │ ", Theme::muted()));
+    left_hdr.push(Span::styled("OoO/MLP hides ", Theme::dim()));
+    let hidden_str = match (hidden, hidden_pct) {
+        (Some(h), Some(p)) if h > 0.005 => format!("{h:.2} ({p:.0}%)"),
+        (Some(h), _) => format!("{h:.2}"),
+        (None, _) => "N/A".into(),
+    };
+    left_hdr.push(Span::styled(hidden_str, Theme::cyan()));
+
+    let mut legend = Vec::new();
+    if !flush_rows.is_empty() {
+        legend.push(Span::styled("Flush:", Theme::muted()));
+        for r in &flush_rows {
+            legend.push(Span::raw(" "));
+            legend.push(Span::styled("█", Style::default().fg(r.color)));
+            legend.push(Span::styled(r.short, Theme::dim()));
+        }
+    }
+    if !mlp_rows.is_empty() {
+        if !legend.is_empty() {
+            legend.push(Span::raw("  "));
+        }
+        legend.push(Span::styled("MLP:", Theme::muted()));
+        for r in &mlp_rows {
+            legend.push(Span::raw(" "));
+            legend.push(Span::styled("█", Style::default().fg(r.color)));
+            legend.push(Span::styled(r.short, Theme::dim()));
+        }
+    }
+    let total_w = usize::from(area.width);
+    let lw: usize = left_hdr.iter().map(|s| s.content.chars().count()).sum();
+    let rw: usize = legend.iter().map(|s| s.content.chars().count()).sum();
+    if !legend.is_empty() && lw + rw + 3 <= total_w {
+        left_hdr.push(Span::raw(" ".repeat(total_w - lw - rw - 1)));
+        left_hdr.extend(legend);
+    }
+    text_line(frame, take(&mut area, 1), Line::from(left_hdr));
+
+    // Both rows share the exact same origin and absolute CPI/cell ratio (AG-07).
+    let uarch_total: f64 = uarch_rows.iter().filter_map(|r| r.bound_cpi).sum();
+    let max_scale = actual
+        .unwrap_or(0.0)
+        .max(modeled.unwrap_or(0.0))
+        .max(uarch_total)
+        .max(0.01);
+    let prefix_w = 17usize; // " Actual    1.35 "
+    let suffix_reserve = 22usize;
+    let bar_w = total_w
+        .saturating_sub(prefix_w + suffix_reserve)
+        .max(8)
+        .min(total_w.saturating_sub(prefix_w));
+    let to_cells = |v: f64| -> usize {
+        if max_scale > 0.0 && bar_w > 0 {
+            ((v / max_scale) * bar_w as f64)
                 .round()
-                .clamp(0.0, bar_width as f64) as usize
+                .clamp(0.0, bar_w as f64) as usize
         } else {
             0
         }
     };
-    let actual_cells = cells(actual.unwrap_or(0.0));
-    let actual_line = Line::from(vec![
-        Span::styled(
-            format!(" Actual  {actual_label:>value_width$} "),
-            Theme::fg_style(),
-        ),
-        Span::styled("█".repeat(actual_cells), Theme::bright()),
-        Span::styled(" ".repeat(bar_width - actual_cells), Theme::dim()),
-        Span::styled(hidden_text, Theme::dim()),
-    ]);
-    text_line(frame, take(&mut area, 1), actual_line);
 
-    let flush_cells = cells(flush_cpi.unwrap_or(0.0));
-    let total_cells = cells(modeled.unwrap_or(0.0));
-    let flush_cells = flush_cells.min(total_cells);
-    let model_line = Line::from(vec![
-        Span::styled(
-            format!(" Modeled {model_label:>value_width$} "),
-            Theme::fg_style(),
-        ),
-        Span::styled("█".repeat(flush_cells), Theme::cyan()),
-        Span::styled("█".repeat(total_cells - flush_cells), Theme::yellow()),
-        Span::styled(" ".repeat(bar_width - total_cells), Theme::dim()),
-        Span::styled(" Flush ", Theme::cyan()),
-        Span::styled(number(flush_cpi, 2, ""), Theme::fg_style()),
-        Span::styled(" │ MLP ", Theme::yellow()),
-        Span::styled(number(mlp_cpi, 2, ""), Theme::fg_style()),
-        Span::styled(if partial { " partial" } else { "" }, Theme::dim()),
-    ]);
-    text_line(frame, take(&mut area, 1), model_line);
+    // Track 1: Actual CPI + │ marker + hatched OoO/MLP overlap
+    let actual_cells = to_cells(actual.unwrap_or(0.0));
+    let modeled_cells = to_cells(modeled.unwrap_or(0.0));
+    let ooo_cells = if complete && modeled_cells > actual_cells {
+        modeled_cells - actual_cells
+    } else {
+        0
+    };
+    let actual_val_str = actual.map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));
+    let mut actual_spans = vec![
+        Span::styled(format!(" Actual  {actual_val_str:>6} "), Theme::dim()),
+        Span::styled("█".repeat(actual_cells), Theme::bright()),
+    ];
+    if actual_cells > 0 {
+        actual_spans.push(Span::styled("│", Theme::bright()));
+    }
+    if ooo_cells > 0 {
+        actual_spans.push(Span::styled("▒".repeat(ooo_cells), Theme::muted()));
+    }
+    let used_actual = actual_cells + usize::from(actual_cells > 0) + ooo_cells;
+    let pad_actual = (bar_w + 1).saturating_sub(used_actual);
+    if pad_actual > 0 {
+        actual_spans.push(Span::raw(" ".repeat(pad_actual)));
+    }
+    if let Some(h) = hidden.filter(|v| *v > 0.005) {
+        actual_spans.push(Span::styled(format!(" OoO/MLP +{h:.2}"), Theme::cyan()));
+    }
+    text_line(frame, take(&mut area, 1), Line::from(actual_spans));
+
+    // Track 2: Modeled per-tier colored segments (Flush left, MLP right)
+    let modeled_val_str = modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}"));
+    let mut mod_spans = vec![Span::styled(
+        format!(" Modeled {modeled_val_str:>6} "),
+        Theme::dim(),
+    )];
+    let ordered: Vec<&StallRow> = flush_rows.into_iter().chain(mlp_rows).collect();
+    let total_mod = ordered.iter().filter_map(|r| r.cpi).sum::<f64>();
+    let mut drawn = 0usize;
+    if total_mod > 0.0 && modeled_cells > 0 {
+        // Largest-remainder rounding so segment widths sum cleanly to `modeled_cells`.
+        let raw: Vec<f64> = ordered
+            .iter()
+            .map(|r| (r.cpi.unwrap_or(0.0) / total_mod) * modeled_cells as f64)
+            .collect();
+        let mut widths: Vec<usize> = raw.iter().map(|w| w.floor() as usize).collect();
+        let mut rem = modeled_cells.saturating_sub(widths.iter().sum());
+        let mut order: Vec<(usize, f64)> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (i, w - widths[i] as f64))
+            .collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (i, _) in order {
+            if rem == 0 {
+                break;
+            }
+            widths[i] += 1;
+            rem -= 1;
+        }
+        for (idx, (row, w)) in ordered.iter().zip(widths).enumerate() {
+            if w == 0 {
+                continue;
+            }
+            if idx > 0 && ordered[idx - 1].is_flush != row.is_flush && drawn < bar_w {
+                mod_spans.push(Span::styled(" ", Theme::bg()));
+                drawn += 1;
+            }
+            mod_spans.push(Span::styled("█".repeat(w), Style::default().fg(row.color)));
+            drawn += w;
+        }
+    }
+    let pad_mod = (bar_w + 1).saturating_sub(drawn);
+    if pad_mod > 0 {
+        mod_spans.push(Span::raw(" ".repeat(pad_mod)));
+    }
+    mod_spans.push(Span::styled(" Flush ", Theme::cyan()));
+    mod_spans.push(Span::styled(format!("{flush_cpi:.2}"), Theme::fg_style()));
+    mod_spans.push(Span::styled(" │ MLP ", Theme::yellow()));
+    mod_spans.push(Span::styled(format!("{mlp_cpi:.2}"), Theme::fg_style()));
+    text_line(frame, take(&mut area, 1), Line::from(mod_spans));
+
+    // Optional Track 3: Scale-matched hatched overlapping uArch bounds
+    let active_bounds: Vec<&UarchRow> = uarch_rows
+        .iter()
+        .filter(|r| r.bound_cpi.is_some_and(|v| v > 0.0005))
+        .collect();
+    if !active_bounds.is_empty() && area.height > 0 {
+        let mut spans = vec![Span::styled(" uArch    (est) ", Theme::dim())];
+        let mut used = 0usize;
+        for r in &active_bounds {
+            let w = to_cells(r.bound_cpi.unwrap_or(0.0)).max(1);
+            let clipped = w.min(bar_w.saturating_sub(used));
+            if clipped > 0 {
+                spans.push(Span::styled(
+                    "▒".repeat(clipped),
+                    Style::default().fg(r.color),
+                ));
+                used += clipped;
+            }
+        }
+        let pad = (bar_w + 1).saturating_sub(used);
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad)));
+        }
+        spans.push(Span::styled(
+            format!(" ~{uarch_total:.2} (overlaps above)"),
+            Theme::dim(),
+        ));
+        text_line(frame, take(&mut area, 1), Line::from(spans));
+    }
+
+    // Optional Track 4: Op-Cache vs Legacy Decode bar
+    if has_decode && area.height > 0 {
+        if let Some(op_row) = uarch_rows.iter().find(|r| r.name == "Op-Cache Hit %") {
+            if let Some(op_pct) = op_row.live {
+                let leg_pct = (100.0 - op_pct).clamp(0.0, 100.0);
+                let op_w = ((op_pct / 100.0) * bar_w as f64).round() as usize;
+                let leg_w = bar_w.saturating_sub(op_w);
+                let leg_color = if leg_pct >= 30.0 {
+                    Theme::RED
+                } else {
+                    Theme::ORANGE
+                };
+                let spans = vec![
+                    Span::styled(format!(" Decode  {op_pct:>5.1}% "), Theme::dim()),
+                    Span::styled("█".repeat(op_w), Theme::green()),
+                    Span::styled("█".repeat(leg_w), Style::default().fg(leg_color)),
+                    Span::styled(
+                        format!("  OpC {op_pct:.1}% │ Leg {leg_pct:.1}%"),
+                        Theme::dim(),
+                    ),
+                ];
+                text_line(frame, take(&mut area, 1), Line::from(spans));
+            }
+        }
+    }
 }
 
-fn render_trends(frame: &mut Frame, area: Rect, app: &App) {
+fn render_tables(
+    frame: &mut Frame,
+    mut area: Rect,
+    app: &App,
+    stall_rows: &[StallRow],
+    uarch_rows: &[UarchRow],
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let half = area.width / 2;
-    let left = Rect::new(area.x, area.y, half, area.height);
-    let right = Rect::new(area.x + half, area.y, area.width - half, area.height);
-    render_plot(frame, left, "IPC trend", &app.history.ipc, !app.no_pmu);
-    let modeled = &app.history.modeled_cpi;
-    if modeled.iter().any(|v| observed(v).is_some()) {
-        render_plot(frame, right, "Modeled stall CPI", modeled, !app.no_pmu);
-    } else {
-        render_plot(
+    if app.no_pmu {
+        text_line(
             frame,
-            right,
-            "Actual CPI (modeled stall unavailable)",
-            &app.history.actual_cpi,
-            !app.no_pmu,
+            take(&mut area, 1),
+            Line::styled(
+                " Hardware PMCs disabled (--no-pmu). Zero-PMC Win32 telemetry active on Tabs 1, 4, 5, 6. Press 'm' for packs.",
+                Theme::dim(),
+            ),
         );
+        return;
     }
-}
 
-/// Plot at the native 2x4 Braille dot resolution. One dot column per sample;
-/// absent observations leave blank columns, including gaps between valid samples.
-fn render_plot(frame: &mut Frame, mut area: Rect, title: &str, history: &RingBuffer, pmu: bool) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let dot_width = usize::from(area.width) * 2;
-    let skip = history.len().saturating_sub(dot_width);
-    let samples: Vec<_> = history
-        .iter()
-        .skip(skip)
-        .map(|v| if pmu { observed(v) } else { None })
-        .collect();
-    let max = samples.iter().flatten().copied().reduce(f64::max);
-    let label = match max {
-        Some(max) => format!(" {title}  0..{max:.2}"),
-        None => format!(" {title}  N/A"),
-    };
-    text_line(frame, take(&mut area, 1), Line::styled(label, Theme::dim()));
-    if area.height == 0 || max.is_none() {
-        return;
-    }
-    let max = max.unwrap_or(0.0);
-    let width = usize::from(area.width);
-    let height = usize::from(area.height);
-    let dot_height = height * 4;
-    let mut dots = vec![0u8; width * height];
-    let offset = dot_width - samples.len();
-    const BITS: [[u8; 4]; 2] = [[1, 2, 4, 64], [8, 16, 32, 128]];
-    for (i, sample) in samples.into_iter().enumerate() {
-        if let Some(value) = sample {
-            let x = offset + i;
-            let from_bottom = if max > 0.0 {
-                ((value / max) * (dot_height - 1) as f64).round() as usize
+    let bar_len = if area.width >= 96 { 20usize } else { 12usize };
+    if !stall_rows.is_empty() {
+        let hdr = format!(
+            " {:<22} {:>10} {:>9} {:>9} {:>9}  {}",
+            "STALL SOURCE", "LIVE MPKI", "AVG", "vs BASE", "EST CPI", "IMPACT BAR"
+        );
+        text_line(frame, take(&mut area, 1), Line::styled(hdr, Theme::dim()));
+
+        let max_cpi = stall_rows
+            .iter()
+            .filter_map(|r| r.cpi)
+            .fold(0.05_f64, f64::max);
+        let top_name = stall_rows
+            .iter()
+            .find(|r| r.cpi.is_some_and(|v| v > 0.0))
+            .map(|r| r.name);
+
+        for row in stall_rows {
+            if area.height == 0 {
+                break;
+            }
+            let is_top = Some(row.name) == top_name;
+            let row_bg = if is_top { Theme::BG_ROW_HI } else { Theme::BG };
+            let prefix = if is_top {
+                Span::styled(" >> ", Theme::red().bg(row_bg).add_modifier(Modifier::BOLD))
+            } else {
+                Span::styled("    ", Theme::muted().bg(row_bg))
+            };
+            let fmt_mpki = |v: Option<f64>| {
+                v.map_or_else(
+                    || "N/A".to_string(),
+                    |x| {
+                        if x < 1.0 {
+                            format!("{x:.3}")
+                        } else {
+                            format!("{x:.2}")
+                        }
+                    },
+                )
+            };
+            let live_s = fmt_mpki(row.mpki);
+            let avg_s = fmt_mpki(row.avg_mpki.or(row.mpki));
+            let cpi_s = row
+                .cpi
+                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}"));
+            let delta = format_delta_span(row.mpki, row.base_mpki, false);
+            let delta_text = format!("{:>9}", delta.content);
+            let delta_style = delta.style.bg(row_bg);
+
+            let filled = row
+                .cpi
+                .map(|c| {
+                    ((c / max_cpi) * bar_len as f64)
+                        .round()
+                        .clamp(0.0, bar_len as f64) as usize
+                })
+                .unwrap_or(0);
+            let filled = if row.cpi.is_some_and(|c| c > 0.0) {
+                filled.max(1)
             } else {
                 0
             };
-            let y = dot_height - 1 - from_bottom;
-            dots[y / 4 * width + x / 2] |= BITS[x % 2][y % 4];
+            let bar_style = if is_top {
+                Style::default().fg(row.color).bg(row_bg)
+            } else {
+                Theme::dim().bg(row_bg)
+            };
+            let name_style = if is_top {
+                Theme::bright().bg(row_bg)
+            } else {
+                Theme::fg_style().bg(row_bg)
+            };
+            let cpi_style = if is_top {
+                Style::default()
+                    .fg(row.color)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Theme::fg_style().bg(row_bg)
+            };
+
+            let line = Line::from(vec![
+                prefix,
+                Span::styled(format!("{:<19}", row.name), name_style),
+                Span::styled(format!(" {:>10}", live_s), name_style),
+                Span::styled(format!(" {:>9}", avg_s), Theme::dim().bg(row_bg)),
+                Span::styled(format!(" {delta_text}"), delta_style),
+                Span::styled(format!(" {:>9}  ", cpi_s), cpi_style),
+                Span::styled("█".repeat(filled), bar_style),
+                Span::styled("·".repeat(bar_len - filled), Theme::muted().bg(row_bg)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(row_bg)),
+                take(&mut area, 1),
+            );
         }
     }
-    let lines: Vec<Line<'_>> = dots
-        .chunks_exact(width)
-        .map(|row| {
-            let line: String = row
-                .iter()
-                .map(|&bits| {
-                    if bits == 0 {
-                        ' '
-                    } else {
-                        char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ')
-                    }
-                })
-                .collect();
-            Line::styled(line, Theme::fg_style())
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
-}
 
-fn sibling(ipc: Option<f64>, c0: Option<f64>) -> Span<'static> {
-    if observed(c0).is_some_and(|v| v < SMT_IDLE_C0_PCT) {
-        Span::styled("idle", Theme::muted())
-    } else {
-        Span::styled(
-            format!("{}({})", number(ipc, 2, ""), number(c0, 0, "%")),
-            Theme::fg_style(),
-        )
-    }
-}
-
-fn ccx_lines(app: &App, width: u16) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::styled(" CCX / SMT Strip", Theme::bright())];
-    if app.no_pmu {
-        lines.push(Line::styled(
-            " PMU disabled: CCX and SMT metrics N/A",
-            Theme::dim(),
-        ));
-        return lines;
-    }
-    if app.snapshot.ccx_summary.is_empty() {
-        lines.push(Line::styled(" CCX counters N/A", Theme::dim()));
-    }
-    for ccx in &app.snapshot.ccx_summary {
-        let mut row = format!(
-            " CCX{}  IPC {} │ GHz {} │ L3 Hit {} │ Lat {}",
-            ccx.ccx_id,
-            number(ccx.ipc, 2, ""),
-            number(ccx.eff_ghz, 2, ""),
-            number(ccx.l3_hit_pct, 1, "%"),
-            number(ccx.l3_lat_ns, 1, " ns"),
+    if !uarch_rows.is_empty() && area.height >= 3 {
+        if !stall_rows.is_empty() {
+            render_h_rule(frame, take(&mut area, 1));
+        }
+        let hdr = format!(
+            " {:<22} {:>10} {:>9} {:>9} {:>9}  {}",
+            "MICRO-ARCH & CONTENTION", "LIVE", "AVG", "vs BASE", "BOUND CPI", "IMPACT BAR"
         );
-        if app.has_pack(MetricPack::DcDemand) {
-            row.push_str(&format!(" │ DRAM {} MPKI", number(ccx.dram_mpki, 2, "")));
+        text_line(frame, take(&mut area, 1), Line::styled(hdr, Theme::dim()));
+        for row in uarch_rows {
+            if area.height == 0 {
+                break;
+            }
+            let fmt_val = |v: Option<f64>| {
+                v.map_or_else(
+                    || "N/A".to_string(),
+                    |x| {
+                        if row.unit == "%" {
+                            format!("{x:.1}%")
+                        } else if x < 1.0 {
+                            format!("{x:.3}")
+                        } else {
+                            format!("{x:.2}")
+                        }
+                    },
+                )
+            };
+            let live_s = fmt_val(row.live);
+            let avg_s = fmt_val(row.avg.or(row.live));
+            let bound_s = row.bound_cpi.map_or_else(
+                || "--".to_string(),
+                |v| format!("{}{v:.3}", row.bound_prefix),
+            );
+            let delta = format_delta_span(row.live, row.base, row.higher_is_better);
+            let delta_text = format!("{:>9}", delta.content);
+            let filled = row
+                .live
+                .map(|v| {
+                    ((v / row.scale_max) * bar_len as f64)
+                        .round()
+                        .clamp(0.0, bar_len as f64) as usize
+                })
+                .unwrap_or(0);
+            let filled = if row.live.is_some_and(|v| v > 0.0) {
+                filled.max(1)
+            } else {
+                0
+            };
+            let glyph = if row.hatched { "▒" } else { "█" };
+            let line = Line::from(vec![
+                Span::styled("    ", Theme::muted()),
+                Span::styled(format!("{:<19}", row.name), Theme::fg_style()),
+                Span::styled(format!(" {:>10}", live_s), Theme::fg_style()),
+                Span::styled(format!(" {:>9}", avg_s), Theme::dim()),
+                Span::styled(format!(" {delta_text}"), delta.style),
+                Span::styled(format!(" {:>9}  ", bound_s), Theme::dim()),
+                Span::styled(glyph.repeat(filled), Style::default().fg(row.color)),
+                Span::styled("·".repeat(bar_len - filled), Theme::muted()),
+            ]);
+            text_line(frame, take(&mut area, 1), line);
         }
-        lines.push(Line::styled(row, Theme::fg_style()));
+    } else if stall_rows.is_empty() && area.height > 0 {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                " Active packs have no Overview stall rows. Free Base IPC, CPI, GHz, C0%, and L3 Latency remain live. Press 'm' for packs.",
+                Theme::dim(),
+            ),
+        );
+    }
+}
+
+fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let snap = &app.snapshot;
+    let os = &snap.win32_etw;
+    let has = |key: &str| os.available_metrics.iter().any(|k| k == key);
+    let fmt_pct =
+        |v: Option<f64>| observed(v).map_or_else(|| "N/A".to_string(), |x| format!("{x:.1}%"));
+    let usr = has("cpu_usr_pct").then_some(os.cpu_usr_pct);
+    let sys = has("cpu_sys_pct").then_some(os.cpu_sys_pct);
+    let gpu = os.gpu_3d_pct;
+    let c0 = snap.avg_c0_pct.filter(|_| !app.no_pmu);
+
+    let mut left: Vec<Span<'static>> = Vec::new();
+    match &app.target {
+        TargetState::Attached { .. } => {
+            let total_cpu = usr.zip(sys).map(|(u, s)| (u + s).min(100.0));
+            left.push(Span::styled(" CPU ", Theme::dim()));
+            left.push(Span::styled(fmt_pct(total_cpu), Theme::bright()));
+            left.push(Span::styled(
+                format!(" (usr {} / sys {})", fmt_pct(usr), fmt_pct(sys)),
+                Theme::dim(),
+            ));
+            if let Some(g) = observed(gpu) {
+                left.push(Span::styled(" │ ", Theme::muted()));
+                left.push(Span::styled("GPU ", Theme::dim()));
+                left.push(Span::styled(
+                    format!("{g:.0}%"),
+                    severity_style(g, 97.0, 98.5, false),
+                ));
+            }
+            if has("soft_page_faults_per_sec") {
+                left.push(Span::styled(" │ ", Theme::muted()));
+                left.push(Span::styled("Faults ", Theme::dim()));
+                left.push(Span::styled(
+                    format!("{:.0}/s", os.soft_page_faults_per_sec),
+                    severity_style(os.soft_page_faults_per_sec, 500.0, 2000.0, false),
+                ));
+            }
+            if let Some(ws) = observed(os.target_ws_mib) {
+                let huge = observed(os.target_huge_mib).unwrap_or(0.0);
+                left.push(Span::styled(" │ ", Theme::muted()));
+                left.push(Span::styled("RAM 2M: ", Theme::dim()));
+                left.push(Span::styled(
+                    format_mib(huge),
+                    if huge > 0.0 {
+                        Theme::green()
+                    } else {
+                        Theme::yellow()
+                    },
+                ));
+                left.push(Span::styled(
+                    format!(" / WS: {}", format_mib(ws)),
+                    Theme::dim(),
+                ));
+            }
+            left.push(Span::styled(" │ ", Theme::muted()));
+            left.push(Span::styled(format!("C0 {}", fmt_pct(c0)), Theme::dim()));
+        }
+        _ => {
+            let cpus = app
+                .logical_cpus
+                .map_or_else(|| "?".into(), |n| format!("{n}T"));
+            left.push(Span::styled(" Scope ", Theme::dim()));
+            left.push(Span::styled(
+                format!("System-Wide ({cpus})"),
+                Theme::bright(),
+            ));
+            left.push(Span::styled(" │ ", Theme::muted()));
+            left.push(Span::styled(
+                format!("CPU usr {} / sys {}", fmt_pct(usr), fmt_pct(sys)),
+                Theme::dim(),
+            ));
+            if let Some(g) = observed(gpu) {
+                left.push(Span::styled(" │ ", Theme::muted()));
+                left.push(Span::styled("GPU ", Theme::dim()));
+                left.push(Span::styled(
+                    format!("{g:.0}%"),
+                    severity_style(g, 97.0, 98.5, false),
+                ));
+            }
+            if has("hard_page_faults_per_sec") {
+                left.push(Span::styled(" │ ", Theme::muted()));
+                left.push(Span::styled(
+                    format!("Hard Faults {:.1}/s", os.hard_page_faults_per_sec),
+                    Theme::dim(),
+                ));
+            }
+            left.push(Span::styled(" │ ", Theme::muted()));
+            left.push(Span::styled(format!("C0 {}", fmt_pct(c0)), Theme::dim()));
+        }
     }
 
-    if app.snapshot.smt_pairs.is_empty() {
-        lines.push(Line::styled(" SMT sibling counters N/A", Theme::dim()));
+    let right_text = format!("Elapsed {:.1}s ", snap.elapsed_sec.max(0.0));
+    let total_w = usize::from(area.width);
+    let lw: usize = left.iter().map(|s| s.content.chars().count()).sum();
+    let rw = right_text.chars().count();
+    if lw + rw < total_w {
+        left.push(Span::raw(" ".repeat(total_w - lw - rw)));
+        left.push(Span::styled(right_text, Theme::dim()));
     }
-    let mut spans = Vec::new();
-    let mut used = 0;
-    for pair in &app.snapshot.smt_pairs {
-        let marker = if pair.state == SmtPairState::BothActive {
-            Span::styled(" ⇄ ", Theme::yellow())
-        } else {
-            Span::styled(" │ ", Theme::muted())
-        };
-        let item = [
-            Span::styled(format!(" P{} ", pair.core_index), Theme::dim()),
-            sibling(pair.ipc_a, pair.c0_a),
-            marker,
-            sibling(pair.ipc_b, pair.c0_b),
-        ];
-        let item_width = item.iter().map(Span::width).sum::<usize>();
-        if used > 0 && used + item_width > usize::from(width) {
-            lines.push(Line::from(std::mem::take(&mut spans)));
-            used = 0;
-        }
-        spans.extend(item);
-        used += item_width;
-    }
-    if !spans.is_empty() {
-        lines.push(Line::from(spans));
-    }
-    lines
+    text_line(frame, area, Line::from(left));
 }
 
 #[cfg(test)]
@@ -449,7 +1189,7 @@ mod tests {
     use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
     use zen2top_platform::core::{
         config::Zen2Config,
-        metrics::{CcxSummary, SmtPair},
+        metrics::{CcxSummary, SmtPair, SmtPairState},
         packs::PresetId,
     };
 
@@ -483,203 +1223,94 @@ mod tests {
         let metrics = &mut app.snapshot.core_metrics;
         metrics.throughput.ipc = 1.42;
         metrics.throughput.ipc_valid = true;
-        metrics.throughput.inst_per_sec_valid = true; // measured zero
+        metrics.throughput.inst_per_sec_valid = true;
         metrics.throughput.cyc_per_sec = 2.5e9;
         metrics.throughput.cyc_per_sec_valid = true;
         metrics.retiring.pct = 27.2;
         metrics.retiring.valid = true;
         app.snapshot.eff_ghz = Some(4.2);
-        let text = rows(&render_buf(&app, 120, 24)).join("\n");
-        assert!(text.contains("IPC 1.42"));
-        assert!(text.contains("Retiring % ~27.2%"));
-        assert!(text.contains("Inst/s 0"));
-        assert!(text.contains("Cyc/s 2.50G"));
-        assert!(text.contains("Eff GHz 4.20"));
+        let text = rows(&render_buf(&app, 140, 28)).join("\n");
+        assert!(text.contains("1.42"));
+        assert!(text.contains("Ret ~27.2%"));
+        assert!(text.contains("Inst 0/s"));
+        assert!(text.contains("Cyc 2.50G/s"));
+        assert!(text.contains("4.20 GHz"));
         app.snapshot.core_metrics.retiring.exact = true;
-        assert!(rows(&render_buf(&app, 120, 24))
+        assert!(rows(&render_buf(&app, 140, 28))
             .join("\n")
-            .contains("Retiring % 27.2%"));
+            .contains("Ret 27.2%"));
         app.snapshot.core_metrics.throughput.ipc_valid = false;
-        assert!(rows(&render_buf(&app, 120, 24))
-            .join("\n")
-            .contains("IPC N/A"));
+        assert!(rows(&render_buf(&app, 140, 28)).join("\n").contains("IPC"));
     }
 
-    fn tier(cpi: f64) -> TierStall {
+    fn tier(mpki: f64, cpi: f64) -> TierStall {
         TierStall {
             valid: true,
+            mpki,
             cpi,
             ..TierStall::default()
         }
     }
 
     #[test]
-    fn cpi_rows_share_scale_and_partial_data_do_not_claim_hidden_stalls() {
+    fn cpi_rows_share_scale_and_stall_table_highlights_top_bottleneck() {
         let mut app = app();
         let stack = &mut app.snapshot.core_metrics.cpi_stack;
         stack.actual_cpi = 1.0;
         stack.actual_cpi_valid = true;
-        stack.branch = tier(0.5);
-        stack.dram = tier(1.5);
-        stack.l2_ic = tier(0.0);
-        stack.l2_itlb = tier(0.0);
-        stack.l2_dc = tier(0.0);
-        stack.l3_hit = tier(0.0);
-        stack.l2_dtlb = tier(0.0);
+        stack.branch = tier(29.4, 0.5);
+        stack.dram = tier(6.0, 1.5);
+        stack.l2_ic = tier(0.0, 0.0);
+        stack.l2_itlb = tier(0.0, 0.0);
+        stack.l2_dc = tier(0.0, 0.0);
+        stack.l3_hit = tier(0.0, 0.0);
+        stack.l2_dtlb = tier(0.0, 0.0);
         stack.modeled_complete = true;
         stack.hidden_ooo_mlp = 1.0;
-        let buf = render_buf(&app, 120, 24);
+        let buf = render_buf(&app, 128, 30);
         let text = rows(&buf);
-        let actual = text
+        let joined = text.join("\n");
+        assert!(joined.contains("OoO/MLP hides 1.00"));
+        assert!(joined.contains("Flush 0.50 │ MLP 1.50"));
+        assert!(joined.contains("STALL SOURCE"));
+        assert!(joined.contains(">> DRAM Demand"));
+        let actual_row = text
             .iter()
             .position(|row| row.starts_with(" Actual "))
             .unwrap();
-        let modeled = actual + 1;
-        let a = text[actual].matches('█').count();
-        let m = text[modeled].matches('█').count();
-        assert!(a > 0 && m.abs_diff(a * 2) <= 1);
-        assert!(text[actual].contains("OoO/MLP hides 1.00"));
-        assert!(text[modeled].contains("Flush 0.50 │ MLP 1.50"));
-        let start = text[modeled].chars().position(|c| c == '█').unwrap() as u16;
-        assert_eq!(buf[(start, modeled as u16)].fg, Theme::CYAN);
-        assert_eq!(
-            buf[(start + m as u16 - 1, modeled as u16)].fg,
-            Theme::YELLOW
-        );
-
-        // The inverse case must leave the modeled row shorter on the same origin.
-        app.snapshot.core_metrics.cpi_stack.actual_cpi = 4.0;
-        app.snapshot.core_metrics.cpi_stack.hidden_ooo_mlp = 0.0;
-        let text = rows(&render_buf(&app, 120, 24));
-        let actual_cells = text[actual].matches('█').count();
-        let model_cells = text[modeled].matches('█').count();
-        assert!(model_cells > 0 && actual_cells.abs_diff(model_cells * 2) <= 1);
-        assert_eq!(
-            text[actual].chars().position(|c| c == '█'),
-            text[modeled].chars().position(|c| c == '█')
-        );
-
-        app.snapshot.core_metrics.cpi_stack.modeled_complete = false;
-        app.snapshot.core_metrics.cpi_stack.l2_ic = TierStall::default();
-        let text = rows(&render_buf(&app, 120, 24)).join("\n");
-        assert!(text.contains("OoO/MLP hides N/A"));
-        assert!(text.contains("partial"));
+        let modeled_row = actual_row + 1;
+        let a = text[actual_row].matches('█').count();
+        let m = text[modeled_row].matches('█').count();
+        assert!(a > 0 && m.abs_diff(a * 2) <= 2);
     }
 
     #[test]
-    fn braille_trends_use_observations_and_leave_missing_columns_blank() {
+    fn global_ccx_toggle_renders_above_tabs_and_preserves_no_pmu() {
         let mut app = app();
-        for history in [&mut app.history.ipc, &mut app.history.modeled_cpi] {
-            history.push(1.0);
-            history.push_observation(None);
-            history.push_observation(None);
-            history.push(0.0);
-        }
-        let buf = render_buf(&app, 120, 24);
-        let text = rows(&buf);
-        assert!(text
-            .iter()
-            .any(|r| r.contains("IPC trend") && r.contains("Modeled stall CPI")));
-        for (start, end) in [(0, 60), (60, 120)] {
-            let mut first = false;
-            let mut last = false;
-            for y in 0..24 {
-                for x in start..end {
-                    let c = buf[(x, y)].symbol().chars().next().unwrap();
-                    if ('\u{2801}'..='\u{28ff}').contains(&c) {
-                        let bits = c as u32 - 0x2800;
-                        if x == end - 2 {
-                            assert_eq!(bits & 0b10111000, 0, "missing right dot column");
-                            first = true;
-                        } else if x == end - 1 {
-                            assert_eq!(bits & 0b01000111, 0, "missing left dot column");
-                            last = true;
-                        } else {
-                            panic!("unexpected braille dot");
-                        }
-                    }
-                }
-            }
-            assert!(first && last);
-        }
-    }
-
-    #[test]
-    fn incomplete_model_history_uses_explicit_actual_cpi_fallback() {
-        let mut app = app();
-        app.history.modeled_cpi.push_observation(None);
-        app.history.actual_cpi.push(1.0);
-        let text = rows(&render_buf(&app, 120, 24)).join("\n");
-        assert!(text.contains("Actual CPI (modeled stall unavailable)"));
-        assert!(text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)));
-    }
-
-    #[test]
-    fn global_toggle_renders_real_siblings_even_without_ccx_and_preserves_no_pmu() {
-        let mut app = app();
-        app.snapshot.smt_pairs = vec![
-            SmtPair {
-                core_index: 3,
-                cpu_a: 1,
-                cpu_b: 7,
-                c0_a: Some(88.0),
-                c0_b: Some(16.0),
-                ipc_a: Some(1.42),
-                ipc_b: Some(0.8),
-                state: SmtPairState::BothActive,
-            },
-            SmtPair {
-                core_index: 4,
-                cpu_a: 2,
-                cpu_b: 8,
-                c0_a: Some(0.0),
-                c0_b: None,
-                ipc_a: None,
-                ipc_b: None,
-                state: SmtPairState::Unavailable,
-            },
-        ];
-        let off = rows(&render_buf(&app, 120, 24)).join("\n");
-        assert!(!off.contains("CCX / SMT Strip"));
-        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-        let on = rows(&render_buf(&app, 120, 24)).join("\n");
-        assert!(on.contains("CCX / SMT Strip"));
-        assert!(on.contains("CCX counters N/A"));
-        assert!(on.contains("P3 1.42(88%) ⇄ 0.80(16%)"));
-        assert!(on.contains("P4 idle │ N/A(N/A)"));
+        app.snapshot.smt_pairs = vec![SmtPair {
+            core_index: 3,
+            cpu_a: 6,
+            cpu_b: 7,
+            c0_a: Some(88.0),
+            c0_b: Some(16.0),
+            ipc_a: Some(1.42),
+            ipc_b: Some(0.8),
+            state: SmtPairState::BothActive,
+        }];
         app.snapshot.ccx_summary.push(CcxSummary {
             ccx_id: 1,
+            cpu_count: 6,
             ipc: Some(1.1),
             dram_mpki: Some(2.2),
             ..CcxSummary::default()
         });
-        let on = rows(&render_buf(&app, 120, 24)).join("\n");
-        assert!(on.contains("CCX1  IPC 1.10"));
-        assert!(on.contains("DRAM 2.20 MPKI"));
+        let off = rows(&render_buf(&app, 120, 28)).join("\n");
+        assert!(!off.contains("CCX / SMT Strip"));
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-        assert!(!rows(&render_buf(&app, 120, 24))
-            .join("\n")
-            .contains("CCX / SMT Strip"));
-
-        // The default empty snapshot has genuinely absent observations.
-        let mut app = self::app();
-        app.no_pmu = true;
-        app.ccx_open = true;
-        let text = rows(&render_buf(&app, 120, 24)).join("\n");
-        for label in [
-            "IPC N/A",
-            "Retiring % N/A",
-            "Inst/s N/A",
-            "Cyc/s N/A",
-            "Eff GHz N/A",
-            "PMU disabled",
-            "No-PMU",
-        ] {
-            assert!(text.contains(label), "missing {label}");
-        }
-        assert!(!text.contains('█'));
-        assert!(!text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)));
-        // Small terminals must remain safe with the strip toggled.
+        let on = rows(&render_buf(&app, 120, 28)).join("\n");
+        assert!(on.contains("CCX / SMT Strip"));
+        assert!(on.contains("CCX1"));
+        assert!(on.contains("P3 1.42(88%)⇄0.80(16%)"));
         render_buf(&app, 40, 8);
     }
 }

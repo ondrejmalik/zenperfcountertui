@@ -15,7 +15,7 @@ use zen2top_platform::{
 
 use super::{
     app::{App, ModalKind, ProcessEntry, ProcessSort, TargetState, WorkerCommand},
-    chrome::{centered_rect, Theme},
+    chrome::{centered_rect, format_plan_top_bar_label, Theme},
 };
 
 fn fuzzy_match(text: &str, query: &str) -> bool {
@@ -84,7 +84,13 @@ fn select_first_process(app: &mut App) {
 fn handle_process_picker(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
     let editing = app.process_filter_active;
     match key.code {
-        KeyCode::Esc => detach_process_picker(app, cmds),
+        KeyCode::Esc => {
+            if editing {
+                app.process_filter_active = false;
+            } else {
+                close_process_picker(app);
+            }
+        }
         KeyCode::Char('/') => app.process_filter_active = !editing,
         KeyCode::Backspace if editing => {
             if app.filter_text.pop().is_some() {
@@ -155,14 +161,18 @@ fn handle_process_picker(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerComm
     true
 }
 
-fn detach_process_picker(app: &mut App, cmds: &mut Vec<WorkerCommand>) {
-    app.target = TargetState::SystemWide;
-    app.affinity_mask = None;
-    app.status_message = Some("Detached -> SYSTEM-WIDE".to_string());
+fn close_process_picker(app: &mut App) {
     app.open_modal = None;
     app.filter_text.clear();
     app.process_filter_active = false;
     app.process_selected = None;
+}
+
+fn detach_process_picker(app: &mut App, cmds: &mut Vec<WorkerCommand>) {
+    app.target = TargetState::SystemWide;
+    app.affinity_mask = None;
+    app.status_message = Some("Detached -> SYSTEM-WIDE".to_string());
+    close_process_picker(app);
     cmds.push(WorkerCommand::DetachTarget);
 }
 
@@ -189,9 +199,9 @@ fn render_process_picker(app: &App, popup: Rect) -> Vec<Line<'static>> {
     if inner_height >= 5 {
         rows.push(Line::from(Span::styled(
             if editing {
-                " / Finish filter │ ↑↓ Select │ Enter Attach │ Esc Detach"
+                " / or Esc Finish filter │ ↑↓ Select │ Enter Attach"
             } else {
-                " / Filter │ s Sort │ ↑↓ Select │ Enter Attach │ d/Esc Detach"
+                " / Filter │ s Sort │ ↑↓ Select │ Enter Attach │ d Detach │ Esc Close"
             },
             Theme::dim(),
         )));
@@ -347,12 +357,13 @@ const PACK_PICKER_ROWS: usize = MetricPack::ALL.len() + PresetId::ALL.len();
 fn apply_pack_selection(app: &mut App, packs: &[MetricPack], cmds: &mut Vec<WorkerCommand>) {
     match pack_core_pmcs(packs) {
         Ok(plan) => {
+            let label = format_plan_top_bar_label(Some(&plan), app.no_pmu);
             app.enabled_packs = plan.selected_packs.clone();
             app.pack_plan = (!app.no_pmu).then_some(plan);
             app.status_message = Some(if app.no_pmu {
                 "Pack selection saved; enable PMU with n.".into()
             } else {
-                "Pack selection requested.".into()
+                format!("Applied: {label}")
             });
             cmds.push(WorkerCommand::ApplyPacks {
                 packs: app.enabled_packs.clone(),
@@ -385,6 +396,14 @@ fn handle_pack_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) 
                 cmds.push(app.toggle_no_pmu());
             }
         }
+        KeyCode::Char(ch @ '1'..='9') => {
+            let idx = (ch as usize) - ('1' as usize);
+            if let Some(&preset) = PresetId::ALL.get(idx) {
+                apply_pack_selection(app, preset.packs(), cmds);
+            } else {
+                return false;
+            }
+        }
         KeyCode::Enter | KeyCode::Char(' ') => {
             if let Some(&pack) = MetricPack::ALL.get(app.selected_row) {
                 let mut selected = app.enabled_packs.clone();
@@ -407,35 +426,81 @@ fn handle_pack_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) 
 
 fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
     let plan = pack_core_pmcs(&app.enabled_packs).ok();
-    let summary = match &plan {
-        Some(plan) => format!(
-            " {} | {} Core PMC slots | bins: {} | {:.0}% duty{}",
-            if app.no_pmu { "No-PMU (saved)" } else { "PMU" },
-            plan.core_slots,
-            plan.bins
-                .iter()
-                .map(|bin| format!("{}/{}", bin.used, bin.capacity))
-                .collect::<Vec<_>>()
-                .join(" "),
-            plan.duty_cycle_pct,
-            if plan.auto_padded_retiring {
-                " | + auto retiring"
-            } else {
-                ""
+    let summary_line = match &plan {
+        Some(plan) => {
+            let mux_style = Theme::mux_style(plan.mux_groups, app.no_pmu);
+            let mut spans = vec![
+                Span::styled(
+                    format!(
+                        " {} │ {} Core PMC slots │ bins: {} │ {:.0}% duty",
+                        if app.no_pmu { "No-PMU (saved)" } else { "PMU" },
+                        plan.core_slots,
+                        plan.bins
+                            .iter()
+                            .map(|bin| format!("{}/{}", bin.used, bin.capacity))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        plan.duty_cycle_pct,
+                    ),
+                    mux_style,
+                ),
+                Span::styled("  ", Theme::bg()),
+            ];
+            // Visual 6-slot budget block meter per bin matching prototype/js/render-pack-picker.js.
+            for (idx, bin) in plan.bins.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(" ", Theme::bg()));
+                }
+                let auto_pad_slots = if plan.auto_padded_retiring
+                    && bin.packs.contains(&MetricPack::ExactRetiring)
+                    && !app.enabled_packs.contains(&MetricPack::ExactRetiring)
+                {
+                    MetricPack::ExactRetiring.slots().min(bin.used)
+                } else {
+                    0
+                };
+                let user_slots = usize::from(bin.used.saturating_sub(auto_pad_slots));
+                let auto_pad_slots = usize::from(auto_pad_slots);
+                let free_slots = usize::from(bin.capacity.saturating_sub(bin.used));
+                spans.push(Span::styled("[", Theme::dim()));
+                if user_slots > 0 {
+                    spans.push(Span::styled("█".repeat(user_slots), mux_style));
+                }
+                if auto_pad_slots > 0 {
+                    spans.push(Span::styled("▓".repeat(auto_pad_slots), Theme::cyan()));
+                }
+                if free_slots > 0 {
+                    spans.push(Span::styled("░".repeat(free_slots), Theme::muted()));
+                }
+                spans.push(Span::styled("]", Theme::dim()));
             }
+            if plan.auto_padded_retiring {
+                spans.push(Span::styled(" | + auto retiring", Theme::cyan()));
+            }
+            Line::from(spans)
+        }
+        None => Line::styled(
+            " No Core PMC selection; select a pack before enabling PMU.",
+            Theme::yellow(),
         ),
-        None => " No Core PMC selection; select a pack before enabling PMU.".into(),
     };
     let mut rows = vec![
         Line::from(Span::styled(
-            " ↑↓ Select | Space/Enter Apply | n No-PMU | Esc Close",
+            " ↑↓ Select │ Space/Enter Toggle │ 1-6 Presets │ n No-PMU │ Esc Close",
             Theme::dim(),
         )),
-        Line::from(Span::styled(summary, Theme::fg_style())),
+        summary_line,
+        Line::from(vec![
+            Span::styled(" Free (0-Mux): ", Theme::green()),
+            Span::styled(
+                "IPC, CPI, GHz, C0%, Unified L3 Hit%, Live L3 Latency",
+                Theme::dim(),
+            ),
+        ]),
         Line::from(Span::styled(
             app.status_message
                 .clone()
-                .unwrap_or_else(|| " [x] selected | [+] auto padded | Presets below packs".into()),
+                .unwrap_or_else(|| " [x] selected │ [+] auto-padded │ Presets below packs".into()),
             Theme::dim(),
         )),
     ];
@@ -443,45 +508,83 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
     let selected = app.selected_row.min(PACK_PICKER_ROWS - 1);
     let start = selected.saturating_add(1).saturating_sub(capacity);
     for idx in start..PACK_PICKER_ROWS.min(start.saturating_add(capacity)) {
-        let label = if let Some(&pack) = MetricPack::ALL.get(idx) {
-            let mark = if app.enabled_packs.contains(&pack) {
-                "[x]"
+        let is_sel = idx == selected;
+        if let Some(&pack) = MetricPack::ALL.get(idx) {
+            let (mark, mark_style) = if app.enabled_packs.contains(&pack) {
+                ("[x]", Theme::green())
             } else if plan.as_ref().is_some_and(|p| p.has(pack)) {
-                "[+]"
+                ("[+]", Theme::cyan())
             } else {
-                "[ ]"
+                ("[ ]", Theme::muted())
             };
-            format!(
-                " {mark} {:<34} {} slot(s)",
-                pack.display_name(),
-                pack.slots()
-            )
-        } else {
-            let preset = PresetId::ALL[idx - MetricPack::ALL.len()];
-            let preset_plan = preset.plan();
-            let mark = if plan
+            let bin_tag = plan
                 .as_ref()
-                .is_some_and(|p| p.selected_packs == preset_plan.selected_packs)
-            {
-                "[x]"
+                .and_then(|p| {
+                    p.bins
+                        .iter()
+                        .position(|b| b.packs.contains(&pack))
+                        .map(|g| format!("G{}", g + 1))
+                })
+                .unwrap_or_else(|| "--".into());
+            if is_sel {
+                rows.push(Line::from(Span::styled(
+                    format!(
+                        " {mark} {:<34} {} slot(s)  {:<3}",
+                        pack.display_name(),
+                        pack.slots(),
+                        bin_tag
+                    ),
+                    Theme::selected(),
+                )));
             } else {
-                "[ ]"
-            };
-            format!(
-                " {mark} Preset: {:<26} {} slots / {} bins",
+                rows.push(Line::from(vec![
+                    Span::styled(format!(" {mark} "), mark_style),
+                    Span::styled(
+                        format!("{:<34} ", pack.display_name()),
+                        if mark == "[ ]" {
+                            Theme::dim()
+                        } else {
+                            Theme::fg_style()
+                        },
+                    ),
+                    Span::styled(format!("{} slot(s)  ", pack.slots()), Theme::dim()),
+                    Span::styled(
+                        format!("{bin_tag:<3}"),
+                        if bin_tag == "--" {
+                            Theme::muted()
+                        } else {
+                            Theme::cyan()
+                        },
+                    ),
+                ]));
+            }
+        } else {
+            let preset_idx = idx - MetricPack::ALL.len();
+            let preset = PresetId::ALL[preset_idx];
+            let preset_plan = preset.plan();
+            let active = plan
+                .as_ref()
+                .is_some_and(|p| p.selected_packs == preset_plan.selected_packs);
+            let mark = if active { "[x]" } else { "[ ]" };
+            let text = format!(
+                " {mark} [{}] Preset: {:<22} {} slots / {} bins ({:.0}%)",
+                preset_idx + 1,
                 preset.display_name(),
                 preset_plan.core_slots,
-                preset_plan.mux_groups
-            )
-        };
-        rows.push(Line::from(Span::styled(
-            label,
-            if idx == selected {
-                Theme::selected()
-            } else {
-                Theme::fg_style()
-            },
-        )));
+                preset_plan.mux_groups,
+                preset_plan.duty_cycle_pct
+            );
+            rows.push(Line::from(Span::styled(
+                text,
+                if is_sel {
+                    Theme::selected()
+                } else if active {
+                    Theme::mux_style(preset_plan.mux_groups, false)
+                } else {
+                    Theme::fg_style()
+                },
+            )));
+        }
     }
     rows
 }
@@ -673,7 +776,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     let popup = if matches!(
         modal,
-        ModalKind::Help | ModalKind::PmcContention | ModalKind::Baseline
+        ModalKind::Help | ModalKind::PmcContention | ModalKind::Baseline | ModalKind::PackPicker
     ) {
         centered_rect(90, 90, area)
     } else {
@@ -1133,23 +1236,49 @@ mod process_picker_tests {
     }
 
     #[test]
-    fn both_detach_keys_clear_filter_target_and_affinity() {
-        for code in [KeyCode::Char('d'), KeyCode::Esc] {
-            let mut app = picker(vec![entry(2, "game.exe", None)]);
-            app.target = TargetState::Attached {
+    fn detach_key_detaches_while_esc_closes_without_detaching() {
+        // 'd' explicitly detaches to SYSTEM-WIDE.
+        let mut app = picker(vec![entry(2, "game.exe", None)]);
+        app.target = TargetState::Attached {
+            pid: 2,
+            name: "game.exe".into(),
+        };
+        app.affinity_mask = Some(3);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('/'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('d')),
+            vec![WorkerCommand::DetachTarget]
+        );
+        assert_eq!(app.target, TargetState::SystemWide);
+        assert!(app.affinity_mask.is_none());
+        assert!(app.filter_text.is_empty());
+        assert!(app.open_modal.is_none());
+
+        // Esc closes the picker without detaching the active target.
+        let mut app = picker(vec![entry(2, "game.exe", None)]);
+        app.target = TargetState::Attached {
+            pid: 2,
+            name: "game.exe".into(),
+        };
+        app.affinity_mask = Some(3);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('g'));
+        assert!(press(&mut app, KeyCode::Esc).is_empty());
+        assert!(!app.process_filter_active);
+        assert_eq!(app.open_modal, Some(ModalKind::ProcessPicker));
+        assert!(press(&mut app, KeyCode::Esc).is_empty());
+        assert_eq!(
+            app.target,
+            TargetState::Attached {
                 pid: 2,
                 name: "game.exe".into(),
-            };
-            app.affinity_mask = Some(3);
-            press(&mut app, KeyCode::Char('/'));
-            press(&mut app, KeyCode::Char('g'));
-            press(&mut app, KeyCode::Char('/'));
-            assert_eq!(press(&mut app, code), vec![WorkerCommand::DetachTarget]);
-            assert_eq!(app.target, TargetState::SystemWide);
-            assert!(app.affinity_mask.is_none());
-            assert!(app.filter_text.is_empty());
-            assert!(app.open_modal.is_none());
-        }
+            }
+        );
+        assert_eq!(app.affinity_mask, Some(3));
+        assert!(app.filter_text.is_empty());
+        assert!(app.open_modal.is_none());
     }
 }
 

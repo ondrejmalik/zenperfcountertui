@@ -1,7 +1,12 @@
 //! Tab 4: observed OS page sizes and read-only allocator evidence.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::{layout::Rect, text::Line, widgets::Paragraph, Frame};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    text::{Line, Span},
+    widgets::Paragraph,
+    Frame,
+};
 use zen2top_platform::allocator::{
     tier0::{Tier0Block, Tier0Metrics, Tier0Status},
     LiveInspectionStatus,
@@ -9,7 +14,8 @@ use zen2top_platform::allocator::{
 
 use super::{
     app::{App, WorkerCommand},
-    chrome::Theme,
+    braille::{render_braille_plot, split_two_graphs, BraillePlot},
+    chrome::{format_mib, render_h_rule, Theme},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -50,6 +56,11 @@ impl Rows {
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) -> bool {
+    if key.code == KeyCode::Char('v') {
+        app.mem_show_va_map = !app.mem_show_va_map;
+        app.selected_row = 0;
+        return true;
+    }
     let delta = match key.code {
         KeyCode::Down | KeyCode::Char('j') => 1,
         KeyCode::Up | KeyCode::Char('k') => -1,
@@ -61,7 +72,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) 
         }
         _ => return false,
     };
-    let last = memory_rows(app, 0, 0).total.saturating_sub(1);
+    let last = memory_rows(app, 0, 0, true).total.saturating_sub(1);
     app.selected_row = app
         .selected_row
         .min(last)
@@ -83,16 +94,195 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         );
         return;
     }
+
+    if area.height >= 16 && area.width >= 76 {
+        let top_h = ((area.height as u32 * 30) / 100).clamp(6, 9) as u16;
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(top_h),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(area);
+        let (left, right) = split_two_graphs(frame, chunks[0]);
+        render_os_telemetry_panel(frame, left, app);
+        render_page_faults_graph(frame, right, app);
+        render_h_rule(frame, chunks[1]);
+
+        let limit = usize::from(chunks[2].height);
+        let mut rows = memory_rows(app, app.selected_row, limit, false);
+        if app.selected_row >= rows.total {
+            rows = memory_rows(app, rows.total.saturating_sub(limit), limit, false);
+        }
+        frame.render_widget(Paragraph::new(rows.visible).style(Theme::bg()), chunks[2]);
+        return;
+    }
+
     let limit = usize::from(area.height);
-    let mut rows = memory_rows(app, app.selected_row, limit);
+    let mut rows = memory_rows(app, app.selected_row, limit, true);
     // The latest observation may contain fewer arenas than the previous one.
     if app.selected_row >= rows.total {
-        rows = memory_rows(app, rows.total.saturating_sub(limit), limit);
+        rows = memory_rows(app, rows.total.saturating_sub(limit), limit, true);
     }
     frame.render_widget(Paragraph::new(rows.visible).style(Theme::bg()), area);
 }
 
-fn memory_rows(app: &App, offset: usize, limit: usize) -> Rows {
+fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let os = &app.snapshot.win32_etw;
+    let available = |name: &str| os.available_metrics.iter().any(|metric| metric == name);
+    let measured = |name: &str, value: f64, unit: &str| {
+        if available(name) && value.is_finite() && value >= 0.0 {
+            format!("{value:.1}{unit}")
+        } else {
+            "unavailable".into()
+        }
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(" OS Working Set & Memory", Theme::bright()),
+        Span::styled("  (v VA map │ ↑↓ scroll)", Theme::dim()),
+    ])];
+
+    lines.push(Line::from(vec![
+        Span::styled(" RAM free: ", Theme::dim()),
+        Span::styled(
+            measured("free_ram_pct", os.free_ram_pct, "%"),
+            if available("free_ram_pct") && os.free_ram_pct < 10.0 {
+                Theme::yellow()
+            } else {
+                Theme::fg_style()
+            },
+        ),
+        Span::styled(" │ Commit: ", Theme::dim()),
+        Span::styled(
+            measured("commit_pct", os.commit_pct, "%"),
+            if available("commit_pct") && os.commit_pct > 85.0 {
+                Theme::red()
+            } else {
+                Theme::fg_style()
+            },
+        ),
+    ]));
+
+    let soft_str = measured(
+        "soft_page_faults_per_sec",
+        os.soft_page_faults_per_sec,
+        "/s",
+    );
+    let hard_str = measured(
+        "hard_page_faults_per_sec",
+        os.hard_page_faults_per_sec,
+        "/s",
+    );
+    lines.push(Line::from(vec![
+        Span::styled(" Hard faults: ", Theme::dim()),
+        Span::styled(
+            hard_str,
+            if available("hard_page_faults_per_sec") && os.hard_page_faults_per_sec > 5.0 {
+                Theme::red()
+            } else {
+                Theme::fg_style()
+            },
+        ),
+        Span::styled(" │ Soft: ", Theme::dim()),
+        Span::styled(soft_str, Theme::fg_style()),
+    ]));
+
+    if app.target.is_attached() {
+        let ws = os.target_ws_mib.map_or_else(|| "N/A".into(), format_mib);
+        let priv_ws = os
+            .target_private_ws_mib
+            .map_or_else(|| "N/A".into(), format_mib);
+        lines.push(Line::from(vec![
+            Span::styled(" Working Set: ", Theme::dim()),
+            Span::styled(ws, Theme::cyan()),
+            Span::styled(" │ Private: ", Theme::dim()),
+            Span::styled(priv_ws, Theme::fg_style()),
+        ]));
+
+        let commit = os
+            .target_commit_mib
+            .map_or_else(|| "N/A".into(), format_mib);
+        let peak = os
+            .target_peak_commit_mib
+            .map_or_else(|| "N/A".into(), format_mib);
+        lines.push(Line::from(vec![
+            Span::styled(" Proc Commit: ", Theme::dim()),
+            Span::styled(commit, Theme::fg_style()),
+            Span::styled(" │ Peak: ", Theme::dim()),
+            Span::styled(peak, Theme::dim()),
+        ]));
+    }
+
+    let disk_r = if available("disk_read_mb_s") && os.disk_read_mb_s.is_finite() {
+        format!("{:.1} MB/s", os.disk_read_mb_s)
+    } else {
+        "N/A".into()
+    };
+    let disk_w = if available("disk_write_mb_s") && os.disk_write_mb_s.is_finite() {
+        format!("{:.1} MB/s", os.disk_write_mb_s)
+    } else {
+        "N/A".into()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(" Disk I/O: ", Theme::dim()),
+        Span::styled(format!("R {disk_r}"), Theme::fg_style()),
+        Span::styled(" │ ", Theme::muted()),
+        Span::styled(format!("W {disk_w}"), Theme::fg_style()),
+    ]));
+
+    if let Some(total_faults) = os.target_page_faults_total {
+        lines.push(Line::from(vec![
+            Span::styled(" Total faults: ", Theme::dim()),
+            Span::styled(format!("{total_faults}"), Theme::dim()),
+        ]));
+    }
+
+    lines.truncate(usize::from(area.height));
+    frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+}
+
+fn render_page_faults_graph(frame: &mut Frame, area: Rect, app: &App) {
+    let os = &app.snapshot.win32_etw;
+    let available = |name: &str| os.available_metrics.iter().any(|metric| metric == name);
+    let soft = available("soft_page_faults_per_sec")
+        .then_some(os.soft_page_faults_per_sec)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let hard = available("hard_page_faults_per_sec")
+        .then_some(os.hard_page_faults_per_sec)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let live = soft.or(hard);
+    let mut stats = Vec::new();
+    if let Some(v) = live {
+        stats.push(Span::styled(format!("{v:.1}/s"), Theme::yellow()));
+    } else {
+        stats.push(Span::styled("N/A", Theme::dim()));
+    }
+    if let Some(avg) = app.history.page_faults_per_sec.mean() {
+        stats.push(Span::styled(" │ ", Theme::muted()));
+        stats.push(Span::styled(format!("avg {avg:.1}/s"), Theme::dim()));
+    }
+    render_braille_plot(
+        frame,
+        area,
+        BraillePlot {
+            title: "Page Faults/s",
+            stats,
+            history: &app.history.page_faults_per_sec,
+            enabled: true,
+            color: Theme::YELLOW,
+            min_val: Some(0.0),
+            min_span: 10.0,
+            baseline: None,
+            axis_decimals: Some(0),
+        },
+    );
+}
+
+fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) -> Rows {
     let mut rows = Rows::new(offset, limit);
     let os = &app.snapshot.win32_etw;
     let available = |name: &str| os.available_metrics.iter().any(|metric| metric == name);
@@ -103,58 +293,77 @@ fn memory_rows(app: &App, offset: usize, limit: usize) -> Rows {
             "unavailable".into()
         }
     };
-    rows.heading(" Memory & Allocator  (↑↓ / j/k scroll)");
-    rows.push(|| {
-        Line::from(format!(
-            " RAM free: {} │ Commit: {}",
-            measured("free_ram_pct", os.free_ram_pct, "%"),
-            measured("commit_pct", os.commit_pct, "%"),
-        ))
-    });
-    rows.push(|| {
-        Line::from(format!(
-            " Hard faults: {}",
-            measured(
-                "hard_page_faults_per_sec",
-                os.hard_page_faults_per_sec,
-                "/s"
-            )
-        ))
-    });
+    if include_os_header {
+        rows.heading(" Memory & Allocator  (↑↓ / j/k scroll)");
+        rows.push(|| {
+            Line::from(format!(
+                " RAM free: {} │ Commit: {}",
+                measured("free_ram_pct", os.free_ram_pct, "%"),
+                measured("commit_pct", os.commit_pct, "%"),
+            ))
+        });
+        rows.push(|| {
+            Line::from(format!(
+                " Hard faults: {}",
+                measured(
+                    "hard_page_faults_per_sec",
+                    os.hard_page_faults_per_sec,
+                    "/s"
+                )
+            ))
+        });
+    }
     rows.heading(" ── Layer 1 · OS VA map ──");
     if !app.target.is_attached() {
         rows.note(" Attach a target (p) for memory inspection.");
         return rows;
     }
 
-    // LiveWin32Sampler publishes jit_exec_4k_mib availability only when the
-    // VA scan completes without failed page queries or budget exhaustion.
-    // A default/partial breakdown has no separate availability marker.
-    let va = &os.va_map;
-    let breakdown = [
-        ("Private RW", va.private_rw_2m_mib, va.private_rw_4k_mib),
-        ("JIT", va.jit_2m_mib, va.jit_4k_mib),
-        ("Mapped", va.mapped_2m_mib, va.mapped_4k_mib),
-        ("Image", va.image_2m_mib, va.image_4k_mib),
-    ];
-    if available("jit_exec_4k_mib")
-        && breakdown.iter().all(|(_, large, small)| {
-            large.is_finite() && *large >= 0.0 && small.is_finite() && *small >= 0.0
-        })
-    {
-        rows.push(|| {
-            Line::styled(
-                format!(" {:<10} {:>12} {:>12}", "MiB", "2 MiB pages", "4 KiB pages"),
-                Theme::dim(),
-            )
-        });
-        for (label, large, small) in breakdown {
-            rows.push(|| Line::from(format!(" {label:<10} {large:>12.3} {small:>12.3}")));
-        }
-        rows.note(" Observed resident VA bytes only; unknown sizes excluded.");
-        rows.note(" JIT = private executable; not proof of generated code.");
+    if !app.mem_show_va_map {
+        rows.note(" VA map collapsed (press v to show).");
     } else {
-        rows.note(" VA map unavailable or incomplete in this snapshot.");
+        // LiveWin32Sampler publishes jit_exec_4k_mib availability only when the
+        // VA scan completes without failed page queries or budget exhaustion.
+        // A default/partial breakdown has no separate availability marker.
+        let va = &os.va_map;
+        let breakdown = [
+            ("Private RW", va.private_rw_2m_mib, va.private_rw_4k_mib),
+            ("JIT", va.jit_2m_mib, va.jit_4k_mib),
+            ("Mapped", va.mapped_2m_mib, va.mapped_4k_mib),
+            ("Image", va.image_2m_mib, va.image_4k_mib),
+        ];
+        if available("jit_exec_4k_mib")
+            && breakdown.iter().all(|(_, large, small)| {
+                large.is_finite() && *large >= 0.0 && small.is_finite() && *small >= 0.0
+            })
+        {
+            rows.push(|| {
+                Line::styled(
+                    format!(" {:<10} {:>12} {:>12}", "MiB", "2 MiB pages", "4 KiB pages"),
+                    Theme::dim(),
+                )
+            });
+            for (label, large, small) in breakdown {
+                rows.push(|| {
+                    Line::from(vec![
+                        Span::styled(format!(" {label:<10} "), Theme::fg_style()),
+                        Span::styled(
+                            format!("{large:>12.3} "),
+                            if large > 0.0 {
+                                Theme::cyan()
+                            } else {
+                                Theme::dim()
+                            },
+                        ),
+                        Span::styled(format!("{small:>12.3}"), Theme::fg_style()),
+                    ])
+                });
+            }
+            rows.note(" Observed resident VA bytes only; unknown sizes excluded.");
+            rows.note(" JIT = private executable; not proof of generated code.");
+        } else {
+            rows.note(" VA map unavailable or incomplete in this snapshot.");
+        }
     }
 
     rows.heading(" ── Layer 2 · Allocator (read-only) ──");
@@ -162,7 +371,12 @@ fn memory_rows(app: &App, offset: usize, limit: usize) -> Rows {
         rows.note(" Allocator observation unavailable.");
         return rows;
     };
-    rows.push(|| Line::from(format!(" Allocator: {}", report.kind.generic_label())));
+    rows.push(|| {
+        Line::from(vec![
+            Span::styled(" Allocator: ", Theme::dim()),
+            Span::styled(report.kind.generic_label().to_string(), Theme::cyan()),
+        ])
+    });
     if !report.detection_method.is_empty() {
         rows.push(|| Line::from(format!(" Detection: {}", report.detection_method)));
     }
@@ -222,21 +436,31 @@ fn memory_rows(app: &App, offset: usize, limit: usize) -> Rows {
     rows
 }
 
-fn block_glyph(block: &Tier0Block) -> char {
+fn block_span(block: &Tier0Block) -> Span<'static> {
     if block.in_use {
-        '█'
+        Span::styled("█", Theme::green())
     } else {
         match block.potentially_dirty {
-            Some(true) => '▓',
-            Some(false) => '░',
-            None => '?',
+            Some(true) => Span::styled("▓", Theme::yellow()),
+            Some(false) => Span::styled("░", Theme::muted()),
+            None => Span::styled("?", Theme::dim()),
         }
     }
 }
 
 fn arena_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
     rows.heading(" Arena heatmap · 32 MiB/block, 1 GiB/row");
-    rows.note(" █ in use  ▓ free, possibly dirty  ░ free, not marked dirty");
+    rows.push(|| {
+        Line::from(vec![
+            Span::styled(" ", Theme::bg()),
+            Span::styled("█", Theme::green()),
+            Span::styled(" in use  ", Theme::dim()),
+            Span::styled("▓", Theme::yellow()),
+            Span::styled(" free, possibly dirty  ", Theme::dim()),
+            Span::styled("░", Theme::muted()),
+            Span::styled(" free, not marked dirty", Theme::dim()),
+        ])
+    });
     rows.note(" ? free, dirtiness unknown; no historical peak bitmap.");
     rows.note(" Allocator flags do not prove physical page size.");
     if metrics.arenas.is_empty() {
@@ -244,12 +468,17 @@ fn arena_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
     }
     for arena in &metrics.arenas {
         rows.push(|| {
-            Line::from(format!(
-                " Arena {} @ 0x{:X} │ reserved {} MiB",
-                arena.id,
-                arena.start,
-                arena.reserved_bytes / MIB
-            ))
+            Line::from(vec![
+                Span::styled(format!(" Arena {} ", arena.id), Theme::bright()),
+                Span::styled(
+                    format!(
+                        "@ 0x{:X} │ reserved {} MiB",
+                        arena.start,
+                        arena.reserved_bytes / MIB
+                    ),
+                    Theme::fg_style(),
+                ),
+            ])
         });
         rows.push(|| {
             Line::styled(
@@ -262,8 +491,10 @@ fn arena_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
         });
         for (chunk, blocks) in arena.chunks.iter().enumerate() {
             rows.push(|| {
-                let glyphs: String = blocks.iter().map(block_glyph).collect();
-                Line::from(format!(" {chunk:>4} {glyphs}"))
+                let mut spans = Vec::with_capacity(blocks.len() + 1);
+                spans.push(Span::styled(format!(" {chunk:>4} "), Theme::dim()));
+                spans.extend(blocks.iter().map(block_span));
+                Line::from(spans)
             });
         }
     }

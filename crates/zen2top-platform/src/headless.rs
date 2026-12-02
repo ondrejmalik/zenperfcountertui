@@ -88,12 +88,18 @@ pub struct Win32EtwSummary {
     pub disk_read_mb_s: f64,
     pub disk_read_iops: f64,
     pub disk_write_mb_s: f64,
+    pub disk_write_iops: f64,
     pub ctx_sw_per_sec: f64,
     pub sync_wait_pct: f64,
     pub top_wait_reason: String,
     pub composed_flip_pct: Option<f64>,
     /// Measured total huge-page working set, distinct from private-RW huge reservations.
     pub target_huge_mib: Option<f64>,
+    pub target_ws_mib: Option<f64>,
+    pub target_private_ws_mib: Option<f64>,
+    pub target_commit_mib: Option<f64>,
+    pub target_peak_commit_mib: Option<f64>,
+    pub target_page_faults_total: Option<u64>,
     pub priority_class: String,
     pub ecoqos_active: Option<bool>,
     pub noisy_neighbors: Vec<(String, u32, f64)>,
@@ -596,7 +602,7 @@ fn counter_total(present: &BTreeSet<String>, key: &str, value: f64) -> anyhow::R
     }
 }
 
-fn map_pmu_diagnostics(
+pub fn map_pmu_diagnostics(
     d: &mut DiagnosticInput,
     r: &DerivedBaselineRates,
     c: &RawCumulativeCounters,

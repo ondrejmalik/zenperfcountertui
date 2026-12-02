@@ -1,6 +1,7 @@
 //! Borderless `ratatui` TUI shell, panic-safe terminal RAII guard, and non-blocking live worker.
 
 pub mod app;
+pub mod braille;
 pub mod chrome;
 pub mod modals;
 pub mod tab_advisor;
@@ -47,14 +48,20 @@ use zen2top_platform::{
         },
         config::{parse_config, Zen2Config},
         csv_parser::{
-            checked_raw_count, parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CounterId,
-            CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv,
+            checked_ratio, checked_raw_count, parse_report_core_csv, parse_report_l3_csv, CcxL3Row,
+            CoreCounters, CounterId, CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv,
         },
-        diagnostics::{DiagnosticEngine, DiagnosticInput, TierCpiSummary},
-        metrics::{aggregate_smt_pairs, compute_core_metrics, summarize_ccx},
+        diagnostics::{
+            DiagnosticCcxLatency, DiagnosticCpu, DiagnosticEngine, DiagnosticInput, TierCpiSummary,
+        },
+        metrics::{
+            aggregate_smt_pairs, compute_core_metrics, summarize_ccx, CcxSummary, CoreMetrics,
+            SmtPair,
+        },
         packs::{pack_core_pmcs, MetricPack, PackPlan},
         HeadlessExitCode,
     },
+    headless::map_pmu_diagnostics,
     headless_host::attach_target,
     live::{
         discover_topology, discover_uprof_pcm, DiscoveredTopology, LiveWin32Sampler, RetainedTarget,
@@ -200,7 +207,7 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
     chrome::render_top_chrome(frame, vertical[0], app);
 
     let main_area = vertical[1];
-    let body_area = if let Some(banner) = app.status_banner() {
+    let after_banner = if let Some(banner) = app.status_banner() {
         let split = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
@@ -209,6 +216,23 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
         split[1]
     } else {
         main_area
+    };
+
+    let body_area = if app.ccx_open && after_banner.height >= 6 {
+        let ccx_height = chrome::ccx_strip_height(app).min(after_banner.height.saturating_sub(3));
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(ccx_height),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(after_banner);
+        chrome::render_ccx_strip(frame, split[0], app);
+        chrome::render_h_rule(frame, split[1]);
+        split[2]
+    } else {
+        after_banner
     };
 
     match app.active_tab {
@@ -295,6 +319,9 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         logical_cpus: topology.logical_cpus,
         active_baseline: active_baseline.clone(),
     });
+    if let Some(brand) = &topology.cpu_brand {
+        app.cpu_label = brand.clone();
+    }
 
     let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(WORKER_CHANNEL_BOUND);
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
@@ -761,6 +788,24 @@ fn merge_raw_baseline(
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct CachedPmuObservation {
+    eff_ghz: Option<f64>,
+    avg_c0_pct: Option<f64>,
+    core_counters: CoreCounters,
+    core_metrics: CoreMetrics,
+    l3_hit_pct: Option<f64>,
+    l3_lat_cyc: Option<f64>,
+    l3_lat_ns: Option<f64>,
+    l3_access: Option<f64>,
+    l3_miss: Option<f64>,
+    l3_interval_sec: f64,
+    ccx_summary: Vec<CcxSummary>,
+    smt_pairs: Vec<SmtPair>,
+    cpu_topology: Vec<DiagnosticCpu>,
+    ccx_latency: Vec<DiagnosticCcxLatency>,
+}
+
 struct WorkerState {
     config: Zen2Config,
     topology: DiscoveredTopology,
@@ -785,6 +830,7 @@ struct WorkerState {
     #[cfg(windows)]
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
+    cached_pmu: Option<CachedPmuObservation>,
     baseline_window: BaselineWindow,
     timed_baseline: Option<TimedBaseline>,
     baseline_not_before_ms: u64,
@@ -825,6 +871,7 @@ impl WorkerState {
             #[cfg(windows)]
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
+            cached_pmu: None,
             baseline_window: BaselineWindow::default(),
             timed_baseline: None,
             baseline_not_before_ms: epoch_ms(),
@@ -852,6 +899,7 @@ impl WorkerState {
 
     fn start_pmu_if_enabled(&mut self, _event_tx: &SyncSender<WorkerEvent>) {
         self.recovery_sample = None;
+        self.cached_pmu = None;
         if self.pmc_locked {
             self.pmc_generation += 1;
             if !self.no_pmu {
@@ -945,6 +993,7 @@ impl WorkerState {
     fn record_pmc_failure(&mut self, err: anyhow::Error, context: &str) {
         self.reset_baseline_window("PMU collection stopped");
         self.recovery_sample = None;
+        self.cached_pmu = None;
         self.pmc_polling = false;
         if let Some(report) = extract_uprof_contention(&err) {
             self.pmc_locked = true;
@@ -1050,6 +1099,7 @@ impl WorkerState {
     fn reset_window(&mut self) {
         self.sample_count = 0;
         self.elapsed_sec = 0.0;
+        self.cached_pmu = None;
         self.reset_baseline_window("measurement window reset");
     }
 
@@ -1792,32 +1842,39 @@ fn telemetry_worker_loop(
             }
         }
 
-        // Poll active PMU backend non-blockingly.
+        // Poll active PMU backend non-blockingly and drain all ready contiguous intervals.
         if state.pmc_polling && state.recovery_sample.is_none() {
             if let Some(coordinator) = state.coordinator.as_mut() {
-                match coordinator.poll_sample() {
-                    Ok(Some(sample)) => {
-                        if state.pmc_locked {
-                            state.record_pmc_recovery_sample(
-                                sample,
-                                "PMC hardware sampling resumed.",
-                            );
-                            pending_pmu.clear();
-                        } else {
-                            pending_pmu.push_back(sample);
+                loop {
+                    match coordinator.poll_sample() {
+                        Ok(Some(sample)) => {
+                            if state.pmc_locked {
+                                state.record_pmc_recovery_sample(
+                                    sample,
+                                    "PMC hardware sampling resumed.",
+                                );
+                                pending_pmu.clear();
+                                break;
+                            } else {
+                                pending_pmu.push_back(sample);
+                            }
                         }
-                    }
-                    Ok(None) if state.pmc_locked && !coordinator.backend().is_running() => {
-                        pending_pmu.clear();
-                        state.record_pmc_failure(
-                            anyhow::anyhow!("PCM collector ended before acquisition was confirmed"),
-                            "PMU poll",
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        pending_pmu.clear();
-                        state.record_pmc_failure(err, "PMU poll");
+                        Ok(None) if state.pmc_locked && !coordinator.backend().is_running() => {
+                            pending_pmu.clear();
+                            state.record_pmc_failure(
+                                anyhow::anyhow!(
+                                    "PCM collector ended before acquisition was confirmed"
+                                ),
+                                "PMU poll",
+                            );
+                            break;
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            pending_pmu.clear();
+                            state.record_pmc_failure(err, "PMU poll");
+                            break;
+                        }
                     }
                 }
             }
@@ -1855,28 +1912,39 @@ fn telemetry_worker_loop(
 
         let sampled_os = sampler.sample_interval(state.retained_target.as_ref(), elapsed);
         if let Some(target) = state.retained_target.as_ref() {
-            if state.sample_count % 5 == 0 {
-                sampler.snapshot_va_map(target);
+            if state.sample_count % 3 == 0 {
+                sampler.refresh_va_map(target);
             }
         }
-        let win32_result = sampler.finalize();
-
-        // Re-arm a fresh LiveWin32Sampler for the next interval tick.
-        sampler = LiveWin32Sampler::new(state.topology.clone());
-        sampler.begin(state.retained_target.as_ref());
+        let win32_result = sampler.take_interval_result();
 
         if let Some(sample) = state.recovery_sample.take() {
             pending_pmu.push_front(sample);
         }
-        let mut pmu_sample = None;
-        while let Some(sample) = pending_pmu.pop_front() {
-            state.observe_baseline_sample(&sample, win32_result.affinity_mask);
-            pmu_sample = Some(sample);
-        }
-        if sampled_os || pmu_sample.is_some() {
+        if !pending_pmu.is_empty() {
+            let batch_count = pending_pmu.len();
+            let mut idx = 0usize;
+            while let Some(sample) = pending_pmu.pop_front() {
+                idx += 1;
+                state.observe_baseline_sample(&sample, win32_result.affinity_mask);
+                state.sample_count += 1;
+                if idx == batch_count {
+                    state.elapsed_sec += elapsed.as_secs_f64();
+                }
+                let snapshot =
+                    build_live_snapshot(&mut state, win32_result.clone(), Some(sample), false);
+                if !state.flush_critical_events(&event_tx) {
+                    break;
+                }
+                if state.critical_events.is_empty() {
+                    let _ = event_tx.try_send(WorkerEvent::Snapshot(Box::new(snapshot)));
+                }
+            }
+        } else if sampled_os {
             state.sample_count += 1;
             state.elapsed_sec += elapsed.as_secs_f64();
-            let snapshot = build_live_snapshot(&mut state, win32_result, pmu_sample);
+            let pmu_held = !state.no_pmu && (state.cached_pmu.is_some() || state.pmc_polling);
+            let snapshot = build_live_snapshot(&mut state, win32_result, None, pmu_held);
             // A snapshot must never overtake a pending attachment change or
             // registry result, even if the UI freed a slot during sampling.
             if !state.flush_critical_events(&event_tx) {
@@ -2082,6 +2150,7 @@ fn build_live_snapshot(
     state: &mut WorkerState,
     win32: zen2top_platform::live::LiveWin32Result,
     pmu: Option<PmuSample>,
+    pmu_held: bool,
 ) -> LiveSnapshot {
     let plan: Option<PackPlan> = (!state.no_pmu)
         .then(|| pack_core_pmcs(&state.enabled_packs).ok())
@@ -2090,8 +2159,10 @@ fn build_live_snapshot(
     let mut snap = LiveSnapshot {
         sample_count: state.sample_count,
         elapsed_sec: state.elapsed_sec,
+        pmu_held,
         avg_c0_pct: win32.avg_c0_override_pct,
         win32_etw: win32.win32_etw,
+        observed_affinity_mask: win32.affinity_mask,
         #[cfg(windows)]
         thread_view: state.sample_threads(),
         ..LiveSnapshot::default()
@@ -2110,14 +2181,136 @@ fn build_live_snapshot(
         snap.allocator_report = report;
     }
 
+    if let (Some(sample), Some(topo)) = (pmu, state.topology.ccx_topology.as_ref()) {
+        let interval_sec = sample.interval_sec.max(1) as f64;
+        let opts = CsvSampleOptions {
+            affinity_mask: win32.affinity_mask,
+            base_mhz: state.config.base_mhz,
+            interval_sec,
+            topology: topo.clone(),
+        };
+        if let Some(core_csv) = sample.raw_csv_core.as_deref() {
+            if let Ok(parsed_core) = parse_report_core_csv(core_csv, &opts) {
+                let agg = &parsed_core.total;
+                let parsed_l3 = sample
+                    .raw_csv_l3
+                    .as_deref()
+                    .and_then(|csv| parse_report_l3_csv(csv, agg.eff_ghz).ok());
+                let l3_row: Option<&CcxL3Row> = parsed_l3.as_ref().map(|l3| &l3.total);
+                let active_packs = plan.as_ref().map_or(state.enabled_packs.as_slice(), |p| {
+                    p.effective_packs.as_slice()
+                });
+                let core_metrics = compute_core_metrics(
+                    &agg.counters,
+                    &state.config,
+                    active_packs,
+                    l3_row,
+                    interval_sec,
+                );
+                let ccx_summary = parsed_l3
+                    .as_ref()
+                    .map(|l3| summarize_ccx(&parsed_core, l3))
+                    .unwrap_or_default();
+                let smt_pairs =
+                    aggregate_smt_pairs(&parsed_core.per_cpu, &state.topology.smt_pairs);
+
+                let mut cpu_topology = Vec::with_capacity(parsed_core.per_cpu.len());
+                for row in &parsed_core.per_cpu {
+                    if row.valid.c0_pct {
+                        let physical_core = state
+                            .topology
+                            .cpu_to_physical_core
+                            .get(&row.cpu_id)
+                            .copied()
+                            .unwrap_or(row.cpu_id as u32 / 2);
+                        let os_cpu = snap
+                            .win32_etw
+                            .cpu_topology
+                            .iter()
+                            .find(|c| c.logical_cpu == row.cpu_id as u32);
+                        cpu_topology.push(DiagnosticCpu {
+                            logical_cpu: row.cpu_id as u32,
+                            physical_core,
+                            ccx: row.ccx_id as u32,
+                            c0_pct: row.c0_pct,
+                            dpc_pct: os_cpu.and_then(|c| c.dpc_pct),
+                            irq_pct: os_cpu.and_then(|c| c.irq_pct),
+                        });
+                    }
+                }
+                let ccx_latency: Vec<DiagnosticCcxLatency> = ccx_summary
+                    .iter()
+                    .filter_map(|c| {
+                        c.l3_lat_ns.map(|latency_ns| DiagnosticCcxLatency {
+                            ccx: c.ccx_id as u32,
+                            latency_ns,
+                        })
+                    })
+                    .collect();
+
+                state.cached_pmu = Some(CachedPmuObservation {
+                    eff_ghz: agg.valid.eff_ghz.then_some(agg.eff_ghz),
+                    avg_c0_pct: agg.valid.c0_pct.then_some(agg.c0_pct),
+                    core_counters: agg.counters.clone(),
+                    core_metrics,
+                    l3_hit_pct: l3_row.filter(|r| r.hit_valid).map(|r| r.l3_hit_pct),
+                    l3_lat_cyc: l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
+                    l3_lat_ns: l3_row.filter(|r| r.lat_ns_valid).map(|r| r.lat_ns),
+                    l3_access: l3_row
+                        .filter(|r| r.has_counter(CounterId::L3Access))
+                        .map(|r| r.l3_access),
+                    l3_miss: l3_row
+                        .filter(|r| r.has_counter(CounterId::L3Miss))
+                        .map(|r| r.l3_miss),
+                    l3_interval_sec: interval_sec,
+                    ccx_summary,
+                    smt_pairs,
+                    cpu_topology,
+                    ccx_latency,
+                });
+            }
+        }
+    }
+
+    if !state.no_pmu {
+        if let Some(cached) = &state.cached_pmu {
+            snap.core_counters = cached.core_counters.clone();
+            snap.core_metrics = cached.core_metrics;
+            snap.eff_ghz = cached.eff_ghz;
+            if cached.avg_c0_pct.is_some() {
+                snap.avg_c0_pct = cached.avg_c0_pct;
+            }
+            snap.l3_hit_pct = cached.l3_hit_pct;
+            snap.l3_lat_cyc = cached.l3_lat_cyc;
+            snap.l3_lat_ns = cached.l3_lat_ns;
+            snap.l3_access = cached.l3_access;
+            snap.l3_miss = cached.l3_miss;
+            snap.l3_interval_sec = cached.l3_interval_sec;
+            snap.ccx_summary = cached.ccx_summary.clone();
+            snap.smt_pairs = cached.smt_pairs.clone();
+        }
+    }
+
+    let image_mib = snap.win32_etw.va_map.image_2m_mib + snap.win32_etw.va_map.image_4k_mib;
     let mut diag_input = DiagnosticInput {
         config: state.config.clone(),
-        available_metrics: snap.win32_etw.available_metrics.clone(),
+        available_metrics: Vec::new(),
         cpu_topology: snap.win32_etw.cpu_topology.clone(),
-        enabled_packs: state.enabled_packs.clone(),
+        enabled_packs: plan.as_ref().map_or_else(
+            || state.enabled_packs.clone(),
+            |p| p.effective_packs.clone(),
+        ),
         no_pmu: state.no_pmu,
         mux_groups: plan.as_ref().map_or(0, |p| p.mux_groups),
-        sample_count: state.sample_count,
+        sample_count: if state.no_pmu {
+            state.sample_count
+        } else {
+            state
+                .baseline_window
+                .snapshot
+                .as_ref()
+                .map_or(0, |s| s.sample_count)
+        },
         avg_c0_pct: snap.avg_c0_pct.unwrap_or(0.0),
         cpu_usr_pct: snap.win32_etw.cpu_usr_pct,
         cpu_sys_pct: snap.win32_etw.cpu_sys_pct,
@@ -2125,6 +2318,8 @@ fn build_live_snapshot(
         commit_pct: snap.win32_etw.commit_pct,
         hard_page_faults_per_sec: snap.win32_etw.hard_page_faults_per_sec,
         soft_page_faults_per_sec: snap.win32_etw.soft_page_faults_per_sec,
+        disk_read_mb_s: snap.win32_etw.disk_read_mb_s,
+        disk_read_iops: snap.win32_etw.disk_read_iops,
         ctx_sw_per_sec: snap.win32_etw.ctx_sw_per_sec,
         sync_wait_pct: snap.win32_etw.sync_wait_pct,
         top_wait_reason: snap.win32_etw.top_wait_reason.clone(),
@@ -2134,89 +2329,39 @@ fn build_live_snapshot(
         target_present: state.retained_target.is_some(),
         target_pid: state.retained_target.as_ref().map(RetainedTarget::pid),
         target_name: state.target_name.clone(),
+        target_ws_mib: snap.win32_etw.target_ws_mib.unwrap_or(0.0),
+        target_huge_mib: snap.win32_etw.target_huge_mib.unwrap_or(0.0),
+        jit_exec_4k_mib: snap.win32_etw.va_map.jit_4k_mib,
+        image_large_2m_pct: if image_mib > 0.0 {
+            (snap.win32_etw.va_map.image_2m_mib / image_mib) * 100.0
+        } else {
+            0.0
+        },
         ..DiagnosticInput::default()
     };
+    for name in &snap.win32_etw.available_metrics {
+        let mapped = match name.as_str() {
+            "free_ram_pct" => "avail_phys_pct",
+            other => other,
+        };
+        diag_input.available_metrics.push(mapped.into());
+    }
+    if let Some(count) = state.topology.logical_cpus.filter(|&c| c > 0) {
+        diag_input.config.logical_cpus = count;
+        diag_input.available_metrics.push("logical_cpus".into());
+    }
     if snap.avg_c0_pct.is_some() {
         diag_input.available_metrics.push("avg_c0_pct".into());
     }
-
-    if let (Some(sample), Some(topo)) = (pmu, state.topology.ccx_topology.as_ref()) {
-        let opts = CsvSampleOptions {
-            affinity_mask: win32.affinity_mask,
-            base_mhz: state.config.base_mhz,
-            interval_sec: sample.interval_sec.max(1) as f64,
-            topology: topo.clone(),
-        };
-        if let Some(core_csv) = sample.raw_csv_core.as_deref() {
-            if let Ok(parsed_core) = parse_report_core_csv(core_csv, &opts) {
-                let agg = &parsed_core.total;
-                snap.core_counters = agg.counters.clone();
-                if agg.valid.eff_ghz {
-                    snap.eff_ghz = Some(agg.eff_ghz);
-                }
-                if agg.valid.c0_pct {
-                    snap.avg_c0_pct = Some(agg.c0_pct);
-                }
-
-                let parsed_l3 = sample
-                    .raw_csv_l3
-                    .as_deref()
-                    .and_then(|csv| parse_report_l3_csv(csv, agg.eff_ghz).ok());
-                let l3_row: Option<&CcxL3Row> = parsed_l3.as_ref().map(|l3| &l3.total);
-                if let Some(total_l3) = l3_row {
-                    if total_l3.hit_valid {
-                        snap.l3_hit_pct = Some(total_l3.l3_hit_pct);
-                    }
-                    if total_l3.lat_cyc_valid {
-                        snap.l3_lat_cyc = Some(total_l3.lat_cyc);
-                    }
-                    if total_l3.lat_ns_valid {
-                        snap.l3_lat_ns = Some(total_l3.lat_ns);
-                    }
-                }
-
-                let active_packs = plan.as_ref().map_or(state.enabled_packs.as_slice(), |p| {
-                    p.effective_packs.as_slice()
-                });
-                snap.core_metrics = compute_core_metrics(
-                    &agg.counters,
-                    &state.config,
-                    active_packs,
-                    l3_row,
-                    sample.interval_sec.max(1) as f64,
-                );
-                if let Some(l3) = parsed_l3.as_ref() {
-                    snap.ccx_summary = summarize_ccx(&parsed_core, l3);
-                }
-                snap.smt_pairs =
-                    aggregate_smt_pairs(&parsed_core.per_cpu, &state.topology.smt_pairs);
-
-                if snap.core_metrics.throughput.ipc_valid {
-                    diag_input.ipc = snap.core_metrics.throughput.ipc;
-                    diag_input.available_metrics.push("ipc".into());
-                }
-                if snap.core_metrics.throughput.inst_per_sec_valid {
-                    diag_input.inst_per_sec = snap.core_metrics.throughput.inst_per_sec;
-                    diag_input.available_metrics.push("inst_per_sec".into());
-                }
-                if snap.core_metrics.cpi_stack.actual_cpi_valid {
-                    diag_input.actual_cpi = snap.core_metrics.cpi_stack.actual_cpi;
-                    diag_input.modeled_cpi = snap.core_metrics.cpi_stack.modeled_cpi;
-                    diag_input.ooo_hidden_cpi = snap.core_metrics.cpi_stack.hidden_ooo_mlp;
-                    diag_input.tier_cpi = TierCpiSummary::from(&snap.core_metrics.cpi_stack);
-                    diag_input.available_metrics.push("actual_cpi".into());
-                }
-                if snap.core_metrics.retiring.valid {
-                    diag_input.retiring_pct = snap.core_metrics.retiring.pct;
-                    diag_input.retiring_exact = snap.core_metrics.retiring.exact;
-                    diag_input.available_metrics.push("retiring_pct".into());
-                }
-                if let Some(ghz) = snap.eff_ghz {
-                    diag_input.eff_ghz = ghz;
-                    diag_input.available_metrics.push("eff_ghz".into());
-                }
-            }
-        }
+    if snap.win32_etw.target_ws_mib.is_some_and(|v| v > 0.0) {
+        diag_input.available_metrics.push("target_ws_mib".into());
+    }
+    if snap
+        .win32_etw
+        .target_huge_mib
+        .is_some_and(|v| v.is_finite() && v >= 0.0)
+    {
+        diag_input.available_metrics.push("target_huge_mib".into());
     }
 
     if let Some(current) = &state.baseline_window.snapshot {
@@ -2224,13 +2369,68 @@ fn build_live_snapshot(
         snap.pmu_sample_count = current.sample_count;
         snap.pmu_elapsed_sec = current.elapsed_sec;
         snap.baseline_pin_ready = current.is_measured() && !state.no_pmu;
+        let rates = current.counters.derived_rates(&current.enabled_packs);
+        if !state.no_pmu {
+            map_pmu_diagnostics(&mut diag_input, &rates, &current.counters);
+            if rates.available.contains("ipc") {
+                diag_input.ipc = rates.ipc;
+                diag_input.available_metrics.push("ipc".into());
+            }
+            if rates.available.contains("actual_cpi") {
+                diag_input.actual_cpi = rates.actual_cpi;
+                diag_input.available_metrics.push("actual_cpi".into());
+            }
+            if rates.available.contains("eff_ghz") {
+                diag_input.eff_ghz = rates.eff_ghz;
+                diag_input.available_metrics.push("eff_ghz".into());
+            }
+            if current.elapsed_sec > 0.0 && current.counters.has("inst") {
+                if let Some(ips) = checked_ratio(current.counters.inst as f64, current.elapsed_sec)
+                {
+                    diag_input.inst_per_sec = ips;
+                    diag_input.available_metrics.push("inst_per_sec".into());
+                }
+            }
+            if rates.available.contains("l3_hit_pct") {
+                diag_input.l3_hit_pct = rates.l3_hit_pct;
+                diag_input.available_metrics.push("l3_hit_pct".into());
+            }
+            if rates.available.contains("l3_lat_cyc") {
+                diag_input.l3_lat_cyc = rates.l3_lat_cyc;
+                diag_input.available_metrics.push("l3_lat_cyc".into());
+            }
+            if rates.available.contains("l3_lat_ns") {
+                diag_input.l3_lat_ns = rates.l3_lat_ns;
+                diag_input.available_metrics.push("l3_lat_ns".into());
+            }
+            if let Some(cached) = &state.cached_pmu {
+                if cached.core_metrics.retiring.valid {
+                    diag_input.retiring_pct = cached.core_metrics.retiring.pct;
+                    diag_input.retiring_exact = cached.core_metrics.retiring.exact;
+                    diag_input.available_metrics.push("retiring_pct".into());
+                }
+                diag_input.modeled_cpi = cached.core_metrics.cpi_stack.modeled_cpi;
+                diag_input.ooo_hidden_cpi = cached.core_metrics.cpi_stack.hidden_ooo_mlp;
+                diag_input.tier_cpi = TierCpiSummary::from(&cached.core_metrics.cpi_stack);
+                if !cached.cpu_topology.is_empty() {
+                    diag_input.cpu_topology = cached.cpu_topology.clone();
+                    diag_input.available_metrics.push("cpu_topology".into());
+                }
+                diag_input.ccx_latency = cached.ccx_latency.clone();
+            }
+        }
+        snap.cumulative_rates = Some(rates);
         if let Some(base) = &state.baseline {
             if base.is_measured() && snap.baseline_pin_ready {
-                snap.baseline_diff = Some(compare_baselines(base, current));
+                let diff = compare_baselines(base, current);
+                diag_input.baseline_diff = Some(diff.clone());
+                snap.baseline_diff = Some(diff);
             }
         }
     }
 
+    diag_input.available_metrics.sort();
+    diag_input.available_metrics.dedup();
     snap.advisor = DiagnosticEngine::evaluate(&diag_input);
     snap
 }
