@@ -183,6 +183,21 @@ class ClaimLeaseTests(unittest.TestCase):
         self._run(gh, 12, "🤖 Agent: /claim sess-dep1")
         self.assertIn("Claim granted for `sess-dep1`", gh.comments[12][-1]["body"])
 
+    def test_matching_release_after_merge_preserves_closed_claim_guard(self) -> None:
+        gh = FakeGitHub()
+        self._run(gh, 20, "🤖 Agent: /claim-review rev-1111")
+        gh.items[20]["state"] = "closed"
+        self._run(gh, 20, "🤖 Agent: /unclaim rev-1111", actor="other", assoc="COLLABORATOR")
+        self.assertIn("review-in-progress", cfg_mod.label_names(gh.items[20]))
+        self._run(gh, 20, "🤖 Agent: /unclaim wrong-tok")
+        self.assertIn("review-in-progress", cfg_mod.label_names(gh.items[20]))
+        self._run(gh, 20, "🤖 Agent: /unclaim rev-1111")
+        self.assertNotIn("review-in-progress", cfg_mod.label_names(gh.items[20]))
+        self.assertIn("Released `review` claim", gh.comments[20][-1]["body"])
+        self._run(gh, 20, "🤖 Agent: /claim-review rev-2222")
+        self.assertNotIn("review-in-progress", cfg_mod.label_names(gh.items[20]))
+        self.assertIn("is closed", gh.comments[20][-1]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

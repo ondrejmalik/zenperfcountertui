@@ -122,16 +122,6 @@ def collect_author_sessions(pr_body: str, comments: list[dict[str, Any]]) -> set
     return sessions
 
 
-def latest_sync_verified_head(comments: list[dict[str, Any]], current_head: str) -> str | None:
-    for comment in reversed(comments):
-        if (comment.get("user") or {}).get("login") != "github-actions[bot]":
-            continue
-        m = cfg_mod.SYNC_MARKER_RE.search(comment.get("body") or "")
-        if m and m.group(2).lower() == current_head.lower():
-            return m.group(1).lower()
-    return None
-
-
 def check_independent_pass(
     pr_body: str,
     comments: list[dict[str, Any]],
@@ -140,11 +130,6 @@ def check_independent_pass(
     author_sessions = collect_author_sessions(pr_body, comments)
     if not author_sessions:
         return False, "PR body missing `Session: <uuid>` (author identity required)."
-
-    synced_from = latest_sync_verified_head(comments, current_head)
-    accepted_heads = {current_head.lower()}
-    if synced_from:
-        accepted_heads.add(synced_from)
 
     for comment in reversed(comments):
         body = comment.get("body") or ""
@@ -157,7 +142,7 @@ def check_independent_pass(
         sess_m = VERIFY_SESSION_RE.search(body)
         if not head_m or not sess_m:
             return False, "Verification PASS comment missing `Head:` or `Session:`."
-        if head_m.group(1).lower() not in accepted_heads:
+        if head_m.group(1).lower() != current_head.lower():
             return False, f"Verification PASS head `{head_m.group(1)[:12]}` does not match PR head `{current_head[:12]}`."
         if sess_m.group(1).lower() in author_sessions:
             return False, f"self-verification rejected (`Session` matches author/fix session `{sess_m.group(1)}`)."
@@ -166,7 +151,29 @@ def check_independent_pass(
     return False, "no `Verification: PASS` comment found."
 
 
-def required_checks_green(repo: str, head_sha: str, required: list[str]) -> tuple[bool, str]:
+def requeue_for_fix(repo: str, pr_num: int, cfg: dict[str, Any], reason: str) -> None:
+    """Make invalidated evidence actionable; never synthesize evidence for a new head."""
+    cfg_mod.api(
+        repo,
+        f"issues/{pr_num}/comments",
+        method="POST",
+        fields={"body": (
+            f"🤖 Agent: AutoMerge | {reason}\n\n"
+            "Claim with `/claim-fix`, synchronize with current main and push any updated head "
+            "using a worker credential so GitHub runs CI. If the synchronized head has no PR CI, "
+            "push an empty commit to trigger it. Regenerate the clean-head pr-ready "
+            "receipt in the PR body, record the fix session, and return to `needs-review` "
+            "for independent verification of the resulting head."
+        )},
+    )
+    # Block merging before dropping approval, and explicitly publish the queue
+    # because GITHUB_TOKEN label changes do not trigger another workflow.
+    cfg_mod.api(repo, f"issues/{pr_num}/labels", method="POST", fields={"labels": [cfg["changes_requested_label"]]})
+    cfg_mod.api(repo, f"issues/{pr_num}/labels/{quote(cfg['verified_label'], safe='')}", method="DELETE")
+    roadmap_sync.sync_roadmap(repo, cfg)
+
+
+def required_checks_green(repo: str, head_sha: str, required: list[str]) -> tuple[bool, str, bool]:
     data = cfg_mod.api(repo, f"commits/{head_sha}/check-runs?per_page=100")
     runs = data.get("check_runs", []) if isinstance(data, dict) else []
     latest_by_name: dict[str, dict[str, Any]] = {}
@@ -176,15 +183,30 @@ def required_checks_green(repo: str, head_sha: str, required: list[str]) -> tupl
         if not prev or int(run.get("id", 0)) > int(prev.get("id", 0)):
             latest_by_name[name] = run
     missing_or_bad: list[str] = []
+    pending = False
     for req in required:
         run = latest_by_name.get(req)
         if not run:
             missing_or_bad.append(f"{req}=missing")
         elif run.get("status") != "completed" or run.get("conclusion") != "success":
             missing_or_bad.append(f"{req}={run.get('conclusion') or run.get('status')}")
+            pending |= run.get("status") != "completed"
     if missing_or_bad:
-        return False, ", ".join(missing_or_bad)
-    return True, "all green"
+        return False, ", ".join(missing_or_bad), pending
+    return True, "all green", False
+
+
+def ci_workflows_pending(repo: str, head_sha: str) -> bool:
+    """The aggregate check may not exist yet while its workflow is running."""
+    data = cfg_mod.api(repo, f"actions/runs?head_sha={head_sha}&event=pull_request&per_page=100")
+    latest: dict[str, dict[str, Any]] = {}
+    for run in data["workflow_runs"]:
+        name = run.get("name")
+        if name not in {"checks", "pr-check"}:
+            continue
+        if name not in latest or int(run["id"]) > int(latest[name]["id"]):
+            latest[name] = run
+    return any(run.get("status") != "completed" for run in latest.values())
 
 
 def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = False) -> str:
@@ -218,64 +240,42 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
                     )
                 },
             )
+            roadmap_sync.sync_roadmap(repo, cfg)
         return f"paused:protected({','.join(protected)})"
 
     # 2. Independent verification gate
     comments = cfg_mod.pages(repo, f"issues/{pr_num}/comments")
     ok_verify, verify_msg = check_independent_pass(pr.get("body") or "", comments, head_sha)
     if not ok_verify:
-        return f"wait:verification({verify_msg})"
+        if not dry_run:
+            requeue_for_fix(repo, pr_num, cfg, verify_msg)
+        return f"requeued:verification({verify_msg})"
 
-    # 3. Required CI checks on exact current head
-    ok_ci, ci_msg = required_checks_green(repo, head_sha, cfg["required_checks"])
-    if not ok_ci:
-        return f"wait:ci({ci_msg})"
-
-    # 4. Evergreen main check (conflict / behind / clean)
+    # 3. Evergreen main check (conflict / behind / clean). Do this before
+    # waiting for CI: a stale branch may never receive current-head checks.
     mergeable_state = (pr.get("mergeable_state") or "").lower()
     if mergeable_state == "dirty":
         if not dry_run:
-            try:
-                cfg_mod.api(repo, f"issues/{pr_num}/labels/{quote(cfg['verified_label'], safe='')}", method="DELETE")
-            except RuntimeError:
-                pass
-            cfg_mod.api(
-                repo,
-                f"issues/{pr_num}/labels",
-                method="POST",
-                fields={"labels": [cfg["changes_requested_label"]]},
-            )
-            cfg_mod.api(
-                repo,
-                f"issues/{pr_num}/comments",
-                method="POST",
-                fields={"body": "🤖 Agent: AutoMerge | Merge conflict with `main`; please rebase and re-verify."},
-            )
+            requeue_for_fix(repo, pr_num, cfg, "Merge conflict with main; resolve before refreshing evidence.")
         return "blocked:conflict"
 
     compare = cfg_mod.api(repo, f"compare/{base_ref}...{head_sha}")
     behind_by = int(compare.get("behind_by", 0)) if isinstance(compare, dict) else 0
     if mergeable_state == "behind" or behind_by > 0:
-        if not cfg.get("auto_update_behind_branch", True):
+        if not cfg.get("requeue_behind_branch", True):
             return "wait:behind-main"
         if not dry_run:
-            verified_head = latest_sync_verified_head(comments, head_sha) or head_sha
-            cfg_mod.api(repo, f"pulls/{pr_num}/update-branch", method="PUT", fields={"expected_head_sha": head_sha})
-            refreshed = cfg_mod.api(repo, f"pulls/{pr_num}")
-            new_head = refreshed["head"]["sha"]
-            if new_head != head_sha:
-                cfg_mod.api(
-                    repo,
-                    f"issues/{pr_num}/comments",
-                    method="POST",
-                    fields={
-                        "body": (
-                            f"🤖 Agent: AutoMerge | Updated branch with latest `{base_ref}` to test combined tree.\n\n"
-                            f"<!-- auto-merge-sync:verified_head={verified_head} updated_head={new_head} -->"
-                        )
-                    },
-                )
-        return "updated:behind-main"
+            requeue_for_fix(repo, pr_num, cfg, f"Branch is behind {base_ref}; existing approval cannot cover the combined tree.")
+        return "requeued:behind-main"
+
+    # 4. Required CI checks on exact current head
+    ok_ci, ci_msg, ci_pending = required_checks_green(repo, head_sha, cfg["required_checks"])
+    if not ok_ci:
+        if ci_pending or ci_workflows_pending(repo, head_sha):
+            return f"wait:ci({ci_msg})"
+        if not dry_run:
+            requeue_for_fix(repo, pr_num, cfg, f"Required CI is missing or unsuccessful: {ci_msg}.")
+        return f"requeued:ci({ci_msg})"
 
     if pr.get("mergeable") is False:
         return f"wait:not-mergeable({mergeable_state})"
@@ -284,7 +284,7 @@ def process_pr(repo: str, pr_num: int, cfg: dict[str, Any], *, dry_run: bool = F
         return "ready:auto-merge-disabled"
 
     if not dry_run:
-        cfg_mod.gh("pr", "merge", str(pr_num), "-R", repo, "--squash", "--delete-branch")
+        cfg_mod.gh("pr", "merge", str(pr_num), "-R", repo, "--squash", "--delete-branch", "--match-head-commit", head_sha)
         # GITHUB_TOKEN merges suppress cascading workflow triggers and can skip auto-closing linked issues.
         closed_issues: set[int] = set()
         for m in cfg_mod.CLOSING_ISSUE_RE.finditer(pr.get("body") or ""):
@@ -319,18 +319,19 @@ def run(repo: str, pr_number: int | None = None, *, dry_run: bool = False, cfg: 
     if pr_number is not None:
         outcome = process_pr(repo, pr_number, cfg, dry_run=dry_run)
         print(f"auto_merge: PR #{pr_number} -> {outcome}")
-        return 0
+        if outcome != "merged" or dry_run:
+            return 0
 
     prs = [
         p for p in cfg_mod.pages(repo, "pulls?state=open")
         if not p.get("draft") and cfg["verified_label"] in cfg_mod.label_names(p)
+        and int(p["number"]) != pr_number
     ]
     for pr in sorted(prs, key=lambda p: p["number"]):
         outcome = process_pr(repo, int(pr["number"]), cfg, dry_run=dry_run)
         print(f"auto_merge: PR #{pr['number']} -> {outcome}")
-        if outcome in {"merged", "updated:behind-main"}:
-            # Advance one PR at a time so main advances cleanly and triggers the next run.
-            break
+        # A GITHUB_TOKEN merge does not reliably trigger another workflow.
+        # Re-evaluate the remaining queue against live main after each merge.
     return 0
 
 

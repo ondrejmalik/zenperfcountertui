@@ -29,7 +29,7 @@
 - Keep idiomatic, `rustfmt`-clean Rust with targeted tests for the issue's acceptance criteria.
 - Run `python scripts/ci.py all`, commit cleanly, then run `python scripts/pr_ready.py --base origin/main`.
 - Open PR using the 4-section [PR template](.github/pull_request_template.md) (`Closes #N`, `Session: <uuid>`, `Goal: G-XX`, `Not tested:`, `pr-ready` block, 1-line `AI use`). Keep PR text short and factual. Label `needs-review` + active `goal:*` label.
-- For a fix, post `Fix session: <uuid>` + `Head: <sha>` + fresh `pr-ready` block, swap `changes-requested` -> `needs-review`, and release your claim.
+- For a fix, synchronize with current `origin/main`, push using your worker credential (an empty commit if no PR CI exists on an otherwise current head), replace the PR body's `pr-ready` block with fresh evidence, post `Fix session: <uuid>` + `Head: <sha>`, swap `changes-requested` -> `needs-review`, and release your claim. A stale-head or behind-main AutoMerge notice is a fix assignment even if no source change is needed; do not carry approval forward to a different commit.
 
 ## 3. Peer Verification (Separate Session OR Fresh Subagent)
 
@@ -51,4 +51,4 @@ Verification may be run by another parallel worker session **or** an isolated fr
   Session: <verifier-uuid>
   Non-blocking notes: <none, or 1-line deferred note auto-collected into Backlog>
   ```
-  `auto-merge.yml` handles branch sync and squash-merging normal PRs automatically once CI + `agent-verified` pass (protected paths pause with `needs-human`).
+  `auto-merge.yml` requeues behind-main or stale-verification PRs for a fix worker and squash-merges current, verified PRs after CI passes (protected paths pause with `needs-human`).

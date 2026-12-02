@@ -49,15 +49,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "scripts/ci.py",
     ],
     "freeze_milestone_scope": True,
-    "auto_update_behind_branch": True,
+    "requeue_behind_branch": True,
     "auto_merge_enabled": True,
 }
 
 CLAIM_MARKER_RE = re.compile(
     r"<!--\s*agent-claim:role=(\w+)\s+token=(\S+)\s+actor=(\S+)\s+expires=(\S+)\s*-->"
-)
-SYNC_MARKER_RE = re.compile(
-    r"<!--\s*auto-merge-sync:verified_head=([0-9a-f]{40})\s+updated_head=([0-9a-f]{40})\s*-->"
 )
 TOUCH_SCOPE_HEADING_RE = re.compile(r"(?im)^#{2,3}\s*Touch Scope\b")
 DEPENDS_HEADING_RE = re.compile(r"(?im)^#{2,3}\s*Depends On\b")
