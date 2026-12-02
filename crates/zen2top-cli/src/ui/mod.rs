@@ -1,0 +1,1225 @@
+//! Borderless `ratatui` TUI shell, panic-safe terminal RAII guard, and non-blocking live worker.
+
+pub mod app;
+pub mod chrome;
+pub mod modals;
+pub mod tab_advisor;
+pub mod tab_cache;
+pub mod tab_memory;
+pub mod tab_overview;
+pub mod tab_profiler;
+pub mod tab_threads;
+pub mod tab_tlb;
+
+use std::{
+    fs,
+    io::{self, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Once,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::Context;
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{self, Event, KeyEventKind},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout},
+    widgets::Block,
+    Frame, Terminal,
+};
+use zen2top_platform::{
+    allocator::{AllocatorInspector, Layer1AllocatorInspector},
+    core::{
+        baseline::{
+            compare_baselines, deserialize_baseline_json, BaselineSnapshot, RawCumulativeCounters,
+        },
+        config::{parse_config, Zen2Config},
+        csv_parser::{
+            checked_raw_count, parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CoreCounters,
+            CounterId, CsvSampleOptions,
+        },
+        diagnostics::{DiagnosticEngine, DiagnosticInput, TierCpiSummary},
+        metrics::{aggregate_smt_pairs, compute_core_metrics, summarize_ccx},
+        packs::{pack_core_pmcs, MetricPack, PackPlan},
+        HeadlessExitCode,
+    },
+    headless_host::attach_target,
+    live::{
+        discover_topology, discover_uprof_pcm, DiscoveredTopology, LiveWin32Sampler, RetainedTarget,
+    },
+    pmu::{uprof::UprofBackend, PmuCoordinator, PmuSample},
+};
+
+use self::{
+    app::{App, AppInit, LiveSnapshot, ProcessEntry, Tab, TargetState, WorkerCommand, WorkerEvent},
+    chrome::Theme,
+};
+use crate::Cli;
+
+const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const WORKER_POLL_SLICE: Duration = Duration::from_millis(50);
+const WORKER_CHANNEL_BOUND: usize = 32;
+
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+/// Generic RAII guard running a cleanup callback on normal drop and panic unwind.
+pub struct RestoreOnDrop<F: FnOnce()> {
+    cleanup: Option<F>,
+}
+
+impl<F: FnOnce()> RestoreOnDrop<F> {
+    pub fn new(cleanup: F) -> Self {
+        Self {
+            cleanup: Some(cleanup),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for RestoreOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Panic-safe terminal RAII guard managing raw mode and the alternate screen buffer.
+pub struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    _restore: RestoreOnDrop<fn()>,
+}
+
+impl TerminalGuard {
+    pub fn enter() -> anyhow::Result<Self> {
+        install_panic_restore_hook();
+        enable_raw_mode().context("enable terminal raw mode")?;
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        let restore = RestoreOnDrop::new(restore_terminal_best_effort as fn());
+
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, Hide).context("enter alternate terminal screen")?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend).context("initialize ratatui terminal")?;
+        terminal.clear().context("clear terminal screen")?;
+        Ok(Self {
+            terminal,
+            _restore: restore,
+        })
+    }
+
+    pub fn draw(&mut self, app: &App) -> io::Result<()> {
+        self.terminal.draw(|frame| draw_ui(frame, app))?;
+        Ok(())
+    }
+}
+
+fn install_panic_restore_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal_best_effort();
+            prev(info);
+        }));
+    });
+}
+
+fn restore_terminal_best_effort() {
+    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = stdout.flush();
+    }
+}
+
+/// Pure render entry point shared between the live `CrosstermBackend` and `TestBackend` tests.
+pub fn draw_ui(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Theme::bg()), area);
+    if area.height < 3 || area.width == 0 {
+        return;
+    }
+
+    // Strictly <= 2 top chrome lines and 1 bottom chrome line (AG-06).
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    chrome::render_top_chrome(frame, vertical[0], app);
+
+    let main_area = vertical[1];
+    let body_area = if let Some(banner) = app.status_banner() {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(0)])
+            .split(main_area);
+        chrome::render_status_banner(frame, split[0], &banner);
+        split[1]
+    } else {
+        main_area
+    };
+
+    match app.active_tab {
+        Tab::Overview => tab_overview::render(frame, body_area, app),
+        Tab::Cache => tab_cache::render(frame, body_area, app),
+        Tab::Tlb => tab_tlb::render(frame, body_area, app),
+        Tab::Memory => tab_memory::render(frame, body_area, app),
+        Tab::Advisor => tab_advisor::render(frame, body_area, app),
+        Tab::Threads => tab_threads::render(frame, body_area, app),
+        Tab::Profiler => tab_profiler::render(frame, body_area, app),
+    }
+
+    if app.open_modal.is_none() {
+        if let Some(msg) = &app.status_message {
+            if main_area.height > 0 {
+                let toast_area = ratatui::layout::Rect::new(
+                    main_area.x,
+                    main_area.y + main_area.height.saturating_sub(1),
+                    main_area.width,
+                    1,
+                );
+                chrome::render_toast(frame, toast_area, msg);
+            }
+        }
+    }
+
+    chrome::render_bottom_chrome(frame, vertical[2], app);
+
+    if app.open_modal.is_some() {
+        modals::render(frame, area, app);
+    }
+}
+
+/// Launches the interactive TUI shell. Never called in `--headless` mode.
+pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
+    let config = cli
+        .config
+        .as_deref()
+        .map(|path| {
+            let text =
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            parse_config(&text).with_context(|| format!("parse {}", path.display()))
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    let enabled_packs = config.resolve_default_packs(
+        cli.preset.as_deref(),
+        cli.packs.as_ref().map(|selection| selection.0.as_slice()),
+    )?;
+    let interval_sec = cli.interval.unwrap_or(1);
+    let active_baseline = cli
+        .baseline
+        .as_deref()
+        .map(|path| {
+            let text =
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            deserialize_baseline_json(&text).with_context(|| format!("parse {}", path.display()))
+        })
+        .transpose()?;
+
+    let topology = discover_topology();
+    let initial_target = cli
+        .target
+        .as_deref()
+        .map(|name| TargetState::Waiting {
+            name: name.to_string(),
+        })
+        .unwrap_or(TargetState::SystemWide);
+
+    let mut app = App::new(AppInit {
+        config: config.clone(),
+        enabled_packs: enabled_packs.clone(),
+        no_pmu: cli.no_pmu,
+        interval_sec,
+        target: initial_target,
+        logical_cpus: topology.logical_cpus,
+        active_baseline: active_baseline.clone(),
+    });
+
+    let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(WORKER_CHANNEL_BOUND);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+
+    if let Some(target_spec) = cli.target {
+        let _ = cmd_tx.send(WorkerCommand::AttachTarget(target_spec));
+    }
+
+    let worker_handle = spawn_telemetry_worker(
+        WorkerConfig {
+            config,
+            topology,
+            enabled_packs,
+            no_pmu: cli.no_pmu,
+            interval_sec,
+            baseline: active_baseline,
+        },
+        cmd_rx,
+        event_tx,
+    );
+
+    let loop_result = (|| -> anyhow::Result<()> {
+        let mut guard = TerminalGuard::enter()?;
+        guard.draw(&app)?;
+
+        while !app.should_quit {
+            let mut dirty = false;
+
+            // Drain all available background snapshots non-blockingly.
+            while let Ok(ev) = event_rx.try_recv() {
+                app.apply_worker_event(ev);
+                dirty = true;
+            }
+
+            if event::poll(UI_POLL_INTERVAL).context("poll terminal events")? {
+                match event::read().context("read terminal event")? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        for cmd in app.handle_key(key) {
+                            let _ = cmd_tx.send(cmd);
+                        }
+                        dirty = true;
+                    }
+                    Event::Resize(_, _) => {
+                        dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            if dirty && !app.should_quit {
+                guard.draw(&app)?;
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = cmd_tx.send(WorkerCommand::Shutdown);
+    let _ = worker_handle.join();
+
+    loop_result?;
+    Ok(HeadlessExitCode::Ok)
+}
+
+struct WorkerConfig {
+    config: Zen2Config,
+    topology: DiscoveredTopology,
+    enabled_packs: Vec<MetricPack>,
+    no_pmu: bool,
+    interval_sec: u64,
+    baseline: Option<BaselineSnapshot>,
+}
+
+fn spawn_telemetry_worker(
+    cfg: WorkerConfig,
+    cmd_rx: Receiver<WorkerCommand>,
+    event_tx: SyncSender<WorkerEvent>,
+) -> JoinHandle<()> {
+    thread::spawn(move || telemetry_worker_loop(cfg, cmd_rx, event_tx))
+}
+
+struct WorkerState {
+    config: Zen2Config,
+    topology: DiscoveredTopology,
+    enabled_packs: Vec<MetricPack>,
+    no_pmu: bool,
+    interval_sec: u64,
+    paused: bool,
+    baseline: Option<BaselineSnapshot>,
+    retained_target: Option<RetainedTarget>,
+    target_name: Option<String>,
+    waiting_target: Option<String>,
+    coordinator: Option<PmuCoordinator<UprofBackend>>,
+    cumulative: RawCumulativeCounters,
+    sample_count: u64,
+    elapsed_sec: f64,
+}
+
+impl WorkerState {
+    fn new(cfg: WorkerConfig) -> Self {
+        let cumulative = RawCumulativeCounters {
+            base_mhz: cfg.config.base_mhz,
+            ..RawCumulativeCounters::default()
+        };
+        Self {
+            config: cfg.config,
+            topology: cfg.topology,
+            enabled_packs: cfg.enabled_packs,
+            no_pmu: cfg.no_pmu,
+            interval_sec: cfg.interval_sec,
+            paused: false,
+            baseline: cfg.baseline,
+            retained_target: None,
+            target_name: None,
+            waiting_target: None,
+            coordinator: None,
+            cumulative,
+            sample_count: 0,
+            elapsed_sec: 0.0,
+        }
+    }
+
+    fn stop_pmu(&mut self) {
+        if let Some(mut coordinator) = self.coordinator.take() {
+            let _ = coordinator.stop();
+        }
+    }
+
+    fn start_pmu_if_enabled(&mut self, event_tx: &SyncSender<WorkerEvent>) {
+        self.stop_pmu();
+        if self.no_pmu {
+            return;
+        }
+        let Some(ccx_topology) = self.topology.ccx_topology.clone() else {
+            let _ = event_tx.try_send(WorkerEvent::StatusNotice(
+                "CCX topology unavailable; running Win32-only live telemetry.".to_string(),
+            ));
+            return;
+        };
+        let plan = match pack_core_pmcs(&self.enabled_packs) {
+            Ok(plan) => plan,
+            Err(err) => {
+                let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                    "PMU pack plan error: {err:#}"
+                )));
+                return;
+            }
+        };
+        let uprof_exe = match discover_uprof_pcm() {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = event_tx.try_send(WorkerEvent::StatusNotice(
+                    "AMDuProfPcm.exe not found; degraded to Win32-only telemetry.".to_string(),
+                ));
+                return;
+            }
+        };
+        let options = CsvSampleOptions {
+            affinity_mask: None,
+            base_mhz: self.config.base_mhz,
+            interval_sec: self.interval_sec as f64,
+            topology: ccx_topology,
+        };
+        match UprofBackend::new(uprof_exe, &plan, options, self.interval_sec) {
+            Ok(backend) => {
+                let mut coordinator = PmuCoordinator::new(backend);
+                match coordinator.start() {
+                    Ok(()) => self.coordinator = Some(coordinator),
+                    Err(err) => {
+                        if let Some(report) = extract_uprof_contention(&err) {
+                            let _ = event_tx.try_send(WorkerEvent::Contention(report));
+                        } else {
+                            let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                                "PMU start degraded to Win32-only: {err:#}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                    "PMU init degraded to Win32-only: {err:#}"
+                )));
+            }
+        }
+    }
+
+    fn reset_window(&mut self) {
+        self.sample_count = 0;
+        self.elapsed_sec = 0.0;
+        self.cumulative = RawCumulativeCounters::default();
+        self.cumulative.base_mhz = self.config.base_mhz;
+    }
+
+    fn try_attach(&mut self, selector: &str, event_tx: &SyncSender<WorkerEvent>) {
+        match attach_target(selector) {
+            Ok(Some(process)) => {
+                let pid = process.pid;
+                let name = process.name.clone();
+                match RetainedTarget::from_attached(&process) {
+                    Ok(retained) => {
+                        self.retained_target = Some(retained);
+                        self.target_name = Some(name.clone());
+                        self.waiting_target = None;
+                        let _ = event_tx.try_send(WorkerEvent::TargetChanged {
+                            target: TargetState::Attached { pid, name },
+                            affinity_mask: None,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                            "Attach failed ({selector}): {err:#}"
+                        )));
+                    }
+                }
+            }
+            Ok(None) => {
+                self.retained_target = None;
+                self.target_name = None;
+                self.waiting_target = Some(selector.to_string());
+                let _ = event_tx.try_send(WorkerEvent::TargetChanged {
+                    target: TargetState::Waiting {
+                        name: selector.to_string(),
+                    },
+                    affinity_mask: None,
+                });
+            }
+            Err(err) => {
+                let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                    "Process lookup failed ({selector}): {err:#}"
+                )));
+            }
+        }
+    }
+}
+
+fn telemetry_worker_loop(
+    cfg: WorkerConfig,
+    cmd_rx: Receiver<WorkerCommand>,
+    event_tx: SyncSender<WorkerEvent>,
+) {
+    let mut state = WorkerState::new(cfg);
+    state.start_pmu_if_enabled(&event_tx);
+
+    let mut sampler = LiveWin32Sampler::new(state.topology.clone());
+    sampler.begin(state.retained_target.as_ref());
+    let mut interval_started = Instant::now();
+    let mut last_wait_poll = Instant::now() - Duration::from_secs(1);
+    let mut latest_pmu: Option<PmuSample> = None;
+
+    loop {
+        // Handle pending UI commands without blocking the worker for long.
+        match cmd_rx.recv_timeout(WORKER_POLL_SLICE) {
+            Ok(cmd) => {
+                if !handle_worker_command(cmd, &mut state, &event_tx) {
+                    break;
+                }
+                sampler = LiveWin32Sampler::new(state.topology.clone());
+                sampler.begin(state.retained_target.as_ref());
+                interval_started = Instant::now();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        if state.paused {
+            interval_started = Instant::now();
+            continue;
+        }
+
+        // Poll waiting target non-blockingly at most twice per second.
+        if last_wait_poll.elapsed() >= Duration::from_millis(500) {
+            if let Some(waiting) = state.waiting_target.clone() {
+                last_wait_poll = Instant::now();
+                state.try_attach(&waiting, &event_tx);
+            }
+        }
+
+        // Poll active PMU backend non-blockingly.
+        if let Some(coordinator) = state.coordinator.as_mut() {
+            match coordinator.poll_sample() {
+                Ok(Some(sample)) => {
+                    latest_pmu = Some(sample);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    state.stop_pmu();
+                    if let Some(report) = extract_uprof_contention(&err) {
+                        let _ = event_tx.try_send(WorkerEvent::Contention(report));
+                    } else {
+                        let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                            "PMU poll degraded to Win32-only: {err:#}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let target_interval = Duration::from_secs(state.interval_sec.max(1));
+        if interval_started.elapsed() < target_interval {
+            continue;
+        }
+
+        let elapsed = interval_started.elapsed();
+        interval_started = Instant::now();
+
+        // Check if attached target exited gracefully.
+        if let Some(target) = &state.retained_target {
+            if !target.is_alive().unwrap_or(false) {
+                let exited_name = state
+                    .target_name
+                    .take()
+                    .unwrap_or_else(|| format!("PID {}", target.pid()));
+                state.retained_target = None;
+                let _ = event_tx.try_send(WorkerEvent::TargetChanged {
+                    target: TargetState::SystemWide,
+                    affinity_mask: None,
+                });
+                let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
+                    "Target {exited_name} exited; returned to SYSTEM-WIDE."
+                )));
+            }
+        }
+
+        let sampled_os = sampler.sample_interval(state.retained_target.as_ref(), elapsed);
+        if let Some(target) = state.retained_target.as_ref() {
+            if state.sample_count % 5 == 0 {
+                sampler.snapshot_va_map(target);
+            }
+        }
+        let win32_result = sampler.finalize();
+
+        // Re-arm a fresh LiveWin32Sampler for the next interval tick.
+        sampler = LiveWin32Sampler::new(state.topology.clone());
+        sampler.begin(state.retained_target.as_ref());
+
+        let pmu_sample = latest_pmu.take();
+        if sampled_os || pmu_sample.is_some() {
+            state.sample_count += 1;
+            state.elapsed_sec += elapsed.as_secs_f64();
+            let snapshot = build_live_snapshot(&mut state, win32_result, pmu_sample);
+            let _ = event_tx.try_send(WorkerEvent::Snapshot(Box::new(snapshot)));
+        }
+    }
+
+    state.stop_pmu();
+}
+
+fn handle_worker_command(
+    cmd: WorkerCommand,
+    state: &mut WorkerState,
+    event_tx: &SyncSender<WorkerEvent>,
+) -> bool {
+    match cmd {
+        WorkerCommand::Shutdown => return false,
+        WorkerCommand::SetPaused(paused) => {
+            state.paused = paused;
+        }
+        WorkerCommand::SetInterval(interval) => {
+            if matches!(interval, 1 | 2 | 5) {
+                state.interval_sec = interval;
+                state.start_pmu_if_enabled(event_tx);
+            }
+        }
+        WorkerCommand::ApplyPacks { packs, no_pmu } => {
+            state.enabled_packs = packs;
+            state.no_pmu = no_pmu;
+            state.reset_window();
+            state.start_pmu_if_enabled(event_tx);
+        }
+        WorkerCommand::AttachTarget(selector) => {
+            state.reset_window();
+            state.try_attach(&selector, event_tx);
+        }
+        WorkerCommand::AttachPid { pid, name } => {
+            state.reset_window();
+            state.try_attach(&pid.to_string(), event_tx);
+            if state.retained_target.is_none() {
+                state.try_attach(&name, event_tx);
+            }
+        }
+        WorkerCommand::DetachTarget => {
+            state.retained_target = None;
+            state.target_name = None;
+            state.waiting_target = None;
+            state.reset_window();
+            let _ = event_tx.try_send(WorkerEvent::TargetChanged {
+                target: TargetState::SystemWide,
+                affinity_mask: None,
+            });
+        }
+        WorkerCommand::ResetWindow => {
+            state.reset_window();
+        }
+        WorkerCommand::RefreshProcesses => {
+            let list = snapshot_process_list();
+            let _ = event_tx.try_send(WorkerEvent::Processes(list));
+        }
+    }
+    true
+}
+
+fn snapshot_process_list() -> Vec<ProcessEntry> {
+    #[cfg(windows)]
+    {
+        let mut procs: Vec<ProcessEntry> = zen2top_platform::win32::process::enumerate_processes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| ProcessEntry {
+                pid: p.pid,
+                name: p.name,
+                exe_path: p.exe_path.map(|path| path.display().to_string()),
+            })
+            .collect();
+        procs.sort_by_key(|a| a.name.to_lowercase());
+        procs
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn extract_uprof_contention(
+    err: &anyhow::Error,
+) -> Option<zen2top_platform::pmu::contention::PmcContentionReport> {
+    #[cfg(windows)]
+    {
+        err.chain()
+            .find_map(|cause| {
+                cause.downcast_ref::<zen2top_platform::pmu::uprof::UprofContentionError>()
+            })
+            .map(|contention| contention.report().clone())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        None
+    }
+}
+
+fn build_live_snapshot(
+    state: &mut WorkerState,
+    win32: zen2top_platform::live::LiveWin32Result,
+    pmu: Option<PmuSample>,
+) -> LiveSnapshot {
+    let plan: Option<PackPlan> = (!state.no_pmu)
+        .then(|| pack_core_pmcs(&state.enabled_packs).ok())
+        .flatten();
+
+    let mut snap = LiveSnapshot {
+        sample_count: state.sample_count,
+        elapsed_sec: state.elapsed_sec,
+        avg_c0_pct: win32.avg_c0_override_pct,
+        win32_etw: win32.win32_etw,
+        ..LiveSnapshot::default()
+    };
+
+    if let Some(obs) = win32.allocator_obs.as_ref() {
+        #[cfg(windows)]
+        let report = state
+            .retained_target
+            .as_ref()
+            .and_then(RetainedTarget::build_allocator_inspector)
+            .and_then(|insp| insp.inspect(obs).ok())
+            .or_else(|| Layer1AllocatorInspector.inspect(obs).ok());
+        #[cfg(not(windows))]
+        let report = Layer1AllocatorInspector.inspect(obs).ok();
+        snap.allocator_report = report;
+    }
+
+    let mut diag_input = DiagnosticInput {
+        config: state.config.clone(),
+        available_metrics: snap.win32_etw.available_metrics.clone(),
+        cpu_topology: snap.win32_etw.cpu_topology.clone(),
+        enabled_packs: state.enabled_packs.clone(),
+        no_pmu: state.no_pmu,
+        mux_groups: plan.as_ref().map_or(0, |p| p.mux_groups),
+        sample_count: state.sample_count,
+        avg_c0_pct: snap.avg_c0_pct.unwrap_or(0.0),
+        cpu_usr_pct: snap.win32_etw.cpu_usr_pct,
+        cpu_sys_pct: snap.win32_etw.cpu_sys_pct,
+        avail_phys_pct: snap.win32_etw.free_ram_pct,
+        commit_pct: snap.win32_etw.commit_pct,
+        hard_page_faults_per_sec: snap.win32_etw.hard_page_faults_per_sec,
+        soft_page_faults_per_sec: snap.win32_etw.soft_page_faults_per_sec,
+        ctx_sw_per_sec: snap.win32_etw.ctx_sw_per_sec,
+        sync_wait_pct: snap.win32_etw.sync_wait_pct,
+        top_wait_reason: snap.win32_etw.top_wait_reason.clone(),
+        priority_class: snap.win32_etw.priority_class.clone(),
+        ecoqos_active: snap.win32_etw.ecoqos_active,
+        gpu_3d_pct: snap.win32_etw.gpu_3d_pct,
+        target_present: state.retained_target.is_some(),
+        target_pid: state.retained_target.as_ref().map(RetainedTarget::pid),
+        target_name: state.target_name.clone(),
+        ..DiagnosticInput::default()
+    };
+    if snap.avg_c0_pct.is_some() {
+        diag_input.available_metrics.push("avg_c0_pct".into());
+    }
+
+    if let (Some(sample), Some(topo)) = (pmu, state.topology.ccx_topology.as_ref()) {
+        let opts = CsvSampleOptions {
+            affinity_mask: win32.affinity_mask,
+            base_mhz: state.config.base_mhz,
+            interval_sec: sample.interval_sec.max(1) as f64,
+            topology: topo.clone(),
+        };
+        if let Some(core_csv) = sample.raw_csv_core.as_deref() {
+            if let Ok(parsed_core) = parse_report_core_csv(core_csv, &opts) {
+                let agg = &parsed_core.total;
+                snap.core_counters = agg.counters.clone();
+                if agg.valid.eff_ghz {
+                    snap.eff_ghz = Some(agg.eff_ghz);
+                }
+                if agg.valid.c0_pct {
+                    snap.avg_c0_pct = Some(agg.c0_pct);
+                }
+
+                let parsed_l3 = sample
+                    .raw_csv_l3
+                    .as_deref()
+                    .and_then(|csv| parse_report_l3_csv(csv, agg.eff_ghz).ok());
+                let l3_row: Option<&CcxL3Row> = parsed_l3.as_ref().map(|l3| &l3.total);
+                if let Some(total_l3) = l3_row {
+                    if total_l3.hit_valid {
+                        snap.l3_hit_pct = Some(total_l3.l3_hit_pct);
+                    }
+                    if total_l3.lat_cyc_valid {
+                        snap.l3_lat_cyc = Some(total_l3.lat_cyc);
+                    }
+                    if total_l3.lat_ns_valid {
+                        snap.l3_lat_ns = Some(total_l3.lat_ns);
+                    }
+                }
+
+                let active_packs = plan.as_ref().map_or(state.enabled_packs.as_slice(), |p| {
+                    p.effective_packs.as_slice()
+                });
+                snap.core_metrics = compute_core_metrics(
+                    &agg.counters,
+                    &state.config,
+                    active_packs,
+                    l3_row,
+                    sample.interval_sec.max(1) as f64,
+                );
+                if let Some(l3) = parsed_l3.as_ref() {
+                    snap.ccx_summary = summarize_ccx(&parsed_core, l3);
+                }
+                snap.smt_pairs =
+                    aggregate_smt_pairs(&parsed_core.per_cpu, &state.topology.smt_pairs);
+                accumulate_core_counters(&mut state.cumulative, &agg.counters);
+
+                if snap.core_metrics.throughput.ipc_valid {
+                    diag_input.ipc = snap.core_metrics.throughput.ipc;
+                    diag_input.available_metrics.push("ipc".into());
+                }
+                if snap.core_metrics.throughput.inst_per_sec_valid {
+                    diag_input.inst_per_sec = snap.core_metrics.throughput.inst_per_sec;
+                    diag_input.available_metrics.push("inst_per_sec".into());
+                }
+                if snap.core_metrics.cpi_stack.actual_cpi_valid {
+                    diag_input.actual_cpi = snap.core_metrics.cpi_stack.actual_cpi;
+                    diag_input.modeled_cpi = snap.core_metrics.cpi_stack.modeled_cpi;
+                    diag_input.ooo_hidden_cpi = snap.core_metrics.cpi_stack.hidden_ooo_mlp;
+                    diag_input.tier_cpi = TierCpiSummary::from(&snap.core_metrics.cpi_stack);
+                    diag_input.available_metrics.push("actual_cpi".into());
+                }
+                if snap.core_metrics.retiring.valid {
+                    diag_input.retiring_pct = snap.core_metrics.retiring.pct;
+                    diag_input.retiring_exact = snap.core_metrics.retiring.exact;
+                    diag_input.available_metrics.push("retiring_pct".into());
+                }
+                if let Some(ghz) = snap.eff_ghz {
+                    diag_input.eff_ghz = ghz;
+                    diag_input.available_metrics.push("eff_ghz".into());
+                }
+            }
+        }
+    }
+
+    snap.raw_cumulative = state.cumulative.clone();
+    if let (Some(base), Some(plan)) = (state.baseline.as_ref(), plan.as_ref()) {
+        let current_snap = BaselineSnapshot {
+            name: "live".to_string(),
+            elapsed_sec: state.elapsed_sec,
+            sample_count: state.sample_count,
+            enabled_packs: state.enabled_packs.clone(),
+            core_pmc_slots: plan.core_slots,
+            mux_groups: plan.mux_groups,
+            counters: state.cumulative.clone(),
+            ..BaselineSnapshot::default()
+        };
+        if base.is_measured() && current_snap.is_measured() {
+            snap.baseline_diff = Some(compare_baselines(base, &current_snap));
+        }
+    }
+
+    snap.advisor = DiagnosticEngine::evaluate(&diag_input);
+    snap
+}
+
+fn accumulate_core_counters(dst: &mut RawCumulativeCounters, src: &CoreCounters) {
+    let mut add = |id: CounterId, name: &str, value: f64, target: &mut u64| {
+        if src.has_counter(id) {
+            if let Ok(raw) = checked_raw_count(value) {
+                *target = target.saturating_add(raw);
+                dst.present.insert(name.to_string());
+            }
+        }
+    };
+    add(CounterId::Inst, "inst", src.inst, &mut dst.inst);
+    add(CounterId::Aperf, "aperf", src.aperf, &mut dst.aperf);
+    add(CounterId::Mperf, "mperf", src.mperf, &mut dst.mperf);
+    add(CounterId::Cycles, "cycles", src.cycles, &mut dst.cycles);
+    add(
+        CounterId::RetUops,
+        "ret_uops",
+        src.ret_uops,
+        &mut dst.ret_uops,
+    );
+    add(
+        CounterId::DcDemL3,
+        "dc_dem_l3",
+        src.dc_dem_l3,
+        &mut dst.dc_dem_l3,
+    );
+    add(
+        CounterId::DcDemDram,
+        "dc_dem_dram",
+        src.dc_dem_dram,
+        &mut dst.dc_dem_dram,
+    );
+    add(
+        CounterId::BranchMiss,
+        "branch_miss",
+        src.branch_miss,
+        &mut dst.branch_miss,
+    );
+    add(
+        CounterId::L2ItlbMiss,
+        "l2_itlb_miss",
+        src.l2_itlb_miss,
+        &mut dst.l2_itlb_miss,
+    );
+    add(
+        CounterId::L2DtlbMiss,
+        "l2_dtlb_miss",
+        src.l2_dtlb_miss,
+        &mut dst.l2_dtlb_miss,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use zen2top_platform::{
+        core::{
+            diagnostics::{ActionScope, Finding, Severity},
+            packs::PresetId,
+        },
+        pmu::contention::PmcContentionReport,
+    };
+
+    fn make_test_app() -> App {
+        App::new(AppInit {
+            config: Zen2Config::default(),
+            enabled_packs: PresetId::Full.packs().to_vec(),
+            no_pmu: false,
+            interval_sec: 1,
+            target: TargetState::SystemWide,
+            logical_cpus: Some(12),
+            active_baseline: None,
+        })
+    }
+
+    fn render_lines(app: &App, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test backend terminal");
+        terminal
+            .draw(|frame| draw_ui(frame, app))
+            .expect("draw should succeed");
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn chrome_matches_prototype_2_top_1_bottom_and_ag06_limits() {
+        assert!(
+            chrome::PRIMARY_BOTTOM_ITEMS.len() <= 7,
+            "AG-06 mandates <= 7 primary bottom chrome items"
+        );
+
+        let mut app = make_test_app();
+        app.snapshot.eff_ghz = Some(4.22);
+        app.snapshot.sample_count = 42;
+        app.snapshot.advisor.ready = true;
+        app.snapshot.advisor.findings.push(Finding {
+            severity: Severity::Hi,
+            scope: ActionScope::OsTui,
+            title: "iTLB page walks elevated".to_string(),
+            key_metric: "1.40 MPKI".to_string(),
+            jump_tab: 3,
+            ..Finding::default()
+        });
+
+        let lines = render_lines(&app, 128, 24);
+        assert_eq!(lines.len(), 24);
+
+        // Top chrome line 1: brand, target, pack plan, GHz, baseline, LIVE state
+        assert!(lines[0].contains("zen2top"));
+        assert!(lines[0].contains("SYSTEM-WIDE"));
+        assert!(lines[0].contains("Full 3-Mux (33%)"));
+        assert!(lines[0].contains("4.22 GHz"));
+        assert!(lines[0].contains("Base: none"));
+        assert!(lines[0].contains("LIVE"));
+
+        // Top chrome line 2: 7 tabs with [1] active, Advisor(1) badge, CPU scope, interval, #samples
+        assert!(lines[1].contains("[1] Overview"));
+        assert!(lines[1].contains("2 Cache"));
+        assert!(lines[1].contains("5 Advisor(1)"));
+        assert!(lines[1].contains("7 Profiler"));
+        assert!(lines[1].contains("All 12T"));
+        assert!(lines[1].contains("1s"));
+        assert!(lines[1].contains("#42"));
+
+        // Bottom chrome (last line): <= 7 primary items + context hint
+        let bottom = &lines[23];
+        for (k, label) in chrome::PRIMARY_BOTTOM_ITEMS {
+            assert!(
+                bottom.contains(&format!("{k} {label}")),
+                "missing bottom item '{k} {label}' in '{bottom}'"
+            );
+        }
+        assert!(bottom.contains("Space Pause"));
+    }
+
+    #[test]
+    fn key_navigation_covers_all_7_tabs_modals_pause_detach_ccx_and_quit() {
+        let mut app = make_test_app();
+        assert_eq!(app.active_tab, Tab::Overview);
+        assert!(!app.ccx_open, "AG-06: CCX strip must default OFF");
+
+        // Digit keys 1..7 + Tab/BackTab
+        app.handle_key(key(KeyCode::Char('5')));
+        assert_eq!(app.active_tab, Tab::Advisor);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_tab, Tab::Threads);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_tab, Tab::Profiler);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_tab, Tab::Overview);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.active_tab, Tab::Profiler);
+
+        // Toggle CCX strip
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.ccx_open);
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(!app.ccx_open);
+
+        // Pause toggle dispatches SetPaused
+        let cmds = app.handle_key(key(KeyCode::Char(' ')));
+        assert!(app.paused);
+        assert_eq!(cmds, vec![WorkerCommand::SetPaused(true)]);
+
+        // Modals p / m / b / ? and Esc dismissal
+        for (ch, expected) in [
+            ('p', app::ModalKind::ProcessPicker),
+            ('m', app::ModalKind::PackPicker),
+            ('b', app::ModalKind::Baseline),
+            ('?', app::ModalKind::Help),
+        ] {
+            app.handle_key(key(KeyCode::Char(ch)));
+            assert_eq!(app.open_modal, Some(expected));
+            app.handle_key(key(KeyCode::Esc));
+            assert_eq!(app.open_modal, None);
+        }
+
+        // Detach resets to SYSTEM-WIDE
+        app.target = TargetState::Attached {
+            pid: 1234,
+            name: "app.exe".to_string(),
+        };
+        let cmds = app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.target, TargetState::SystemWide);
+        assert_eq!(cmds, vec![WorkerCommand::DetachTarget]);
+
+        // Quit sets should_quit and dispatches Shutdown
+        let cmds = app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+        assert_eq!(cmds, vec![WorkerCommand::Shutdown]);
+    }
+
+    #[test]
+    fn all_7_tabs_render_cleanly_without_raw_pmc_hex_prefixes() {
+        let mut app = make_test_app();
+        for tab in Tab::ALL {
+            app.active_tab = tab;
+            let lines = render_lines(&app, 120, 24);
+            let joined = lines.join("\n");
+            assert!(
+                joined.contains(&format!("[{}] {}", tab.number(), tab.label())),
+                "tab header missing for {tab:?}"
+            );
+            assert!(
+                !joined.contains("0x43"),
+                "AG-06 violation: raw PMC hex prefix leaked into main tab {tab:?}"
+            );
+        }
+
+        // Verify Help tab 2 intentionally holds PMC hex codes instead.
+        app.open_modal = Some(app::ModalKind::Help);
+        app.help_tab = 2;
+        let help_lines = render_lines(&app, 120, 24).join("\n");
+        assert!(help_lines.contains("0x430843"));
+    }
+
+    #[test]
+    fn ccx_strip_renders_only_when_toggled_on() {
+        let mut app = make_test_app();
+        let off = render_lines(&app, 120, 24).join("\n");
+        assert!(!off.contains("CCX / SMT Strip"));
+
+        app.handle_key(key(KeyCode::Char('c')));
+        let on = render_lines(&app, 120, 24).join("\n");
+        assert!(on.contains("CCX / SMT Strip"));
+    }
+
+    #[test]
+    fn pmc_contention_banner_and_default_no_modal_render_cleanly() {
+        let mut app = make_test_app();
+        app.apply_worker_event(WorkerEvent::Contention(PmcContentionReport {
+            detected: true,
+            occupants: Vec::new(),
+            summary: "SHS-2026 ETW session holds PMCs".to_string(),
+            remediation: "logman stop SHS-2026 -ets".to_string(),
+        }));
+
+        let lines = render_lines(&app, 120, 24);
+        assert!(lines[0].contains("PMC LOCKED"));
+        assert!(lines[2].contains("[LOCKED]"));
+        assert!(app
+            .eviction_prompt
+            .as_ref()
+            .is_some_and(|p| p.is_default_no()));
+
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.open_modal, Some(app::ModalKind::PmcContention));
+        let modal_buf = render_lines(&app, 120, 24).join("\n");
+        assert!(modal_buf.contains("Default: Cancel"));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.open_modal, None);
+    }
+
+    #[test]
+    fn terminal_raii_guard_restores_on_normal_drop_and_panic_unwind() {
+        let restored_normal = Arc::new(AtomicBool::new(false));
+        {
+            let flag = Arc::clone(&restored_normal);
+            let _guard = RestoreOnDrop::new(move || flag.store(true, Ordering::SeqCst));
+        }
+        assert!(restored_normal.load(Ordering::SeqCst));
+
+        let restored_panic = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&restored_panic);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = RestoreOnDrop::new(move || flag.store(true, Ordering::SeqCst));
+            panic!("simulated TUI panic");
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            restored_panic.load(Ordering::SeqCst),
+            "RAII guard must restore terminal state during panic unwind"
+        );
+    }
+
+    #[test]
+    fn non_blocking_snapshot_ingestion_updates_app_and_history() {
+        let mut app = make_test_app();
+        let (tx, rx) = mpsc::sync_channel::<WorkerEvent>(4);
+
+        let mut snap = LiveSnapshot {
+            sample_count: 1,
+            elapsed_sec: 1.0,
+            eff_ghz: Some(4.15),
+            ..LiveSnapshot::default()
+        };
+        snap.core_metrics.throughput.ipc = 1.42;
+        snap.core_metrics.throughput.ipc_valid = true;
+
+        tx.try_send(WorkerEvent::Snapshot(Box::new(snap)))
+            .expect("send snapshot");
+        while let Ok(ev) = rx.try_recv() {
+            app.apply_worker_event(ev);
+        }
+
+        assert_eq!(app.snapshot.sample_count, 1);
+        assert_eq!(app.snapshot.eff_ghz, Some(4.15));
+        assert_eq!(app.history.ipc.latest(), Some(1.42));
+    }
+
+    #[test]
+    fn mux_diff_paused_attached_and_narrow_terminal_render_cleanly() {
+        let mut app = make_test_app();
+        app.paused = true;
+        app.target = TargetState::Attached {
+            pid: 4242,
+            name: "workload.exe".to_string(),
+        };
+        app.affinity_mask = Some(0x003F);
+        app.active_baseline = Some(BaselineSnapshot {
+            name: "4K-Default".to_string(),
+            mux_groups: 2,
+            ..BaselineSnapshot::default()
+        });
+
+        let wide = render_lines(&app, 140, 24);
+        assert!(wide[0].contains("workload.exe (4242)"));
+        assert!(wide[0].contains("[MUX DIFF (3-Mux vs 2-Mux)]"));
+        assert!(wide[0].contains("PAUSED"));
+        assert!(wide[1].contains("Affinity 6T"));
+
+        // Narrow 80x24 viewport must render without wrapping top/bottom chrome or panicking.
+        let narrow = render_lines(&app, 80, 24);
+        assert_eq!(narrow.len(), 24);
+        assert!(narrow[0].contains("zen2top"));
+        assert!(narrow[1].contains("[1] Overview"));
+        assert!(narrow[23].contains("q Quit"));
+    }
+
+    #[test]
+    fn telemetry_worker_handles_refresh_and_shuts_down_cleanly() {
+        let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(8);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+        let handle = spawn_telemetry_worker(
+            WorkerConfig {
+                config: Zen2Config::default(),
+                topology: DiscoveredTopology::default(),
+                enabled_packs: PresetId::Balanced.packs().to_vec(),
+                no_pmu: true,
+                interval_sec: 1,
+                baseline: None,
+            },
+            cmd_rx,
+            event_tx,
+        );
+
+        cmd_tx
+            .send(WorkerCommand::RefreshProcesses)
+            .expect("send refresh");
+        let received = event_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker should reply with process snapshot");
+        assert!(matches!(received, WorkerEvent::Processes(_)));
+
+        cmd_tx.send(WorkerCommand::Shutdown).expect("send shutdown");
+        handle.join().expect("worker should exit cleanly");
+    }
+}
