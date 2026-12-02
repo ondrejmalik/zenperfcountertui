@@ -65,6 +65,7 @@ pub struct PresentEtwSummary {
     pub frametime_p99_ms: f64,
     pub frametime_p999_ms: f64,
     pub flip_mode: String,
+    pub composed_flip_pct: Option<f64>,
     pub spike_correlations: Vec<(u64, f64, String)>,
 }
 
@@ -1148,7 +1149,10 @@ fn collect_pmu<B: PmuBackend>(
         ("l3_hit_pct", l3.hit_valid),
         ("l3_lat_cyc", l3.lat_cyc_valid),
         ("l3_lat_ns", l3.lat_ns_valid),
-        ("modeled_cpi", stack.modeled_complete),
+        (
+            "modeled_cpi",
+            stack.modeled_complete || (stack.has_any_valid_tier() && stack.modeled_cpi > 0.0),
+        ),
         (
             "ooo_hidden_cpi",
             stack.modeled_complete && metrics.throughput.actual_cpi_valid,
@@ -1157,6 +1161,7 @@ fn collect_pmu<B: PmuBackend>(
         ("tier_cpi.l3_hit", stack.l3_hit.valid),
         ("tier_cpi.l2_dc", stack.l2_dc.valid),
         ("tier_cpi.l2_ic", stack.l2_ic.valid),
+        ("tier_cpi.l2_ic_l3", stack.l2_ic_l3.valid),
         ("tier_cpi.branch", stack.branch.valid),
         ("tier_cpi.l2_dtlb", stack.l2_dtlb.valid),
         ("tier_cpi.l2_itlb", stack.l2_itlb.valid),

@@ -45,6 +45,8 @@ pub struct DiscoveredTopology {
     pub smt_pairs: Vec<(usize, usize)>,
     pub logical_cpus: Option<usize>,
     pub cpu_brand: Option<String>,
+    /// CPUID display family (e.g. `0x17` for AMD Zen 1/2, `0x19` for Zen 3/4).
+    pub cpu_family: Option<u32>,
     pub cpu_to_physical_core: BTreeMap<usize, u32>,
     pub group_cpu_to_logical: BTreeMap<(u16, u8), usize>,
     pub warnings: Vec<String>,
@@ -713,9 +715,11 @@ impl LiveWin32Sampler {
 
             if let Some(present) = &self.present_etw {
                 win32.present_etw = present.clone();
+                win32.composed_flip_pct = present.composed_flip_pct;
                 if present.fps.is_finite() && present.fps > 0.0 {
                     available.insert("fps".into());
                     available.insert("frametime_avg_ms".into());
+                    available.insert("frametime_spikes".into());
                 }
                 if !present.flip_mode.is_empty() {
                     available.insert("flip_mode".into());
@@ -1826,9 +1830,29 @@ mod native {
             smt_pairs,
             logical_cpus,
             cpu_brand: detect_cpu_brand(),
+            cpu_family: detect_cpu_family(),
             cpu_to_physical_core,
             group_cpu_to_logical,
             warnings: topo.warnings.clone(),
+        }
+    }
+
+    fn detect_cpu_family() -> Option<u32> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let eax = std::arch::x86_64::__cpuid(1).eax;
+            let base_family = (eax >> 8) & 0xF;
+            let ext_family = (eax >> 20) & 0xFF;
+            let family = if base_family == 0xF {
+                base_family + ext_family
+            } else {
+                base_family
+            };
+            Some(family)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            None
         }
     }
 
@@ -2812,6 +2836,7 @@ mod tests {
             smt_pairs: vec![(0, 1)],
             logical_cpus: Some(2),
             cpu_brand: None,
+            cpu_family: None,
             cpu_to_physical_core: BTreeMap::from([(0, 0), (1, 0)]),
             group_cpu_to_logical: BTreeMap::from([((0, 0), 0), ((0, 1), 1)]),
             warnings: Vec::new(),

@@ -655,3 +655,39 @@ fn name_only_target_is_ambiguous_but_other_processes_can_be_identified() {
         .iter()
         .any(|h| h.rule_id == "win32.noisy_neighbor"));
 }
+
+#[test]
+fn ctx_sw_lock_storm_catches_core_scaled_worker_oversubscription_with_heavy_sync_waits() {
+    // 6-core (12 logical CPU) Ryzen 5 3600X: 43,799 ctx/s with 88.1% sync waits exceeds 24,000 ctx/s @ >=75% sync.
+    let mut input = base_win32_input();
+    set_cpu_activity(&mut input, &[60.0; 12]);
+    input.ctx_sw_per_sec = 43_799.0;
+    input.sync_wait_pct = 88.1;
+    input.available_metrics.push("ctx_sw_per_sec".into());
+    input.available_metrics.push("sync_wait_pct".into());
+
+    let report = DiagnosticEngine::evaluate(&input);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "win32.ctx_sw_lock_storm"),
+        "expected core-scaled ctx_sw_lock_storm at 43.8k ctx/s and 88.1% sync wait"
+    );
+
+    // Same ctx/s but moderate sync wait (<75%) below 50k stays healthy.
+    let mut moderate_sync = input.clone();
+    moderate_sync.sync_wait_pct = 50.0;
+    assert!(!DiagnosticEngine::evaluate(&moderate_sync)
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.ctx_sw_lock_storm"));
+
+    // Below 6 * 4,000 = 24,000 ctx/s stays healthy even with high sync wait.
+    let mut low_switches = input;
+    low_switches.ctx_sw_per_sec = 20_000.0;
+    assert!(!DiagnosticEngine::evaluate(&low_switches)
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.ctx_sw_lock_storm"));
+}

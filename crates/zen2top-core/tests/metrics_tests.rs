@@ -104,8 +104,11 @@ fn exclusive_tiers_clamp_multiplexed_skew_to_zero() {
     assert_eq!(s.l2_dc.cpi, 0.0);
     assert_eq!(s.l2_ic.mpki, 0.0);
     assert_eq!(s.l2_ic.cpi, 0.0);
-    assert_eq!(s.modeled_cpi, 0.0);
-    assert!(s.l2_dc.valid && s.l2_ic.valid);
+    // l2_ic_miss = 50 per 1M inst = 0.05 MPKI * 39 cyc L3 hit / 1000 = 0.00195 CPI.
+    approx(s.l2_ic_l3.mpki, 0.05);
+    approx(s.l2_ic_l3.cpi, 0.00195);
+    approx(s.modeled_cpi, 0.00195);
+    assert!(s.l2_dc.valid && s.l2_ic.valid && s.l2_ic_l3.valid);
     assert!(!s.modeled_complete);
 
     // Normal case: (5000 - 2000) per 1M inst = 3.0 MPKI * 12 cyc L2 hit / 1000 = 0.036 CPI.
@@ -180,19 +183,20 @@ fn stack_counters(aperf: f64) -> CoreCounters {
 #[test]
 fn cpi_stack_groups_flush_vs_mlp_and_is_never_normalized() {
     let cfg = Zen2Config::default();
-    // Flush: 5*17 + 3*12 + 1*32 = 153 -> 0.153. MLP: 15*12 + 10*39 + 4*225 + 2*32 = 1534 -> 1.534.
+    // Flush: 5*17 + 3*12 + 1*39 (L2->L3 IC) + 1*32 = 192 -> 0.192.
+    // MLP: 15*12 + 10*39 + 4*225 + 2*32 = 1534 -> 1.534.
     let hidden = compute_cpi_stack(&stack_counters(1e9), &cfg.latencies, None);
-    approx(hidden.flush_cpi, 0.153);
+    approx(hidden.flush_cpi, 0.192);
     approx(hidden.mlp_cpi, 1.534);
-    approx(hidden.modeled_cpi, 1.687);
-    // Actual CPI stays 1.0 (not reduced by stalls) and modeled exceeds it: 0.687 hidden by OoO/MLP.
+    approx(hidden.modeled_cpi, 1.726);
+    // Actual CPI stays 1.0 (not reduced by stalls) and modeled exceeds it: 0.726 hidden by OoO/MLP.
     approx(hidden.actual_cpi, 1.0);
-    approx(hidden.hidden_ooo_mlp, 0.687);
+    approx(hidden.hidden_ooo_mlp, 0.726);
 
-    // Actual CPI 2.0 exceeds modeled 1.687: nothing is hidden and the gap is never negative.
+    // Actual CPI 2.0 exceeds modeled 1.726: nothing is hidden and the gap is never negative.
     let exposed = compute_cpi_stack(&stack_counters(2e9), &cfg.latencies, None);
     approx(exposed.actual_cpi, 2.0);
-    approx(exposed.modeled_cpi, 1.687);
+    approx(exposed.modeled_cpi, 1.726);
     assert_eq!(exposed.hidden_ooo_mlp, 0.0);
 
     let summary = TierCpiSummary::from(&hidden);
@@ -200,6 +204,7 @@ fn cpi_stack_groups_flush_vs_mlp_and_is_never_normalized() {
     approx(summary.l3_hit, 0.39);
     approx(summary.l2_dc, 0.18);
     approx(summary.l2_ic, 0.036);
+    approx(summary.l2_ic_l3, 0.039);
     approx(summary.branch, 0.085);
     approx(summary.l2_dtlb, 0.064);
     approx(summary.l2_itlb, 0.032);
@@ -445,6 +450,7 @@ fn disabled_packs_cannot_contribute_to_modeled_cpi() {
             && !stack.l3_hit.valid
             && !stack.l2_dc.valid
             && !stack.l2_ic.valid
+            && !stack.l2_ic_l3.valid
             && !stack.l2_itlb.valid
             && !stack.l2_dtlb.valid
     );
@@ -453,7 +459,7 @@ fn disabled_packs_cannot_contribute_to_modeled_cpi() {
     assert_eq!(stack.hidden_ooo_mlp, 0.0);
     let all = compute_core_metrics(&counters, &cfg, &MetricPack::ALL, None, 1.0);
     assert!(all.cpi_stack.modeled_complete);
-    approx(all.cpi_stack.modeled_cpi, 1.687);
+    approx(all.cpi_stack.modeled_cpi, 1.726);
 }
 
 #[test]

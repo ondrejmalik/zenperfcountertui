@@ -35,6 +35,7 @@ impl Theme {
     pub const CYAN: Color = Color::Rgb(0x5f, 0xb4, 0xc9);
     pub const BLUE: Color = Color::Rgb(0x6b, 0x96, 0xd6);
     pub const MAGENTA: Color = Color::Rgb(0xb3, 0x80, 0xd6);
+    pub const PINK: Color = Color::Rgb(0xd4, 0x6b, 0xa8);
     pub const ORANGE: Color = Color::Rgb(0xd9, 0x8d, 0x59);
 
     pub fn bg() -> Style {

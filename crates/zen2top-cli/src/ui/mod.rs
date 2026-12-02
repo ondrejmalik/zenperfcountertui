@@ -13,7 +13,7 @@ pub mod tab_threads;
 pub mod tab_tlb;
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -323,6 +323,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     if let Some(brand) = &topology.cpu_brand {
         app.cpu_label = brand.clone();
     }
+    app.cpu_family = topology.cpu_family;
 
     let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(WORKER_CHANNEL_BOUND);
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
@@ -819,6 +820,13 @@ struct CachedPmuObservation {
     ccx_latency: Vec<DiagnosticCcxLatency>,
 }
 
+#[derive(Debug, Default, Clone)]
+struct CpuInterruptAccum {
+    dpc_sum: f64,
+    irq_sum: f64,
+    count: u64,
+}
+
 struct WorkerState {
     config: Zen2Config,
     topology: DiscoveredTopology,
@@ -844,6 +852,7 @@ struct WorkerState {
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
     cached_pmu: Option<CachedPmuObservation>,
+    win32_cpu_interrupts: BTreeMap<u32, CpuInterruptAccum>,
     baseline_window: BaselineWindow,
     timed_baseline: Option<TimedBaseline>,
     baseline_not_before_ms: u64,
@@ -885,6 +894,7 @@ impl WorkerState {
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
             cached_pmu: None,
+            win32_cpu_interrupts: BTreeMap::new(),
             baseline_window: BaselineWindow::default(),
             timed_baseline: None,
             baseline_not_before_ms: epoch_ms(),
@@ -1130,6 +1140,7 @@ impl WorkerState {
                 .push_back(WorkerEvent::BaselineMeasurementReset);
         }
         self.baseline_window = BaselineWindow::default();
+        self.win32_cpu_interrupts.clear();
         self.baseline_not_before_ms = epoch_ms();
         self.cancel_timed_baseline(reason);
     }
@@ -2206,6 +2217,46 @@ fn extract_uprof_contention(
     }
 }
 
+fn core_counters_from_cumulative(c: &RawCumulativeCounters) -> CoreCounters {
+    let mut out = CoreCounters {
+        inst: c.inst as f64,
+        aperf: c.aperf as f64,
+        mperf: c.mperf as f64,
+        cycles: c.cycles as f64,
+        ret_uops: c.ret_uops as f64,
+        dc_dem_l3: c.dc_dem_l3 as f64,
+        dc_dem_dram: c.dc_dem_dram as f64,
+        dc_hwpf_l3: c.dc_hwpf_l3 as f64,
+        dc_hwpf_dram: c.dc_hwpf_dram as f64,
+        l1_dc_miss: c.l1_dc_miss as f64,
+        l2_dc_miss: c.l2_dc_miss as f64,
+        l1_ic_miss: c.l1_ic_miss as f64,
+        l2_ic_miss: c.l2_ic_miss as f64,
+        l2_pf_l3: c.l2_pf_l3 as f64,
+        l2_pf_dram: c.l2_pf_dram as f64,
+        branches: c.branches as f64,
+        branch_miss: c.branch_miss as f64,
+        l1_itlb_hit: c.l1_itlb_hit as f64,
+        l1_itlb_miss_l2_hit: c.l1_itlb_miss_l2_hit as f64,
+        l2_itlb_miss: c.l2_itlb_miss as f64,
+        l1_dtlb_miss_l2_hit: c.l1_dtlb_miss_l2_hit as f64,
+        l2_dtlb_miss: c.l2_dtlb_miss as f64,
+        dc_cross_ccx: c.dc_cross_ccx as f64,
+        locks_serial: c.locks_serial as f64,
+        dec_uops: c.dec_uops as f64,
+        oc_uops: c.oc_uops as f64,
+        stlf_interlock: c.stlf_interlock as f64,
+        misal_access: c.misal_access as f64,
+        ..CoreCounters::default()
+    };
+    for name in &c.present {
+        if let Some(id) = CounterId::from_name(name) {
+            out.present.insert_counter(id);
+        }
+    }
+    out
+}
+
 fn build_live_snapshot(
     state: &mut WorkerState,
     win32: zen2top_platform::live::LiveWin32Result,
@@ -2227,6 +2278,26 @@ fn build_live_snapshot(
         thread_view: state.sample_threads(),
         ..LiveSnapshot::default()
     };
+
+    // Accumulate per-CPU DPC/IRQ percentages across the measurement window so Windows's
+    // 64 Hz (15.625 ms) clock-tick quantization does not collapse 500 ms samples to 0.0%.
+    for cpu in &snap.win32_etw.cpu_topology {
+        if let (Some(dpc), Some(irq)) = (cpu.dpc_pct, cpu.irq_pct) {
+            if dpc.is_finite()
+                && irq.is_finite()
+                && (0.0..=100.0).contains(&dpc)
+                && (0.0..=100.0).contains(&irq)
+            {
+                let acc = state
+                    .win32_cpu_interrupts
+                    .entry(cpu.logical_cpu)
+                    .or_default();
+                acc.dpc_sum += dpc;
+                acc.irq_sum += irq;
+                acc.count += 1;
+            }
+        }
+    }
 
     if let Some(obs) = win32.allocator_obs.as_ref() {
         #[cfg(windows)]
@@ -2386,6 +2457,8 @@ fn build_live_snapshot(
         priority_class: snap.win32_etw.priority_class.clone(),
         ecoqos_active: snap.win32_etw.ecoqos_active,
         gpu_3d_pct: snap.win32_etw.gpu_3d_pct,
+        composed_flip_pct: snap.win32_etw.composed_flip_pct,
+        frametime_spikes: snap.win32_etw.present_etw.spike_correlations.len() as u64,
         target_present: state.retained_target.is_some(),
         target_pid: state.retained_target.as_ref().map(RetainedTarget::pid),
         target_name: state.target_name.clone(),
@@ -2463,15 +2536,63 @@ fn build_live_snapshot(
                 diag_input.l3_lat_ns = rates.l3_lat_ns;
                 diag_input.available_metrics.push("l3_lat_ns".into());
             }
-            if let Some(cached) = &state.cached_pmu {
-                if cached.core_metrics.retiring.valid {
-                    diag_input.retiring_pct = cached.core_metrics.retiring.pct;
-                    diag_input.retiring_exact = cached.core_metrics.retiring.exact;
+            let cum_core_metrics = if current.counters.has("inst") && current.counters.inst > 0 {
+                let cum_counters = core_counters_from_cumulative(&current.counters);
+                let cum_l3 = rates.available.contains("l3_lat_cyc").then_some(CcxL3Row {
+                    lat_cyc: rates.l3_lat_cyc,
+                    lat_cyc_valid: true,
+                    ..CcxL3Row::default()
+                });
+                Some(compute_core_metrics(
+                    &cum_counters,
+                    &state.config,
+                    &current.enabled_packs,
+                    cum_l3.as_ref(),
+                    current.elapsed_sec.max(0.1),
+                ))
+            } else {
+                None
+            };
+            let advisor_metrics =
+                cum_core_metrics.or_else(|| state.cached_pmu.as_ref().map(|c| c.core_metrics));
+            if let Some(metrics) = advisor_metrics {
+                if metrics.retiring.valid {
+                    diag_input.retiring_pct = metrics.retiring.pct;
+                    diag_input.retiring_exact = metrics.retiring.exact;
                     diag_input.available_metrics.push("retiring_pct".into());
                 }
-                diag_input.modeled_cpi = cached.core_metrics.cpi_stack.modeled_cpi;
-                diag_input.ooo_hidden_cpi = cached.core_metrics.cpi_stack.hidden_ooo_mlp;
-                diag_input.tier_cpi = TierCpiSummary::from(&cached.core_metrics.cpi_stack);
+                let stack = &metrics.cpi_stack;
+                diag_input.modeled_cpi = stack.modeled_cpi;
+                diag_input.ooo_hidden_cpi = stack.hidden_ooo_mlp;
+                diag_input.tier_cpi = TierCpiSummary::from(stack);
+                if stack.modeled_complete || (stack.has_any_valid_tier() && stack.modeled_cpi > 0.0)
+                {
+                    diag_input.available_metrics.push("modeled_cpi".into());
+                }
+                if stack.modeled_complete
+                    && diag_input
+                        .available_metrics
+                        .iter()
+                        .any(|m| m == "actual_cpi")
+                {
+                    diag_input.available_metrics.push("ooo_hidden_cpi".into());
+                }
+                for (name, valid) in [
+                    ("tier_cpi.dram", stack.dram.valid),
+                    ("tier_cpi.l3_hit", stack.l3_hit.valid),
+                    ("tier_cpi.l2_dc", stack.l2_dc.valid),
+                    ("tier_cpi.l2_ic", stack.l2_ic.valid),
+                    ("tier_cpi.l2_ic_l3", stack.l2_ic_l3.valid),
+                    ("tier_cpi.branch", stack.branch.valid),
+                    ("tier_cpi.l2_dtlb", stack.l2_dtlb.valid),
+                    ("tier_cpi.l2_itlb", stack.l2_itlb.valid),
+                ] {
+                    if valid {
+                        diag_input.available_metrics.push(name.into());
+                    }
+                }
+            }
+            if let Some(cached) = &state.cached_pmu {
                 if !cached.cpu_topology.is_empty() {
                     diag_input.cpu_topology = cached.cpu_topology.clone();
                     diag_input.available_metrics.push("cpu_topology".into());
@@ -2487,6 +2608,26 @@ fn build_live_snapshot(
                 snap.baseline_diff = Some(diff);
             }
         }
+    }
+
+    if !state.win32_cpu_interrupts.is_empty() {
+        let mut peak_hot_dpc_irq = 0.0_f64;
+        for cpu in &mut diag_input.cpu_topology {
+            if let Some(acc) = state
+                .win32_cpu_interrupts
+                .get(&cpu.logical_cpu)
+                .filter(|a| a.count > 0)
+            {
+                let dpc = (acc.dpc_sum / acc.count as f64).clamp(0.0, 100.0);
+                let irq = (acc.irq_sum / acc.count as f64).clamp(0.0, 100.0);
+                cpu.dpc_pct = Some(dpc);
+                cpu.irq_pct = Some(irq);
+                if cpu.c0_pct >= 60.0 {
+                    peak_hot_dpc_irq = peak_hot_dpc_irq.max((dpc + irq).min(100.0));
+                }
+            }
+        }
+        snap.win32_etw.max_hot_core_dpc_irq_pct = peak_hot_dpc_irq;
     }
 
     diag_input.available_metrics.sort();
@@ -3458,5 +3599,115 @@ mod tests {
             .modules
             .iter()
             .any(|module| { module.name.eq_ignore_ascii_case("ntdll.dll") && module.protected }));
+    }
+
+    #[test]
+    fn live_snapshot_wires_advisor_numeric_gain_windowed_dpc_irq_and_composed_flip() {
+        let mut state = baseline_fixture_worker(1);
+        state.enabled_packs = PresetId::Balanced.packs().to_vec();
+        state.topology.logical_cpus = Some(2);
+        state.topology.ccx_topology = Some(
+            zen2top_platform::core::csv_parser::CcxTopology::from_cpu_ccx_pairs(&[(0, 0), (1, 0)]),
+        );
+        state.topology.cpu_to_physical_core = BTreeMap::from([(0, 0), (1, 0)]);
+
+        let core_csv = "\
+cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_ic_miss,branches,branch_miss,l1_dtlb_miss_l2_hit,l2_dtlb_miss,dc_cross_ccx,locks_serial\n\
+0,1000000000,1860000000,2800000000,10000000,2000000,20000000,10000000,35000000,13000000,100000000,6000000,5000000,500000,0,100000\n\
+1,1000000000,1860000000,2800000000,10000000,2000000,20000000,10000000,35000000,13000000,100000000,6000000,5000000,500000,0,100000\n";
+        let l3_csv = "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,1000000,100000,1000000,100000\n";
+
+        let make_win32 = |dpc: f64, irq: f64| {
+            let mut win32 = zen2top_platform::live::LiveWin32Result {
+                avg_c0_override_pct: Some(75.0),
+                ..Default::default()
+            };
+            win32.win32_etw.composed_flip_pct = Some(100.0);
+            win32.win32_etw.cpu_topology = vec![
+                DiagnosticCpu {
+                    logical_cpu: 0,
+                    physical_core: 0,
+                    ccx: 0,
+                    c0_pct: 75.0,
+                    dpc_pct: Some(dpc),
+                    irq_pct: Some(irq),
+                },
+                DiagnosticCpu {
+                    logical_cpu: 1,
+                    physical_core: 0,
+                    ccx: 0,
+                    c0_pct: 75.0,
+                    dpc_pct: Some(0.0),
+                    irq_pct: Some(0.0),
+                },
+            ];
+            win32.win32_etw.available_metrics = vec!["cpu_topology".into()];
+            win32
+        };
+
+        // Feed 10 samples to satisfy the Advisor evidence gate.
+        // Tick 0 has a 64Hz quantized DPC+IRQ spike (3.125% + 3.125%), ticks 1..10 have 0.0%.
+        let mut last_snap = LiveSnapshot::default();
+        for idx in 0..10u64 {
+            state.sample_count += 1;
+            state.elapsed_sec += 1.0;
+            let sample = PmuSample {
+                timestamp_ms: (idx + 1) * 1000,
+                interval_sec: 1,
+                interval_ms: None,
+                raw_csv_core: Some(core_csv.into()),
+                raw_csv_l3: Some(l3_csv.into()),
+            };
+            state.observe_baseline_sample(&sample, None);
+            let (dpc, irq) = if idx == 0 { (3.125, 3.125) } else { (0.0, 0.0) };
+            last_snap = build_live_snapshot(&mut state, make_win32(dpc, irq), Some(sample), false);
+        }
+
+        assert!(
+            last_snap.advisor.evidence_gate_passed,
+            "gate: {}",
+            last_snap.advisor.evidence_gate_reason
+        );
+        // Bug 3 + Bug 4: Balanced preset (partial CPI stack without ItlbFull) still produces numeric Amdahl EstGain.
+        let icache = last_snap
+            .advisor
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "pmu.icache_capacity_pressure")
+            .expect("expected icache finding");
+        assert!(
+            matches!(
+                icache.est_gain,
+                zen2top_platform::core::diagnostics::EstGain::Numeric { .. }
+            ),
+            "expected numeric EstGain, got {:?}",
+            icache.est_gain
+        );
+        // Bug 5: Window-accumulated hot-core DPC+IRQ is non-zero even though the last 9 ticks were 0.0%.
+        assert!(
+            (last_snap.win32_etw.max_hot_core_dpc_irq_pct - 0.625).abs() < 1e-3,
+            "got {}",
+            last_snap.win32_etw.max_hot_core_dpc_irq_pct
+        );
+        let dpc_check = last_snap
+            .advisor
+            .verified_healthy
+            .iter()
+            .find(|h| h.rule_id == "win32.dpc_irq_collision")
+            .expect("expected healthy DPC/IRQ check");
+        assert!(
+            dpc_check.observed_summary.contains("0.6%"),
+            "got {}",
+            dpc_check.observed_summary
+        );
+        // Bug 6a: Composed Flip wired into Advisor.
+        assert!(
+            last_snap
+                .advisor
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "win32.composed_flip"),
+            "expected win32.composed_flip finding"
+        );
     }
 }

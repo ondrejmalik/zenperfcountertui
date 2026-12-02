@@ -231,10 +231,12 @@ struct EventTraceLogfileW {
     process_trace_mode: u32,
     current_event: EventTrace,
     logfile_header: TraceLogfileHeader,
+    // SAFETY: ETW invokes this callback on the consumer thread with a valid `EventTraceLogfileW` pointer.
     buffer_callback: Option<unsafe extern "system" fn(*mut EventTraceLogfileW) -> u32>,
     buffer_size: u32,
     filled: u32,
     events_lost: u32,
+    // SAFETY: ETW invokes this callback on the consumer thread with a valid `EventRecord` pointer.
     event_record_callback: Option<unsafe extern "system" fn(*mut EventRecord)>,
     is_kernel_trace: u32,
     context: *mut c_void,
@@ -287,11 +289,36 @@ struct PresentRing {
     last_frame_at: Option<Instant>,
     frames_ms: VecDeque<f64>,
     flip_mode: Option<&'static str>,
+    flip_composed: VecDeque<bool>,
     spike_seq: u64,
     spikes: VecDeque<(u64, f64, String)>,
 }
 
 impl PresentRing {
+    fn record_flip_model(&mut self, model: u32) {
+        let classified = match model {
+            7 | 8 => Some(("Hardware: Independent Flip", false)),
+            2 => Some(("Composed: Flip", true)),
+            4 => Some(("Composed: Copy with GPU GDI", true)),
+            _ => None,
+        };
+        if let Some((label, composed)) = classified {
+            self.flip_mode = Some(label);
+            if self.flip_composed.len() >= 240 {
+                self.flip_composed.pop_front();
+            }
+            self.flip_composed.push_back(composed);
+        }
+    }
+
+    fn composed_flip_pct(&self) -> Option<f64> {
+        if self.flip_composed.is_empty() {
+            return None;
+        }
+        let composed = self.flip_composed.iter().filter(|&&c| c).count();
+        Some((composed as f64 / self.flip_composed.len() as f64) * 100.0)
+    }
+
     fn record_ts(&mut self, ts: i64, qpc_freq: f64, source: &'static str) {
         let now = Instant::now();
         if let Some(prev) = self.last_ts.replace(ts) {
@@ -443,23 +470,18 @@ unsafe extern "system" fn event_record_callback(record: *mut EventRecord) {
         // DxgKrnl PresentHistory_Start (171) / PresentHistoryDetailed_Start (215):
         // hAdapter (8B) + Token (8B) + Model (u32 at offset 16).
         // 2=REDIRECTED_FLIP (Composed), 4=REDIRECTED_BLT, 7=INDEPENDENT_FLIP, 8=HW_INDEPENDENT_FLIP.
-        let mut parsed_label = None;
+        let mut parsed_model = None;
         if !rec.user_data.is_null() && rec.user_data_length >= 20 {
             // SAFETY: `user_data` is readable for `user_data_length` bytes (>= 20).
             let model = unsafe {
                 let b = std::slice::from_raw_parts(rec.user_data.add(16), 4);
                 u32::from_le_bytes([b[0], b[1], b[2], b[3]])
             };
-            parsed_label = match model {
-                7 | 8 => Some("Hardware: Independent Flip"),
-                2 => Some("Composed: Flip"),
-                4 => Some("Composed: Copy with GPU GDI"),
-                _ => None,
-            };
+            parsed_model = Some(model);
         }
         if let Ok(mut ring) = shared.ring.lock() {
-            if let Some(lbl) = parsed_label {
-                ring.flip_mode = Some(lbl);
+            if let Some(model) = parsed_model {
+                ring.record_flip_model(model);
             }
             // Fallback frametime tracking for Vulkan / OpenGL / D3D9 titles that bypass DXGI.
             if !ring.using_dxgi {
@@ -664,6 +686,7 @@ impl PresentEtwMonitor {
             frametime_p99_ms: p99,
             frametime_p999_ms: p999,
             flip_mode: ring.flip_mode.unwrap_or("DXGI Present").to_string(),
+            composed_flip_pct: ring.composed_flip_pct(),
             spike_correlations: ring.spikes.iter().cloned().collect(),
         })
     }
@@ -713,5 +736,21 @@ mod tests {
             assert_eq!(size_of::<TraceLogfileHeader>(), 280);
             assert_eq!(size_of::<EventTraceLogfileW>(), 448);
         }
+    }
+
+    #[test]
+    fn present_ring_computes_composed_flip_percentage() {
+        let mut ring = PresentRing::default();
+        assert_eq!(ring.composed_flip_pct(), None);
+
+        ring.record_flip_model(2); // Composed: Flip
+        ring.record_flip_model(4); // Composed: Copy with GPU GDI
+        assert_eq!(ring.flip_mode, Some("Composed: Copy with GPU GDI"));
+        assert_eq!(ring.composed_flip_pct(), Some(100.0));
+
+        ring.record_flip_model(7); // Hardware: Independent Flip
+        ring.record_flip_model(8); // Hardware: Independent Flip
+        assert_eq!(ring.flip_mode, Some("Hardware: Independent Flip"));
+        assert_eq!(ring.composed_flip_pct(), Some(50.0));
     }
 }

@@ -65,6 +65,7 @@ struct StallRow {
     avg_mpki: Option<f64>,
     base_mpki: Option<f64>,
     cpi: Option<f64>,
+    note: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -117,6 +118,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
                 avg_mpki: observed(avg_mpki),
                 base_mpki: observed(base_mpki),
                 cpi: observed(tier.valid.then_some(tier.cpi)),
+                note: None,
             });
         }
     };
@@ -134,16 +136,29 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
     );
     if app.has_pack(MetricPack::CrossCcxLocks) {
         let ccx_mpki = mpki_of(c, CounterId::DcCrossCcx, c.dc_cross_ccx);
-        let ccx_cpi = ccx_mpki.map(|m| (m / 1000.0) * app.config.latencies.cross_ccx);
+        let ccx_avg = cum.and_then(|r| r.dc_cross_ccx_mpki);
+        // On AMD Family 17h (Zen 1 / Zen 2), PMCx043 umask 0x04 does not exist in silicon;
+        // cross-CCX cache fills are folded into L3 Hit Demand (0x430243).
+        let zen2_folded = app.cpu_family == Some(0x17)
+            && ccx_mpki.unwrap_or(0.0) == 0.0
+            && ccx_avg.unwrap_or(0.0) == 0.0;
+        let ccx_cpi = (!zen2_folded)
+            .then(|| ccx_mpki.map(|m| (m / 1000.0) * app.config.latencies.cross_ccx))
+            .flatten();
         rows.push(StallRow {
             name: "Cross-CCX Fills",
             short: "CCX",
             is_flush: false,
             color: Theme::ORANGE,
-            mpki: ccx_mpki,
-            avg_mpki: cum.and_then(|r| r.dc_cross_ccx_mpki),
-            base_mpki: base.and_then(|r| r.dc_cross_ccx_mpki),
+            mpki: if zen2_folded { None } else { ccx_mpki },
+            avg_mpki: if zen2_folded { None } else { ccx_avg },
+            base_mpki: if zen2_folded {
+                None
+            } else {
+                base.and_then(|r| r.dc_cross_ccx_mpki)
+            },
             cpi: ccx_cpi,
+            note: zen2_folded.then_some("Zen 2: folded into L3 Hit Demand"),
         });
     }
     push_tier(
@@ -186,6 +201,17 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
                 .zip(r.l2_ic_miss_mpki)
                 .map(|(a, b)| (a - b).max(0.0))
         }),
+    );
+    push_tier(
+        &mut rows,
+        MetricPack::L1L2Ic,
+        "L2 I-Cache → L3",
+        "L3I",
+        true,
+        Theme::PINK,
+        &stack.l2_ic_l3,
+        cum.and_then(|r| r.l2_ic_miss_mpki),
+        base.and_then(|r| r.l2_ic_miss_mpki),
     );
     push_tier(
         &mut rows,
@@ -692,8 +718,8 @@ fn render_cpi_stack(
         .iter()
         .filter(|r| !r.is_flush && r.cpi.is_some_and(|v| v > 0.0005))
         .collect();
-    let flush_cpi: f64 = flush_rows.iter().filter_map(|r| r.cpi).sum();
-    let mlp_cpi: f64 = mlp_rows.iter().filter_map(|r| r.cpi).sum();
+    let flush_cpi: f64 = flush_rows.iter().filter_map(|r| r.cpi).sum::<f64>() + 0.0;
+    let mlp_cpi: f64 = mlp_rows.iter().filter_map(|r| r.cpi).sum::<f64>() + 0.0;
     let has_any_tier = stall_rows.iter().any(|r| r.cpi.is_some());
     let modeled = has_any_tier.then_some(flush_cpi + mlp_cpi);
     let complete = stack.modeled_complete && modeled.is_some();
@@ -1157,11 +1183,18 @@ fn render_tables(
                     Cell::from(
                         Line::from(Span::styled(cpi_s, cpi_style)).alignment(Alignment::Right),
                     ),
-                    Cell::from(Line::from(vec![
-                        Span::styled("  ", Style::default().bg(row_bg)),
-                        Span::styled("█".repeat(filled), bar_style),
-                        Span::styled("·".repeat(bar_len - filled), Theme::muted().bg(row_bg)),
-                    ])),
+                    Cell::from(if let Some(note) = row.note {
+                        Line::from(vec![
+                            Span::styled("  ", Style::default().bg(row_bg)),
+                            Span::styled(note, Theme::dim().bg(row_bg)),
+                        ])
+                    } else {
+                        Line::from(vec![
+                            Span::styled("  ", Style::default().bg(row_bg)),
+                            Span::styled("█".repeat(filled), bar_style),
+                            Span::styled("·".repeat(bar_len - filled), Theme::muted().bg(row_bg)),
+                        ])
+                    }),
                 ])
                 .style(Style::default().bg(row_bg))
             })
@@ -1650,5 +1683,58 @@ mod tests {
             "Wide 2-row SMT separators must align vertically across CCX rows"
         );
         render_buf(&app, 40, 8);
+    }
+
+    #[test]
+    fn overview_renders_l2_ic_to_l3_tier_and_zen2_cross_ccx_note() {
+        let mut app = App::new(AppInit {
+            config: Zen2Config::default(),
+            enabled_packs: PresetId::Balanced.packs().to_vec(),
+            no_pmu: false,
+            interval_sec: 1,
+            target: TargetState::SystemWide,
+            logical_cpus: Some(12),
+            active_baseline: None,
+        });
+        app.cpu_family = Some(0x17);
+        app.snapshot.core_counters.inst = 1_000_000_000.0;
+        app.snapshot.core_counters.dc_cross_ccx = 0.0;
+        app.snapshot
+            .core_counters
+            .present
+            .insert_counter(CounterId::Inst);
+        app.snapshot
+            .core_counters
+            .present
+            .insert_counter(CounterId::DcCrossCcx);
+        let stack = &mut app.snapshot.core_metrics.cpi_stack;
+        stack.actual_cpi = 1.86;
+        stack.actual_cpi_valid = true;
+        stack.l2_ic = tier(25.0, 0.30);
+        stack.l2_ic_l3 = tier(12.93, 0.504);
+
+        let text = rows(&render_buf(&app, 140, 34)).join("\n");
+        assert!(
+            text.contains("L2 I-Cache → L3"),
+            "missing L2→L3 I-Cache row: {text}"
+        );
+        assert!(text.contains("L3I"), "missing L3I legend/bar tag: {text}");
+        assert!(
+            text.contains("Zen 2: folded into L3 Hit Demand"),
+            "missing Zen 2 Cross-CCX explanation: {text}"
+        );
+
+        // On Family 19h (Zen 3+), non-zero Cross-CCX Fills renders its numeric MPKI/CPI.
+        app.cpu_family = Some(0x19);
+        app.snapshot.core_counters.dc_cross_ccx = 2_000_000.0;
+        let zen3_text = rows(&render_buf(&app, 140, 34)).join("\n");
+        assert!(
+            !zen3_text.contains("Zen 2: folded into L3"),
+            "Zen 3 should not show Zen 2 note: {zen3_text}"
+        );
+        assert!(
+            zen3_text.contains("Cross-CCX Fills"),
+            "Zen 3 should render Cross-CCX row: {zen3_text}"
+        );
     }
 }

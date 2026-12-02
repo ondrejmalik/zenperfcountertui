@@ -118,6 +118,7 @@ pub struct TierCpiSummary {
     pub l3_hit: f64,
     pub l2_dc: f64,
     pub l2_ic: f64,
+    pub l2_ic_l3: f64,
     pub branch: f64,
     pub l2_dtlb: f64,
     pub l2_itlb: f64,
@@ -304,6 +305,7 @@ impl DiagnosticInput {
             "tier_cpi.l3_hit" => self.tier_cpi.l3_hit,
             "tier_cpi.l2_dc" => self.tier_cpi.l2_dc,
             "tier_cpi.l2_ic" => self.tier_cpi.l2_ic,
+            "tier_cpi.l2_ic_l3" => self.tier_cpi.l2_ic_l3,
             "tier_cpi.branch" => self.tier_cpi.branch,
             "tier_cpi.l2_dtlb" => self.tier_cpi.l2_dtlb,
             "tier_cpi.l2_itlb" => self.tier_cpi.l2_itlb,
@@ -904,6 +906,15 @@ fn resolve_verdict(
     }
     if !input.no_pmu {
         let t = &input.tier_cpi;
+        let (ic_metric, ic_cpi) = match (
+            input.has_metric("tier_cpi.l2_ic"),
+            input.has_metric("tier_cpi.l2_ic_l3"),
+        ) {
+            (true, true) => ("tier_cpi.l2_ic_l3", t.l2_ic + t.l2_ic_l3),
+            (true, false) => ("tier_cpi.l2_ic", t.l2_ic),
+            (false, true) => ("tier_cpi.l2_ic_l3", t.l2_ic_l3),
+            (false, false) => ("tier_cpi.l2_ic", t.l2_ic),
+        };
         let dominant = [
             (
                 "memory_latency_bound",
@@ -947,9 +958,9 @@ fn resolve_verdict(
             ),
             (
                 "frontend_code_bound",
-                "tier_cpi.l2_ic",
+                ic_metric,
                 MetricPack::L1L2Ic,
-                t.l2_ic,
+                ic_cpi,
                 0.20,
                 "Modeled instruction-cache stalls",
             ),

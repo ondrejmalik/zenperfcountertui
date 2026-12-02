@@ -745,16 +745,25 @@ fn eval_mem_clk(cx: &mut RuleContext<'_>) {
         && (i.l2_ic_miss_mpki >= 2.5 || i.l1_ic_miss_mpki >= 15.0)
     {
         let (l2, l1) = (i.l2_ic_miss_mpki, i.l1_ic_miss_mpki);
+        let (ic_metric, ic_cpi) = match (
+            i.has_metric("tier_cpi.l2_ic"),
+            i.has_metric("tier_cpi.l2_ic_l3"),
+        ) {
+            (true, true) => ("tier_cpi.l2_ic_l3", t.l2_ic + t.l2_ic_l3),
+            (true, false) => ("tier_cpi.l2_ic", t.l2_ic),
+            (false, true) => ("tier_cpi.l2_ic_l3", t.l2_ic_l3),
+            (false, false) => ("tier_cpi.l2_ic", t.l2_ic),
+        };
         cx.emit(
             &ICACHE,
             if l2 >= 3.5 { Hi } else { Md },
-            cx.tier_impact("tier_cpi.l2_ic", t.l2_ic, 0.12),
+            cx.tier_impact(ic_metric, ic_cpi, 0.12),
             format!("L2 {l2:.2} | L1 {l1:.1}"),
-            cx.am("tier_cpi.l2_ic", t.l2_ic, 0.35, Flush, "35% L2 IC miss cut"),
+            cx.am(ic_metric, ic_cpi, 0.35, Flush, "35% L1/L2 IC miss cut"),
             &[
                 ("L2IC", format!("{l2:.2}")),
                 ("L1IC", format!("{l1:.1}")),
-                ("ICCPI", cx.metric_text("tier_cpi.l2_ic", t.l2_ic)),
+                ("ICCPI", cx.metric_text(ic_metric, ic_cpi)),
             ],
         );
     }

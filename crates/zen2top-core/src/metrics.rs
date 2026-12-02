@@ -157,6 +157,7 @@ pub struct CpiStack {
     /// Flush group: pipeline restarts / front-end bubbles.
     pub branch: TierStall,
     pub l2_ic: TierStall,
+    pub l2_ic_l3: TierStall,
     pub l2_itlb: TierStall,
     /// MLP group: back-end misses the out-of-order core can overlap.
     pub l2_dc: TierStall,
@@ -175,6 +176,20 @@ pub struct CpiStack {
     pub actual_cpi_valid: bool,
 }
 
+impl CpiStack {
+    /// Returns `true` when at least one modeled stall tier is valid.
+    pub fn has_any_valid_tier(&self) -> bool {
+        self.branch.valid
+            || self.l2_ic.valid
+            || self.l2_ic_l3.valid
+            || self.l2_itlb.valid
+            || self.l2_dc.valid
+            || self.l3_hit.valid
+            || self.dram.valid
+            || self.l2_dtlb.valid
+    }
+}
+
 impl From<&CpiStack> for TierCpiSummary {
     fn from(s: &CpiStack) -> Self {
         Self {
@@ -182,6 +197,7 @@ impl From<&CpiStack> for TierCpiSummary {
             l3_hit: s.l3_hit.cpi,
             l2_dc: s.l2_dc.cpi,
             l2_ic: s.l2_ic.cpi,
+            l2_ic_l3: s.l2_ic_l3.cpi,
             branch: s.branch.cpi,
             l2_dtlb: s.l2_dtlb.cpi,
             l2_itlb: s.l2_itlb.cpi,
@@ -247,6 +263,7 @@ fn compute_selected_cpi_stack(
         CounterId::L2IcMiss,
         c.l2_ic_miss,
     );
+    let l2_ic_l3 = single_tier(L1L2Ic, CounterId::L2IcMiss, c.l2_ic_miss, lat.l3_hit);
     let l2_itlb = single_tier(
         ItlbFull,
         CounterId::L2ItlbMiss,
@@ -273,11 +290,12 @@ fn compute_selected_cpi_stack(
         c.l2_dtlb_miss,
         lat.l2_dtlb_walk,
     );
-    let flush_cpi = branch.cpi + l2_ic.cpi + l2_itlb.cpi;
+    let flush_cpi = branch.cpi + l2_ic.cpi + l2_ic_l3.cpi + l2_itlb.cpi;
     let mlp_cpi = l2_dc.cpi + l3_hit.cpi + dram.cpi + l2_dtlb.cpi;
     let modeled_cpi = flush_cpi + mlp_cpi;
     let modeled_complete = branch.valid
         && l2_ic.valid
+        && l2_ic_l3.valid
         && l2_itlb.valid
         && l2_dc.valid
         && l3_hit.valid
@@ -289,6 +307,7 @@ fn compute_selected_cpi_stack(
         actual_cpi: actual_cpi.unwrap_or_default(),
         branch,
         l2_ic,
+        l2_ic_l3,
         l2_itlb,
         l2_dc,
         l3_hit,
@@ -495,6 +514,7 @@ impl MetricHistory {
             stack.l3_hit,
             stack.l2_dc,
             stack.l2_ic,
+            stack.l2_ic_l3,
             stack.branch,
             stack.l2_dtlb,
             stack.l2_itlb,

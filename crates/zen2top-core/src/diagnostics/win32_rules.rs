@@ -416,8 +416,24 @@ fn evaluate_scheduling(
     }
     if input.has_metrics(&["ctx_sw_per_sec", "sync_wait_pct"]) {
         let (switches, sync) = (input.ctx_sw_per_sec, input.sync_wait_pct);
+        let physical_cores = if input.complete_topology() {
+            let mut cores: Vec<(u32, u32)> = input
+                .cpu_topology
+                .iter()
+                .map(|c| (c.ccx, c.physical_core))
+                .collect();
+            cores.sort_unstable();
+            cores.dedup();
+            cores.len()
+        } else if let Some(n) = logical {
+            ((n as usize) / 2).max(1)
+        } else {
+            6
+        };
+        let scaled_threshold = (physical_cores as f64 * 4_000.0).max(20_000.0);
         let evidence = format!("{switches:.0} ctx/s | Sync wait {sync:.1}%");
-        if switches >= 50_000.0 && sync >= 40.0 {
+        if (switches >= 50_000.0 && sync >= 40.0) || (switches >= scaled_threshold && sync >= 75.0)
+        {
             let mut finding = SCHEDULER.finding(
                 Severity::Md,
                 "High Context Switches and Synchronization Waits",

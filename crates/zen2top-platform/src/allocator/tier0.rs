@@ -952,6 +952,11 @@ fn decode_stats_v22x_compact(bytes: &[u8]) -> Option<Tier0GlobalStats> {
     if bytes.len() < 432 {
         return None;
     }
+    let size_hdr = u64_at(bytes, 0);
+    let ver_hdr = u64_at(bytes, 8);
+    let format_version =
+        ((432..=8192).contains(&size_hdr) && (1..=10).contains(&ver_hdr)).then_some(ver_hdr as u32);
+
     let count_at = |off: usize| Tier0StatCount {
         total: signed(bytes, off),
         freed: None,
@@ -978,6 +983,24 @@ fn decode_stats_v22x_compact(bytes: &[u8]) -> Option<Tier0GlobalStats> {
         return None;
     }
 
+    let normal = count_at(0xb0);
+    let huge = count_at(0xc8);
+    let requested = count_at(0xe0);
+    // Mimalloc builds with MI_STAT=1 (such as Source 2 tier0.dll) compile out per-allocation
+    // normal/requested tracking and omit _mi_stat_decrease_ on huge page frees, causing
+    // malloc_huge.{current,peak,total} to grow monotonically without ever decrementing.
+    let mi_stat_1 = normal.total == 0
+        && normal.peak == 0
+        && normal.current == 0
+        && requested.total == 0
+        && requested.peak == 0
+        && requested.current == 0;
+    let huge_untracked_frees = mi_stat_1
+        && huge.total > 0
+        && huge.current == huge.total
+        && huge.current > reserved.peak.max(committed.peak);
+    let huge_total = huge.total;
+
     let mut counts = BTreeMap::new();
     counts.insert("pages".into(), pages);
     counts.insert("reserved".into(), reserved);
@@ -985,9 +1008,13 @@ fn decode_stats_v22x_compact(bytes: &[u8]) -> Option<Tier0GlobalStats> {
     counts.insert("touched".into(), count_at(0x68));
     counts.insert("pages_abandoned".into(), count_at(0x80));
     counts.insert("threads".into(), count_at(0x98));
-    counts.insert("normal".into(), count_at(0xb0));
-    counts.insert("huge".into(), count_at(0xc8));
-    counts.insert("requested".into(), count_at(0xe0));
+    if !mi_stat_1 {
+        counts.insert("normal".into(), normal);
+        counts.insert("huge".into(), huge);
+        counts.insert("requested".into(), requested);
+    } else if !huge_untracked_frees && huge.total > 0 {
+        counts.insert("huge".into(), huge);
+    }
     counts.insert("segments".into(), count_at(0x168));
     counts.insert("segments_abandoned".into(), count_at(0x180));
     counts.insert("segments_cache".into(), count_at(0x198));
@@ -995,19 +1022,37 @@ fn decode_stats_v22x_compact(bytes: &[u8]) -> Option<Tier0GlobalStats> {
     let mut counters = BTreeMap::new();
     counters.insert("reset".into(), counter_at(0x58));
     counters.insert("purged".into(), counter_at(0x60));
+    if huge_untracked_frees {
+        counters.insert(
+            "huge_alloc_bytes".into(),
+            Tier0StatCounter {
+                total: huge_total,
+                count: None,
+            },
+        );
+    }
     counters.insert("mmaps".into(), counter_at(0xf8));
     counters.insert("commits".into(), counter_at(0x100));
     counters.insert("resets".into(), counter_at(0x108));
     counters.insert("purges".into(), counter_at(0x110));
     counters.insert("arenas".into(), counter_at(0x118));
     counters.insert("huge_count".into(), counter_at(0x128));
+    counters.insert("guarded".into(), counter_at(0x130));
+    counters.insert("arena_rollback".into(), counter_at(0x138));
+    counters.insert("arena_purges".into(), counter_at(0x140));
     counters.insert("pages_extended".into(), counter_at(0x148));
     counters.insert("pages_retire".into(), counter_at(0x150));
     counters.insert("searches".into(), counter_at(0x158));
 
+    let collection_note = if mi_stat_1 {
+        "Live _mi_stats_main snapshot (mimalloc MI_STAT=1: per-alloc normal/huge/requested disabled)"
+    } else {
+        "Live _mi_stats_main snapshot (mimalloc v2.2.x)"
+    };
+
     Some(Tier0GlobalStats {
-        format_version: None,
-        collection_note: "Live _mi_stats_main snapshot (mimalloc v2.2.x)".into(),
+        format_version,
+        collection_note: collection_note.into(),
         counts,
         counters,
         malloc_bins: Vec::new(),
@@ -1361,5 +1406,47 @@ mod tests {
         let result = inspect_tier0(&reader, &image, &[profile]);
         assert_eq!(result.status, Tier0Status::UnsupportedBuild);
         assert!(!result.verified_build && result.metrics.is_none());
+    }
+
+    #[test]
+    fn decode_v22x_compact_suppresses_mi_stat_1_untracked_huge_frees_and_keeps_mi_stat_2() {
+        let mut buf = vec![0u8; 512];
+        let put_count = |b: &mut [u8], off: usize, total: i64, peak: i64, current: i64| {
+            put64(b, off, total as u64);
+            put64(b, off + 8, peak as u64);
+            put64(b, off + 16, current as u64);
+        };
+        // Mimalloc v4 header matching Source 2 tier0.dll (sizeof = 0x1048, version = 4).
+        put64(&mut buf, 0x00, 0x1048);
+        put64(&mut buf, 0x08, 4);
+        let gib = 1024_i64 * 1024 * 1024;
+        put_count(&mut buf, 0x10, 12_000, 4_000, 3_500); // pages
+        put_count(&mut buf, 0x28, 8 * gib, 8 * gib, 8 * gib); // reserved
+        put_count(&mut buf, 0x40, 8 * gib, 8 * gib, 8 * gib); // committed
+        put_count(&mut buf, 0x68, 361 * gib, 8 * gib, 6 * gib); // touched
+                                                                // MI_STAT=1 signature: normal=0, requested=0, huge monotonic 358 GiB without decrements.
+        put_count(&mut buf, 0xc8, 358 * gib, 358 * gib, 358 * gib);
+
+        let mi1 = decode_stats_v22x_compact(&buf).expect("valid MI_STAT=1 snapshot");
+        assert_eq!(mi1.format_version, Some(4));
+        assert!(mi1.collection_note.contains("MI_STAT=1"));
+        assert!(!mi1.counts.contains_key("normal"));
+        assert!(!mi1.counts.contains_key("requested"));
+        assert!(!mi1.counts.contains_key("huge"));
+        assert_eq!(
+            mi1.counters.get("huge_alloc_bytes").map(|c| c.total),
+            Some(358 * gib)
+        );
+        assert_eq!(mi1.counts["reserved"].current, 8 * gib);
+
+        // MI_STAT>=2 build with live normal tracking keeps normal, huge, and requested in counts.
+        put_count(&mut buf, 0xb0, 10 * gib, 2 * gib, gib);
+        put_count(&mut buf, 0xc8, 4 * gib, gib, 512 * 1024 * 1024);
+        put_count(&mut buf, 0xe0, 14 * gib, 3 * gib, gib);
+        let mi2 = decode_stats_v22x_compact(&buf).expect("valid MI_STAT>=2 snapshot");
+        assert!(mi2.counts.contains_key("normal"));
+        assert!(mi2.counts.contains_key("huge"));
+        assert!(mi2.counts.contains_key("requested"));
+        assert!(!mi2.counters.contains_key("huge_alloc_bytes"));
     }
 }

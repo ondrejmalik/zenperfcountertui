@@ -1065,3 +1065,35 @@ fn opcache_zero_is_observed_but_unavailable_counter_is_not_zero() {
         .iter()
         .any(|f| f.rule_id == "uarch.opcache_thrashing"));
 }
+
+#[test]
+fn icache_finding_combines_l2_ic_and_l2_ic_l3_tiers_for_gain_and_verdict() {
+    let mut input = base_pmu_input(&[MetricPack::L1L2Ic]);
+    input.actual_cpi = 1.86;
+    input.modeled_cpi = 2.30;
+    input.l1_ic_miss_mpki = 40.0;
+    input.l2_ic_miss_mpki = 12.93;
+    input.tier_cpi.l2_ic = 0.32;
+    input.tier_cpi.l2_ic_l3 = 0.50;
+    input.available_metrics.push("tier_cpi.l2_ic_l3".into());
+
+    let report = DiagnosticEngine::evaluate(&input);
+    assert_eq!(report.verdict_id, "frontend_code_bound");
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "pmu.icache_capacity_pressure")
+        .expect("icache finding should fire");
+    assert_eq!(
+        finding
+            .observed_metrics
+            .iter()
+            .find(|(k, _)| k == "ICCPI")
+            .map(|(_, v)| v.as_str()),
+        Some("0.82")
+    );
+    match &finding.est_gain {
+        EstGain::Numeric { high_pct, .. } => assert!(*high_pct > 10.0),
+        other => panic!("expected numeric gain for combined I-cache tiers, got {other:?}"),
+    }
+}

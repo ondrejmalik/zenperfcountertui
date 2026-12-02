@@ -763,6 +763,7 @@ fn is_byte_stat(name: &str) -> bool {
             | "malloc"
             | "malloc_normal"
             | "malloc_huge"
+            | "huge_alloc_bytes"
             | "malloc_requested"
             | "requested"
     )
