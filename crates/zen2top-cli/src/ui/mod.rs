@@ -143,6 +143,7 @@ impl TerminalGuard {
 fn confirmation_fits(area: ratatui::layout::Rect, app: &App) -> bool {
     match app.open_modal {
         Some(ModalKind::IfeoConfirm) => tab_tlb::confirmation_fits(area, app),
+        Some(ModalKind::ProcessPicker) => modals::process_picker_fits(area, app),
         #[cfg(windows)]
         Some(ModalKind::Affinity) => tab_threads::confirmation_fits(area, app),
         _ => false,
@@ -321,6 +322,22 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             if event::poll(UI_POLL_INTERVAL).context("poll terminal events")? {
                 match event::read().context("read terminal event")? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if app.open_modal == Some(ModalKind::ProcessPicker)
+                            && key.code == event::KeyCode::Enter
+                        {
+                            let size = guard
+                                .terminal
+                                .size()
+                                .context("read process picker viewport")?;
+                            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                            if dirty
+                                || last_confirmation_area != Some(area)
+                                || !modals::process_picker_fits(area, &app)
+                            {
+                                last_confirmation_area = guard.draw(&app)?;
+                                continue;
+                            }
+                        }
                         if matches!(
                             app.open_modal,
                             Some(ModalKind::IfeoConfirm | ModalKind::Affinity)
@@ -395,6 +412,10 @@ struct WorkerState {
     target_generation: u64,
     critical_events: VecDeque<WorkerEvent>,
     #[cfg(windows)]
+    process_sampler: zen2top_platform::win32::process::ProcessSampler,
+    #[cfg(windows)]
+    process_refresh_at: Option<Instant>,
+    #[cfg(windows)]
     thread_sampler: ThreadSampler,
     #[cfg(windows)]
     thread_sample_at: Option<Instant>,
@@ -425,6 +446,10 @@ impl WorkerState {
             waiting_target: None,
             target_generation: 0,
             critical_events: VecDeque::new(),
+            #[cfg(windows)]
+            process_sampler: Default::default(),
+            #[cfg(windows)]
+            process_refresh_at: None,
             #[cfg(windows)]
             thread_sampler: ThreadSampler::default(),
             #[cfg(windows)]
@@ -812,6 +837,82 @@ impl WorkerState {
             }
         }
     }
+
+    fn refresh_processes(&mut self, initial: bool, event_tx: &SyncSender<WorkerEvent>) {
+        #[cfg(windows)]
+        let rows = match self.process_sampler.sample(self.topology.logical_cpus) {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| ProcessEntry {
+                    pid: row.info.pid,
+                    name: row.info.name,
+                    exe_path: row.info.exe_path.map(|path| path.display().to_string()),
+                    creation_time_100ns: row.creation_time_100ns,
+                    cpu_basis_points: row.cpu_basis_points,
+                    working_set_bytes: row.working_set_bytes,
+                })
+                .collect(),
+            Err(error) => {
+                self.process_sampler.clear();
+                self.critical_events
+                    .push_back(WorkerEvent::StatusNotice(format!(
+                        "Process snapshot failed: {error}"
+                    )));
+                Vec::new()
+            }
+        };
+        #[cfg(not(windows))]
+        let rows: Vec<ProcessEntry> = Vec::new();
+        #[cfg(windows)]
+        {
+            self.process_refresh_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        let event = WorkerEvent::Processes(rows);
+        if initial {
+            self.critical_events.push_back(event);
+        } else if self.critical_events.is_empty() {
+            let _ = event_tx.try_send(event);
+        }
+    }
+
+    fn close_process_picker(&mut self) {
+        #[cfg(windows)]
+        {
+            self.process_refresh_at = None;
+            self.process_sampler.clear();
+        }
+    }
+
+    fn attach_picker_process(&mut self, pid: u32, name: &str, creation: u64) {
+        #[cfg(windows)]
+        let result = self
+            .process_sampler
+            .attach_selected(pid, creation)
+            .and_then(|process| {
+                let name = process.name.clone();
+                let retained = RetainedTarget::from_attached(&process)?;
+                anyhow::ensure!(retained.is_alive()?, "Selected process exited");
+                Ok((retained, name))
+            });
+        #[cfg(not(windows))]
+        let result: anyhow::Result<(RetainedTarget, String)> = {
+            let _ = creation;
+            Err(anyhow::anyhow!("Process picker requires Windows"))
+        };
+        self.close_process_picker();
+        match result {
+            Ok((retained, name)) => {
+                self.retained_target = Some(retained);
+                self.target_name = Some(name.clone());
+                self.publish_target_change(TargetState::Attached { pid, name });
+            }
+            Err(error) => self
+                .critical_events
+                .push_back(WorkerEvent::StatusNotice(format!(
+                    "Attach failed ({name}, PID {pid}): {error:#}"
+                ))),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -861,7 +962,9 @@ fn telemetry_worker_loop(
             Ok(cmd) => {
                 let control_only = matches!(
                     &cmd,
-                    WorkerCommand::RefreshIfeo { .. } | WorkerCommand::WriteIfeo(_)
+                    WorkerCommand::RefreshIfeo { .. }
+                        | WorkerCommand::WriteIfeo(_)
+                        | WorkerCommand::RefreshProcesses
                 );
                 #[cfg(windows)]
                 let control_only = control_only
@@ -893,6 +996,14 @@ fn telemetry_worker_loop(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        #[cfg(windows)]
+        if state
+            .process_refresh_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            state.refresh_processes(false, &event_tx);
         }
 
         if state.paused {
@@ -1017,6 +1128,12 @@ fn handle_worker_command(
     state: &mut WorkerState,
     event_tx: &SyncSender<WorkerEvent>,
 ) -> bool {
+    let sampling_changed = matches!(
+        &cmd,
+        WorkerCommand::ApplyPacks { .. }
+            | WorkerCommand::SetInterval(_)
+            | WorkerCommand::ResetWindow
+    );
     match cmd {
         WorkerCommand::Shutdown => return false,
         WorkerCommand::SetPaused(paused) => {
@@ -1037,6 +1154,7 @@ fn handle_worker_command(
             state.start_pmu_if_enabled(event_tx);
         }
         WorkerCommand::AttachTarget(selector) => {
+            state.close_process_picker();
             state.reset_window();
             state.retained_target = None;
             state.target_name = None;
@@ -1044,18 +1162,20 @@ fn handle_worker_command(
             state.publish_target_change(TargetState::SystemWide);
             state.try_attach(&selector, event_tx);
         }
-        WorkerCommand::AttachPid { pid, name } => {
+        WorkerCommand::AttachPid {
+            pid,
+            name,
+            creation_time_100ns,
+        } => {
             state.reset_window();
             state.retained_target = None;
             state.target_name = None;
             state.waiting_target = None;
             state.publish_target_change(TargetState::SystemWide);
-            state.try_attach(&pid.to_string(), event_tx);
-            if state.retained_target.is_none() {
-                state.try_attach(&name, event_tx);
-            }
+            state.attach_picker_process(pid, &name, creation_time_100ns);
         }
         WorkerCommand::DetachTarget => {
+            state.close_process_picker();
             state.retained_target = None;
             state.target_name = None;
             state.waiting_target = None;
@@ -1066,8 +1186,7 @@ fn handle_worker_command(
             state.reset_window();
         }
         WorkerCommand::RefreshProcesses => {
-            let list = snapshot_process_list();
-            let _ = event_tx.try_send(WorkerEvent::Processes(list));
+            state.refresh_processes(true, event_tx);
         }
         WorkerCommand::RefreshIfeo { target } => state.refresh_ifeo(target),
         WorkerCommand::WriteIfeo(change) => {
@@ -1099,28 +1218,12 @@ fn handle_worker_command(
             state.revert_thread_preset(identity, generation);
         }
     }
+    if sampling_changed {
+        state
+            .critical_events
+            .push_back(WorkerEvent::SamplingChanged);
+    }
     true
-}
-
-fn snapshot_process_list() -> Vec<ProcessEntry> {
-    #[cfg(windows)]
-    {
-        let mut procs: Vec<ProcessEntry> = zen2top_platform::win32::process::enumerate_processes()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| ProcessEntry {
-                pid: p.pid,
-                name: p.name,
-                exe_path: p.exe_path.map(|path| path.display().to_string()),
-            })
-            .collect();
-        procs.sort_by_key(|a| a.name.to_lowercase());
-        procs
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
 }
 
 fn extract_uprof_contention(
@@ -1462,12 +1565,18 @@ mod tests {
         assert_eq!(app.active_tab, Tab::Advisor);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Threads);
+        assert_eq!(app.open_modal, Some(ModalKind::ProcessPicker));
+        app.handle_key(key(KeyCode::Esc));
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Profiler);
+        assert_eq!(app.open_modal, Some(ModalKind::ProcessPicker));
+        app.handle_key(key(KeyCode::Esc));
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Overview);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.active_tab, Tab::Profiler);
+        assert_eq!(app.open_modal, Some(ModalKind::ProcessPicker));
+        app.handle_key(key(KeyCode::Esc));
 
         // Toggle CCX strip
         app.handle_key(key(KeyCode::Char('c')));

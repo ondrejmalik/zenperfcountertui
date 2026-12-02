@@ -139,6 +139,23 @@ pub struct ProcessEntry {
     pub pid: u32,
     pub name: String,
     pub exe_path: Option<String>,
+    pub creation_time_100ns: Option<u64>,
+    pub cpu_basis_points: Option<u32>,
+    pub working_set_bytes: Option<u64>,
+}
+
+impl ProcessEntry {
+    pub fn identity(&self) -> (u32, Option<u64>) {
+        (self.pid, self.creation_time_100ns)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSort {
+    #[default]
+    Cpu,
+    WorkingSet,
+    Name,
 }
 
 /// One live telemetry snapshot emitted non-blockingly from the background worker.
@@ -177,6 +194,7 @@ pub enum WorkerCommand {
     AttachPid {
         pid: u32,
         name: String,
+        creation_time_100ns: u64,
     },
     DetachTarget,
     ResetWindow,
@@ -203,6 +221,7 @@ pub enum WorkerCommand {
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     Snapshot(Box<LiveSnapshot>),
+    SamplingChanged,
     #[cfg(windows)]
     ThreadsObserved(tab_threads::ThreadView),
     TargetChanged {
@@ -255,6 +274,7 @@ pub struct App {
     #[cfg(windows)]
     pub affinity_dialog: Option<tab_threads::AffinityDialog>,
     target_transition_pending: bool,
+    sampling_changes_pending: usize,
     pub logical_cpus: Option<usize>,
     pub cpu_label: String,
     pub active_baseline: Option<BaselineSnapshot>,
@@ -265,10 +285,15 @@ pub struct App {
     pub snapshot: LiveSnapshot,
     pub history: MetricHistory,
     pub processes: Vec<ProcessEntry>,
+    pub processes_ready: bool,
+    pub process_sort: ProcessSort,
+    pub process_selected: Option<(u32, Option<u64>)>,
+    pub process_filter_active: bool,
     pub status_message: Option<String>,
     pub selected_row: usize,
     pub filter_text: String,
     pub help_tab: u8,
+    pub help_scroll: usize,
 }
 
 impl App {
@@ -295,6 +320,7 @@ impl App {
             #[cfg(windows)]
             affinity_dialog: None,
             target_transition_pending: false,
+            sampling_changes_pending: 0,
             logical_cpus: init.logical_cpus,
             cpu_label: "Zen 2".to_string(),
             active_baseline: init.active_baseline,
@@ -305,10 +331,15 @@ impl App {
             snapshot: LiveSnapshot::default(),
             history: MetricHistory::new(HISTORY_CAPACITY),
             processes: Vec::new(),
+            processes_ready: false,
+            process_sort: ProcessSort::default(),
+            process_selected: None,
+            process_filter_active: false,
             status_message: None,
             selected_row: 0,
             filter_text: String::new(),
             help_tab: 1,
+            help_scroll: 0,
         }
     }
 
@@ -407,10 +438,13 @@ impl App {
     pub fn apply_worker_event(&mut self, event: WorkerEvent) {
         match event {
             WorkerEvent::Snapshot(snap) => {
-                if !self.target_transition_pending {
+                if !self.target_transition_pending && self.sampling_changes_pending == 0 {
                     self.history.push(&snap.core_metrics);
                     self.snapshot = *snap;
                 }
+            }
+            WorkerEvent::SamplingChanged => {
+                self.sampling_changes_pending = self.sampling_changes_pending.saturating_sub(1);
             }
             #[cfg(windows)]
             WorkerEvent::ThreadsObserved(view) => {
@@ -439,7 +473,9 @@ impl App {
                 self.ifeo.apply_written(change, result);
             }
             WorkerEvent::Processes(list) => {
-                self.processes = list;
+                if self.open_modal == Some(ModalKind::ProcessPicker) {
+                    modals::update_processes(self, list);
+                }
             }
             WorkerEvent::Contention(report) => {
                 self.eviction_prompt = Some(EvictionPromptState::new(report.clone()));
@@ -483,6 +519,47 @@ impl App {
         }
     }
 
+    fn invalidate_for_sampling_commands(&mut self, cmds: &[WorkerCommand]) {
+        let changes = cmds
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    WorkerCommand::ApplyPacks { .. }
+                        | WorkerCommand::SetInterval(_)
+                        | WorkerCommand::ResetWindow
+                )
+            })
+            .count();
+        if changes > 0 {
+            self.sampling_changes_pending = self.sampling_changes_pending.saturating_add(changes);
+            self.reset_target_observations();
+        }
+    }
+
+    fn open_process_picker(&mut self, cmds: &mut Vec<WorkerCommand>) {
+        self.open_modal = Some(ModalKind::ProcessPicker);
+        self.processes.clear();
+        self.processes_ready = false;
+        self.process_selected = None;
+        self.process_filter_active = false;
+        self.filter_text.clear();
+        self.status_message = None;
+        cmds.push(WorkerCommand::RefreshProcesses);
+    }
+
+    fn navigate_tab(&mut self, tab: Tab, cmds: &mut Vec<WorkerCommand>) {
+        let changed = self.active_tab != tab;
+        self.active_tab = tab;
+        self.selected_row = 0;
+        if changed
+            && matches!(tab, Tab::Memory | Tab::Threads | Tab::Profiler)
+            && self.target == TargetState::SystemWide
+        {
+            self.open_process_picker(cmds);
+        }
+    }
+
     /// Pure keyboard handler returning any background worker commands to dispatch.
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<WorkerCommand> {
         let mut cmds = Vec::new();
@@ -509,6 +586,7 @@ impl App {
                 self.open_modal = None;
             }
             self.invalidate_for_target_commands(&cmds);
+            self.invalidate_for_sampling_commands(&cmds);
             return cmds;
         }
 
@@ -521,25 +599,20 @@ impl App {
             }
             KeyCode::Char(ch @ '1'..='7') => {
                 if let Some(tab) = Tab::from_digit(ch) {
-                    self.active_tab = tab;
-                    self.selected_row = 0;
+                    self.navigate_tab(tab, &mut cmds);
                 }
                 return cmds;
             }
             KeyCode::Tab => {
-                self.active_tab = self.active_tab.next();
-                self.selected_row = 0;
+                self.navigate_tab(self.active_tab.next(), &mut cmds);
                 return cmds;
             }
             KeyCode::BackTab => {
-                self.active_tab = self.active_tab.prev();
-                self.selected_row = 0;
+                self.navigate_tab(self.active_tab.prev(), &mut cmds);
                 return cmds;
             }
             KeyCode::Char('p') => {
-                self.open_modal = Some(ModalKind::ProcessPicker);
-                self.selected_row = 0;
-                cmds.push(WorkerCommand::RefreshProcesses);
+                self.open_process_picker(&mut cmds);
                 return cmds;
             }
             KeyCode::Char('m') => {
@@ -549,6 +622,7 @@ impl App {
             }
             KeyCode::Char('M') if self.active_tab != Tab::Profiler => {
                 cmds.push(self.fast_cycle_preset());
+                self.invalidate_for_sampling_commands(&cmds);
                 return cmds;
             }
             KeyCode::Char('b') => {
@@ -561,6 +635,7 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.open_modal = Some(ModalKind::Help);
+                self.help_scroll = 0;
                 return cmds;
             }
             KeyCode::Char('d') => {

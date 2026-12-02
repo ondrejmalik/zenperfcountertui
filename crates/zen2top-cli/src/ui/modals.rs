@@ -14,7 +14,7 @@ use zen2top_platform::{
 };
 
 use super::{
-    app::{App, ModalKind, ProcessEntry, TargetState, WorkerCommand},
+    app::{App, ModalKind, ProcessEntry, ProcessSort, TargetState, WorkerCommand},
     chrome::{centered_rect, Theme},
 };
 
@@ -24,15 +24,10 @@ fn fuzzy_match(text: &str, query: &str) -> bool {
     query.chars().all(|needle| text.any(|ch| ch == needle))
 }
 
-fn process_filter(app: &App) -> &str {
-    app.filter_text
-        .strip_prefix('/')
-        .unwrap_or(&app.filter_text)
-}
-
 fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
-    let query = process_filter(app).trim().to_lowercase();
-    app.processes
+    let query = app.filter_text.trim().to_lowercase();
+    let mut rows: Vec<_> = app
+        .processes
         .iter()
         .filter(|entry| {
             query.is_empty()
@@ -43,66 +38,92 @@ fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
                     .as_deref()
                     .is_some_and(|path| fuzzy_match(path, &query))
         })
-        .collect()
+        .collect();
+    rows.sort_by_cached_key(|entry| {
+        let metric = match app.process_sort {
+            ProcessSort::Cpu => entry.cpu_basis_points.map(u64::from),
+            ProcessSort::WorkingSet => entry.working_set_bytes,
+            ProcessSort::Name => None,
+        };
+        (
+            std::cmp::Reverse(metric),
+            entry.name.to_lowercase(),
+            entry.pid,
+        )
+    });
+    rows
 }
 
-fn process_selection(app: &App, count: usize) -> usize {
-    app.selected_row.min(count.saturating_sub(1))
+fn process_selection(app: &App, rows: &[&ProcessEntry]) -> Option<usize> {
+    let identity = app.process_selected?;
+    rows.iter().position(|row| row.identity() == identity)
 }
 
-fn process_name_key(entry: &ProcessEntry) -> (String, u32) {
-    (entry.name.to_lowercase(), entry.pid)
+pub fn update_processes(app: &mut App, rows: Vec<ProcessEntry>) {
+    let initial = !app.processes_ready;
+    app.processes = rows;
+    app.processes_ready = true;
+    let new_selection = {
+        let visible = filtered_processes(app);
+        if initial {
+            visible.first().map(|row| row.identity())
+        } else {
+            process_selection(app, &visible).map(|idx| visible[idx].identity())
+        }
+    };
+    if !initial && app.process_selected.is_some() && new_selection.is_none() {
+        app.status_message = Some("Selected process disappeared; choose another row.".into());
+    }
+    app.process_selected = new_selection;
 }
 
-fn process_sorted_by_pid(app: &App) -> bool {
-    app.processes.is_sorted_by_key(|entry| entry.pid)
-        && !app.processes.is_sorted_by_key(process_name_key)
+fn select_first_process(app: &mut App) {
+    app.process_selected = filtered_processes(app).first().map(|row| row.identity());
 }
 
 fn handle_process_picker(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
-    // The leading slash indicates active text entry; the retained query is
-    // still applied after leaving text entry. App opens the picker with row 0.
-    let editing = app.filter_text.starts_with('/');
+    let editing = app.process_filter_active;
     match key.code {
-        KeyCode::Esc => {
-            detach_process_picker(app, cmds);
-        }
-        KeyCode::Char('/') => {
-            if editing {
-                app.filter_text.remove(0);
-            } else {
-                app.filter_text.insert(0, '/');
-            }
-        }
+        KeyCode::Esc => detach_process_picker(app, cmds),
+        KeyCode::Char('/') => app.process_filter_active = !editing,
         KeyCode::Backspace if editing => {
-            if app.filter_text.len() > 1 {
-                app.filter_text.pop();
-                app.selected_row = 0;
+            if app.filter_text.pop().is_some() {
+                select_first_process(app);
             }
         }
         KeyCode::Down | KeyCode::Up | KeyCode::Home | KeyCode::End => {
-            let count = filtered_processes(app).len();
-            let selected = process_selection(app, count);
-            app.selected_row = match key.code {
-                KeyCode::Down => selected.saturating_add(1).min(count.saturating_sub(1)),
-                KeyCode::Up => selected.saturating_sub(1),
+            let rows = filtered_processes(app);
+            let selected = process_selection(app, &rows);
+            let idx = match key.code {
+                KeyCode::Down => selected
+                    .map_or(0, |i| i.saturating_add(1))
+                    .min(rows.len().saturating_sub(1)),
+                KeyCode::Up => selected.unwrap_or(0).saturating_sub(1),
                 KeyCode::Home => 0,
-                KeyCode::End => count.saturating_sub(1),
+                KeyCode::End => rows.len().saturating_sub(1),
                 _ => unreachable!(),
             };
+            app.process_selected = rows.get(idx).map(|row| row.identity());
         }
         KeyCode::Enter => {
             let rows = filtered_processes(app);
-            if let Some(entry) = rows.get(process_selection(app, rows.len())) {
-                let cmd = WorkerCommand::AttachPid {
-                    pid: entry.pid,
-                    name: entry.name.clone(),
-                };
-                app.open_modal = None;
-                app.filter_text.clear();
-                app.selected_row = 0;
-                // Only TargetChanged from the background worker confirms attachment.
-                cmds.push(cmd);
+            if let Some(entry) = process_selection(app, &rows).and_then(|i| rows.get(i)) {
+                if let Some(creation_time_100ns) = entry.creation_time_100ns {
+                    let cmd = WorkerCommand::AttachPid {
+                        pid: entry.pid,
+                        name: entry.name.clone(),
+                        creation_time_100ns,
+                    };
+                    app.open_modal = None;
+                    app.filter_text.clear();
+                    app.process_filter_active = false;
+                    app.process_selected = None;
+                    cmds.push(cmd);
+                } else {
+                    app.status_message = Some(
+                        "Cannot attach: process identity is unavailable or access denied.".into(),
+                    );
+                }
             }
         }
         KeyCode::Char(ch)
@@ -113,32 +134,20 @@ fn handle_process_picker(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerComm
                 && !ch.is_control() =>
         {
             app.filter_text.push(ch);
-            app.selected_row = 0;
+            select_first_process(app);
         }
         KeyCode::Char('j') if !editing => {
-            let count = filtered_processes(app).len();
-            app.selected_row = process_selection(app, count)
-                .saturating_add(1)
-                .min(count.saturating_sub(1));
+            return handle_process_picker(app, KeyEvent::new(KeyCode::Down, key.modifiers), cmds)
         }
         KeyCode::Char('k') if !editing => {
-            app.selected_row =
-                process_selection(app, filtered_processes(app).len()).saturating_sub(1);
+            return handle_process_picker(app, KeyEvent::new(KeyCode::Up, key.modifiers), cmds)
         }
         KeyCode::Char('s') if !editing => {
-            let rows = filtered_processes(app);
-            let pid = rows
-                .get(process_selection(app, rows.len()))
-                .map(|entry| entry.pid);
-            if process_sorted_by_pid(app) {
-                app.processes.sort_by_key(process_name_key);
-            } else {
-                app.processes.sort_by_key(|entry| entry.pid);
-            }
-            app.selected_row = filtered_processes(app)
-                .iter()
-                .position(|entry| Some(entry.pid) == pid)
-                .unwrap_or(0);
+            app.process_sort = match app.process_sort {
+                ProcessSort::Cpu => ProcessSort::WorkingSet,
+                ProcessSort::WorkingSet => ProcessSort::Name,
+                ProcessSort::Name => ProcessSort::Cpu,
+            };
         }
         KeyCode::Char('d') if !editing => detach_process_picker(app, cmds),
         _ => return false,
@@ -152,31 +161,32 @@ fn detach_process_picker(app: &mut App, cmds: &mut Vec<WorkerCommand>) {
     app.status_message = Some("Detached -> SYSTEM-WIDE".to_string());
     app.open_modal = None;
     app.filter_text.clear();
-    app.selected_row = 0;
+    app.process_filter_active = false;
+    app.process_selected = None;
     cmds.push(WorkerCommand::DetachTarget);
 }
 
 fn render_process_picker(app: &App, popup: Rect) -> Vec<Line<'static>> {
     let entries = filtered_processes(app);
-    let selected = process_selection(app, entries.len());
-    let editing = app.filter_text.starts_with('/');
-    let sort = if process_sorted_by_pid(app) {
-        "PID"
-    } else {
-        "Name"
+    let selected = process_selection(app, &entries);
+    let editing = app.process_filter_active;
+    let sort = match app.process_sort {
+        ProcessSort::Cpu => "CPU%",
+        ProcessSort::WorkingSet => "Working set",
+        ProcessSort::Name => "Name",
     };
     let mut rows = vec![Line::from(Span::styled(
         format!(
             " {}{}  Sort: {sort}  {}/{}",
             if editing { "/" } else { "Filter: " },
-            process_filter(app),
-            entries.get(selected).map_or(0, |_| selected + 1),
+            app.filter_text,
+            selected.map_or(0, |i| i + 1),
             entries.len()
         ),
         Theme::bright(),
     ))];
     let inner_height = usize::from(popup.height.saturating_sub(2));
-    if inner_height >= 3 {
+    if inner_height >= 5 {
         rows.push(Line::from(Span::styled(
             if editing {
                 " / Finish filter │ ↑↓ Select │ Enter Attach │ Esc Detach"
@@ -185,11 +195,20 @@ fn render_process_picker(app: &App, popup: Rect) -> Vec<Line<'static>> {
             },
             Theme::dim(),
         )));
+        rows.push(Line::from(Span::styled(
+            "    PID    CPU%      WS MiB  Process / path",
+            Theme::dim(),
+        )));
+        if let Some(status) = &app.status_message {
+            rows.push(Line::from(Span::styled(status.clone(), Theme::dim())));
+        }
     }
     let capacity = inner_height.saturating_sub(rows.len());
     if entries.is_empty() {
         rows.push(Line::from(Span::styled(
-            if app.processes.is_empty() {
+            if !app.processes_ready {
+                " Loading native process snapshot..."
+            } else if app.processes.is_empty() {
                 " No process snapshot entries available."
             } else {
                 " No matching processes."
@@ -197,27 +216,45 @@ fn render_process_picker(app: &App, popup: Rect) -> Vec<Line<'static>> {
             Theme::dim(),
         )));
     } else {
-        // Keep the same clamped selection visible at any popup height.
-        let start = selected.saturating_sub(capacity.saturating_sub(1));
+        let start = selected
+            .unwrap_or(0)
+            .saturating_sub(capacity.saturating_sub(1));
         for (idx, entry) in entries.iter().enumerate().skip(start).take(capacity) {
-            let marker = if idx == selected { ">" } else { " " };
-            let style = if idx == selected {
+            let marker = if Some(idx) == selected { ">" } else { " " };
+            let style = if Some(idx) == selected {
                 Theme::selected()
             } else {
                 Theme::fg_style()
             };
+            let cpu = entry
+                .cpu_basis_points
+                .map_or_else(|| "N/A".into(), |v| format!("{:.1}", f64::from(v) / 100.0));
+            let ws = entry
+                .working_set_bytes
+                .map_or_else(|| "N/A".into(), |v| format!("{:.1}", v as f64 / 1048576.0));
+            let path = entry.exe_path.as_deref().unwrap_or("");
             rows.push(Line::from(Span::styled(
                 format!(
-                    "{marker} {:>6}  {:<28} {}",
-                    entry.pid,
-                    entry.name,
-                    entry.exe_path.as_deref().unwrap_or("")
+                    "{marker} {:>6} {:>7} {:>11}  {} {}",
+                    entry.pid, cpu, ws, entry.name, path
                 ),
                 style,
             )));
         }
     }
     rows
+}
+
+pub fn process_picker_fits(area: Rect, app: &App) -> bool {
+    let popup = centered_rect(72, 65, area);
+    if popup.width < 42 || popup.height < 6 {
+        return false;
+    }
+    render_process_picker(app, popup).iter().any(|line| {
+        line.spans
+            .first()
+            .is_some_and(|span| span.content.starts_with('>'))
+    })
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
@@ -255,18 +292,22 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
             }
             KeyCode::Char('1') => {
                 app.help_tab = 1;
+                app.help_scroll = 0;
                 true
             }
             KeyCode::Char('2') => {
                 app.help_tab = 2;
+                app.help_scroll = 0;
                 true
             }
             KeyCode::Char('3') => {
                 app.help_tab = 3;
+                app.help_scroll = 0;
                 true
             }
             KeyCode::Char('4') => {
                 app.help_tab = 4;
+                app.help_scroll = 0;
                 true
             }
             KeyCode::Tab | KeyCode::Right => {
@@ -275,6 +316,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
                 } else {
                     app.help_tab + 1
                 };
+                app.help_scroll = 0;
                 true
             }
             KeyCode::BackTab | KeyCode::Left => {
@@ -283,6 +325,26 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
                 } else {
                     app.help_tab - 1
                 };
+                app.help_scroll = 0;
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.help_scroll = app
+                    .help_scroll
+                    .saturating_add(1)
+                    .min(help_lines(app).len().saturating_sub(3));
+                true
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.help_scroll = app.help_scroll.saturating_sub(1);
+                true
+            }
+            KeyCode::Home => {
+                app.help_scroll = 0;
+                true
+            }
+            KeyCode::End => {
+                app.help_scroll = help_lines(app).len().saturating_sub(3);
                 true
             }
             _ => false,
@@ -536,7 +598,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ),
         ModalKind::PackPicker => (" Metric Pack Picker ", pack_picker_lines(app, popup.height)),
         ModalKind::Baseline => (" Baseline & Sampler Controls ", baseline_lines(app)),
-        ModalKind::Help => (" zen2top Help & Reference ", help_lines(app)),
+        ModalKind::Help => (" zen2top Help & Reference ", help_view(app)),
         ModalKind::PmcContention => (
             " PMC Contention Warning [Default: Cancel] ",
             eviction_lines(app),
@@ -658,6 +720,30 @@ mod pack_picker_tests {
     }
 
     #[test]
+    fn pack_changes_preserve_explicit_no_pmu_and_show_auto_padding() {
+        let mut app = app(vec![
+            MetricPack::ItlbFull,
+            MetricPack::DcDemand,
+            MetricPack::Branches,
+        ]);
+        assert!(app.pack_plan.as_ref().unwrap().auto_padded_retiring);
+        assert!(screen(&app).contains("+ auto retiring"));
+        key(&mut app, KeyCode::Char('n'));
+        app.selected_row = MetricPack::ALL.len() + 1;
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            vec![WorkerCommand::ApplyPacks {
+                packs: MetricPack::ALL.to_vec(),
+                no_pmu: true,
+            }]
+        );
+        assert!(app.no_pmu && app.pack_plan.is_none());
+        assert!(screen(&app).contains("No-PMU (saved)"));
+        key(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.pack_plan.as_ref().unwrap().mux_groups, 4);
+    }
+
+    #[test]
     fn baseline_reports_real_mux_plan_and_unavailable_actions() {
         use zen2top_platform::core::baseline::BaselineSnapshot;
         let mut app = app(PresetId::KitchenSink.packs().to_vec());
@@ -714,6 +800,9 @@ mod process_picker_tests {
             pid,
             name: name.into(),
             exe_path: path.map(str::to_owned),
+            creation_time_100ns: Some(u64::from(pid) + 1000),
+            cpu_basis_points: Some(pid),
+            working_set_bytes: Some(u64::from(1000 - pid) * 1048576),
         }
     }
 
@@ -751,11 +840,11 @@ mod process_picker_tests {
         assert!(!lines.iter().any(|line| line.contains("service.exe")));
         let row_17 = lines
             .iter()
-            .position(|line| line.contains("17  game.exe"))
+            .position(|line| line.contains("17") && line.contains("game.exe"))
             .unwrap();
         let row_88 = lines
             .iter()
-            .position(|line| line.contains("88  game.exe"))
+            .position(|line| line.contains("88") && line.contains("game.exe"))
             .unwrap();
         assert!(row_17 < row_88);
         assert!(
@@ -768,6 +857,7 @@ mod process_picker_tests {
             vec![WorkerCommand::AttachPid {
                 pid: 17,
                 name: "game.exe".into(),
+                creation_time_100ns: 1017,
             }]
         );
         assert_eq!(
@@ -789,13 +879,14 @@ mod process_picker_tests {
         let lines = screen(&app, 76, 12);
         assert!(lines
             .iter()
-            .any(|line| line.contains(">     24  proc-24.exe")));
-        assert!(!lines.iter().any(|line| line.contains("proc-01.exe")));
+            .any(|line| line.contains(">      1") && line.contains("proc-01.exe")));
+        assert!(!lines.iter().any(|line| line.contains("proc-24.exe")));
         assert_eq!(
             press(&mut app, KeyCode::Enter),
             vec![WorkerCommand::AttachPid {
-                pid: 24,
-                name: "proc-24.exe".into(),
+                pid: 1,
+                name: "proc-01.exe".into(),
+                creation_time_100ns: 1001,
             }]
         );
     }
@@ -817,7 +908,40 @@ mod process_picker_tests {
             press(&mut app, KeyCode::Enter),
             vec![WorkerCommand::AttachPid {
                 pid: 9,
-                name: "disk.exe".into()
+                name: "disk.exe".into(),
+                creation_time_100ns: 1009
+            }]
+        );
+    }
+
+    #[test]
+    fn refresh_preserves_selected_instance_and_refuses_recycled_pid() {
+        let mut app = picker(vec![
+            entry(15, "first.exe", None),
+            entry(20, "second.exe", None),
+        ]);
+        assert_eq!(app.process_selected, Some((20, Some(1020))));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.process_sort, ProcessSort::WorkingSet);
+        assert_eq!(app.process_selected, Some((20, Some(1020))));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.process_sort, ProcessSort::Name);
+        assert_eq!(app.process_selected, Some((20, Some(1020))));
+        let mut reused = entry(20, "second.exe", None);
+        reused.creation_time_100ns = Some(99999);
+        app.apply_worker_event(WorkerEvent::Processes(vec![
+            reused,
+            entry(15, "first.exe", None),
+        ]));
+        assert_eq!(app.process_selected, None);
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
+        press(&mut app, KeyCode::End);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            vec![WorkerCommand::AttachPid {
+                pid: 20,
+                name: "second.exe".into(),
+                creation_time_100ns: 99999,
             }]
         );
     }
@@ -843,6 +967,13 @@ mod process_picker_tests {
     }
 }
 
+fn help_view(app: &App) -> Vec<Line<'static>> {
+    let mut lines = help_lines(app);
+    let offset = app.help_scroll.min(lines.len().saturating_sub(3));
+    lines.drain(2..2 + offset);
+    lines
+}
+
 fn help_lines(app: &App) -> Vec<Line<'static>> {
     let tab = app.help_tab;
     let heading = match tab {
@@ -854,7 +985,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
     let mut rows = vec![
         Line::from(Span::styled(heading, Theme::bright())),
         Line::from(Span::styled(
-            " 1 Keys / 2 Hex / 3 Glossary / 4 Config | Tab Next | Esc Close",
+            " 1 Keys / 2 Hex / 3 Glossary / 4 Config | Tab Next | ↑↓ Scroll | Esc",
             Theme::dim(),
         )),
     ];
@@ -879,7 +1010,8 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " Exclusive CPI = exclusive MPKI / 1000 × latency cycles;",
             " modeled CPI tiers are not normalized to 100%.",
             " OoO/MLP = out-of-order work and concurrent memory requests hide stalls.",
-            " Amdahl estimated gain: current CPI / improved CPI − 1; idealized upper bound.",
+            " Amdahl estimated gain: (actual CPI / improved CPI − 1) × 100%.",
+            " Gain ranges account for visible overlap; improved CPI floor = 0.25.",
         ],
         4 => &[
             " Latencies below are assumptions in cycles, not measured counters.",
@@ -898,6 +1030,8 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " Space  Pause/resume where not used by current tab",
             " ↑/↓  Navigate rows",
             " u  Open PMC contention warning when locked",
+            " TLB: Space/Enter or U propose IFEO change; Y confirms; r refresh.",
+            " Threads: a affinity presets; R revert the selected thread.",
             " ?  Help     Esc  Close modal     q  Quit",
             " Ctrl+C  Quit from any screen",
         ],
@@ -1177,6 +1311,32 @@ mod help_eviction_tests {
         assert_eq!(app.help_tab, 2);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.open_modal, None);
+    }
+
+    #[test]
+    fn help_scroll_exposes_last_counter_on_short_terminal() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Char('2'));
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app))
+            .unwrap();
+        let text = |terminal: &Terminal<TestBackend>| {
+            let buf = terminal.backend().buffer();
+            (0..10)
+                .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!text(&terminal).contains("0x4300C1"));
+        press(&mut app, KeyCode::End);
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app))
+            .unwrap();
+        assert!(text(&terminal).contains("0x4300C1"));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.help_scroll, 0);
     }
 
     #[test]
