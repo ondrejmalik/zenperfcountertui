@@ -70,15 +70,17 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         baseline_path.is_none() || !cli.no_pmu,
         "Cannot save a performance baseline without measured PMU counters."
     );
+    let config = if let Some(path) = cli.config.as_deref() {
+        parse_config(&read(path)?).with_context(|| format!("parse {}", path.display()))?
+    } else {
+        let default_path = zen2top_platform::live::resolve_config_path(None);
+        fs::read_to_string(&default_path)
+            .ok()
+            .and_then(|text| parse_config(&text).ok())
+            .unwrap_or_default()
+    };
     let mut req = CaptureRequest {
-        config: cli
-            .config
-            .as_deref()
-            .map(|path| {
-                parse_config(&read(path)?).with_context(|| format!("parse {}", path.display()))
-            })
-            .transpose()?
-            .unwrap_or_default(),
+        config,
         preset: cli.preset.unwrap_or_default(),
         packs: cli.packs.map(|selection| selection.0),
         interval_sec: cli.interval,

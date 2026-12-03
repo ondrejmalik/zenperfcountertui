@@ -183,10 +183,12 @@ fn stack_counters(aperf: f64) -> CoreCounters {
 #[test]
 fn cpi_stack_groups_flush_vs_mlp_and_is_never_normalized() {
     let cfg = Zen2Config::default();
-    // Flush: 5*17 + 3*12 + 1*39 (L2->L3 IC) + 1*32 = 192 -> 0.192.
+    // Flush: 5*17 + 1*32 = 117 -> 0.117.
+    // Fetch (incl. L1i PF): 3*12 + 1*39 = 75 -> 0.075.
     // MLP: 15*12 + 10*39 + 4*225 + 2*32 = 1534 -> 1.534.
     let hidden = compute_cpi_stack(&stack_counters(1e9), &cfg.latencies, None);
-    approx(hidden.flush_cpi, 0.192);
+    approx(hidden.flush_cpi, 0.117);
+    approx(hidden.fetch_cpi, 0.075);
     approx(hidden.mlp_cpi, 1.534);
     approx(hidden.modeled_cpi, 1.726);
     // Actual CPI stays 1.0 (not reduced by stalls) and modeled exceeds it: 0.726 hidden by OoO/MLP.

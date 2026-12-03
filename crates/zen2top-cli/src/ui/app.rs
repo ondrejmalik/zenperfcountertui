@@ -693,6 +693,29 @@ impl App {
             }
             WorkerEvent::Calibrated { config, summary } => {
                 self.config = *config;
+                if !self.no_pmu && self.snapshot.core_counters.inst > 0.0 {
+                    let active_packs = self
+                        .pack_plan
+                        .as_ref()
+                        .map_or(self.enabled_packs.as_slice(), |p| {
+                            p.effective_packs.as_slice()
+                        });
+                    let l3_row = self.snapshot.l3_lat_cyc.map(|lat_cyc| {
+                        zen2top_platform::core::csv_parser::CcxL3Row {
+                            lat_cyc,
+                            lat_cyc_valid: true,
+                            ..Default::default()
+                        }
+                    });
+                    self.snapshot.core_metrics =
+                        zen2top_platform::core::metrics::compute_core_metrics(
+                            &self.snapshot.core_counters,
+                            &self.config,
+                            active_packs,
+                            l3_row.as_ref(),
+                            self.snapshot.l3_interval_sec.max(0.1),
+                        );
+                }
                 self.set_status(summary);
             }
             WorkerEvent::StatusNotice(msg) => {

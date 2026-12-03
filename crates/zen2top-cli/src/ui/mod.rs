@@ -2090,26 +2090,62 @@ fn handle_worker_command(
                 Ok(report) => {
                     let mut updated = state.config.clone();
                     if let Err(err) = report.apply_to_config(&mut updated) {
-                        let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                            "Calibration apply failed: {err}"
-                        )));
+                        state
+                            .critical_events
+                            .push_back(WorkerEvent::StatusNotice(format!(
+                                "Calibration apply failed: {err}"
+                            )));
                     } else {
                         let lat = &updated.latencies;
+                        let ghz_tag = report
+                            .measured_core_ghz
+                            .map_or_else(String::new, |ghz| format!(" @ {ghz:.2} GHz"));
                         let summary = format!(
-                            "Calibrated: L2 {:.1} / L3 {:.1} / DRAM {:.0} / Br {:.1} cyc (saved)",
+                            "Calibrated{ghz_tag}: L2 {:.1} / L3 {:.1} / DRAM {:.0} / Br {:.1} cyc (saved)",
                             lat.l2_hit, lat.l3_hit, lat.dram_fallback, lat.branch_mispredict
                         );
                         state.config = updated.clone();
-                        let _ = event_tx.try_send(WorkerEvent::Calibrated {
+                        // Immediately recompute cached CPI stack with the new latencies so
+                        // Tab 1 never displays stale cycle multipliers after calibrating.
+                        if let Some(cached) = &mut state.cached_pmu {
+                            let plan = (!state.no_pmu)
+                                .then(|| {
+                                    pack_core_pmcs_for_family(
+                                        &state.enabled_packs,
+                                        state.topology.cpu_family,
+                                    )
+                                    .ok()
+                                })
+                                .flatten();
+                            let active_packs =
+                                plan.as_ref().map_or(state.enabled_packs.as_slice(), |p| {
+                                    p.effective_packs.as_slice()
+                                });
+                            let l3_row = cached.l3_lat_cyc.map(|lat_cyc| CcxL3Row {
+                                lat_cyc,
+                                lat_cyc_valid: true,
+                                ..CcxL3Row::default()
+                            });
+                            cached.core_metrics = compute_core_metrics(
+                                &cached.core_counters,
+                                &state.config,
+                                active_packs,
+                                l3_row.as_ref(),
+                                cached.l3_interval_sec.max(0.1),
+                            );
+                        }
+                        state.critical_events.push_back(WorkerEvent::Calibrated {
                             config: Box::new(updated),
                             summary,
                         });
                     }
                 }
                 Err(err) => {
-                    let _ = event_tx.try_send(WorkerEvent::StatusNotice(format!(
-                        "Calibration failed: {err}"
-                    )));
+                    state
+                        .critical_events
+                        .push_back(WorkerEvent::StatusNotice(format!(
+                            "Calibration failed: {err}"
+                        )));
                 }
             }
         }
@@ -3710,6 +3746,37 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
                 .iter()
                 .any(|f| f.rule_id == "win32.composed_flip"),
             "expected win32.composed_flip finding"
+        );
+
+        // Applying WorkerEvent::Calibrated immediately updates L3/L3I multipliers on Tab 1
+        // even before a new PMU sample arrives.
+        let mut app = App::new(AppInit {
+            config: Zen2Config::default(),
+            enabled_packs: PresetId::Balanced.packs().to_vec(),
+            no_pmu: false,
+            interval_sec: 1,
+            target: TargetState::SystemWide,
+            logical_cpus: Some(2),
+            active_baseline: None,
+        });
+        app.snapshot = last_snap;
+        let mut new_cfg = Zen2Config::default();
+        new_cfg.latencies.l3_hit = 41.2;
+        new_cfg.calibrated = true;
+        app.apply_worker_event(WorkerEvent::Calibrated {
+            config: Box::new(new_cfg),
+            summary: "Calibrated".into(),
+        });
+        let stack = &app.snapshot.core_metrics.cpi_stack;
+        assert!((stack.l3_hit.latency_cyc - 41.2).abs() < 1e-9);
+        assert!((stack.l2_ic_l3.latency_cyc - 41.2).abs() < 1e-9);
+        assert!(
+            (stack.l3_hit.cpi - (stack.l3_hit.mpki / 1000.0 * 41.2)).abs() < 1e-9,
+            "L3 Hit CPI must strictly match lat.l3_hit"
+        );
+        assert!(
+            (stack.l2_ic_l3.cpi - (stack.l2_ic_l3.mpki / 1000.0 * 41.2)).abs() < 1e-9,
+            "L2 I-Cache -> L3 CPI must strictly match lat.l3_hit"
         );
     }
 }

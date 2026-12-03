@@ -55,16 +55,24 @@ fn text_line(frame: &mut Frame, area: Rect, line: Line<'_>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StallGroup {
+    Flush,
+    Fetch,
+    Mlp,
+}
+
 #[derive(Clone)]
 struct StallRow {
     name: &'static str,
     short: &'static str,
-    is_flush: bool,
+    group: StallGroup,
     color: Color,
     mpki: Option<f64>,
     avg_mpki: Option<f64>,
     base_mpki: Option<f64>,
     cpi: Option<f64>,
+    latency_cyc: Option<f64>,
     note: Option<&'static str>,
 }
 
@@ -103,7 +111,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
                      pack: MetricPack,
                      name: &'static str,
                      short: &'static str,
-                     is_flush: bool,
+                     group: StallGroup,
                      color: Color,
                      tier: &TierStall,
                      avg_mpki: Option<f64>,
@@ -112,12 +120,15 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
             rows.push(StallRow {
                 name,
                 short,
-                is_flush,
+                group,
                 color,
                 mpki: observed(tier.valid.then_some(tier.mpki)),
                 avg_mpki: observed(avg_mpki),
                 base_mpki: observed(base_mpki),
                 cpi: observed(tier.valid.then_some(tier.cpi)),
+                latency_cyc: observed(
+                    (tier.valid && tier.latency_cyc > 0.0).then_some(tier.latency_cyc),
+                ),
                 note: None,
             });
         }
@@ -128,7 +139,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         MetricPack::DcDemand,
         "DRAM Demand",
         "DRAM",
-        false,
+        StallGroup::Mlp,
         Theme::RED,
         &stack.dram,
         cum.and_then(|r| r.dem_dram_mpki),
@@ -148,7 +159,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         rows.push(StallRow {
             name: "Cross-CCX Fills",
             short: "CCX",
-            is_flush: false,
+            group: StallGroup::Mlp,
             color: Theme::ORANGE,
             mpki: if zen2_folded { None } else { ccx_mpki },
             avg_mpki: if zen2_folded { None } else { ccx_avg },
@@ -158,6 +169,8 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
                 base.and_then(|r| r.dc_cross_ccx_mpki)
             },
             cpi: ccx_cpi,
+            latency_cyc: (!zen2_folded && ccx_cpi.is_some())
+                .then_some(app.config.latencies.cross_ccx),
             note: zen2_folded.then_some("Zen 2: folded into L3 Hit Demand"),
         });
     }
@@ -166,7 +179,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         MetricPack::DcDemand,
         "L3 Hit Demand",
         "L3",
-        false,
+        StallGroup::Mlp,
         Theme::GREEN,
         &stack.l3_hit,
         cum.and_then(|r| r.l3_hit_mpki),
@@ -177,7 +190,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         MetricPack::L1L2Dc,
         "L2 D-Cache (excl)",
         "L2D",
-        false,
+        StallGroup::Mlp,
         Theme::BLUE,
         &stack.l2_dc,
         cum.and_then(|r| r.l2_dc_excl_mpki),
@@ -188,7 +201,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         MetricPack::L1L2Ic,
         "L2 I-Cache (excl)",
         "L2I",
-        true,
+        StallGroup::Fetch,
         Theme::MAGENTA,
         &stack.l2_ic,
         cum.and_then(|r| {
@@ -207,7 +220,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         MetricPack::L1L2Ic,
         "L2 I-Cache → L3",
         "L3I",
-        true,
+        StallGroup::Fetch,
         Theme::PINK,
         &stack.l2_ic_l3,
         cum.and_then(|r| r.l2_ic_miss_mpki),
@@ -218,7 +231,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         MetricPack::Branches,
         "Branch Mispredict",
         "Br",
-        true,
+        StallGroup::Flush,
         Theme::ORANGE,
         &stack.branch,
         cum.and_then(|r| r.branch_miss_mpki),
@@ -229,7 +242,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         MetricPack::DtlbFull,
         "L2 dTLB Walks",
         "dTLB",
-        false,
+        StallGroup::Mlp,
         Theme::YELLOW,
         &stack.l2_dtlb,
         cum.and_then(|r| r.l2_dtlb_mpki),
@@ -240,7 +253,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         MetricPack::ItlbFull,
         "L2 iTLB Walks",
         "iTLB",
-        true,
+        StallGroup::Flush,
         Theme::CYAN,
         &stack.l2_itlb,
         cum.and_then(|r| r.l2_itlb_mpki),
@@ -712,18 +725,24 @@ fn render_cpi_stack(
 
     let flush_rows: Vec<&StallRow> = stall_rows
         .iter()
-        .filter(|r| r.is_flush && r.cpi.is_some_and(|v| v > 0.0005))
+        .filter(|r| r.group == StallGroup::Flush && r.cpi.is_some_and(|v| v > 0.0005))
+        .collect();
+    let fetch_rows: Vec<&StallRow> = stall_rows
+        .iter()
+        .filter(|r| r.group == StallGroup::Fetch && r.cpi.is_some_and(|v| v > 0.0005))
         .collect();
     let mlp_rows: Vec<&StallRow> = stall_rows
         .iter()
-        .filter(|r| !r.is_flush && r.cpi.is_some_and(|v| v > 0.0005))
+        .filter(|r| r.group == StallGroup::Mlp && r.cpi.is_some_and(|v| v > 0.0005))
         .collect();
     let flush_cpi: f64 = flush_rows.iter().filter_map(|r| r.cpi).sum::<f64>() + 0.0;
+    let fetch_cpi: f64 = fetch_rows.iter().filter_map(|r| r.cpi).sum::<f64>() + 0.0;
     let mlp_cpi: f64 = mlp_rows.iter().filter_map(|r| r.cpi).sum::<f64>() + 0.0;
     let has_any_tier = stall_rows.iter().any(|r| r.cpi.is_some());
-    let modeled = has_any_tier.then_some(flush_cpi + mlp_cpi);
+    let modeled = has_any_tier.then_some(flush_cpi + fetch_cpi + mlp_cpi);
     let complete = stack.modeled_complete && modeled.is_some();
-    let hidden = if complete {
+    let hidden_lower_bound = !complete && actual.zip(modeled).is_some_and(|(a, m)| m - a > 0.005);
+    let hidden = if complete || hidden_lower_bound {
         actual.zip(modeled).map(|(a, m)| (m - a).max(0.0))
     } else {
         None
@@ -756,37 +775,78 @@ fn render_cpi_stack(
     ));
     left_hdr.push(Span::styled(" │ ", Theme::muted()));
     left_hdr.push(Span::styled("OoO/MLP hides ", Theme::dim()));
-    let hidden_str = match (hidden, hidden_pct) {
-        (Some(h), Some(p)) if h > 0.005 => format!("{h:.2} ({p:.0}%)"),
-        (Some(h), _) => format!("{h:.2}"),
-        (None, _) => "N/A".into(),
+    let hidden_str = match (hidden, hidden_pct, hidden_lower_bound) {
+        (Some(h), Some(p), true) => format!("≥{h:.2} (≥{p:.0}%)"),
+        (Some(h), None, true) => format!("≥{h:.2}"),
+        (Some(h), Some(p), false) if h > 0.005 => format!("{h:.2} ({p:.0}%)"),
+        (Some(h), _, false) => format!("{h:.2}"),
+        (None, _, _) => "N/A".into(),
     };
     left_hdr.push(Span::styled(hidden_str, Theme::cyan()));
 
-    let mut legend = Vec::new();
-    if !flush_rows.is_empty() {
-        legend.push(Span::styled("Flush:", Theme::muted()));
-        for r in &flush_rows {
-            legend.push(Span::raw(" "));
-            legend.push(Span::styled("█", Style::default().fg(r.color)));
-            legend.push(Span::styled(r.short, Theme::dim()));
+    let build_legend = |fetch_label: &'static str| {
+        let mut legend = Vec::new();
+        if !flush_rows.is_empty() {
+            legend.push(Span::styled("Flush:", Theme::muted()));
+            for r in &flush_rows {
+                legend.push(Span::raw(" "));
+                legend.push(Span::styled("█", Style::default().fg(r.color)));
+                legend.push(Span::styled(r.short, Theme::dim()));
+            }
         }
-    }
-    if !mlp_rows.is_empty() {
-        if !legend.is_empty() {
-            legend.push(Span::raw("  "));
+        if !fetch_rows.is_empty() {
+            if !legend.is_empty() {
+                legend.push(Span::raw("  "));
+            }
+            legend.push(Span::styled(fetch_label, Theme::muted()));
+            for r in &fetch_rows {
+                legend.push(Span::raw(" "));
+                legend.push(Span::styled("█", Style::default().fg(r.color)));
+                legend.push(Span::styled(r.short, Theme::dim()));
+            }
         }
-        legend.push(Span::styled("MLP:", Theme::muted()));
-        for r in &mlp_rows {
-            legend.push(Span::raw(" "));
-            legend.push(Span::styled("█", Style::default().fg(r.color)));
-            legend.push(Span::styled(r.short, Theme::dim()));
+        if !mlp_rows.is_empty() {
+            if !legend.is_empty() {
+                legend.push(Span::raw("  "));
+            }
+            legend.push(Span::styled("MLP:", Theme::muted()));
+            for r in &mlp_rows {
+                legend.push(Span::raw(" "));
+                legend.push(Span::styled("█", Style::default().fg(r.color)));
+                legend.push(Span::styled(r.short, Theme::dim()));
+            }
         }
-    }
+        legend
+    };
     let total_w = usize::from(area.width);
     let lw: usize = left_hdr.iter().map(|s| s.content.chars().count()).sum();
-    let rw: usize = legend.iter().map(|s| s.content.chars().count()).sum();
-    if !legend.is_empty() && lw + rw + 3 <= total_w {
+    let full_legend = build_legend("Fetch (incl. PF):");
+    let compact_legend = build_legend("Fetch:");
+    let chosen_legend = if !full_legend.is_empty()
+        && lw
+            + full_legend
+                .iter()
+                .map(|s| s.content.chars().count())
+                .sum::<usize>()
+            + 3
+            <= total_w
+    {
+        Some(full_legend)
+    } else if !compact_legend.is_empty()
+        && lw
+            + compact_legend
+                .iter()
+                .map(|s| s.content.chars().count())
+                .sum::<usize>()
+            + 3
+            <= total_w
+    {
+        Some(compact_legend)
+    } else {
+        None
+    };
+    if let Some(legend) = chosen_legend {
+        let rw: usize = legend.iter().map(|s| s.content.chars().count()).sum();
         left_hdr.push(Span::raw(" ".repeat(total_w - lw - rw - 1)));
         left_hdr.extend(legend);
     }
@@ -799,8 +859,9 @@ fn render_cpi_stack(
         .max(modeled.unwrap_or(0.0))
         .max(uarch_total)
         .max(0.01);
+    let show_fetch_suffix = fetch_cpi > 0.005;
     let prefix_w = 17usize; // " Actual    1.35 "
-    let suffix_reserve = 22usize;
+    let suffix_reserve = if show_fetch_suffix { 36usize } else { 22usize };
     let bar_w = total_w
         .saturating_sub(prefix_w + suffix_reserve)
         .max(8)
@@ -818,7 +879,7 @@ fn render_cpi_stack(
     // Track 1: Actual CPI (with embedded "Actual X.XX" label) + │ marker + hatched OoO/MLP overlap
     let actual_cells = to_cells(actual.unwrap_or(0.0));
     let modeled_cells = to_cells(modeled.unwrap_or(0.0));
-    let ooo_cells = if complete && modeled_cells > actual_cells {
+    let ooo_cells = if (complete || hidden_lower_bound) && modeled_cells > actual_cells {
         modeled_cells - actual_cells
     } else {
         0
@@ -841,10 +902,11 @@ fn render_cpi_stack(
     if actual_cells > 0 {
         actual_spans.push(Span::styled("│", Theme::bright()));
     }
+    let ooo_prefix = if hidden_lower_bound { "≥+" } else { "+" };
     if ooo_cells > 0 {
         let ooo_label = match hidden {
-            Some(h) if ooo_cells >= 15 => format!("OoO/MLP +{h:.2}"),
-            Some(h) if ooo_cells >= 6 => format!("+{h:.2}"),
+            Some(h) if ooo_cells >= 16 => format!("OoO/MLP {ooo_prefix}{h:.2}"),
+            Some(h) if ooo_cells >= 7 => format!("{ooo_prefix}{h:.2}"),
             _ => String::new(),
         };
         actual_spans.push(hatched_segment(
@@ -860,12 +922,19 @@ fn render_cpi_stack(
         actual_spans.push(Span::raw(" ".repeat(pad_actual)));
     }
     if let Some(h) = hidden.filter(|v| *v > 0.005) {
-        actual_spans.push(Span::styled(format!(" OoO/MLP +{h:.2}"), Theme::cyan()));
+        actual_spans.push(Span::styled(
+            format!(" OoO/MLP {ooo_prefix}{h:.2}"),
+            Theme::cyan(),
+        ));
     }
     text_line(frame, take(&mut area, 1), Line::from(actual_spans));
 
-    // Track 2: Modeled per-tier colored segments with embedded names + percentages (Flush left, MLP right)
-    let ordered: Vec<&StallRow> = flush_rows.into_iter().chain(mlp_rows).collect();
+    // Track 2: Modeled per-tier colored segments (Flush left, Fetch middle, MLP right)
+    let ordered: Vec<&StallRow> = flush_rows
+        .into_iter()
+        .chain(fetch_rows)
+        .chain(mlp_rows)
+        .collect();
     let total_mod = ordered.iter().filter_map(|r| r.cpi).sum::<f64>();
     if ordered.is_empty() && !has_any_tier {
         // Free-Base fallback: show L3 Hit% vs Miss% bar when no stall packs are active.
@@ -934,7 +1003,7 @@ fn render_cpi_stack(
                 if w == 0 {
                     continue;
                 }
-                if idx > 0 && ordered[idx - 1].is_flush != row.is_flush && drawn < bar_w {
+                if idx > 0 && ordered[idx - 1].group != row.group && drawn < bar_w {
                     mod_spans.push(Span::styled(" ", Theme::bg()));
                     drawn += 1;
                 }
@@ -960,6 +1029,10 @@ fn render_cpi_stack(
         }
         mod_spans.push(Span::styled(" Flush ", Theme::cyan()));
         mod_spans.push(Span::styled(format!("{flush_cpi:.2}"), Theme::fg_style()));
+        if show_fetch_suffix {
+            mod_spans.push(Span::styled(" │ Fetch ", Style::default().fg(Theme::PINK)));
+            mod_spans.push(Span::styled(format!("{fetch_cpi:.2}"), Theme::fg_style()));
+        }
         mod_spans.push(Span::styled(" │ MLP ", Theme::yellow()));
         mod_spans.push(Span::styled(format!("{mlp_cpi:.2}"), Theme::fg_style()));
         text_line(frame, take(&mut area, 1), Line::from(mod_spans));
@@ -1069,14 +1142,14 @@ fn render_tables(
         return;
     }
 
-    let bar_len = ((usize::from(area.width) * 26) / 100).clamp(12, 36);
+    let bar_len = ((usize::from(area.width) * 24) / 100).clamp(12, 34);
     let col_widths = [
-        Constraint::Percentage(26),
-        Constraint::Percentage(11),
-        Constraint::Percentage(11),
-        Constraint::Percentage(11),
-        Constraint::Percentage(11),
         Constraint::Percentage(30),
+        Constraint::Percentage(11),
+        Constraint::Percentage(11),
+        Constraint::Percentage(11),
+        Constraint::Percentage(11),
+        Constraint::Percentage(26),
     ];
 
     if !stall_rows.is_empty() {
@@ -1084,10 +1157,26 @@ fn render_tables(
             .iter()
             .filter_map(|r| r.cpi)
             .fold(0.05_f64, f64::max);
-        let top_name = stall_rows
+        // Prefer pure demand/flush stalls over Fetch upper-bound estimates (which include
+        // L1i HWPF and speculative wrong-path fetches) unless a Fetch tier dominates >= 1.5x.
+        let top_demand = stall_rows
             .iter()
-            .find(|r| r.cpi.is_some_and(|v| v > 0.0))
-            .map(|r| r.name);
+            .find(|r| r.group != StallGroup::Fetch && r.cpi.is_some_and(|v| v > 0.0));
+        let top_fetch = stall_rows
+            .iter()
+            .find(|r| r.group == StallGroup::Fetch && r.cpi.is_some_and(|v| v > 0.0));
+        let top_name = match (top_demand, top_fetch) {
+            (Some(d), Some(f)) => {
+                if f.cpi.unwrap_or(0.0) >= d.cpi.unwrap_or(0.0) * 1.5 {
+                    Some(f.name)
+                } else {
+                    Some(d.name)
+                }
+            }
+            (Some(d), None) => Some(d.name),
+            (None, Some(f)) => Some(f.name),
+            (None, None) => None,
+        };
 
         let header = Row::new([
             Cell::from(Line::from(Span::styled("    STALL SOURCE", Theme::dim()))),
@@ -1129,9 +1218,16 @@ fn render_tables(
                 };
                 let live_s = fmt_mpki(row.mpki);
                 let avg_s = fmt_mpki(row.avg_mpki.or(row.mpki));
-                let cpi_s = row
-                    .cpi
-                    .map_or_else(|| "N/A".to_string(), |v| format!("{v:.3}"));
+                let cpi_s = row.cpi.map_or_else(
+                    || "N/A".to_string(),
+                    |v| {
+                        if row.group == StallGroup::Fetch {
+                            format!("≤{v:.3}")
+                        } else {
+                            format!("{v:.3}")
+                        }
+                    },
+                );
                 let delta = format_delta_span(row.mpki, row.base_mpki, false);
                 let delta_style = delta.style.bg(row_bg);
 
@@ -1167,8 +1263,17 @@ fn render_tables(
                     Theme::fg_style().bg(row_bg)
                 };
 
+                let mut name_spans = vec![prefix, Span::styled(row.name, name_style)];
+                if let Some(lat) = row.latency_cyc {
+                    let lat_s = if lat >= 100.0 {
+                        format!(" ({lat:.0}c)")
+                    } else {
+                        format!(" ({lat:.1}c)")
+                    };
+                    name_spans.push(Span::styled(lat_s, Theme::dim().bg(row_bg)));
+                }
                 Row::new([
-                    Cell::from(Line::from(vec![prefix, Span::styled(row.name, name_style)])),
+                    Cell::from(Line::from(name_spans)),
                     Cell::from(
                         Line::from(Span::styled(live_s, name_style)).alignment(Alignment::Right),
                     ),
@@ -1710,18 +1815,57 @@ mod tests {
         let stack = &mut app.snapshot.core_metrics.cpi_stack;
         stack.actual_cpi = 1.86;
         stack.actual_cpi_valid = true;
-        stack.l2_ic = tier(25.0, 0.30);
-        stack.l2_ic_l3 = tier(12.93, 0.504);
+        stack.l2_ic = TierStall {
+            valid: true,
+            mpki: 25.0,
+            latency_cyc: 12.0,
+            cpi: 0.30,
+        };
+        stack.l2_ic_l3 = TierStall {
+            valid: true,
+            mpki: 12.93,
+            latency_cyc: 41.5,
+            cpi: 0.537,
+        };
 
         let text = rows(&render_buf(&app, 140, 34)).join("\n");
         assert!(
-            text.contains("L2 I-Cache → L3"),
-            "missing L2→L3 I-Cache row: {text}"
+            text.contains("L2 I-Cache → L3 (41.5c)"),
+            "missing L2→L3 I-Cache row with active cycle multiplier: {text}"
+        );
+        assert!(
+            text.contains("≤0.537"),
+            "Fetch tier EST CPI must display upper-bound prefix: {text}"
+        );
+        assert!(
+            text.contains("Fetch (incl. PF):"),
+            "L2I/L3I must be grouped under Fetch rather than Flush: {text}"
         );
         assert!(text.contains("L3I"), "missing L3I legend/bar tag: {text}");
         assert!(
             text.contains("Zen 2: folded into L3 Hit Demand"),
             "missing Zen 2 Cross-CCX explanation: {text}"
+        );
+
+        // Partial stack with modeled > actual shows >= lower bound for OoO/MLP overlap,
+        // and pure demand DRAM keeps the >> highlight unless Fetch dominates >= 1.5x.
+        let stack = &mut app.snapshot.core_metrics.cpi_stack;
+        stack.dram = TierStall {
+            valid: true,
+            mpki: 5.0,
+            latency_cyc: 293.0,
+            cpi: 1.465,
+        };
+        stack.l2_ic_l3.cpi = 1.60; // > DRAM but < 1.5x DRAM: DRAM must stay >> dominant.
+        stack.modeled_complete = false;
+        let partial_text = rows(&render_buf(&app, 148, 34)).join("\n");
+        assert!(
+            partial_text.contains("OoO/MLP hides ≥"),
+            "partial stack with modeled > actual must show >= lower bound: {partial_text}"
+        );
+        assert!(
+            partial_text.contains(">> DRAM Demand (293c)"),
+            "pure demand DRAM must stay >> dominant over moderately larger Fetch upper bound: {partial_text}"
         );
 
         // On Family 19h (Zen 3+), non-zero Cross-CCX Fills renders its numeric MPKI/CPI.

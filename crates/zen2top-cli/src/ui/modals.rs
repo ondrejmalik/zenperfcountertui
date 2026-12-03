@@ -1536,15 +1536,15 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
                 app.config.cpu_model, app.config.base_mhz, app.config.calibrated
             )),
             Line::from(format!(
-                " L1 hit: {} | L2 hit: {} | L3 hit: {} | Cross-CCX: {}",
+                " L1 hit: {:.1}c | L2 hit: {:.1}c | L3 hit: {:.1}c | Cross-CCX: {:.1}c",
                 l.l1_hit, l.l2_hit, l.l3_hit, l.cross_ccx
             )),
             Line::from(format!(
-                " Branch mispredict: {} | iTLB walk: {} | dTLB walk: {}",
+                " Branch mispredict: {:.1}c | iTLB walk: {:.1}c | dTLB walk: {:.1}c",
                 l.branch_mispredict, l.l2_itlb_walk, l.l2_dtlb_walk
             )),
             Line::from(format!(
-                " DRAM fallback: {} | lock floor: {} | STLF: {} | line split: {}",
+                " DRAM fallback: {:.1}c | lock floor: {:.1}c | STLF: {:.1}c | line split: {:.1}c",
                 l.dram_fallback, l.lock_floor, l.stlf_penalty, l.line_split_penalty
             )),
             Line::from(format!(

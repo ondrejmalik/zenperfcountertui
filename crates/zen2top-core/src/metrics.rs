@@ -154,8 +154,9 @@ fn tier(events: Option<f64>, inst: f64, latency_cyc: f64) -> TierStall {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct CpiStack {
     pub actual_cpi: f64,
-    /// Flush group: pipeline restarts / front-end bubbles.
+    /// Flush group: pipeline restarts (branch mispredicts, iTLB walks).
     pub branch: TierStall,
+    /// Fetch group: overlappable instruction-cache fetch pressure (incl. L1i HWPF / wrong-path).
     pub l2_ic: TierStall,
     pub l2_ic_l3: TierStall,
     pub l2_itlb: TierStall,
@@ -165,6 +166,8 @@ pub struct CpiStack {
     pub dram: TierStall,
     pub l2_dtlb: TierStall,
     pub flush_cpi: f64,
+    #[serde(default)]
+    pub fetch_cpi: f64,
     pub mlp_cpi: f64,
     pub modeled_cpi: f64,
     /// `max(0, modeled - actual)`: stall time hidden by OoO / memory-level parallelism.
@@ -290,9 +293,10 @@ fn compute_selected_cpi_stack(
         c.l2_dtlb_miss,
         lat.l2_dtlb_walk,
     );
-    let flush_cpi = branch.cpi + l2_ic.cpi + l2_ic_l3.cpi + l2_itlb.cpi;
+    let flush_cpi = branch.cpi + l2_itlb.cpi;
+    let fetch_cpi = l2_ic.cpi + l2_ic_l3.cpi;
     let mlp_cpi = l2_dc.cpi + l3_hit.cpi + dram.cpi + l2_dtlb.cpi;
-    let modeled_cpi = flush_cpi + mlp_cpi;
+    let modeled_cpi = flush_cpi + fetch_cpi + mlp_cpi;
     let modeled_complete = branch.valid
         && l2_ic.valid
         && l2_ic_l3.valid
@@ -314,6 +318,7 @@ fn compute_selected_cpi_stack(
         dram,
         l2_dtlb,
         flush_cpi: finite_or_zero(flush_cpi),
+        fetch_cpi: finite_or_zero(fetch_cpi),
         mlp_cpi: finite_or_zero(mlp_cpi),
         modeled_cpi: finite_or_zero(modeled_cpi),
         hidden_ooo_mlp: if let Some(actual) = actual_cpi.filter(|_| modeled_complete) {

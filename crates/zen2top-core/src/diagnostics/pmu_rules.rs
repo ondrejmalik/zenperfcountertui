@@ -160,9 +160,9 @@ const ICACHE: Spec = Spec {
     confidence: High,
     tab: 2,
     title: "Instruction cache capacity pressure starving frontend fetch",
-    why: "Hot code footprint exceeds L1i (32 KiB) and spills into L2/L3 instruction fetches.",
+    why: "Hot code footprint exceeds L1i (32 KiB) and spills into L2/L3 instruction fetches (PMCx064 includes L1i hardware prefetches and speculative wrong-path fetches, so modeled I-cache CPI is an upper-bound fetch-pressure estimate rather than pure blocking stalls).",
     action: "Apply PGO/LLVM-BOLT hot-cold code splitting, trim excessive inlining, and mark cold error paths #[cold].",
-    cascade: "Frontend stalls waiting for instruction lines leave execution units underutilized.",
+    cascade: "Frontend fetch pressure waiting for instruction lines can starve decode and execution units.",
 };
 
 const CLOCK: Spec = Spec {
@@ -768,7 +768,13 @@ fn eval_mem_clk(cx: &mut RuleContext<'_>) {
             if l2 >= 3.5 { Hi } else { Md },
             cx.tier_impact(ic_metric, ic_cpi, 0.12),
             format!("L2 {l2:.2} | L1 {l1:.1}"),
-            cx.am(ic_metric, ic_cpi, 0.35, Flush, "35% L1/L2 IC miss cut"),
+            cx.am(
+                ic_metric,
+                ic_cpi,
+                0.35,
+                Mlp,
+                "35% L1/L2 IC fetch cut (upper bound; incl. L1i PF)",
+            ),
             &[
                 ("L2IC", format!("{l2:.2}")),
                 ("L1IC", format!("{l1:.1}")),

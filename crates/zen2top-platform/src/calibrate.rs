@@ -21,8 +21,10 @@ pub const CACHE_LINE_BYTES: usize = 64;
 pub const DEFAULT_L1_BYTES: usize = 16 * 1024;
 /// Default L2 working set (256 KiB, fits inside Zen 2's 512 KiB L2).
 pub const DEFAULT_L2_BYTES: usize = 256 * 1024;
-/// Default L3 working set (8 MiB, fits inside Zen 2's 16 MiB CCX L3).
-pub const DEFAULT_L3_BYTES: usize = 8 * 1024 * 1024;
+/// Default L3 working set (4 MiB: 8x Zen 2's 512 KiB L2, 50% of 2,048-entry 4-way L2 dTLB,
+/// and 25% of 16 MiB CCX L3 so a full random single-cycle permutation avoids both L2 hits
+/// and 4K dTLB page-walk / live-CCX eviction inflation).
+pub const DEFAULT_L3_BYTES: usize = 4 * 1024 * 1024;
 /// Default unloaded DRAM working set (128 MiB, exceeds 32 MiB total L3).
 pub const DEFAULT_DRAM_BYTES: usize = 128 * 1024 * 1024;
 
@@ -35,18 +37,24 @@ pub const CALIBRATION_SCHEMA_VERSION: u32 = 1;
 /// Minimum reported latency floor (ns) if a coarse OS timer reports zero elapsed time.
 const MIN_REPORTED_NS: f64 = 1e-3;
 
-/// Cache-line-aligned pointer-chase node (exactly 64 bytes on all targets).
+/// Cache-line-aligned direct pointer-chase node (64 bytes on 64-bit targets)
+/// so the inner chase compiles to a single `mov reg, [reg]` without complex-addressing AGU overhead.
 #[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct ChaseNode {
-    next: u32,
-    _pad: [u32; 15],
+struct PtrNode {
+    next: *const PtrNode,
+    #[cfg(target_pointer_width = "64")]
+    _pad: [usize; 7],
+    #[cfg(target_pointer_width = "32")]
+    _pad: [usize; 15],
 }
 
-impl ChaseNode {
-    const fn new(next: u32) -> Self {
+impl PtrNode {
+    const fn null() -> Self {
         Self {
-            next,
+            next: std::ptr::null(),
+            #[cfg(target_pointer_width = "64")]
+            _pad: [0; 7],
+            #[cfg(target_pointer_width = "32")]
             _pad: [0; 15],
         }
     }
@@ -143,30 +151,30 @@ impl Default for CalibrationConfig {
                 TierConfig {
                     tier: MemoryTier::L1,
                     working_set_bytes: DEFAULT_L1_BYTES,
-                    warmup_steps: 16_384,
+                    warmup_steps: 32_768,
                     steps_per_round: 200_000,
-                    rounds: 5,
+                    rounds: 9,
                 },
                 TierConfig {
                     tier: MemoryTier::L2,
                     working_set_bytes: DEFAULT_L2_BYTES,
                     warmup_steps: 32_768,
                     steps_per_round: 120_000,
-                    rounds: 5,
+                    rounds: 9,
                 },
                 TierConfig {
                     tier: MemoryTier::L3,
                     working_set_bytes: DEFAULT_L3_BYTES,
                     warmup_steps: 131_072,
                     steps_per_round: 64_000,
-                    rounds: 5,
+                    rounds: 9,
                 },
                 TierConfig {
                     tier: MemoryTier::Dram,
                     working_set_bytes: DEFAULT_DRAM_BYTES,
                     warmup_steps: 16_384,
                     steps_per_round: 24_000,
-                    rounds: 5,
+                    rounds: 7,
                 },
             ],
             branch: BranchConfig {
@@ -275,6 +283,10 @@ pub struct CalibrationReport {
     pub seed: u64,
     pub cache_line_bytes: usize,
     pub total_elapsed_ms: f64,
+    /// Actual core clock frequency (GHz) measured on the pinned calibration core via a
+    /// 1-cycle dependent integer chain; falls back to `config.base_mhz / 1000.0` when `None`.
+    #[serde(default)]
+    pub measured_core_ghz: Option<f64>,
     pub l1: TierLatencyResult,
     pub l2: TierLatencyResult,
     pub l3: TierLatencyResult,
@@ -291,15 +303,18 @@ impl CalibrationReport {
     /// Render a concise, vertically aligned human-readable summary.
     pub fn format_text(&self) -> String {
         let mut out = String::new();
+        let clock_note = self
+            .measured_core_ghz
+            .map_or_else(String::new, |ghz| format!(", core: {ghz:.2} GHz"));
         let _ = writeln!(
             out,
-            "zen2top Host Latency Calibration (cache line: {} B, elapsed: {:.1} ms)",
+            "zen2top Host Latency Calibration (cache line: {} B, elapsed: {:.1} ms{clock_note})",
             self.cache_line_bytes, self.total_elapsed_ms
         );
         let _ = writeln!(
             out,
             "{:<6} {:>10} {:>10} {:>10} {:>10}",
-            "Tier", "Size", "Median", "Min", "Max"
+            "Tier", "Size", "Latency", "Min", "Max"
         );
         for tier in self.tiers() {
             let _ = writeln!(
@@ -328,14 +343,18 @@ impl CalibrationReport {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    /// Convert measured nanosecond latencies into cycle estimates at `config.base_mhz`
+    /// Convert measured nanosecond latencies into cycle estimates using `measured_core_ghz`
+    /// when available (actual boosted core clock during calibration), else `config.base_mhz`,
     /// and mark `config.calibrated = true`.
     pub fn apply_to_config(&self, config: &mut Zen2Config) -> anyhow::Result<()> {
         ensure!(
             config.base_mhz.is_finite() && config.base_mhz > 0.0,
             "config.base_mhz must be finite and positive"
         );
-        let ghz = config.base_mhz / 1000.0;
+        let ghz = self
+            .measured_core_ghz
+            .filter(|g| g.is_finite() && *g > 0.5 && *g < 10.0)
+            .unwrap_or(config.base_mhz / 1000.0);
         let to_cycles = |ns: f64, name: &str| -> anyhow::Result<f64> {
             ensure!(
                 ns.is_finite() && ns > 0.0,
@@ -457,6 +476,9 @@ pub fn generate_windowed_chase_ring(
 mod affinity {
     use std::os::windows::io::RawHandle;
 
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+
     // SAFETY: These declarations match the documented kernel32 Win32 ABI.
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -468,12 +490,15 @@ mod affinity {
             system_mask: *mut usize,
         ) -> i32;
         fn SetThreadAffinityMask(thread: RawHandle, mask: usize) -> usize;
+        fn GetThreadPriority(thread: RawHandle) -> i32;
+        fn SetThreadPriority(thread: RawHandle, priority: i32) -> i32;
     }
 
-    /// Temporarily pins the current thread to one logical CPU for calibration
-    /// and restores its prior affinity mask on drop. Degrades silently if denied.
+    /// Temporarily pins the current thread to one logical CPU at elevated priority for
+    /// calibration and restores its prior affinity mask and priority on drop.
     pub(super) struct CorePinGuard {
         previous_mask: Option<usize>,
+        previous_priority: Option<i32>,
     }
 
     impl CorePinGuard {
@@ -484,22 +509,41 @@ mod affinity {
             let ok = unsafe {
                 GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask)
             };
-            if ok == 0 || process_mask == 0 {
-                return Self {
-                    previous_mask: None,
-                };
-            }
-            let single_cpu = 1usize << process_mask.trailing_zeros();
-            // SAFETY: GetCurrentThread returns a valid pseudo-handle; single_cpu is a valid bit in process_mask.
-            let prev = unsafe { SetThreadAffinityMask(GetCurrentThread(), single_cpu) };
+            let previous_mask = if ok != 0 && process_mask != 0 {
+                let single_cpu = 1usize << process_mask.trailing_zeros();
+                // SAFETY: GetCurrentThread returns a valid pseudo-handle; single_cpu is a valid bit in process_mask.
+                let prev = unsafe { SetThreadAffinityMask(GetCurrentThread(), single_cpu) };
+                (prev != 0).then_some(prev)
+            } else {
+                None
+            };
+            // SAFETY: GetCurrentThread returns a valid pseudo-handle; THREAD_PRIORITY_HIGHEST is a standard Win32 priority.
+            let previous_priority = unsafe {
+                let th = GetCurrentThread();
+                let prev = GetThreadPriority(th);
+                if prev != THREAD_PRIORITY_ERROR_RETURN
+                    && SetThreadPriority(th, THREAD_PRIORITY_HIGHEST) != 0
+                {
+                    Some(prev)
+                } else {
+                    None
+                }
+            };
             Self {
-                previous_mask: (prev != 0).then_some(prev),
+                previous_mask,
+                previous_priority,
             }
         }
     }
 
     impl Drop for CorePinGuard {
         fn drop(&mut self) {
+            if let Some(prev) = self.previous_priority {
+                // SAFETY: Restoring the exact priority previously returned by GetThreadPriority.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), prev);
+                }
+            }
             if let Some(prev) = self.previous_mask {
                 // SAFETY: Restoring the exact non-zero mask previously returned by SetThreadAffinityMask.
                 unsafe {
@@ -525,8 +569,9 @@ pub fn run_calibration_with_config(
     #[cfg(windows)]
     let _core_pin = affinity::CorePinGuard::pin_single_core();
 
-    // Active warmup spin so the OS scheduler wakes the core and settles frequency.
+    // Active warmup spin so the OS scheduler wakes the core and settles boost frequency.
     warmup_core();
+    let measured_core_ghz = measure_core_clock_ghz();
 
     let mut l1 = None;
     let mut l2 = None;
@@ -562,6 +607,7 @@ pub fn run_calibration_with_config(
         seed: config.seed,
         cache_line_bytes: CACHE_LINE_BYTES,
         total_elapsed_ms,
+        measured_core_ghz,
         l1,
         l2,
         l3,
@@ -579,42 +625,93 @@ fn warmup_core() {
     black_box(acc);
 }
 
-/// 1 MiB window (256 × 4 KiB pages) for TLB-clean L3 latency calibration:
-/// 2x larger than Zen 2's 512 KiB L2, yet only 12.5% of Zen 2's 2,048-entry L2 dTLB.
-const L3_TLB_CLEAN_WINDOW_NODES: usize = (1024 * 1024) / CACHE_LINE_BYTES;
+/// Measures actual boosted core frequency (GHz) on x86_64 using a 1-cycle-latency dependent
+/// integer `add` chain (unlike `rdtsc` / `QueryThreadCycleTime`, which run at invariant base
+/// clock on AMD Zen 2). Returns `None` on non-x86_64 or debug-unoptimized readings out of range.
+#[inline(never)]
+fn measure_core_clock_ghz() -> Option<f64> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const ITERS: u64 = 500_000;
+        const OPS_PER_ITER: u64 = 16;
+        let ops = (ITERS * OPS_PER_ITER) as f64;
+        let mut best_ghz = 0.0_f64;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let mut x: u64 = 1;
+            for _ in 0..ITERS {
+                // SAFETY: Pure register-only `add` instructions on a single general-purpose
+                // register with no memory accesses or stack modifications.
+                unsafe {
+                    std::arch::asm!(
+                        "add {x}, 1", "add {x}, 1", "add {x}, 1", "add {x}, 1",
+                        "add {x}, 1", "add {x}, 1", "add {x}, 1", "add {x}, 1",
+                        "add {x}, 1", "add {x}, 1", "add {x}, 1", "add {x}, 1",
+                        "add {x}, 1", "add {x}, 1", "add {x}, 1", "add {x}, 1",
+                        x = inout(reg) x,
+                        options(pure, nomem, nostack)
+                    );
+                }
+            }
+            black_box(x);
+            let ns = t0.elapsed().as_secs_f64() * 1e9;
+            if ns > 0.0 {
+                let ghz = ops / ns;
+                if ghz.is_finite() && ghz > best_ghz {
+                    best_ghz = ghz;
+                }
+            }
+        }
+        // Reject implausible readings (e.g. unoptimized debug loop overhead < 1.5 GHz).
+        (1.5..=8.0).contains(&best_ghz).then_some(best_ghz)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        None
+    }
+}
 
 #[inline(never)]
-fn chase_pointer_ring(nodes: &[ChaseNode], start: usize, steps: usize) -> usize {
-    let mut idx = start;
+fn chase_pointer_ring(
+    nodes: &[PtrNode],
+    mut cursor: *const PtrNode,
+    steps: usize,
+) -> *const PtrNode {
+    debug_assert!(!nodes.is_empty());
     let chunks = steps / 8;
     let rem = steps % 8;
-    for _ in 0..chunks {
-        idx = nodes[idx].next as usize;
-        idx = nodes[idx].next as usize;
-        idx = nodes[idx].next as usize;
-        idx = nodes[idx].next as usize;
-        idx = nodes[idx].next as usize;
-        idx = nodes[idx].next as usize;
-        idx = nodes[idx].next as usize;
-        idx = nodes[idx].next as usize;
+    // SAFETY: Every `PtrNode::next` pointer in `nodes` was initialized to point to a valid
+    // element of `nodes`, which remains immutably borrowed for the entire loop.
+    unsafe {
+        for _ in 0..chunks {
+            cursor = (*cursor).next;
+            cursor = (*cursor).next;
+            cursor = (*cursor).next;
+            cursor = (*cursor).next;
+            cursor = (*cursor).next;
+            cursor = (*cursor).next;
+            cursor = (*cursor).next;
+            cursor = (*cursor).next;
+        }
+        for _ in 0..rem {
+            cursor = (*cursor).next;
+        }
     }
-    for _ in 0..rem {
-        idx = nodes[idx].next as usize;
-    }
-    black_box(idx)
+    black_box(cursor)
 }
 
 fn measure_tier(cfg: &TierConfig, seed: u64) -> anyhow::Result<TierLatencyResult> {
     let node_count = cfg.working_set_bytes / CACHE_LINE_BYTES;
-    let ring = if cfg.tier == MemoryTier::L3 {
-        generate_windowed_chase_ring(node_count, L3_TLB_CLEAN_WINDOW_NODES, seed)?
-    } else {
-        generate_pointer_chase_ring(node_count, seed)?
-    };
-    let nodes: Vec<ChaseNode> = ring.into_iter().map(ChaseNode::new).collect();
+    let ring = generate_pointer_chase_ring(node_count, seed)?;
+    let mut nodes: Vec<PtrNode> = (0..node_count).map(|_| PtrNode::null()).collect();
+    let base = nodes.as_ptr();
+    for (idx, next_idx) in ring.into_iter().enumerate() {
+        // SAFETY: `next_idx < node_count == nodes.len()`, so `base.add(next_idx)` stays inside `nodes`.
+        nodes[idx].next = unsafe { base.add(next_idx as usize) };
+    }
     let actual_bytes = nodes.len() * CACHE_LINE_BYTES;
 
-    let mut cursor = 0usize;
+    let mut cursor = nodes.as_ptr();
     if cfg.warmup_steps > 0 {
         cursor = chase_pointer_ring(&nodes, cursor, cfg.warmup_steps);
     }
@@ -629,7 +726,9 @@ fn measure_tier(cfg: &TierConfig, seed: u64) -> anyhow::Result<TierLatencyResult
     }
     black_box(cursor);
 
-    let (latency_ns, min_ns, max_ns) = summarize_samples(&mut samples)?;
+    // Use lower-quartile (p25) for memory tiers so background CCX eviction or OS interrupts
+    // during live in-TUI calibration do not inflate unloaded cache hit latency.
+    let (latency_ns, min_ns, max_ns) = summarize_lower_quartile(&mut samples)?;
     Ok(TierLatencyResult {
         tier: cfg.tier,
         working_set_bytes: actual_bytes,
@@ -704,6 +803,15 @@ fn measure_branch(cfg: &BranchConfig, seed: u64) -> anyhow::Result<BranchCalibra
     })
 }
 
+fn summarize_lower_quartile(samples: &mut [f64]) -> anyhow::Result<(f64, f64, f64)> {
+    ensure!(!samples.is_empty(), "cannot summarize empty sample slice");
+    samples.sort_by(f64::total_cmp);
+    let min = samples[0];
+    let max = samples[samples.len() - 1];
+    let p25 = samples[samples.len() / 4];
+    Ok((p25, min, max))
+}
+
 fn summarize_samples(samples: &mut [f64]) -> anyhow::Result<(f64, f64, f64)> {
     ensure!(!samples.is_empty(), "cannot summarize empty sample slice");
     samples.sort_by(f64::total_cmp);
@@ -736,8 +844,8 @@ mod tests {
 
     #[test]
     fn chase_node_is_exact_cache_line_size() {
-        assert_eq!(std::mem::size_of::<ChaseNode>(), CACHE_LINE_BYTES);
-        assert_eq!(std::mem::align_of::<ChaseNode>(), CACHE_LINE_BYTES);
+        assert_eq!(std::mem::size_of::<PtrNode>(), CACHE_LINE_BYTES);
+        assert_eq!(std::mem::align_of::<PtrNode>(), CACHE_LINE_BYTES);
     }
 
     #[test]
@@ -841,6 +949,7 @@ mod tests {
             seed: DEFAULT_SEED,
             cache_line_bytes: CACHE_LINE_BYTES,
             total_elapsed_ms: 214.5,
+            measured_core_ghz: None,
             l1: TierLatencyResult {
                 tier: MemoryTier::L1,
                 working_set_bytes: DEFAULT_L1_BYTES,
@@ -901,7 +1010,7 @@ mod tests {
         assert!(text.contains("L1"));
         assert!(text.contains("16 KiB"));
         assert!(text.contains("256 KiB"));
-        assert!(text.contains("8 MiB"));
+        assert!(text.contains("4 MiB"));
         assert!(text.contains("128 MiB"));
         assert!(text.contains("72.50 ns"));
         assert!(text.contains("est. mispredict penalty: 4.50 ns"));
@@ -915,6 +1024,14 @@ mod tests {
         assert!((cfg.latencies.l3_hit - 10.40 * 3.8).abs() < 1e-9);
         assert!((cfg.latencies.dram_fallback - 72.50 * 3.8).abs() < 1e-9);
         assert!((cfg.latencies.branch_mispredict - 4.50 * 3.8).abs() < 1e-9);
+
+        // When measured_core_ghz is recorded (boosted core clock), cycle conversion uses it over base_mhz.
+        let mut boosted = report;
+        boosted.measured_core_ghz = Some(4.20);
+        let mut cfg_boost = Zen2Config::default();
+        boosted.apply_to_config(&mut cfg_boost).unwrap();
+        assert!((cfg_boost.latencies.l3_hit - 10.40 * 4.20).abs() < 1e-9);
+        assert!(boosted.format_text().contains("core: 4.20 GHz"));
     }
 
     #[test]
