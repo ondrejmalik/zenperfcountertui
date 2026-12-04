@@ -103,9 +103,13 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
 
     let mut data_min = f64::INFINITY;
     let mut data_max = f64::NEG_INFINITY;
+    let mut average = 0.0;
+    let mut count = 0usize;
     for value in samples.iter().flatten().copied() {
         data_min = data_min.min(value);
         data_max = data_max.max(value);
+        count += 1;
+        average += (value - average) / count as f64;
     }
     let has_data = data_min.is_finite() && data_max.is_finite();
     if !has_data {
@@ -124,6 +128,11 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
     let lo = (min_val - pad * 0.5).max(0.0);
     let hi = max_val + pad;
     let span = (hi - lo).max(1e-6);
+    // The rolling reference uses only valid samples in the visible window.
+    let average_norm = ((average - lo) / span).clamp(0.0, 1.0);
+    let average_y = ((1.0 - average_norm) * (pix_h - 1) as f64).round() as usize;
+    let average_row = average_y / 4;
+    let average_mask = BRAILLE_BITS[average_y & 3][0] | BRAILLE_BITS[average_y & 3][1];
 
     let mut grid = vec![0u8; rows * cols];
     let mut base_grid = vec![0u8; rows * cols];
@@ -173,6 +182,7 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
 
     let series_style = Style::default().fg(plot.color).bg(Theme::BG);
     let base_style = Theme::muted().bg(Theme::BG);
+    let average_style = Theme::dim().bg(Theme::BG);
     let axis_style = Theme::muted().bg(Theme::BG);
     let hi_label = format_axis(hi, plot.axis_decimals);
     let mid_label = format_axis((hi + lo) * 0.5, plot.axis_decimals);
@@ -197,7 +207,7 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
 
         // Coalesce consecutive cells with the same style so we emit minimal spans.
         let mut run = String::with_capacity(cols);
-        let mut run_kind = 0u8; // 0 = empty, 1 = series, 2 = baseline
+        let mut run_kind = 0u8; // 0 = empty, 1 = series, 2 = baseline, 3 = average
         let flush = |spans: &mut Vec<Span<'static>>, run: &mut String, kind: u8| {
             if run.is_empty() {
                 return;
@@ -205,6 +215,7 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
             let style = match kind {
                 1 => series_style,
                 2 => base_style,
+                3 => average_style,
                 _ => Theme::bg(),
             };
             spans.push(Span::styled(std::mem::take(run), style));
@@ -214,6 +225,12 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
             let b = base_grid[r * cols + c];
             let (ch, kind) = if m != 0 {
                 (char::from_u32(0x2800 + u32::from(m | b)).unwrap_or(' '), 1)
+            } else if r == average_row {
+                // A reference must not add series-colored dots through missing samples.
+                (
+                    char::from_u32(0x2800 + u32::from(average_mask | b)).unwrap_or(' '),
+                    3,
+                )
             } else if b != 0 {
                 (char::from_u32(0x2800 + u32::from(b)).unwrap_or(' '), 2)
             } else {
@@ -290,5 +307,46 @@ mod tests {
         assert!(text.contains("1.00"));
         // Verify Braille glyphs exist and axis labels rendered.
         assert!(text.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)));
+    }
+
+    #[test]
+    fn average_reference_uses_visible_valid_samples_and_keeps_gaps_distinct() {
+        let mut hist = RingBuffer::new(32);
+        hist.push(100.0); // Outside the 12-subpixel plot window.
+        hist.push(100.0);
+        hist.push(0.0);
+        for _ in 0..9 {
+            hist.push_observation(None);
+        }
+        hist.push(-10.0); // Invalid for this plot.
+        hist.push(4.0);
+        let mut terminal = Terminal::new(TestBackend::new(6, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_braille_plot(
+                    frame,
+                    frame.area(),
+                    BraillePlot {
+                        title: "IPC",
+                        stats: vec![],
+                        history: &hist,
+                        enabled: true,
+                        color: Theme::GREEN,
+                        min_val: Some(0.0),
+                        min_span: 0.15,
+                        baseline: Some(1.0),
+                        axis_decimals: None,
+                    },
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // The visible mean is 2.0 (subpixel row 6); baseline is 1.0 (row 9).
+        assert_eq!(buf[(2, 2)].symbol(), "\u{2824}");
+        assert_eq!(buf[(2, 2)].fg, Theme::FG_DIM);
+        assert_eq!(buf[(2, 3)].symbol(), "\u{2802}");
+        assert_eq!(buf[(2, 3)].fg, Theme::FG_MUTED);
+        assert_eq!(buf[(2, 1)].symbol(), " ");
+        assert!((1..4).all(|y| (1..5).all(|x| buf[(x, y)].fg != Theme::GREEN)));
     }
 }

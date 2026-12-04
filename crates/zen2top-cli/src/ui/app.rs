@@ -353,6 +353,9 @@ pub struct App {
     pub burst_remaining: Option<(String, u64)>,
     pub snapshot: LiveSnapshot,
     pub history: MetricHistory,
+    /// Keep the overview selection attached to a metric even when CPI sorting changes.
+    pub overview_selected: Option<&'static str>,
+    pub overview_detail: Option<&'static str>,
     pub processes: Vec<ProcessEntry>,
     pub processes_ready: bool,
     pub process_sort: ProcessSort,
@@ -414,6 +417,8 @@ impl App {
             burst_remaining: None,
             snapshot: LiveSnapshot::default(),
             history: MetricHistory::new(HISTORY_CAPACITY),
+            overview_selected: None,
+            overview_detail: None,
             processes: Vec::new(),
             processes_ready: false,
             process_sort: ProcessSort::default(),
@@ -598,6 +603,9 @@ impl App {
                         self.affinity_mask = Some(mask);
                     }
                     self.snapshot = *snap;
+                    if !self.snapshot.pmu_held {
+                        tab_overview::record_history(self);
+                    }
                 }
             }
             WorkerEvent::SamplingChanged => {
@@ -737,6 +745,8 @@ impl App {
     fn reset_target_observations(&mut self) {
         self.snapshot = LiveSnapshot::default();
         self.history = MetricHistory::new(HISTORY_CAPACITY);
+        self.overview_selected = None;
+        self.overview_detail = None;
         #[cfg(windows)]
         {
             self.affinity_dialog = None;
@@ -798,6 +808,7 @@ impl App {
     fn navigate_tab(&mut self, tab: Tab, cmds: &mut Vec<WorkerCommand>) {
         let changed = self.active_tab != tab;
         self.active_tab = tab;
+        self.overview_detail = None;
         self.selected_row = 0;
         if changed {
             self.status_message = None;
@@ -926,6 +937,9 @@ impl App {
                 return cmds;
             }
             KeyCode::Esc => {
+                if self.active_tab == Tab::Overview && self.overview_detail.take().is_some() {
+                    return cmds;
+                }
                 if matches!(self.target, TargetState::Waiting { .. }) {
                     self.target = TargetState::SystemWide;
                     cmds.push(WorkerCommand::DetachTarget);

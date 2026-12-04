@@ -2,7 +2,7 @@
 //! Two-Line Exclusive CPI Stack (+ optional uArch/Decode bars), unified Stall Source table,
 //! Micro-Arch sub-table, and 1-line OS summary footer.
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Alignment, Constraint, Rect},
     style::{Color, Modifier, Style},
@@ -13,7 +13,7 @@ use ratatui::{
 use zen2top_platform::core::{
     baseline::DerivedBaselineRates,
     csv_parser::{checked_ratio, CoreCounters, CounterId},
-    metrics::{CpiStack, TierStall},
+    metrics::{CpiStack, RingBuffer, TierStall},
     packs::MetricPack,
 };
 
@@ -23,8 +23,49 @@ use super::{
     chrome::{format_delta_span, format_mib, format_rate, render_h_rule, severity_style, Theme},
 };
 
-pub fn handle_key(_app: &mut App, _key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) -> bool {
-    false // 'c' is handled globally by App.
+pub fn handle_key(app: &mut App, key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) -> bool {
+    if key.code == KeyCode::Esc && app.overview_detail.take().is_some() {
+        return true;
+    }
+    if !matches!(
+        key.code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Char('j' | 'k')
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Enter
+    ) {
+        return false;
+    }
+    let stalls = build_stall_rows(app, None);
+    let uarch = build_uarch_rows(app, None);
+    let names: Vec<_> = stalls
+        .iter()
+        .map(|r| r.name)
+        .chain(uarch.iter().map(|r| r.name))
+        .collect();
+    if names.is_empty() {
+        return false;
+    }
+    if app.overview_detail.is_some() {
+        return true;
+    }
+    let current = app
+        .overview_selected
+        .and_then(|name| names.iter().position(|&n| n == name));
+    let index = match key.code {
+        KeyCode::Up | KeyCode::Char('k') => current.unwrap_or(0).saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => (current.unwrap_or(0) + 1).min(names.len() - 1),
+        KeyCode::Home => 0,
+        KeyCode::End => names.len() - 1,
+        _ => current.unwrap_or(0),
+    };
+    app.overview_selected = Some(names[index]);
+    if key.code == KeyCode::Enter {
+        app.overview_detail = app.overview_selected;
+    }
+    true
 }
 
 fn observed(value: Option<f64>) -> Option<f64> {
@@ -393,6 +434,155 @@ fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Uarch
     rows
 }
 
+/// Keep the graph's identity in sync with the table's demand/fetch dominance rule.
+fn top_stall_row(rows: &[StallRow]) -> Option<&StallRow> {
+    let demand = rows
+        .iter()
+        .find(|r| r.group != StallGroup::Fetch && r.cpi.is_some_and(|v| v > 0.0));
+    let fetch = rows
+        .iter()
+        .find(|r| r.group == StallGroup::Fetch && r.cpi.is_some_and(|v| v > 0.0));
+    match (demand, fetch) {
+        (Some(d), Some(f)) if f.cpi.unwrap_or(0.0) < d.cpi.unwrap_or(0.0) * 1.5 => Some(d),
+        (_, Some(f)) => Some(f),
+        (d, None) => d,
+    }
+}
+
+pub(super) fn record_history(app: &mut App) {
+    let stalls = build_stall_rows(app, None);
+    let uarch = build_uarch_rows(app, None);
+    let observations: Vec<_> = stalls
+        .iter()
+        .map(|r| (r.name, r.mpki))
+        .chain(uarch.iter().map(|r| (r.name, observed(r.live))))
+        .collect();
+    app.history.push_overview(&observations);
+}
+
+struct RowMetric {
+    name: &'static str,
+    unit: &'static str,
+    live: Option<f64>,
+    avg: Option<f64>,
+    base: Option<f64>,
+    color: Color,
+    higher_is_better: bool,
+    note: Option<&'static str>,
+}
+
+impl From<&StallRow> for RowMetric {
+    fn from(row: &StallRow) -> Self {
+        Self {
+            name: row.name,
+            unit: "MPKI",
+            live: row.mpki,
+            avg: row.avg_mpki,
+            base: row.base_mpki,
+            color: row.color,
+            higher_is_better: false,
+            note: row.note,
+        }
+    }
+}
+
+impl From<&UarchRow> for RowMetric {
+    fn from(row: &UarchRow) -> Self {
+        Self {
+            name: row.name,
+            unit: row.unit,
+            live: observed(row.live),
+            avg: observed(row.avg),
+            base: observed(row.base),
+            color: row.color,
+            higher_is_better: row.higher_is_better,
+            note: None,
+        }
+    }
+}
+
+fn render_metric_plot(frame: &mut Frame, area: Rect, app: &App, metric: &RowMetric, title: &str) {
+    let empty = RingBuffer::new(1);
+    let history = app.history.overview(metric.name).unwrap_or(&empty);
+    let fmt = |v: Option<f64>| v.map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));
+    let mut stats = vec![Span::styled(
+        fmt(metric.live),
+        Style::default()
+            .fg(metric.color)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if metric.base.is_some() {
+        stats.push(Span::raw(" "));
+        stats.push(format_delta_span(
+            metric.live,
+            metric.base,
+            metric.higher_is_better,
+        ));
+    }
+    stats.push(Span::styled(
+        format!(" │ session avg {}", fmt(metric.avg)),
+        Theme::dim(),
+    ));
+    render_braille_plot(
+        frame,
+        area,
+        BraillePlot {
+            title,
+            stats,
+            history,
+            enabled: true,
+            color: metric.color,
+            min_val: Some(0.0),
+            min_span: if metric.unit == "%" { 2.0 } else { 0.2 },
+            baseline: metric.base,
+            axis_decimals: None,
+        },
+    );
+}
+
+fn render_detail(frame: &mut Frame, mut area: Rect, app: &App, metric: RowMetric) {
+    let fmt =
+        |v: Option<f64>| v.map_or_else(|| "N/A".into(), |v| format!("{v:.3} {}", metric.unit));
+    text_line(
+        frame,
+        take(&mut area, 1),
+        Line::styled(
+            format!(" {} — Esc: back to Overview", metric.name),
+            Theme::bright(),
+        ),
+    );
+    text_line(
+        frame,
+        take(&mut area, 1),
+        Line::from(vec![
+            Span::styled(
+                format!(
+                    " Live {} │ Session avg {} │ Baseline {} ",
+                    fmt(metric.live),
+                    fmt(metric.avg),
+                    fmt(metric.base)
+                ),
+                Theme::fg_style(),
+            ),
+            format_delta_span(metric.live, metric.base, metric.higher_is_better),
+        ]),
+    );
+    if let Some(note) = metric.note {
+        text_line(frame, take(&mut area, 1), Line::styled(note, Theme::dim()));
+    }
+    text_line(
+        frame,
+        take(&mut area, 1),
+        Line::styled(
+            " Chart average: mean of visible observations; gaps are unavailable samples.",
+            Theme::dim(),
+        ),
+    );
+    render_h_rule(frame, take(&mut area, 1));
+    let title = format!("{} history ({})", metric.name, metric.unit);
+    render_metric_plot(frame, area, app, &metric, &title);
+}
+
 pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -401,6 +591,28 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     let base_rates = active_baseline_rates(app);
     let stall_rows = build_stall_rows(app, base_rates.as_ref());
     let uarch_rows = build_uarch_rows(app, base_rates.as_ref());
+
+    if let Some(name) = app.overview_detail {
+        let metric = stall_rows
+            .iter()
+            .find(|r| r.name == name)
+            .map(RowMetric::from)
+            .or_else(|| {
+                uarch_rows
+                    .iter()
+                    .find(|r| r.name == name)
+                    .map(RowMetric::from)
+            });
+        if let Some(metric) = metric {
+            render_detail(frame, area, app, metric);
+            return;
+        }
+    }
+    // At very small heights, make the explicitly selected list row reachable.
+    if app.overview_selected.is_some() && area.height < 16 {
+        render_tables(frame, area, app, &stall_rows, &uarch_rows);
+        return;
+    }
 
     let pmu = !app.no_pmu;
     let has_decode = pmu
@@ -431,6 +643,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             take(&mut area, graph_height),
             app,
             &stall_rows,
+            &uarch_rows,
             base_rates.as_ref(),
         );
         render_h_rule(frame, take(&mut area, 1));
@@ -468,6 +681,7 @@ fn render_graphs(
     area: Rect,
     app: &App,
     stall_rows: &[StallRow],
+    uarch_rows: &[UarchRow],
     base: Option<&DerivedBaselineRates>,
 ) {
     let (left, right) = split_two_graphs(frame, area);
@@ -547,47 +761,24 @@ fn render_graphs(
         },
     );
 
-    // Right Graph: Top Stall MPKI -> L3 Miss Latency (ns) -> No-PMU
-    let top_row = stall_rows.iter().find(|r| r.cpi.is_some_and(|v| v > 0.0));
+    // Right graph follows the marked stall; fall back to a measured micro-arch row
+    // or L3 miss latency when no positive stall estimate exists.
+    let top_row = top_stall_row(stall_rows);
     if pmu {
         if let Some(top) = top_row {
-            let mut stats = Vec::new();
-            let live_s = top
-                .mpki
-                .map_or_else(|| "N/A".to_string(), |v| format!("{v:.2}"));
-            stats.push(Span::styled(
-                live_s,
-                Style::default().fg(top.color).add_modifier(Modifier::BOLD),
-            ));
-            if top.base_mpki.is_some() {
-                stats.push(Span::raw(" "));
-                stats.push(format_delta_span(top.mpki, top.base_mpki, false));
-            }
-            if let Some(avg) = top.avg_mpki.or(top.mpki) {
-                stats.push(Span::styled(" │ ", Theme::muted()));
-                stats.push(Span::styled(format!("avg {avg:.2}"), Theme::dim()));
-            }
             let title = format!("Top Stall: {} MPKI", top.name);
-            let hist = if app.history.top_stall_mpki.iter().any(|v| v.is_some()) {
-                &app.history.top_stall_mpki
-            } else {
-                &app.history.modeled_cpi
-            };
-            render_braille_plot(
-                frame,
-                right,
-                BraillePlot {
-                    title: &title,
-                    stats,
-                    history: hist,
-                    enabled: true,
-                    color: top.color,
-                    min_val: Some(0.0),
-                    min_span: 0.2,
-                    baseline: top.base_mpki,
-                    axis_decimals: None,
-                },
-            );
+            render_metric_plot(frame, right, app, &RowMetric::from(top), &title);
+        } else if let Some(row) = uarch_rows
+            .iter()
+            .filter(|r| observed(r.live).is_some())
+            .max_by(|a, b| {
+                a.bound_cpi
+                    .unwrap_or(-1.0)
+                    .total_cmp(&b.bound_cpi.unwrap_or(-1.0))
+            })
+        {
+            let title = format!("Micro-Arch: {} ({})", row.name, row.unit);
+            render_metric_plot(frame, right, app, &RowMetric::from(row), &title);
         } else {
             let lat = observed(snap.l3_lat_ns);
             let avg = cum
@@ -630,7 +821,7 @@ fn render_graphs(
             BraillePlot {
                 title: "Top Stall MPKI",
                 stats: vec![Span::styled("N/A (No-PMU)", Theme::dim())],
-                history: &app.history.top_stall_mpki,
+                history: &RingBuffer::new(1),
                 enabled: false,
                 color: Theme::FG_MUTED,
                 min_val: Some(0.0),
@@ -1152,31 +1343,38 @@ fn render_tables(
         Constraint::Percentage(26),
     ];
 
-    if !stall_rows.is_empty() {
+    let selected = app
+        .overview_selected
+        .filter(|name| {
+            stall_rows.iter().any(|r| r.name == *name) || uarch_rows.iter().any(|r| r.name == *name)
+        })
+        .or_else(|| stall_rows.first().map(|r| r.name))
+        .or_else(|| uarch_rows.first().map(|r| r.name));
+    let selected_stall = stall_rows.iter().position(|r| Some(r.name) == selected);
+    let selected_uarch = uarch_rows.iter().position(|r| Some(r.name) == selected);
+    let full_stall_height = (stall_rows.len() as u16 + 1).min(area.height);
+    // Reserve room for the selected micro-arch row when the full stall list
+    // would otherwise consume the entire viewport.
+    let stall_height = if stall_rows.is_empty() {
+        0
+    } else if selected_uarch.is_some() && area.height < full_stall_height + 3 {
+        let spare = area
+            .height
+            .saturating_sub((uarch_rows.len() as u16 + 1).min(area.height) + 1);
+        if spare >= 2 {
+            spare.min(full_stall_height)
+        } else {
+            0
+        }
+    } else {
+        full_stall_height
+    };
+    if stall_height > 0 {
         let max_cpi = stall_rows
             .iter()
             .filter_map(|r| r.cpi)
             .fold(0.05_f64, f64::max);
-        // Prefer pure demand/flush stalls over Fetch upper-bound estimates (which include
-        // L1i HWPF and speculative wrong-path fetches) unless a Fetch tier dominates >= 1.5x.
-        let top_demand = stall_rows
-            .iter()
-            .find(|r| r.group != StallGroup::Fetch && r.cpi.is_some_and(|v| v > 0.0));
-        let top_fetch = stall_rows
-            .iter()
-            .find(|r| r.group == StallGroup::Fetch && r.cpi.is_some_and(|v| v > 0.0));
-        let top_name = match (top_demand, top_fetch) {
-            (Some(d), Some(f)) => {
-                if f.cpi.unwrap_or(0.0) >= d.cpi.unwrap_or(0.0) * 1.5 {
-                    Some(f.name)
-                } else {
-                    Some(d.name)
-                }
-            }
-            (Some(d), None) => Some(d.name),
-            (None, Some(f)) => Some(f.name),
-            (None, None) => None,
-        };
+        let top_name = top_stall_row(stall_rows).map(|row| row.name);
 
         let header = Row::new([
             Cell::from(Line::from(Span::styled("    STALL SOURCE", Theme::dim()))),
@@ -1194,13 +1392,27 @@ fn render_tables(
         ])
         .height(1);
 
+        let visible = usize::from(stall_height.saturating_sub(1));
+        let offset = selected_stall.map_or(0, |i| (i + 1).saturating_sub(visible));
         let table_rows: Vec<Row<'static>> = stall_rows
             .iter()
+            .skip(offset)
+            .take(visible)
             .map(|row| {
                 let is_top = Some(row.name) == top_name;
-                let row_bg = if is_top { Theme::BG_ROW_HI } else { Theme::BG };
+                let is_selected = Some(row.name) == selected;
+                let row_bg = if is_top || is_selected {
+                    Theme::BG_ROW_HI
+                } else {
+                    Theme::BG
+                };
                 let prefix = if is_top {
-                    Span::styled(" >> ", Theme::red().bg(row_bg).add_modifier(Modifier::BOLD))
+                    Span::styled(
+                        if is_selected { "›>> " } else { " >> " },
+                        Theme::red().bg(row_bg).add_modifier(Modifier::BOLD),
+                    )
+                } else if is_selected {
+                    Span::styled(" ›  ", Theme::bright().bg(row_bg))
                 } else {
                     Span::styled("    ", Theme::muted().bg(row_bg))
                 };
@@ -1305,16 +1517,16 @@ fn render_tables(
             })
             .collect();
 
-        let table_h = ((stall_rows.len() + 1) as u16).min(area.height);
         let table = Table::new(table_rows, col_widths)
             .header(header)
             .column_spacing(1)
             .style(Theme::bg());
-        frame.render_widget(table, take(&mut area, table_h));
+        frame.render_widget(table, take(&mut area, stall_height));
     }
 
-    if !uarch_rows.is_empty() && area.height >= 3 {
-        if !stall_rows.is_empty() {
+    let separator = u16::from(stall_height > 0);
+    if !uarch_rows.is_empty() && area.height >= 2 + separator {
+        if separator > 0 {
             render_h_rule(frame, take(&mut area, 1));
         }
         let header = Row::new([
@@ -1334,9 +1546,15 @@ fn render_tables(
         ])
         .height(1);
 
+        let table_h = ((uarch_rows.len() + 1) as u16).min(area.height);
+        let visible = usize::from(table_h.saturating_sub(1));
+        let offset = selected_uarch.map_or(0, |i| (i + 1).saturating_sub(visible));
         let table_rows: Vec<Row<'static>> = uarch_rows
             .iter()
+            .skip(offset)
+            .take(visible)
             .map(|row| {
+                let is_selected = Some(row.name) == selected;
                 let fmt_val = |v: Option<f64>| {
                     v.map_or_else(
                         || "N/A".to_string(),
@@ -1374,7 +1592,7 @@ fn render_tables(
                 let glyph = if row.hatched { "▒" } else { "█" };
                 Row::new([
                     Cell::from(Line::from(vec![
-                        Span::styled("    ", Theme::muted()),
+                        Span::styled(if is_selected { " ›  " } else { "    " }, Theme::bright()),
                         Span::styled(row.name, Theme::fg_style()),
                     ])),
                     Cell::from(
@@ -1394,10 +1612,14 @@ fn render_tables(
                         Span::styled("·".repeat(bar_len - filled), Theme::muted()),
                     ])),
                 ])
+                .style(if is_selected {
+                    Style::default().bg(Theme::BG_ROW_HI)
+                } else {
+                    Theme::bg()
+                })
             })
             .collect();
 
-        let table_h = ((uarch_rows.len() + 1) as u16).min(area.height);
         let table = Table::new(table_rows, col_widths)
             .header(header)
             .column_spacing(1)
@@ -1626,6 +1848,67 @@ mod tests {
             cpi,
             ..TierStall::default()
         }
+    }
+
+    #[test]
+    fn overview_selection_follows_metric_identity_and_reaches_uarch() {
+        let mut app = app();
+        app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
+        app.set_cpu_family(None);
+        app.snapshot.core_metrics.cpi_stack.dram = tier(6.0, 1.5);
+        app.snapshot.core_metrics.cpi_stack.branch = tier(29.4, 0.5);
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.overview_selected, Some("DRAM Demand"));
+        app.snapshot.core_metrics.cpi_stack.branch.cpi = 2.0;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.overview_detail, Some("DRAM Demand"));
+        let detail = rows(&render_buf(&app, 80, 24)).join("\n");
+        assert!(detail.contains("DRAM Demand"));
+        assert!(detail.contains("Live 6.000 MPKI"));
+        assert!(detail.contains("Baseline N/A"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.overview_detail, None);
+        assert_eq!(app.overview_selected, Some("DRAM Demand"));
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.overview_selected, Some("Op-Cache Hit %"));
+        let list = rows(&render_buf(&app, 80, 24)).join("\n");
+        assert!(list.contains("Op-Cache Hit %"), "{list}");
+        press(&mut app, KeyCode::Enter);
+        let detail = rows(&render_buf(&app, 80, 24)).join("\n");
+        assert!(detail.contains("Op-Cache Hit % history (%)"), "{detail}");
+    }
+
+    #[test]
+    fn overview_history_preserves_independent_series_across_rank_changes() {
+        let mut app = app();
+        app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
+        app.set_cpu_family(None);
+        app.snapshot.core_metrics.cpi_stack.dram = tier(6.0, 1.5);
+        app.snapshot.core_metrics.cpi_stack.branch = tier(29.4, 0.5);
+        app.snapshot.core_metrics.cpi_stack.l2_ic = tier(100.0, 1.6);
+        record_history(&mut app);
+        let stalls = build_stall_rows(&app, None);
+        assert_eq!(top_stall_row(&stalls).unwrap().name, "DRAM Demand");
+        app.snapshot.core_metrics.cpi_stack.branch = tier(40.0, 2.5);
+        app.snapshot.core_metrics.cpi_stack.dram = tier(3.0, 0.75);
+        record_history(&mut app);
+        let stalls = build_stall_rows(&app, None);
+        assert_eq!(top_stall_row(&stalls).unwrap().name, "Branch Mispredict");
+        assert_eq!(
+            app.history.overview("DRAM Demand").unwrap().to_vec(),
+            vec![Some(6.0), Some(3.0)]
+        );
+        assert_eq!(
+            app.history.overview("Branch Mispredict").unwrap().to_vec(),
+            vec![Some(29.4), Some(40.0)]
+        );
+        assert_eq!(
+            app.history.overview("Op-Cache Hit %").unwrap().latest(),
+            None
+        );
     }
 
     #[test]

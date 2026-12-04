@@ -2944,6 +2944,43 @@ mod tests {
     }
 
     #[test]
+    fn overview_histories_follow_fresh_samples_not_current_stall_rank() {
+        use zen2top_platform::core::metrics::TierStall;
+
+        let mut app = make_test_app();
+        let mut snap = LiveSnapshot::default();
+        let tier = |mpki, cpi| TierStall {
+            mpki,
+            cpi,
+            valid: true,
+            latency_cyc: 100.0,
+        };
+        snap.core_metrics.cpi_stack.dram = tier(10.0, 1.0);
+        snap.core_metrics.cpi_stack.l3_hit = tier(2.0, 0.2);
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+        snap.core_metrics.cpi_stack.dram = tier(1.0, 0.1);
+        snap.core_metrics.cpi_stack.l3_hit = tier(20.0, 2.0);
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+        snap.pmu_held = true;
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap)));
+
+        assert_eq!(
+            app.history.overview("DRAM Demand").unwrap().to_vec(),
+            vec![Some(10.0), Some(1.0)]
+        );
+        assert_eq!(
+            app.history.overview("L3 Hit Demand").unwrap().to_vec(),
+            vec![Some(2.0), Some(20.0)]
+        );
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overview_detail, Some("L3 Hit Demand"));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.overview_detail, None);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(app.history.overview("DRAM Demand").is_none());
+    }
+
+    #[test]
     fn mux_diff_paused_attached_and_narrow_terminal_render_cleanly() {
         let mut app = make_test_app();
         app.paused = true;

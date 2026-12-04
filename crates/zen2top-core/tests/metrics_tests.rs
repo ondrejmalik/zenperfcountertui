@@ -246,6 +246,55 @@ fn ring_buffer_wraps_and_sanitizes_samples() {
     assert_eq!(hist.modeled_cpi.len(), 2);
 }
 
+#[test]
+fn overview_histories_keep_metric_identity_and_sample_alignment() {
+    let mut hist = MetricHistory::new(4);
+    hist.push_overview(&[("dram_mpki", Some(10.0)), ("branch_mpki", Some(2.0))]);
+    hist.push_overview(&[("dram_mpki", Some(1.0)), ("branch_mpki", Some(20.0))]);
+    hist.push_overview(&[("branch_mpki", Some(f64::NAN)), ("locks_mpki", Some(0.0))]);
+    assert_eq!(
+        hist.overview("dram_mpki").unwrap().to_vec(),
+        vec![Some(10.0), Some(1.0), None]
+    );
+    assert_eq!(
+        hist.overview("branch_mpki").unwrap().to_vec(),
+        vec![Some(2.0), Some(20.0), None]
+    );
+    assert_eq!(
+        hist.overview("locks_mpki").unwrap().to_vec(),
+        vec![None, None, Some(0.0)]
+    );
+    assert_eq!(hist.overview("dram_mpki").unwrap().mean(), Some(5.5));
+
+    hist.push_overview(&[]);
+    hist.push_overview(&[("branch_mpki", Some(5.0)), ("late_metric", Some(7.0))]);
+    assert_eq!(
+        hist.overview("branch_mpki").unwrap().to_vec(),
+        vec![Some(20.0), None, None, Some(5.0)]
+    );
+    assert_eq!(
+        hist.overview("late_metric").unwrap().to_vec(),
+        vec![None, None, None, Some(7.0)]
+    );
+    assert_eq!(hist.overview("unknown"), None);
+}
+
+#[test]
+fn overview_history_records_each_key_only_once_per_sample() {
+    let mut hist = MetricHistory::new(2);
+    hist.push_overview(&[]);
+    hist.push_overview(&[("ipc", Some(1.0)), ("ipc", Some(2.0))]);
+    assert_eq!(
+        hist.overview("ipc").unwrap().to_vec(),
+        vec![None, Some(2.0)]
+    );
+    hist.push_overview(&[("ipc", None), ("ipc", Some(3.0))]);
+    assert_eq!(
+        hist.overview("ipc").unwrap().to_vec(),
+        vec![Some(2.0), Some(3.0)]
+    );
+}
+
 fn row(cpu_id: usize, c0_pct: f64, ipc: f64) -> CoreCsvRow {
     CoreCsvRow {
         cpu_id,

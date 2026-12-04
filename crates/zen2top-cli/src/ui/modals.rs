@@ -1506,6 +1506,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " c  Toggle global CCX/SMT strip",
             " Space  Pause/resume where not used by current tab",
             " ↑/↓  Navigate rows",
+            " Overview: ↑/↓ select metric; Enter history detail; Esc back.",
             " u  Open PMC contention warning when locked",
             " TLB: Space/Enter or U propose IFEO change; Y confirms; r refresh.",
             " Threads: a affinity presets; R revert the selected thread.",

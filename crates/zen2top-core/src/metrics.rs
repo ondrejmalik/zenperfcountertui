@@ -4,7 +4,7 @@
 //! The CPI stack is additive time, never normalized to 100%, and stalls are never subtracted
 //! from Actual CPI; the gap between modeled and actual CPI is reported as `hidden_ooo_mlp`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -454,7 +454,6 @@ pub struct MetricHistory {
     pub retiring_pct: RingBuffer,
     pub actual_cpi: RingBuffer,
     pub modeled_cpi: RingBuffer,
-    pub top_stall_mpki: RingBuffer,
     pub dram_mpki: RingBuffer,
     pub l3_lat_ns: RingBuffer,
     pub l2_itlb_mpki: RingBuffer,
@@ -467,6 +466,8 @@ pub struct MetricHistory {
     pub misal_access_mpki: RingBuffer,
     pub legacy_decode_pct: RingBuffer,
     pub opcache_hit_pct: RingBuffer,
+    overview: BTreeMap<&'static str, RingBuffer>,
+    overview_samples: usize,
 }
 
 impl MetricHistory {
@@ -477,7 +478,6 @@ impl MetricHistory {
             retiring_pct: RingBuffer::new(cap),
             actual_cpi: RingBuffer::new(cap),
             modeled_cpi: RingBuffer::new(cap),
-            top_stall_mpki: RingBuffer::new(cap),
             dram_mpki: RingBuffer::new(cap),
             l3_lat_ns: RingBuffer::new(cap),
             l2_itlb_mpki: RingBuffer::new(cap),
@@ -490,7 +490,35 @@ impl MetricHistory {
             misal_access_mpki: RingBuffer::new(cap),
             legacy_decode_pct: RingBuffer::new(cap),
             opcache_hit_pct: RingBuffer::new(cap),
+            overview: BTreeMap::new(),
+            overview_samples: 0,
         }
+    }
+
+    /// Records one snapshot of independently keyed metrics, using stable keys across samples.
+    /// Missing keys and non-finite observations become gaps; new keys receive prior gaps.
+    /// If a key occurs more than once in a snapshot, its last observation wins.
+    pub fn push_overview(&mut self, observations: &[(&'static str, Option<f64>)]) {
+        let cap = self.ipc.capacity();
+        self.overview_samples = self.overview_samples.saturating_add(1).min(cap);
+        let samples = self.overview_samples;
+        for history in self.overview.values_mut() {
+            history.push_observation(None);
+        }
+        for &(key, value) in observations {
+            let history = self.overview.entry(key).or_insert_with(|| {
+                let mut history = RingBuffer::new(cap);
+                history.data.resize(samples, None);
+                history
+            });
+            if let Some(latest) = history.data.back_mut() {
+                *latest = value.filter(|v| v.is_finite());
+            }
+        }
+    }
+
+    pub fn overview(&self, key: &str) -> Option<&RingBuffer> {
+        self.overview.get(key)
     }
 
     pub fn push(&mut self, m: &CoreMetrics) {
@@ -514,21 +542,6 @@ impl MetricHistory {
                 .then_some(m.cpi_stack.modeled_cpi),
         );
         let stack = &m.cpi_stack;
-        let top_mpki = [
-            stack.dram,
-            stack.l3_hit,
-            stack.l2_dc,
-            stack.l2_ic,
-            stack.l2_ic_l3,
-            stack.branch,
-            stack.l2_dtlb,
-            stack.l2_itlb,
-        ]
-        .into_iter()
-        .filter(|t| t.valid && t.cpi.is_finite() && t.mpki.is_finite())
-        .max_by(|a, b| a.cpi.total_cmp(&b.cpi))
-        .map(|t| t.mpki);
-        self.top_stall_mpki.push_observation(top_mpki);
         self.dram_mpki
             .push_observation(stack.dram.valid.then_some(stack.dram.mpki));
         self.l2_itlb_mpki
