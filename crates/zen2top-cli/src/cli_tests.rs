@@ -121,3 +121,28 @@ fn cli_parses_calibrate_and_unlock_pmc_and_rejects_conflicts() {
     assert!(Cli::try_parse_from(["zen2top", "--unlock-pmc", "--headless"]).is_err());
     assert!(Cli::try_parse_from(["zen2top", "--calibrate", "--unlock-pmc"]).is_err());
 }
+
+#[test]
+fn rtss_flags_are_explicit_and_exclude_headless() {
+    assert!(!Cli::try_parse_from(["zen2top"]).unwrap().rtss);
+    assert!(Cli::try_parse_from(["zen2top", "--rtss"]).unwrap().rtss);
+    let export = Cli::try_parse_from(["zen2top", "--rtss-export-sources", "sources.ovl"]).unwrap();
+    assert_eq!(
+        export.rtss_export_sources.as_deref(),
+        Some(std::path::Path::new("sources.ovl"))
+    );
+    for flag in [
+        "--headless",
+        "--calibrate",
+        "--unlock-pmc",
+        "--print-presets",
+    ] {
+        assert!(Cli::try_parse_from(["zen2top", "--rtss", flag]).is_err());
+        assert!(
+            Cli::try_parse_from(["zen2top", "--rtss-export-sources", "sources.ovl", flag]).is_err()
+        );
+    }
+    assert!(
+        Cli::try_parse_from(["zen2top", "--rtss", "--rtss-export-sources", "sources.ovl"]).is_err()
+    );
+}

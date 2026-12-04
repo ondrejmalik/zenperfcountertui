@@ -30,6 +30,12 @@ struct Cli {
     /// Disable hardware PMU collection.
     #[arg(long)]
     no_pmu: bool,
+    /// Publish live metrics to RTSS OverlayEditor through Windows Performance Counters.
+    #[arg(long, conflicts_with_all = ["headless", "calibrate", "unlock_pmc", "print_presets"])]
+    rtss: bool,
+    /// Write a source-only RTSS OverlayEditor layout to a new .ovl file.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["rtss", "headless", "calibrate", "unlock_pmc", "print_presets"])]
+    rtss_export_sources: Option<PathBuf>,
     /// Attach to a running process by executable name or PID.
     #[arg(long, conflicts_with = "launch")]
     target: Option<String>,
@@ -166,6 +172,23 @@ fn parse_affinity(input: &str) -> anyhow::Result<u64> {
 }
 
 fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
+    if let Some(path) = &cli.rtss_export_sources {
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .with_context(|| format!("create new RTSS source layout {}", path.display()))?;
+            file.write_all(ui::rtss_metrics::source_layout().as_bytes())
+                .with_context(|| format!("write RTSS source layout {}", path.display()))?;
+            println!("RTSS sources written to {}", path.display());
+            return Ok(HeadlessExitCode::Ok);
+        }
+        #[cfg(not(windows))]
+        anyhow::bail!("RTSS source export requires Windows: {}", path.display());
+    }
     if cli.print_presets {
         println!(
             "{}",

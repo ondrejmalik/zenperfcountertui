@@ -4,6 +4,8 @@ pub mod app;
 pub mod braille;
 pub mod chrome;
 pub mod modals;
+#[cfg(windows)]
+pub(super) mod rtss_metrics;
 pub mod tab_advisor;
 pub mod tab_cache;
 pub mod tab_memory;
@@ -276,6 +278,17 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
 
 /// Launches the interactive TUI shell. Never called in `--headless` mode.
 pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
+    #[cfg(windows)]
+    let mut rtss = if cli.rtss {
+        let mut publisher = zen2top_platform::win32::rtss::Publisher::new()
+            .context("initialize RTSS data provider (see scripts/rtss and README.md)")?;
+        publisher.publish(&rtss_metrics::values(&app::LiveSnapshot::default()))?;
+        Some(publisher)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    anyhow::ensure!(!cli.rtss, "RTSS data publishing requires Windows");
     let config = if let Some(path) = cli.config.as_deref() {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         parse_config(&text).with_context(|| format!("parse {}", path.display()))?
@@ -348,9 +361,13 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     let loop_result = (|| -> anyhow::Result<()> {
         let mut guard = TerminalGuard::enter()?;
         let mut last_confirmation_area = guard.draw(&mut app)?;
+        #[cfg(windows)]
+        let mut rtss_last_sample = None::<Instant>;
 
         while !app.should_quit {
             let mut dirty = false;
+            #[cfg(windows)]
+            let mut rtss_changed = false;
 
             // At high sample rates, process a bounded batch before polling input.
             // Every received sample can still update history, without redrawing
@@ -359,11 +376,37 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                 let Ok(ev) = event_rx.try_recv() else {
                     break;
                 };
+                #[cfg(windows)]
+                if rtss.is_some()
+                    && app.accepts_live_snapshot()
+                    && matches!(&ev, WorkerEvent::Snapshot(_))
+                {
+                    rtss_changed = true;
+                }
                 app.apply_worker_event(ev);
                 dirty = true;
             }
             if app.expire_stale_status() {
                 dirty = true;
+            }
+
+            #[cfg(windows)]
+            if let Some(publisher) = rtss.as_mut() {
+                // Reset observations on pause, target or sampling changes, and
+                // never leave an old measurement published indefinitely.
+                let ready =
+                    !app.paused && app.accepts_live_snapshot() && app.snapshot.sample_count > 0;
+                if ready && rtss_changed {
+                    publisher.publish(&rtss_metrics::values(&app.snapshot))?;
+                    rtss_last_sample = Some(Instant::now());
+                } else if rtss_last_sample.is_some_and(|last| {
+                    !ready
+                        || last.elapsed()
+                            > Duration::from_millis(app.interval_ms.saturating_mul(4).max(5_000))
+                }) {
+                    publisher.publish(&[])?;
+                    rtss_last_sample = None;
+                }
             }
 
             if event::poll(UI_POLL_INTERVAL).context("poll terminal events")? {
@@ -2387,6 +2430,7 @@ fn build_live_snapshot(
         snap.allocator_report = report;
     }
 
+    let mut pmu_refreshed = false;
     if let (Some(sample), Some(topo)) = (pmu, state.topology.ccx_topology.as_ref()) {
         let interval_sec = sample.effective_interval_sec();
         let opts = CsvSampleOptions {
@@ -2474,12 +2518,16 @@ fn build_live_snapshot(
                     cpu_topology,
                     ccx_latency,
                 });
+                pmu_refreshed = true;
             }
         }
     }
 
     if !state.no_pmu {
         if let Some(cached) = &state.cached_pmu {
+            // A failed parse (or absent core report) reuses the previous observation.
+            // Treat it like an OS-only tick so histories and publishers see it as held.
+            snap.pmu_held |= !pmu_refreshed;
             snap.core_counters = cached.core_counters.clone();
             snap.core_metrics = cached.core_metrics;
             snap.eff_ghz = cached.eff_ghz;
@@ -3323,6 +3371,50 @@ mod tests {
         app.apply_worker_event(WorkerEvent::Snapshot(Box::new(held)));
         assert_eq!(app.history.inst_per_sec.len(), previous);
         assert_eq!(app.snapshot.l3_interval_sec, 0.01);
+    }
+
+    #[test]
+    fn failed_pmu_parse_marks_reused_cache_as_held() {
+        let mut state = baseline_fixture_worker(1);
+        let win32 = zen2top_platform::live::LiveWin32Result {
+            affinity_mask: Some(3),
+            ..Default::default()
+        };
+        let valid = baseline_fixture_sample(1000, 1, true);
+        let fresh = build_live_snapshot(&mut state, win32.clone(), Some(valid), false);
+        assert!(!fresh.pmu_held);
+        assert!(fresh.core_metrics.throughput.ipc_valid);
+
+        let mut malformed = baseline_fixture_sample(2000, 1, true);
+        malformed.raw_csv_core = Some("invalid header".into());
+        let held = build_live_snapshot(&mut state, win32.clone(), Some(malformed.clone()), false);
+        assert!(held.pmu_held);
+        assert_eq!(held.core_metrics, fresh.core_metrics);
+        assert_eq!(held.l3_hit_pct, fresh.l3_hit_pct);
+        #[cfg(windows)]
+        {
+            let sources: std::collections::BTreeMap<_, _> =
+                rtss_metrics::values(&held).into_iter().collect();
+            assert_eq!(sources["PMU_held"], Some(1.0));
+        }
+
+        let recovered = build_live_snapshot(
+            &mut state,
+            win32.clone(),
+            Some(baseline_fixture_sample(3000, 1, true)),
+            false,
+        );
+        assert!(!recovered.pmu_held);
+
+        state.no_pmu = true;
+        let os_only = build_live_snapshot(&mut state, win32.clone(), None, false);
+        assert!(!os_only.pmu_held);
+        assert!(!os_only.core_metrics.throughput.ipc_valid);
+
+        let mut empty_state = baseline_fixture_worker(1);
+        let missing = build_live_snapshot(&mut empty_state, win32, Some(malformed), false);
+        assert!(!missing.pmu_held);
+        assert!(!missing.core_metrics.throughput.ipc_valid);
     }
 
     struct BaselineTestDirectory(PathBuf);
