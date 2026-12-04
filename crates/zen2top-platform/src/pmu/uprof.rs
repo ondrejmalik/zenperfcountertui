@@ -1,6 +1,6 @@
 //! Direct AMD uProf PCM collection using bounded, completed time-series reports.
 
-use super::{PmuBackend, PmuSample};
+use super::{PmuBackend, PmuSample, SAMPLING_INTERVALS_MS};
 use crate::core::{
     csv_parser::{parse_report_core_csv, parse_report_l3_csv, CsvSampleOptions},
     packs::{pack_core_pmcs_for_family, PackPlan, FREE_BASE_L3_EVENTS},
@@ -138,13 +138,15 @@ impl UprofBackend {
         })
     }
 
-    /// Enables faster sub-second live polling (e.g. 500 ms) for interactive TUI mode.
+    /// Selects the requested logging interval for live or bounded collection.
     pub fn with_live_interval_ms(mut self, interval_ms: u64) -> Result<Self> {
         ensure!(
-            matches!(interval_ms, 500 | 1000 | 2000 | 5000),
-            "PCM live interval_ms must be 500, 1000, 2000, or 5000"
+            SAMPLING_INTERVALS_MS.contains(&interval_ms),
+            "PCM interval must be one of {SAMPLING_INTERVALS_MS:?} ms"
         );
+        preferred_mux_interval(interval_ms, self.config.core_groups)?;
         self.log_interval_ms = interval_ms;
+        self.interval_sec = (interval_ms / 1000).max(1);
         self.options.interval_sec = interval_ms as f64 / 1000.0;
         Ok(self)
     }
@@ -157,12 +159,7 @@ impl UprofBackend {
     }
 
     fn effective_run_duration(&self) -> u64 {
-        if self.requested_duration_sec.is_none() && self.log_interval_ms == 500 {
-            // A 2-second run at 500 ms log interval produces 3-4 full contiguous
-            // half-second intervals so the live TUI can stream smoothly at 2 Hz.
-            return 2;
-        }
-        collection_duration_for(self.interval_sec, self.requested_duration_sec)
+        collection_duration_for(self.log_interval_ms, self.requested_duration_sec)
     }
 
     /// Apply the user's interactive decision to the exact original discovery,
@@ -220,6 +217,10 @@ impl UprofBackend {
         };
         let mut command = Command::new(executable);
         command.args(cli_args_with_ms(self.log_interval_ms, run_duration)?);
+        if let Some(mux_ms) = preferred_mux_interval(self.log_interval_ms, self.config.core_groups)?
+        {
+            command.args(["-t", &mux_ms.to_string()]);
+        }
         self.run = Some(OwnedRun::spawn(command, dir, run_duration)?);
         Ok(())
     }
@@ -409,7 +410,7 @@ fn cli_args(interval_sec: u64) -> Result<Vec<OsString>> {
 
 fn cli_args_with_ms(interval_ms: u64, duration_sec: u64) -> Result<Vec<OsString>> {
     ensure!(
-        matches!(interval_ms, 500 | 1000 | 2000 | 5000),
+        SAMPLING_INTERVALS_MS.contains(&interval_ms),
         "unsupported PCM interval"
     );
     ensure!(
@@ -437,6 +438,26 @@ fn cli_args_with_ms(interval_ms: u64, duration_sec: u64) -> Result<Vec<OsString>
     .into())
 }
 
+/// Fast logging periods must contain whole rotations of all configured core
+/// event sets. Preserve the existing collector defaults at 500 ms and slower.
+fn preferred_mux_interval(interval_ms: u64, core_groups: u64) -> Result<Option<u64>> {
+    if interval_ms >= 500 {
+        return Ok(None);
+    }
+    // Choose the slowest suitable tested rotation slice to limit driver reads.
+    // A mux interval must divide the requested logging period in full cycles.
+    [16, 10, 5, 2]
+        .into_iter()
+        .find(|&mux_ms| core_groups > 0 && interval_ms % (core_groups * mux_ms) == 0)
+        .map(Some)
+        .with_context(|| {
+            format!(
+                "PCM cannot request {interval_ms} ms with {core_groups} core mux groups using supported mux slices; select fewer metric packs or a longer compatible interval"
+            )
+        })
+}
+
+#[cfg(test)]
 fn collection_duration(interval_sec: u64) -> u64 {
     // Keep leading and trailing rows to measure the duration of subsequent
     // rows. A single nominal-duration run can consist entirely of partials.
@@ -444,21 +465,32 @@ fn collection_duration(interval_sec: u64) -> u64 {
     2 * interval_sec + 1
 }
 
-fn collection_duration_for(interval_sec: u64, requested_duration_sec: Option<u64>) -> u64 {
+fn collection_duration_for(interval_ms: u64, requested_duration_sec: Option<u64>) -> u64 {
+    let minimum = (2 * interval_ms).div_ceil(1000) + 1;
     match requested_duration_sec {
         Some(requested) => {
-            let target_intervals = (requested / interval_sec).max(1);
-            let target_sec = target_intervals.saturating_mul(interval_sec);
+            let target_intervals = (requested.saturating_mul(1000) / interval_ms).max(1);
+            let target_ms = target_intervals.saturating_mul(interval_ms);
             // Add one interval + 1 second margin so leading t=0 partial rows,
             // driver 1008ms quantization, and trailing partial rows never starve
             // the requested number of full interior intervals.
-            target_sec
-                .saturating_add(interval_sec)
+            target_ms
+                .saturating_add(interval_ms)
+                .div_ceil(1000)
                 .saturating_add(1)
-                .max(collection_duration(interval_sec))
+                .max(minimum)
         }
-        None => collection_duration(interval_sec),
+        None if interval_ms < 500 => 1,
+        None => minimum,
     }
+}
+
+/// Allow the leading row (whose duration is unknown) and a trailing partial
+/// window at the ends of a capture. For high-rate or long captures, the 25%
+/// allowance dominates, retaining the protection against truncated reports.
+fn minimum_fast_coverage_ms(interval_ms: u64, duration_sec: u64) -> u64 {
+    let duration_ms = duration_sec.saturating_mul(1000);
+    duration_ms.saturating_sub((duration_ms / 4).max(2 * interval_ms))
 }
 
 fn config_metric(metric: &str) -> Result<&str> {
@@ -470,6 +502,7 @@ fn config_metric(metric: &str) -> Result<&str> {
 struct CollectorConfig {
     core: String,
     l3: String,
+    core_groups: u64,
     core_counters: BTreeSet<String>,
     l3_counters: BTreeSet<String>,
 }
@@ -533,6 +566,7 @@ fn configs(plan: &PackPlan) -> Result<CollectorConfig> {
     Ok(CollectorConfig {
         core,
         l3,
+        core_groups: plan.bins.len() as u64,
         core_counters: metrics.into_iter().map(|(name, _, _)| name).collect(),
         l3_counters: l3_metrics.into_iter().map(|(name, _, _)| name).collect(),
     })
@@ -806,7 +840,11 @@ fn bounded_text(path: &Path) -> Result<String> {
 /// Accept only observed timestamp deltas near that period. This accommodates
 /// timestamp quantization and modest scheduling jitter, never short partials.
 fn interval_tolerance(interval_ms: u64) -> u64 {
-    (interval_ms / 100).max(32)
+    if interval_ms < 500 {
+        (interval_ms / 10).clamp(2, 32)
+    } else {
+        (interval_ms / 100).max(32)
+    }
 }
 
 const DEVICE_ALIGNMENT_MS: u64 = 32;
@@ -943,9 +981,9 @@ impl SampleRows {
     }
 }
 
-/// Match contiguous full intervals across all CPU and CCX reports. Allow at
-/// most two 16 ms driver sampling quanta of timestamp skew between devices and
-/// at most one trailing partial row difference at collection stop. Select the
+/// Match contiguous full intervals across all CPU and CCX reports. Fast reports
+/// allow bounded device skew and up to two unmatched trailing rows at collection
+/// stop, but never treat these unmatched rows as measurements. Select the
 /// longest contiguous run of full intervals (breaking ties by smallest error).
 fn shared_intervals(
     devices: &[&DeviceRows],
@@ -963,8 +1001,10 @@ fn shared_intervals(
         .map(|rows| rows.timestamps.len())
         .max()
         .context("PCM report has no devices")?;
+    let fast = interval_ms < 500;
+    let max_trailing_rows = if fast { 2 } else { 1 };
     ensure!(
-        min_count >= 2 && max_count - min_count <= 1,
+        min_count >= 2 && max_count - min_count <= max_trailing_rows,
         "PCM report row counts differ: {min_count}..{max_count}"
     );
     let mut overall_end = 0u64;
@@ -977,6 +1017,13 @@ fn shared_intervals(
         overall_end = overall_end.max(last);
     }
     let mut ends = Vec::with_capacity(min_count);
+    let alignment_ms = if fast {
+        // Distinct devices can have small phase offsets even when their own
+        // periods agree. Limit skew to 20% of a period and at most 32 ms.
+        (interval_ms / 5).clamp(2, DEVICE_ALIGNMENT_MS)
+    } else {
+        DEVICE_ALIGNMENT_MS
+    };
     for index in 0..min_count {
         let earliest = devices
             .iter()
@@ -988,18 +1035,40 @@ fn shared_intervals(
             .map(|rows| rows.timestamps[index])
             .max()
             .context("PCM report has no timestamp")?;
+        if fast && index + 1 == min_count && latest - earliest > interval_tolerance(interval_ms) {
+            // Stop-time partials can end at different times. Exclude this
+            // common final row, retaining the final observed timestamp for
+            // the batch's trailing-time offset.
+            break;
+        }
         ensure!(
-            latest - earliest <= DEVICE_ALIGNMENT_MS,
-            "PCM report timestamps differ at row {index}: {earliest}..{latest} ms (maximum skew {DEVICE_ALIGNMENT_MS} ms)"
+            latest - earliest <= alignment_ms,
+            "PCM report timestamps differ at row {index}: {earliest}..{latest} ms (maximum skew {alignment_ms} ms)"
         );
         ends.push(latest);
     }
+    if fast && max_count > min_count {
+        let last_common_end = *ends.last().context("PCM report has no aligned endpoint")?;
+        let shortest_end = devices
+            .iter()
+            .filter_map(|rows| rows.timestamps.last().copied())
+            .min()
+            .context("PCM report has no timestamp")?;
+        ensure!(
+            overall_end.saturating_sub(shortest_end)
+                <= interval_ms * max_trailing_rows as u64 + alignment_ms
+                && overall_end.saturating_sub(last_common_end)
+                    <= interval_ms * (max_trailing_rows as u64 + 1) + alignment_ms,
+            "PCM reports have excessive unmatched trailing timestamps"
+        );
+    }
     let tol = interval_tolerance(interval_ms);
-    let mut best_run: Vec<usize> = Vec::new();
+    let mut best_start = 0;
+    let mut best_len = 0;
     let mut best_worst = u64::MAX;
-    let mut cur_run: Vec<usize> = Vec::new();
+    let mut cur_start = 1;
     let mut cur_worst = 0u64;
-    for index in 1..min_count {
+    for index in 1..ends.len() {
         let worst = devices
             .iter()
             .map(|rows| {
@@ -1009,22 +1078,40 @@ fn shared_intervals(
             .max()
             .context("PCM report has no interval")?;
         if worst <= tol {
-            cur_run.push(index);
             cur_worst = cur_worst.max(worst);
-            let better = cur_run.len() > best_run.len()
-                || (cur_run.len() == best_run.len() && cur_worst <= best_worst);
+            let cur_len = index - cur_start + 1;
+            let better = cur_len > best_len || (cur_len == best_len && cur_worst <= best_worst);
             if better {
-                best_run = cur_run.clone();
+                best_start = cur_start;
+                best_len = cur_len;
                 best_worst = cur_worst;
             }
         } else {
-            cur_run.clear();
+            cur_start = index + 1;
             cur_worst = 0;
         }
     }
-    let last_selected = *best_run
-        .last()
-        .context("PCM reports contain no shared full interval; refusing partial counts")?;
+    ensure!(
+        best_len > 0,
+        "PCM reports contain no shared full interval; refusing partial counts"
+    );
+    let last_selected = best_start + best_len - 1;
+    if interval_ms < 500 {
+        // Per-row jitter must not accumulate into a different sampling rate.
+        // Allow uncertainty at both endpoints, independently of the row count.
+        let expected_span_ms = (best_len as u64)
+            .checked_mul(interval_ms)
+            .context("PCM fast interval span overflow")?;
+        let endpoint_tolerance_ms = 2 * tol;
+        for rows in devices {
+            let actual_span_ms = rows.timestamps[last_selected] - rows.timestamps[best_start - 1];
+            ensure!(
+                actual_span_ms.abs_diff(expected_span_ms) <= endpoint_tolerance_ms,
+                "PCM fast capture timestamp span ({actual_span_ms} ms) differs from nominal span ({expected_span_ms} ms, endpoint tolerance {endpoint_tolerance_ms} ms); select a longer interval or fewer metric packs"
+            );
+        }
+    }
+    let best_run: Vec<_> = (best_start..best_start + best_len).collect();
     let tail_ms = overall_end.saturating_sub(ends[last_selected]);
     Ok((best_run, tail_ms))
 }
@@ -1087,6 +1174,7 @@ fn read_reports_ms(
     let interval_ms = profile["log_interval_ms"]
         .as_u64()
         .context("PCM session missing actual log interval")?;
+    ensure!(interval_ms > 0, "PCM session has zero log interval");
     let mux_period_ms = session["predefined_values"]["event_sets_per_pmu"]["core"]
         .as_u64()
         .zip(session["predefined_values"]["mux_intervals_per_pmu"]["core"].as_u64())
@@ -1094,9 +1182,32 @@ fn read_reports_ms(
         .unwrap_or(0);
     let max_interval_delta = interval_tolerance(nominal_ms).max(mux_period_ms);
     ensure!(
-        interval_ms.abs_diff(nominal_ms) <= max_interval_delta,
+        nominal_ms < 500 || interval_ms.abs_diff(nominal_ms) <= max_interval_delta,
         "PCM driver log interval ({interval_ms} ms) differs from requested interval ({nominal_ms} ms, tolerance {max_interval_delta} ms)"
     );
+    if nominal_ms < 500 {
+        // A rounded session period would mislabel newly supported fast samples.
+        // The row tolerance below is for timestamp jitter, not driver rounding.
+        ensure!(
+            interval_ms == nominal_ms,
+            "PCM driver log interval ({interval_ms} ms) differs from requested {nominal_ms} ms with {} core mux groups; select a longer interval or fewer metric packs",
+            config.core_groups
+        );
+        let expected_mux = preferred_mux_interval(nominal_ms, config.core_groups)?
+            .context("PCM fast capture requires an explicit mux interval")?;
+        for (domain, expected_groups) in [("core", config.core_groups), ("l3", 1)] {
+            let actual_groups = session["predefined_values"]["event_sets_per_pmu"][domain]
+                .as_u64()
+                .context("PCM session missing actual mux group count")?;
+            let actual_mux = session["predefined_values"]["mux_intervals_per_pmu"][domain]
+                .as_u64()
+                .context("PCM session missing actual mux interval")?;
+            ensure!(
+                actual_groups == expected_groups && actual_mux == expected_mux,
+                "PCM fast capture {domain} mux differs from requested configuration ({actual_groups} groups at {actual_mux} ms; expected {expected_groups} at {expected_mux} ms)"
+            );
+        }
+    }
     ensure!(
         profile["duration"].as_u64() == Some(expected_duration_sec),
         "PCM session duration differs from requested duration"
@@ -1156,8 +1267,28 @@ fn read_reports_ms(
     core.validate_counters(&config.core_counters)?;
     l3.validate_counters(&config.l3_counters)?;
     let devices: Vec<_> = core.rows.values().chain(l3.rows.values()).collect();
+    if nominal_ms < 500 {
+        let min_end = devices
+            .iter()
+            .filter_map(|rows| rows.timestamps.last().copied())
+            .min()
+            .context("PCM report has no timestamps")?;
+        // At very high rates the driver can return only a short fragment of the
+        // requested capture. Do not anchor that fragment at the completion clock.
+        ensure!(
+            min_end >= minimum_fast_coverage_ms(nominal_ms, expected_duration_sec),
+            "PCM fast capture returned only {min_end} ms of {expected_duration_sec} s; select a longer interval or fewer metric packs"
+        );
+    }
     let (selected_rows, tail_ms) =
         shared_intervals(&devices, interval_ms, expected_duration_sec * 1000)?;
+    if nominal_ms < 500 {
+        let selected_ms = (selected_rows.len() as u64).saturating_mul(nominal_ms);
+        ensure!(
+            selected_ms >= minimum_fast_coverage_ms(nominal_ms, expected_duration_sec),
+            "PCM fast capture returned only {selected_ms} ms of aligned full intervals in {expected_duration_sec} s; select a longer interval or fewer metric packs"
+        );
+    }
     let mut samples = Vec::with_capacity(selected_rows.len());
     for selected in selected_rows {
         let core_csv = core.csv("cpu", selected)?;
@@ -1225,6 +1356,45 @@ mod tests {
         }
         assert!(cli_args(0).is_err());
         assert!(cli_args(3).is_err());
+    }
+
+    #[test]
+    fn millisecond_options_preserve_legacy_field_and_logging_args() {
+        assert_eq!(SAMPLING_INTERVALS_MS.len(), 19);
+        assert!(SAMPLING_INTERVALS_MS
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+        for &ms in SAMPLING_INTERVALS_MS {
+            let backend = backend(PathBuf::from("fixture"), 5)
+                .with_live_interval_ms(ms)
+                .unwrap();
+            assert_eq!(backend.log_interval_ms, ms);
+            assert_eq!(backend.interval_sec, (ms / 1000).max(1));
+            assert_eq!(backend.options.interval_sec, ms as f64 / 1000.0);
+            let run_seconds = backend.effective_run_duration();
+            let args = cli_args_with_ms(ms, run_seconds).unwrap();
+            assert_eq!(args[6], OsString::from(ms.to_string()));
+            assert!(run_seconds.saturating_mul(1000) >= 2 * ms);
+            let bounded = backend.with_capture_duration(3).effective_run_duration();
+            assert!(bounded.saturating_mul(1000) >= 3000);
+        }
+        assert!(backend(PathBuf::from("fixture"), 1)
+            .with_live_interval_ms(11)
+            .is_err());
+        assert_eq!(preferred_mux_interval(10, 1).unwrap(), Some(10));
+        assert_eq!(preferred_mux_interval(16, 1).unwrap(), Some(16));
+        assert_eq!(preferred_mux_interval(20, 4).unwrap(), Some(5));
+        for ms in [30, 60, 120, 240] {
+            let mux = preferred_mux_interval(ms, 3).unwrap().unwrap();
+            assert_eq!(ms % (3 * mux), 0);
+        }
+        for ms in [16, 40, 60, 80, 120, 240] {
+            let mux = preferred_mux_interval(ms, 4).unwrap().unwrap();
+            assert_eq!(ms % (4 * mux), 0);
+        }
+        assert_eq!(preferred_mux_interval(500, 4).unwrap(), None);
+        assert!(preferred_mux_interval(10, 4).is_err());
+        assert!(preferred_mux_interval(25, 2).is_err());
     }
 
     #[test]
@@ -1325,6 +1495,191 @@ mod tests {
 
     fn fixture_config() -> CollectorConfig {
         configs(&pack_core_pmcs(&[MetricPack::Branches]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn fast_report_requires_exact_driver_period_and_contiguous_full_coverage() {
+        let dir = RunDirectory::create().unwrap();
+        let timestamps: Vec<_> = (0..=100).map(|row| row * 10).collect();
+        let fixture = write_fixture(&dir.0, 1, 10, &timestamps);
+        let session_path = fixture.join("session.ses");
+        let session = |actual_ms| {
+            serde_json::json!({
+                "profile": {
+                    "duration": 1,
+                    "log_interval_ms": actual_ms,
+                    "scale_mux_counts": true
+                },
+                "predefined_values": {
+                    "event_sets_per_pmu": {"core": 1, "l3": 1},
+                    "mux_intervals_per_pmu": {"core": 10, "l3": 10}
+                }
+            })
+            .to_string()
+        };
+        fs::write(&session_path, session(10)).unwrap();
+        let mut opts = options(1);
+        opts.interval_sec = 0.01;
+        let config = fixture_config();
+        let read = || read_reports_ms(&dir.0, &opts, 10, 1, &config);
+        assert_eq!(read().unwrap().samples.len(), 100);
+        fs::write(&session_path, session(16)).unwrap();
+        assert!(read().err().unwrap().to_string().contains("differs"));
+        fs::write(&session_path, session(10)).unwrap();
+        let short = &timestamps[..31];
+        for cpu in [0, 1, 3] {
+            fs::write(
+                fixture.join(format!("report_core_cpu_{cpu}.csv")),
+                core_report(short),
+            )
+            .unwrap();
+        }
+        for cpu in [0, 3] {
+            fs::write(
+                fixture.join(format!("report_l3_cpu_{cpu}.csv")),
+                l3_report(short),
+            )
+            .unwrap();
+        }
+        assert!(read().err().unwrap().to_string().contains("only 300 ms"));
+        // Each 12 ms row is within the 10 ms period's 2 ms jitter allowance,
+        // but the batch as a whole is 20% slower than the reported period.
+        // Alternating 9/11 ms deltas, by contrast, preserve the nominal span.
+        for (times, valid) in [
+            ((0..=100).map(|row| row * 12).collect::<Vec<_>>(), false),
+            (
+                (0..=100).map(|row| row * 10 - row % 2).collect::<Vec<_>>(),
+                true,
+            ),
+        ] {
+            for cpu in [0, 1, 3] {
+                fs::write(
+                    fixture.join(format!("report_core_cpu_{cpu}.csv")),
+                    core_report(&times),
+                )
+                .unwrap();
+            }
+            for cpu in [0, 3] {
+                fs::write(
+                    fixture.join(format!("report_l3_cpu_{cpu}.csv")),
+                    l3_report(&times),
+                )
+                .unwrap();
+            }
+            if valid {
+                assert_eq!(read().unwrap().samples.len(), 100);
+            } else {
+                assert!(read().err().unwrap().to_string().contains("timestamp span"));
+            }
+        }
+        let broken: Vec<_> = timestamps.iter().copied().filter(|&ms| ms != 500).collect();
+        for cpu in [0, 1, 3] {
+            fs::write(
+                fixture.join(format!("report_core_cpu_{cpu}.csv")),
+                core_report(&broken),
+            )
+            .unwrap();
+        }
+        for cpu in [0, 3] {
+            fs::write(
+                fixture.join(format!("report_l3_cpu_{cpu}.csv")),
+                l3_report(&broken),
+            )
+            .unwrap();
+        }
+        assert!(read()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("aligned full intervals"));
+    }
+
+    #[test]
+    fn normal_fast_captures_allow_boundary_partial_windows() {
+        for (ms, timestamps, expected) in [
+            (100, vec![0, 100, 200, 300, 400, 500, 600, 700, 800, 875], 8),
+            (250, vec![0, 250, 500, 700], 2),
+        ] {
+            let dir = RunDirectory::create().unwrap();
+            let fixture = write_fixture(&dir.0, 1, ms, &timestamps);
+            let mux = preferred_mux_interval(ms, 1).unwrap().unwrap();
+            fs::write(
+                fixture.join("session.ses"),
+                serde_json::json!({
+                    "profile": {
+                        "duration": 1,
+                        "log_interval_ms": ms,
+                        "scale_mux_counts": true
+                    },
+                    "predefined_values": {
+                        "event_sets_per_pmu": {"core": 1, "l3": 1},
+                        "mux_intervals_per_pmu": {"core": mux, "l3": mux}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut opts = options(1);
+            opts.interval_sec = ms as f64 / 1000.0;
+            let report = read_reports_ms(&dir.0, &opts, ms, 1, &fixture_config()).unwrap();
+            assert_eq!(report.samples.len(), expected);
+        }
+        assert_eq!(minimum_fast_coverage_ms(10, 1), 750);
+        assert_eq!(minimum_fast_coverage_ms(100, 1), 750);
+        assert_eq!(minimum_fast_coverage_ms(250, 1), 500);
+        assert_eq!(minimum_fast_coverage_ms(250, 10), 7500);
+    }
+
+    #[test]
+    fn fast_capture_excludes_only_misaligned_final_common_row() {
+        let mut a: Vec<_> = (0..=28).map(|row| row * 100).collect();
+        let mut b = a.clone();
+        a.push(2921);
+        b.push(2933);
+        let a_report = core_report(&a);
+        let b_report = core_report(&b);
+        let a_rows = device_report(&a_report).unwrap().rows;
+        let b_rows = device_report(&b_report).unwrap().rows;
+        let (selected, tail_ms) = shared_intervals(&[&a_rows, &b_rows], 100, 3000).unwrap();
+        assert_eq!(selected, (1..=28).collect::<Vec<_>>());
+        assert_eq!(tail_ms, 133);
+        // Excessive skew inside the report remains a hard failure.
+        b[29] = 2955;
+        a.push(3000);
+        b.push(3000);
+        let a_report = core_report(&a);
+        let b_report = core_report(&b);
+        let a_rows = device_report(&a_report).unwrap().rows;
+        let b_rows = device_report(&b_report).unwrap().rows;
+        assert!(shared_intervals(&[&a_rows, &b_rows], 100, 3000).is_err());
+    }
+
+    #[test]
+    fn fast_capture_accepts_bounded_phase_skew_and_unmatched_trailing_rows() {
+        for (ms, skew) in [(20, 3), (200, 30)] {
+            let a: Vec<_> = (0..=20).map(|row| row * ms).collect();
+            // Gradually establish a device phase offset, while preserving
+            // individual row periods and aggregate span within tolerance.
+            let b: Vec<_> = (0..=20)
+                .map(|row| row * ms + (row * skew / 3).min(skew))
+                .collect();
+            let a_report = core_report(&a);
+            let b_report = core_report(&b);
+            let a_rows = device_report(&a_report).unwrap().rows;
+            let b_rows = device_report(&b_report).unwrap().rows;
+            let (selected, _) = shared_intervals(&[&a_rows, &b_rows], ms, 20 * ms).unwrap();
+            assert_eq!(selected, (1..=19).collect::<Vec<_>>());
+        }
+
+        let short: Vec<_> = (0..=28).map(|row| row * 120).collect();
+        let long: Vec<_> = (0..=30).map(|row| row * 120).collect();
+        let short_report = core_report(&short);
+        let long_report = core_report(&long);
+        let short_rows = device_report(&short_report).unwrap().rows;
+        let long_rows = device_report(&long_report).unwrap().rows;
+        let (selected, tail_ms) = shared_intervals(&[&short_rows, &long_rows], 120, 3600).unwrap();
+        assert_eq!(selected, (1..=28).collect::<Vec<_>>());
+        assert_eq!(tail_ms, 240);
     }
 
     #[test]

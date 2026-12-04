@@ -126,6 +126,30 @@ fn evidence_gate_blocks_insufficient_samples_and_idle_load() {
 }
 
 #[test]
+fn duration_evidence_gate_requires_count_and_measured_time() {
+    let mut input = active_base_input();
+    input.sample_count = 100;
+    for (period, required) in [(500, 5.0), (1000, 10.0)] {
+        let short = DiagnosticEngine::evaluate_with_duration(&input, required - 0.01, period);
+        assert!(!short.evidence_gate_passed);
+        assert!(short.findings.is_empty());
+        assert!(short.evidence_gate_reason.contains("100 samples"));
+        assert!(
+            DiagnosticEngine::evaluate_with_duration(&input, required, period).evidence_gate_passed
+        );
+        assert!(
+            !DiagnosticEngine::evaluate_with_duration(&input, f64::NAN, period)
+                .evidence_gate_passed
+        );
+    }
+    input.config.advisor.min_samples = 20;
+    assert!(!DiagnosticEngine::evaluate_with_duration(&input, 5.0, 500).evidence_gate_passed);
+    assert!(DiagnosticEngine::evaluate_with_duration(&input, 10.0, 500).evidence_gate_passed);
+    input.sample_count = 19;
+    assert!(!DiagnosticEngine::evaluate_with_duration(&input, 30.0, 500).evidence_gate_passed);
+}
+
+#[test]
 fn estimate_amdahl_gain_requires_valid_cpi_and_clamps_visibility_and_floor() {
     let zero = estimate_amdahl_gain(0.0, 0.0, 0.5, 0.5, StallKind::Flush, "zero actual");
     assert!(matches!(zero, EstGain::Qualitative { .. }));

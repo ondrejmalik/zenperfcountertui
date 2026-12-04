@@ -936,7 +936,7 @@ mod native {
                 config: Zen2Config::default(),
                 enabled_packs: Vec::new(),
                 no_pmu: true,
-                interval_sec: 1,
+                interval_ms: 1000,
                 target: TargetState::Attached {
                     pid: 7,
                     name: "fixture".into(),

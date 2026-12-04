@@ -6,6 +6,11 @@ pub mod uprof;
 use serde::{Deserialize, Serialize};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+/// Supported requested PMU sampling periods in milliseconds.
+pub const SAMPLING_INTERVALS_MS: &[u64] = &[
+    10, 16, 20, 25, 30, 40, 50, 60, 80, 100, 120, 125, 200, 240, 250, 500, 1000, 2000, 5000,
+];
+
 /// One raw PMU telemetry sample emitted by a `PmuBackend`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PmuSample {

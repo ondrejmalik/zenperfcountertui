@@ -15,7 +15,10 @@ use zen2top_platform::{
         packs::{pack_core_pmcs_for_family, MetricPack, PackPlan, PresetId},
     },
     headless::Win32EtwSummary,
-    pmu::contention::{EvictionPromptState, PmcContentionReport},
+    pmu::{
+        contention::{EvictionPromptState, PmcContentionReport},
+        SAMPLING_INTERVALS_MS,
+    },
 };
 
 use super::{
@@ -24,6 +27,15 @@ use super::{
 
 /// Default history capacity for Braille trend plots (matches HTML prototype `HISTORY_LEN = 220`).
 pub const HISTORY_CAPACITY: usize = 220;
+
+/// Requested or measured interval, expressed as duration and frequency.
+pub fn interval_label(ms: u64) -> String {
+    let hz = format!("{:.2}", 1000.0 / ms as f64);
+    format!(
+        "{ms}ms ({}Hz)",
+        hz.trim_end_matches('0').trim_end_matches('.')
+    )
+}
 
 /// Canonical 7-tab positions matching `docs/ARCHITECTURE_RULES.md` §6 and the HTML prototype.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +120,7 @@ pub enum ModalKind {
     ProcessPicker,
     PackPicker,
     Baseline,
+    IntervalPicker,
     Help,
     PmcContention,
     IfeoConfirm,
@@ -177,6 +190,8 @@ pub struct LiveSnapshot {
     /// `true` on OS-only ticks that hold the most recent valid PMU reading
     /// between completed AMDuProfPcm batches so the UI never flashes `Unavailable`.
     pub pmu_held: bool,
+    /// Persistent reason for unavailable hardware sampling, if initialization or polling failed.
+    pub pmu_unavailable_reason: Option<String>,
     pub eff_ghz: Option<f64>,
     pub avg_c0_pct: Option<f64>,
     pub core_counters: CoreCounters,
@@ -207,7 +222,7 @@ pub struct LiveSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCommand {
     SetPaused(bool),
-    SetInterval(u64),
+    SetInterval(u64), // milliseconds
     ApplyPacks {
         packs: Vec<MetricPack>,
         no_pmu: bool,
@@ -306,7 +321,7 @@ pub struct AppInit {
     pub config: Zen2Config,
     pub enabled_packs: Vec<MetricPack>,
     pub no_pmu: bool,
-    pub interval_sec: u64,
+    pub interval_ms: u64,
     pub target: TargetState,
     pub logical_cpus: Option<usize>,
     pub active_baseline: Option<BaselineSnapshot>,
@@ -317,12 +332,14 @@ pub struct AppInit {
 pub struct App {
     pub active_tab: Tab,
     pub open_modal: Option<ModalKind>,
+    pub interval_selection: usize,
+    interval_return_to_baseline: bool,
     /// Global CCX0/CCX1 + per-core SMT sibling strip visibility (default OFF per AG-06).
     pub ccx_open: bool,
     pub paused: bool,
     pub should_quit: bool,
     pub no_pmu: bool,
-    pub interval_sec: u64,
+    pub interval_ms: u64,
     pub config: Zen2Config,
     pub enabled_packs: Vec<MetricPack>,
     pub pack_plan: Option<PackPlan>,
@@ -382,11 +399,13 @@ impl App {
         Self {
             active_tab: Tab::Overview,
             open_modal: None,
+            interval_selection: 0,
+            interval_return_to_baseline: false,
             ccx_open: false,
             paused: false,
             should_quit: false,
             no_pmu: init.no_pmu,
-            interval_sec: init.interval_sec,
+            interval_ms: init.interval_ms,
             config: init.config,
             enabled_packs: init.enabled_packs,
             pack_plan,
@@ -517,15 +536,30 @@ impl App {
         }
     }
 
-    /// Cycles the sampling interval through 1s -> 2s -> 5s -> 1s.
-    pub fn cycle_interval(&mut self) -> WorkerCommand {
-        self.interval_sec = match self.interval_sec {
-            1 => 2,
-            2 => 5,
-            _ => 1,
-        };
-        self.set_status(format!("Sampling interval: {}s", self.interval_sec));
-        WorkerCommand::SetInterval(self.interval_sec)
+    pub fn open_interval_picker(&mut self) {
+        self.interval_return_to_baseline = self.open_modal == Some(ModalKind::Baseline);
+        self.interval_selection = SAMPLING_INTERVALS_MS
+            .iter()
+            .position(|&ms| ms == self.interval_ms)
+            .unwrap_or(0);
+        self.open_modal = Some(ModalKind::IntervalPicker);
+    }
+
+    pub fn close_interval_picker(&mut self) {
+        self.open_modal = self
+            .interval_return_to_baseline
+            .then_some(ModalKind::Baseline);
+        self.interval_return_to_baseline = false;
+    }
+
+    pub fn confirm_interval_picker(&mut self) -> WorkerCommand {
+        self.interval_ms = SAMPLING_INTERVALS_MS[self.interval_selection];
+        self.close_interval_picker();
+        self.set_status(format!(
+            "Requested sampling: {}",
+            interval_label(self.interval_ms)
+        ));
+        WorkerCommand::SetInterval(self.interval_ms)
     }
 
     /// Updates the detected CPUID family and refreshes the active Core PMC pack plan.
@@ -721,7 +755,7 @@ impl App {
                             &self.config,
                             active_packs,
                             l3_row.as_ref(),
-                            self.snapshot.l3_interval_sec.max(0.1),
+                            self.snapshot.l3_interval_sec,
                         );
                 }
                 self.set_status(summary);
@@ -903,6 +937,10 @@ impl App {
                 self.baseline_note_editing = false;
                 return cmds;
             }
+            KeyCode::Char('i') => {
+                self.open_interval_picker();
+                return cmds;
+            }
             KeyCode::Char('c') => {
                 self.ccx_open = !self.ccx_open;
                 return cmds;
@@ -1080,7 +1118,7 @@ impl App {
             return cmds;
         }
 
-        // 3. Top chrome line 2: click any of the 7 tabs, or right side to cycle interval.
+        // 3. Top chrome line 2: click any of the 7 tabs, or open the interval picker.
         if row == area.y + 1 {
             let rel_x = col.saturating_sub(area.x) as usize;
             let hi_count = self.advisor_high_count();
@@ -1106,10 +1144,14 @@ impl App {
                 }
                 cursor += len;
             }
-            // Right-side status click toggles CCX or cycles interval.
-            if rel_x + 12 >= usize::from(area.width) {
-                cmds.push(self.cycle_interval());
-                self.invalidate_for_sampling_commands(&cmds);
+            let interval_width = format!(
+                "req {}  #{} ",
+                interval_label(self.interval_ms),
+                self.snapshot.sample_count
+            )
+            .len();
+            if rel_x + interval_width >= usize::from(area.width) {
+                self.open_interval_picker();
                 return cmds;
             }
             return cmds;

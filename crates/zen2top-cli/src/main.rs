@@ -57,6 +57,10 @@ struct Cli {
     /// Sampling interval in seconds (1, 2, or 5).
     #[arg(long, value_parser = parse_interval)]
     interval: Option<u64>,
+    /// Exact sampling interval in milliseconds (10, 16, 20, 25, 30, 40, 50, 60, 80, 100, 120, 125, 200, 240, 250, 500, 1000, 2000, or 5000).
+    /// Default: 500 in the interactive UI, 1000 in headless mode. Short windows may be limited by PMU multiplexing.
+    #[arg(long, conflicts_with = "interval", value_parser = parse_interval_ms)]
+    interval_ms: Option<u64>,
     /// Compare the capture with a saved baseline.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -94,6 +98,30 @@ fn parse_interval(input: &str) -> anyhow::Result<u64> {
     let seconds = input.parse()?;
     anyhow::ensure!(matches!(seconds, 1 | 2 | 5), "expected 1, 2, or 5");
     Ok(seconds)
+}
+
+fn parse_interval_ms(input: &str) -> anyhow::Result<u64> {
+    let ms = input.parse()?;
+    anyhow::ensure!(
+        zen2top_platform::pmu::SAMPLING_INTERVALS_MS.contains(&ms),
+        "expected one of {:?} milliseconds",
+        zen2top_platform::pmu::SAMPLING_INTERVALS_MS
+    );
+    Ok(ms)
+}
+
+impl Cli {
+    fn interactive_interval_ms(&self) -> u64 {
+        self.interval_ms.unwrap_or_else(|| match self.interval {
+            None | Some(1) => 500,
+            Some(seconds) => seconds * 1000,
+        })
+    }
+
+    fn headless_interval_ms(&self) -> u64 {
+        self.interval_ms
+            .unwrap_or_else(|| self.interval.unwrap_or(1) * 1000)
+    }
 }
 
 fn parse_affinity(input: &str) -> anyhow::Result<u64> {

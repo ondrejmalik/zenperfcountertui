@@ -1338,7 +1338,7 @@ mod tests {
             config: Zen2Config::default(),
             enabled_packs: packs,
             no_pmu: false,
-            interval_sec: 1,
+            interval_ms: 1000,
             target: TargetState::Attached {
                 pid: 123,
                 name: "fixture.exe".into(),

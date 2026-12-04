@@ -69,7 +69,7 @@ use zen2top_platform::{
     pmu::{
         contention::{EvictionDecision, EvictionPromptState},
         uprof::UprofBackend,
-        PmuBackend, PmuCoordinator, PmuSample,
+        PmuBackend, PmuCoordinator, PmuSample, SAMPLING_INTERVALS_MS,
     },
 };
 
@@ -291,7 +291,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         cli.preset.as_deref(),
         cli.packs.as_ref().map(|selection| selection.0.as_slice()),
     )?;
-    let interval_sec = cli.interval.unwrap_or(1);
+    let interval_ms = cli.interactive_interval_ms();
     let active_baseline = cli
         .baseline
         .as_deref()
@@ -315,7 +315,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         config: config.clone(),
         enabled_packs: enabled_packs.clone(),
         no_pmu: cli.no_pmu,
-        interval_sec,
+        interval_ms,
         target: initial_target,
         logical_cpus: topology.logical_cpus,
         active_baseline: active_baseline.clone(),
@@ -338,7 +338,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             topology,
             enabled_packs,
             no_pmu: cli.no_pmu,
-            interval_sec,
+            interval_ms,
             baseline: active_baseline,
         },
         cmd_rx,
@@ -352,8 +352,13 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         while !app.should_quit {
             let mut dirty = false;
 
-            // Drain all available background snapshots non-blockingly.
-            while let Ok(ev) = event_rx.try_recv() {
+            // At high sample rates, process a bounded batch before polling input.
+            // Every received sample can still update history, without redrawing
+            // the entire terminal at 100 Hz.
+            for _ in 0..WORKER_CHANNEL_BOUND {
+                let Ok(ev) = event_rx.try_recv() else {
+                    break;
+                };
                 app.apply_worker_event(ev);
                 dirty = true;
             }
@@ -453,7 +458,7 @@ struct WorkerConfig {
     topology: DiscoveredTopology,
     enabled_packs: Vec<MetricPack>,
     no_pmu: bool,
-    interval_sec: u64,
+    interval_ms: u64,
     baseline: Option<BaselineSnapshot>,
 }
 
@@ -469,6 +474,7 @@ fn spawn_telemetry_worker(
 struct BaselineWindow {
     snapshot: Option<BaselineSnapshot>,
     last_end_ms: Option<u64>,
+    measured_ms: u64,
 }
 
 impl BaselineWindow {
@@ -483,6 +489,10 @@ impl BaselineWindow {
             "PMU interval overlaps or runs backwards"
         );
         anyhow::ensure!(sample.is_measured(), "invalid measurement");
+        let measured_ms = self
+            .measured_ms
+            .checked_add(end_ms - start_ms)
+            .context("measurement duration overflow")?;
         let next = if let Some(previous) = &self.snapshot {
             anyhow::ensure!(
                 previous.same_cpu_scope(sample)
@@ -500,7 +510,7 @@ impl BaselineWindow {
                 .sample_count
                 .checked_add(sample.sample_count)
                 .context("sample count overflow")?;
-            next.elapsed_sec += sample.elapsed_sec;
+            next.elapsed_sec = measured_ms as f64 / 1000.0;
             anyhow::ensure!(next.is_measured(), "cumulative PMU evidence is invalid");
             next
         } else {
@@ -508,6 +518,7 @@ impl BaselineWindow {
         };
         self.snapshot = Some(next);
         self.last_end_ms = Some(end_ms);
+        self.measured_ms = measured_ms;
         Ok(())
     }
 }
@@ -518,24 +529,30 @@ struct TimedBaseline {
     started: Instant,
     timeout: Duration,
     window: BaselineWindow,
+    remaining_sec: u64,
     note: String,
 }
 
 impl TimedBaseline {
-    fn new(seconds: u64, interval: u64, note: String) -> Self {
+    fn new(seconds: u64, interval_ms: u64, note: String) -> Self {
         // Live uProf runs last 2 * interval + 1 seconds, but partial rows can
         // leave only one complete interval per report. Allow one extra run for
         // the in-flight pre-request measurement, plus the backend's 10s report
         // grace and a sampling interval for delivery of each batch. This is a
         // wall-clock ceiling, not the amount of measured PMU time to save.
-        let runs = seconds.div_ceil(interval) + 1;
-        let run_budget = 2 * interval + 1 + 10 + interval;
+        // A live PCM run is at least a whole second. Keep the existing
+        // conservative wall budget for subsecond intervals rather than
+        // multiplying per-run report grace by 100 samples per second.
+        let interval_sec = interval_ms.div_ceil(1000);
+        let runs = seconds.div_ceil(interval_sec) + 1;
+        let run_budget = 3 * interval_sec + 11;
         Self {
             seconds,
             not_before_ms: epoch_ms(),
             started: Instant::now(),
             timeout: Duration::from_secs(runs * run_budget + 10),
             window: BaselineWindow::default(),
+            remaining_sec: seconds,
             note,
         }
     }
@@ -832,7 +849,7 @@ struct WorkerState {
     topology: DiscoveredTopology,
     enabled_packs: Vec<MetricPack>,
     no_pmu: bool,
-    interval_sec: u64,
+    interval_ms: u64,
     paused: bool,
     baseline: Option<BaselineSnapshot>,
     retained_target: Option<RetainedTarget>,
@@ -852,6 +869,7 @@ struct WorkerState {
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
     cached_pmu: Option<CachedPmuObservation>,
+    pmu_unavailable_reason: Option<String>,
     win32_cpu_interrupts: BTreeMap<u32, CpuInterruptAccum>,
     baseline_window: BaselineWindow,
     timed_baseline: Option<TimedBaseline>,
@@ -874,7 +892,7 @@ impl WorkerState {
             topology: cfg.topology,
             enabled_packs: cfg.enabled_packs,
             no_pmu: cfg.no_pmu,
-            interval_sec: cfg.interval_sec,
+            interval_ms: cfg.interval_ms,
             paused: false,
             baseline: cfg.baseline,
             retained_target: None,
@@ -894,6 +912,7 @@ impl WorkerState {
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
             cached_pmu: None,
+            pmu_unavailable_reason: None,
             win32_cpu_interrupts: BTreeMap::new(),
             baseline_window: BaselineWindow::default(),
             timed_baseline: None,
@@ -923,6 +942,7 @@ impl WorkerState {
     fn start_pmu_if_enabled(&mut self, _event_tx: &SyncSender<WorkerEvent>) {
         self.recovery_sample = None;
         self.cached_pmu = None;
+        self.pmu_unavailable_reason = None;
         if self.pmc_locked {
             self.pmc_generation += 1;
             if !self.no_pmu {
@@ -933,6 +953,7 @@ impl WorkerState {
         }
         if let Err(err) = self.stop_pmu() {
             let message = format!("PMC cleanup failed; restart refused: {err:#}");
+            self.pmu_unavailable_reason = Some(message.clone());
             if self.pmc_locked {
                 self.publish_pmc_recovery(false, message);
             } else {
@@ -973,17 +994,12 @@ impl WorkerState {
         let options = CsvSampleOptions {
             affinity_mask: None,
             base_mhz: self.config.base_mhz,
-            interval_sec: self.interval_sec as f64,
+            interval_sec: self.interval_ms as f64 / 1000.0,
             topology: ccx_topology,
         };
-        let backend_result = UprofBackend::new(uprof_exe, &plan, options, self.interval_sec)
-            .and_then(|backend| {
-                if self.interval_sec == 1 {
-                    backend.with_live_interval_ms(500)
-                } else {
-                    Ok(backend)
-                }
-            });
+        let backend_result =
+            UprofBackend::new(uprof_exe, &plan, options, (self.interval_ms / 1000).max(1))
+                .and_then(|backend| backend.with_live_interval_ms(self.interval_ms));
         match backend_result {
             Ok(backend) => {
                 let mut coordinator = PmuCoordinator::new(backend);
@@ -1002,11 +1018,13 @@ impl WorkerState {
     }
 
     fn pmc_start_failure(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.pmu_unavailable_reason = Some(message.clone());
         if self.pmc_locked {
             self.publish_pmc_recovery(false, message);
         } else {
             self.critical_events
-                .push_back(WorkerEvent::StatusNotice(message.into()));
+                .push_back(WorkerEvent::StatusNotice(message));
         }
     }
 
@@ -1026,6 +1044,7 @@ impl WorkerState {
         self.recovery_sample = None;
         self.cached_pmu = None;
         self.pmc_polling = false;
+        self.pmu_unavailable_reason = Some(format!("{context}: {err:#}"));
         if let Some(report) = extract_uprof_contention(&err) {
             self.pmc_locked = true;
             self.pmc_generation += 1;
@@ -1072,6 +1091,7 @@ impl WorkerState {
 
     fn record_pmc_recovery_sample(&mut self, sample: PmuSample, message: &str) {
         self.pmc_polling = true;
+        self.pmu_unavailable_reason = None;
         self.recovery_sample = Some(sample);
         self.publish_pmc_recovery(true, message);
     }
@@ -1202,7 +1222,7 @@ impl WorkerState {
             return;
         }
         self.cancel_timed_baseline("replaced by a new capture");
-        self.timed_baseline = Some(TimedBaseline::new(seconds, self.interval_sec, note));
+        self.timed_baseline = Some(TimedBaseline::new(seconds, self.interval_ms, note));
         self.critical_events
             .push_back(WorkerEvent::BaselineCaptureProgress(Some(seconds)));
         self.baseline_notice(format!("Capturing {seconds}s of measured PMU intervals."));
@@ -1233,7 +1253,7 @@ impl WorkerState {
         }
         let result = (|| -> anyhow::Result<BaselineSnapshot> {
             anyhow::ensure!(
-                !self.no_pmu && sample.interval_sec == self.interval_sec,
+                !self.no_pmu && interval_ms == self.interval_ms,
                 "PMU interval or plan changed"
             );
             let topology = self
@@ -1303,18 +1323,16 @@ impl WorkerState {
                 self.cancel_timed_baseline(&format!("measurement changed: {error:#}"));
                 return;
             }
-            let measured = capture
-                .window
-                .snapshot
-                .as_ref()
-                .map_or(0.0, |snapshot| snapshot.elapsed_sec);
-            let remaining = (capture.seconds as f64 - measured).max(0.0).ceil() as u64;
+            let remaining = (capture.seconds * 1000)
+                .saturating_sub(capture.window.measured_ms)
+                .div_ceil(1000);
             if remaining == 0 {
                 completed = capture.window.snapshot.take().map(|mut snapshot| {
                     snapshot.note = std::mem::take(&mut capture.note);
                     snapshot
                 });
-            } else {
+            } else if remaining != capture.remaining_sec {
+                capture.remaining_sec = remaining;
                 self.critical_events
                     .push_back(WorkerEvent::BaselineCaptureProgress(Some(remaining)));
             }
@@ -1794,6 +1812,7 @@ fn telemetry_worker_loop(
     sampler.begin(state.retained_target.as_ref());
     let mut interval_started = Instant::now();
     let mut last_wait_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_va_refresh: Option<Instant> = None;
     let mut pending_pmu: VecDeque<PmuSample> = VecDeque::new();
 
     loop {
@@ -1802,7 +1821,13 @@ fn telemetry_worker_loop(
         }
         state.check_timed_baseline_timeout(Instant::now());
         // Handle pending UI commands without blocking the worker for long.
-        match cmd_rx.recv_timeout(WORKER_POLL_SLICE) {
+        let target_interval = Duration::from_millis(state.interval_ms);
+        let poll_slice = if state.paused {
+            WORKER_POLL_SLICE
+        } else {
+            WORKER_POLL_SLICE.min(target_interval.saturating_sub(interval_started.elapsed()))
+        };
+        match cmd_rx.recv_timeout(poll_slice) {
             Ok(cmd) => {
                 let control_only = matches!(
                     &cmd,
@@ -1844,6 +1869,7 @@ fn telemetry_worker_loop(
                     sampler = LiveWin32Sampler::new(state.topology.clone());
                     sampler.begin(state.retained_target.as_ref());
                     interval_started = Instant::now();
+                    last_va_refresh = None;
                 }
                 continue;
             }
@@ -1877,6 +1903,7 @@ fn telemetry_worker_loop(
                     sampler = LiveWin32Sampler::new(state.topology.clone());
                     sampler.begin(state.retained_target.as_ref());
                     interval_started = Instant::now();
+                    last_va_refresh = None;
                     continue;
                 }
             }
@@ -1920,11 +1947,6 @@ fn telemetry_worker_loop(
             }
         }
 
-        let target_interval = if state.interval_sec == 1 {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_secs(state.interval_sec.max(1))
-        };
         if interval_started.elapsed() < target_interval {
             continue;
         }
@@ -1956,8 +1978,14 @@ fn telemetry_worker_loop(
 
         let sampled_os = sampler.sample_interval(state.retained_target.as_ref(), elapsed);
         if let Some(target) = state.retained_target.as_ref() {
-            if state.sample_count % 4 == 0 {
+            if last_va_refresh.is_none_or(|last| {
+                last.elapsed()
+                    >= target_interval
+                        .saturating_mul(4)
+                        .max(Duration::from_secs(2))
+            }) {
                 sampler.refresh_va_map(target);
+                last_va_refresh = Some(Instant::now());
             }
         }
         let win32_result = sampler.take_interval_result();
@@ -1965,9 +1993,12 @@ fn telemetry_worker_loop(
         if let Some(sample) = state.recovery_sample.take() {
             pending_pmu.push_front(sample);
         }
-        // Pace queued batch samples at 1 per tick (2 Hz at 500ms) for smooth continuous
-        // live motion; drain any excess backlog beyond 4 samples so display stays real-time.
-        while pending_pmu.len() > 4 {
+        // A fast PCM report can contain up to two seconds of subsecond samples.
+        // Pace those at the requested interval instead of discarding almost the
+        // whole batch from history. Bound backlog by time, retaining the existing
+        // four-sample allowance at slower rates.
+        let pending_limit = 2000_u64.div_ceil(state.interval_ms).max(4) as usize;
+        while pending_pmu.len() > pending_limit {
             if let Some(sample) = pending_pmu.pop_front() {
                 state.observe_baseline_sample(&sample, win32_result.affinity_mask);
             }
@@ -2041,9 +2072,11 @@ fn handle_worker_command(
             state.reset_thread_sampling();
         }
         WorkerCommand::SetInterval(interval) => {
-            if matches!(interval, 1 | 2 | 5) {
+            if SAMPLING_INTERVALS_MS.contains(&interval) {
                 state.reset_baseline_window("sampling interval changed");
-                state.interval_sec = interval;
+                state.sample_count = 0;
+                state.elapsed_sec = 0.0;
+                state.interval_ms = interval;
                 state.start_pmu_if_enabled(event_tx);
             }
         }
@@ -2131,7 +2164,7 @@ fn handle_worker_command(
                                 &state.config,
                                 active_packs,
                                 l3_row.as_ref(),
-                                cached.l3_interval_sec.max(0.1),
+                                cached.l3_interval_sec,
                             );
                         }
                         state.critical_events.push_back(WorkerEvent::Calibrated {
@@ -2307,6 +2340,7 @@ fn build_live_snapshot(
         sample_count: state.sample_count,
         elapsed_sec: state.elapsed_sec,
         pmu_held,
+        pmu_unavailable_reason: state.pmu_unavailable_reason.clone(),
         avg_c0_pct: win32.avg_c0_override_pct,
         win32_etw: win32.win32_etw,
         observed_affinity_mask: win32.affinity_mask,
@@ -2349,7 +2383,7 @@ fn build_live_snapshot(
     }
 
     if let (Some(sample), Some(topo)) = (pmu, state.topology.ccx_topology.as_ref()) {
-        let interval_sec = sample.effective_interval_sec().max(0.1);
+        let interval_sec = sample.effective_interval_sec();
         let opts = CsvSampleOptions {
             affinity_mask: win32.affinity_mask,
             base_mhz: state.config.base_mhz,
@@ -2584,7 +2618,7 @@ fn build_live_snapshot(
                     &state.config,
                     &current.enabled_packs,
                     cum_l3.as_ref(),
-                    current.elapsed_sec.max(0.1),
+                    current.elapsed_sec,
                 ))
             } else {
                 None
@@ -2669,7 +2703,14 @@ fn build_live_snapshot(
 
     diag_input.available_metrics.sort();
     diag_input.available_metrics.dedup();
-    snap.advisor = DiagnosticEngine::evaluate(&diag_input);
+    let measured_sec = if state.no_pmu {
+        state
+            .elapsed_sec
+            .min(state.sample_count as f64 * state.interval_ms as f64 / 1000.0)
+    } else {
+        snap.pmu_elapsed_sec
+    };
+    snap.advisor = DiagnosticEngine::evaluate_with_duration(&diag_input, measured_sec, 500);
     snap
 }
 
@@ -2695,7 +2736,7 @@ mod tests {
             config: Zen2Config::default(),
             enabled_packs: PresetId::Full.packs().to_vec(),
             no_pmu: false,
-            interval_sec: 1,
+            interval_ms: 1000,
             target: TargetState::SystemWide,
             logical_cpus: Some(12),
             active_baseline: None,
@@ -2755,7 +2796,7 @@ mod tests {
         assert!(lines[1].contains("5 Advisor(1)"));
         assert!(lines[1].contains("7 Profiler"));
         assert!(lines[1].contains("All 12T"));
-        assert!(lines[1].contains("1s"));
+        assert!(lines[1].contains("req 1000ms (1Hz)"));
         assert!(lines[1].contains("#42"));
 
         // Bottom chrome (last line): <= 7 primary items + context hint
@@ -3019,7 +3060,7 @@ mod tests {
                 topology: DiscoveredTopology::default(),
                 enabled_packs: PresetId::Balanced.packs().to_vec(),
                 no_pmu: true,
-                interval_sec: 1,
+                interval_ms: 1000,
                 baseline: None,
             },
             cmd_rx,
@@ -3044,15 +3085,84 @@ mod tests {
             topology: DiscoveredTopology::default(),
             enabled_packs: PresetId::Balanced.packs().to_vec(),
             no_pmu: true,
-            interval_sec: 1,
+            interval_ms: 1000,
             baseline: None,
         })
+    }
+
+    #[test]
+    fn sampling_picker_selects_every_supported_interval_and_resets_observations() {
+        let mut app = make_test_app();
+        app.interval_ms = 5000;
+        app.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(app.open_modal, Some(ModalKind::Baseline));
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut worker = make_test_worker();
+
+        for (index, &interval) in SAMPLING_INTERVALS_MS.iter().enumerate() {
+            app.snapshot.sample_count = 42;
+            worker.sample_count = 42;
+            assert!(app.handle_key(key(KeyCode::Char('i'))).is_empty());
+            assert_eq!(app.open_modal, Some(ModalKind::IntervalPicker));
+            assert!(app.handle_key(key(KeyCode::Home)).is_empty());
+            for _ in 0..index {
+                assert!(app.handle_key(key(KeyCode::Down)).is_empty());
+            }
+            assert_eq!(app.snapshot.sample_count, 42);
+            let cmds = app.handle_key(key(KeyCode::Enter));
+            assert_eq!(cmds, vec![WorkerCommand::SetInterval(interval)]);
+            assert_eq!(app.open_modal, Some(ModalKind::Baseline));
+            assert_eq!(app.interval_ms, interval);
+            assert_eq!(app.snapshot.sample_count, 0);
+            assert!(handle_worker_command(
+                WorkerCommand::SetInterval(interval),
+                &mut worker,
+                &tx,
+            ));
+            assert_eq!(worker.interval_ms, interval);
+            assert_eq!(worker.sample_count, 0);
+            app.apply_worker_event(WorkerEvent::SamplingChanged);
+        }
+        assert!(app.handle_key(key(KeyCode::Char('i'))).is_empty());
+        assert!(app.handle_key(key(KeyCode::End)).is_empty());
+        let last = render_lines(&app, 80, 12).join("\n");
+        assert!(last.contains("> [x] 5000ms (0.2Hz)"));
+        assert!(app.handle_key(key(KeyCode::Home)).is_empty());
+        let first = render_lines(&app, 80, 12).join("\n");
+        assert!(first.contains("> [ ] 10ms (100Hz)"));
+        assert!(app.handle_key(key(KeyCode::Up)).is_empty());
+        assert_eq!(app.interval_selection, 0);
+        assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(app.open_modal, Some(ModalKind::Baseline));
+        assert_eq!(app.interval_ms, 5000);
+        assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
+        assert!(app.handle_key(key(KeyCode::Char('i'))).is_empty());
+        assert_eq!(app.open_modal, Some(ModalKind::IntervalPicker));
+        assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
+        assert_eq!(app.open_modal, None);
+        let click = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 119,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(app
+            .handle_mouse(click, ratatui::layout::Rect::new(0, 0, 120, 24))
+            .is_empty());
+        assert_eq!(app.open_modal, Some(ModalKind::IntervalPicker));
+        assert!(app.handle_key(key(KeyCode::Home)).is_empty());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![WorkerCommand::SetInterval(10)]
+        );
+        assert_eq!(app.open_modal, None);
+        assert_eq!(app::interval_label(30), "30ms (33.33Hz)");
     }
 
     fn baseline_fixture_worker(interval: u64) -> WorkerState {
         let mut state = make_test_worker();
         state.no_pmu = false;
-        state.interval_sec = interval;
+        state.interval_ms = interval * 1000;
         state.topology.ccx_topology = Some(
             zen2top_platform::core::csv_parser::CcxTopology::from_cpu_ccx_pairs(&[
                 (0, 0),
@@ -3081,6 +3191,78 @@ mod tests {
                 "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,100,10,200,20\n1,900,90,900,90".into()
             }),
         }
+    }
+
+    #[test]
+    fn fast_advisor_uses_measured_duration_not_tick_count() {
+        let mut state = make_test_worker();
+        state.no_pmu = true;
+        state.interval_ms = 10;
+        let win32 = zen2top_platform::live::LiveWin32Result {
+            avg_c0_override_pct: Some(75.0),
+            ..Default::default()
+        };
+        state.sample_count = 100;
+        state.elapsed_sec = 1.0;
+        let short = build_live_snapshot(&mut state, win32.clone(), None, false);
+        assert_eq!(short.sample_count, 100);
+        assert!(!short.advisor.evidence_gate_passed);
+        assert!(short.advisor.evidence_gate_reason.contains("1.000/5.000 s"));
+        state.sample_count = 500;
+        state.elapsed_sec = 5.0;
+        let ready = build_live_snapshot(&mut state, win32, None, false);
+        assert_eq!(ready.sample_count, 500);
+        assert!(ready.advisor.evidence_gate_passed);
+
+        let mut state = baseline_fixture_worker(1);
+        state.interval_ms = 10;
+        state.sample_count = 1000;
+        state.elapsed_sec = 10.0;
+        for i in 1..=100 {
+            let mut sample = baseline_fixture_sample(i * 10, 1, true);
+            sample.interval_ms = Some(10);
+            state.observe_baseline_sample(&sample, Some(3));
+        }
+        let short = build_live_snapshot(
+            &mut state,
+            zen2top_platform::live::LiveWin32Result {
+                affinity_mask: Some(3),
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+        assert_eq!(short.pmu_sample_count, 100);
+        assert_eq!(short.pmu_elapsed_sec, 1.0);
+        assert!(!short.advisor.evidence_gate_passed);
+        assert!(short.advisor.evidence_gate_reason.contains("1.000/5.000 s"));
+    }
+
+    #[test]
+    fn subsecond_samples_use_actual_duration_and_do_not_repeat_held_observations() {
+        let mut state = baseline_fixture_worker(1);
+        state.interval_ms = 10;
+        let mut sample = baseline_fixture_sample(10, 1, true);
+        sample.interval_ms = Some(10);
+        state.observe_baseline_sample(&sample, Some(3));
+        let baseline = state.baseline_window.snapshot.as_ref().unwrap();
+        assert_eq!(baseline.elapsed_sec, 0.01);
+        assert_eq!(baseline.counters.inst, 300);
+        let win32 = zen2top_platform::live::LiveWin32Result {
+            affinity_mask: Some(3),
+            ..Default::default()
+        };
+        let snap = build_live_snapshot(&mut state, win32.clone(), Some(sample), false);
+        assert_eq!(snap.l3_interval_sec, 0.01);
+        assert!(snap.core_metrics.throughput.inst_per_sec_valid);
+        assert_eq!(snap.core_metrics.throughput.inst_per_sec, 30_000.0);
+        let mut app = make_test_app();
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap)));
+        let previous = app.history.inst_per_sec.len();
+        let held = build_live_snapshot(&mut state, win32, None, true);
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(held)));
+        assert_eq!(app.history.inst_per_sec.len(), previous);
+        assert_eq!(app.snapshot.l3_interval_sec, 0.01);
     }
 
     struct BaselineTestDirectory(PathBuf);
@@ -3150,7 +3332,7 @@ mod tests {
         let partial_ccx = state.baseline_window.snapshot.as_ref().unwrap();
         assert_eq!(partial_ccx.counters.cpu_ids, BTreeSet::from([0]));
         assert!(!partial_ccx.counters.has("l3_access"));
-        state.timed_baseline = Some(TimedBaseline::new(15, 1, String::new()));
+        state.timed_baseline = Some(TimedBaseline::new(15, 1000, String::new()));
         // The requested CPU 2 is missing from this CSV.
         state.observe_baseline_sample(&baseline_fixture_sample(2000, 1, true), None);
         assert!(state.baseline_window.snapshot.is_none());
@@ -3168,7 +3350,7 @@ mod tests {
             let mut state = baseline_fixture_worker(5);
             state.baseline_directory = directory.0.clone();
             state.observe_baseline_sample(&baseline_fixture_sample(5000, 5, true), Some(3));
-            let mut timed = TimedBaseline::new(duration, 5, "timed fixture note".into());
+            let mut timed = TimedBaseline::new(duration, 5000, "timed fixture note".into());
             timed.not_before_ms = 10_000;
             state.timed_baseline = Some(timed);
             state.observe_baseline_sample(&baseline_fixture_sample(10_000, 5, true), Some(3));
@@ -3226,7 +3408,7 @@ mod tests {
             let directory = BaselineTestDirectory::new();
             let mut state = baseline_fixture_worker(2);
             state.baseline_directory = directory.0.clone();
-            let mut capture = TimedBaseline::new(duration, 2, String::new());
+            let mut capture = TimedBaseline::new(duration, 2000, String::new());
             capture.not_before_ms = 10_000;
             let started = capture.started;
             let not_before = capture.not_before_ms;
@@ -3273,7 +3455,7 @@ mod tests {
     #[test]
     fn baseline_timed_capture_without_reports_expires_at_bounded_deadline() {
         let mut state = baseline_fixture_worker(2);
-        let capture = TimedBaseline::new(30, 2, String::new());
+        let capture = TimedBaseline::new(30, 2000, String::new());
         let deadline = capture.started + capture.timeout;
         state.timed_baseline = Some(capture);
         state.check_timed_baseline_timeout(deadline - Duration::from_millis(1));
@@ -3323,7 +3505,7 @@ mod tests {
         assert_eq!(state.baseline, previous);
         handle_worker_command(WorkerCommand::LoadBaseline(path.clone()), &mut state, &tx);
         assert_eq!(state.baseline.as_ref().unwrap(), &pinned);
-        state.timed_baseline = Some(TimedBaseline::new(30, 1, String::new()));
+        state.timed_baseline = Some(TimedBaseline::new(30, 1000, String::new()));
         handle_worker_command(WorkerCommand::SetPaused(true), &mut state, &tx);
         assert!(state.timed_baseline.is_none());
         assert!(state.baseline_window.snapshot.is_none());
@@ -3791,7 +3973,7 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
             config: Zen2Config::default(),
             enabled_packs: PresetId::Balanced.packs().to_vec(),
             no_pmu: false,
-            interval_sec: 1,
+            interval_ms: 1000,
             target: TargetState::SystemWide,
             logical_cpus: Some(2),
             active_baseline: None,

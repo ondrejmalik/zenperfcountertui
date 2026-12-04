@@ -454,9 +454,33 @@ impl DiagnosticEngine {
         Self::evaluate_with_rules(input, DEFAULT_RULES)
     }
 
+    /// Apply the historical sampling cadence as a minimum measured evidence
+    /// duration, independently of the actual number of observations.
+    pub fn evaluate_with_duration(
+        input: &DiagnosticInput,
+        measured_sec: f64,
+        reference_interval_ms: u64,
+    ) -> DiagnosticReport {
+        const DEFAULT_RULES: &[RuleEvaluator] =
+            &[pmu_rules::evaluate, win32_rules::evaluate_win32_rules];
+        Self::evaluate_inner(
+            input,
+            DEFAULT_RULES,
+            Some((measured_sec, reference_interval_ms)),
+        )
+    }
+
     pub fn evaluate_with_rules(
         input: &DiagnosticInput,
         rules: &[RuleEvaluator],
+    ) -> DiagnosticReport {
+        Self::evaluate_inner(input, rules, None)
+    }
+
+    fn evaluate_inner(
+        input: &DiagnosticInput,
+        rules: &[RuleEvaluator],
+        duration_gate: Option<(f64, u64)>,
     ) -> DiagnosticReport {
         let inactive_rules = compute_inactive_rules(input);
         let min_samples = input.config.advisor.min_samples.max(10);
@@ -480,6 +504,24 @@ impl DiagnosticEngine {
                 inactive_rules,
                 ..DiagnosticReport::default()
             };
+        }
+        if let Some((measured_sec, reference_interval_ms)) = duration_gate {
+            let required_sec = min_samples as f64 * reference_interval_ms as f64 / 1000.0;
+            if !measured_sec.is_finite() || measured_sec < required_sec {
+                let reason = format!(
+                    "Collecting baseline evidence ({measured_sec:.3}/{required_sec:.3} s measured, {} samples); capture a longer active window.",
+                    input.sample_count
+                );
+                return DiagnosticReport {
+                    evidence_gate_reason: reason.clone(),
+                    verdict_id: "insufficient_data".into(),
+                    verdict_label: "Insufficient Data".into(),
+                    proof: append_retiring_status(reason.clone(), input),
+                    winning_stall_line: reason,
+                    inactive_rules,
+                    ..DiagnosticReport::default()
+                };
+            }
         }
         let (min_c0, min_inst) = (
             input.config.advisor.min_avg_c0_pct.max(10.0),

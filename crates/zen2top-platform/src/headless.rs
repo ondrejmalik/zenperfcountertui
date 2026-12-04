@@ -161,7 +161,10 @@ pub struct CaptureMeta {
     pub enabled_packs: Vec<MetricPack>,
     pub core_pmc_slots: u8,
     pub mux_groups: u8,
+    /// Legacy whole-second interval (nominal 1 for subsecond sampling).
     pub interval_sec: u64,
+    /// Exact requested sampling interval in milliseconds.
+    pub interval_ms: u64,
     pub elapsed_sec: f64,
     pub sample_count: u64,
     pub evidence_gate_passed: bool,
@@ -195,6 +198,7 @@ pub struct CaptureRequest {
     pub preset: String,
     pub packs: Option<Vec<MetricPack>>,
     pub interval_sec: Option<u64>,
+    pub interval_ms: Option<u64>,
     pub duration_sec: u64,
     pub no_pmu: bool,
     pub target_pid: Option<u32>,
@@ -218,6 +222,25 @@ pub struct CaptureRequest {
     pub avg_c0_override_pct: Option<f64>,
     pub allocator_obs: Option<AllocatorObservation>,
     pub profiler_samples: Vec<RawProfilerSample>,
+}
+
+impl CaptureRequest {
+    fn effective_interval_ms(&self) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.interval_ms.is_none() || self.interval_sec.is_none(),
+            "--interval-ms conflicts with --interval"
+        );
+        if let Some(ms) = self.interval_ms {
+            anyhow::ensure!(
+                SAMPLING_INTERVALS_MS.contains(&ms),
+                "bad --interval-ms {ms}"
+            );
+            return Ok(ms);
+        }
+        let seconds = self.interval_sec.unwrap_or(1);
+        anyhow::ensure!(matches!(seconds, 1 | 2 | 5), "bad --interval {seconds}");
+        Ok(seconds * 1000)
+    }
 }
 
 #[derive(Default)]
@@ -261,11 +284,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
     syms: Option<&dyn SymbolResolver>,
 ) -> CaptureResult {
     use HeadlessExitCode::*;
-    let interval_sec = req.interval_sec.unwrap_or(1);
-    anyhow::ensure!(
-        matches!(interval_sec, 1 | 2 | 5),
-        "bad --interval {interval_sec}"
-    );
+    let interval_ms = req.effective_interval_ms()?;
     let packs = req.config.resolve_default_packs(
         (!req.preset.is_empty()).then_some(req.preset.as_str()),
         req.packs.as_deref(),
@@ -298,8 +317,12 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         let (exit_code, r) = EvictionPromptState::new(c.clone()).resolve_headless();
         (code, abort_reason, pmc_contention) = (exit_code, Some("pmc_contention"), Some(r));
     } else if req.no_pmu {
+        let duration_ms = req
+            .duration_sec
+            .checked_mul(1000)
+            .context("capture duration overflows milliseconds")?;
         anyhow::ensure!(
-            req.win32_sample_count <= req.duration_sec / interval_sec,
+            req.win32_sample_count <= duration_ms / interval_ms,
             "OS sample window exceeds requested capture duration"
         );
         let n = req.win32_sample_count;
@@ -307,9 +330,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         anyhow::ensure!(
             n == 0
                 || window_ms.is_some_and(|(start, end)| {
-                    end.checked_sub(start)
-                        == n.checked_mul(interval_sec)
-                            .and_then(|s| s.checked_mul(1000))
+                    end.checked_sub(start) == n.checked_mul(interval_ms)
                 }),
             "OS sample count requires matching observed timestamp window"
         );
@@ -326,7 +347,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             s.avg_c0_pct = c0;
             s.available_metrics.push("avg_c0_pct".into());
         }
-        let elapsed_sec = n as f64 * interval_sec as f64;
+        let elapsed_sec = (n * interval_ms) as f64 / 1000.0;
         window = CaptureWindow {
             summary: s,
             sample_count: n,
@@ -365,7 +386,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         window_ms,
     } = window;
     let win32 = &req.win32_etw;
-    let os_window_aligned = os_window_matches(req, interval_sec, window_ms, elapsed_sec)
+    let os_window_aligned = os_window_matches(req, interval_ms, window_ms, elapsed_sec)
         && (req.no_pmu || summary.measurement_elapsed_sec == elapsed_sec);
     let timestamp_utc = req.timestamp_utc.clone();
     let baseline_diff = (abort_reason.is_none()
@@ -549,7 +570,12 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         map_pmu_diagnostics(&mut d, &r, counters);
         d.available_metrics.sort();
         d.available_metrics.dedup();
-        DiagnosticEngine::evaluate(&d)
+        let measured_sec = if req.no_pmu {
+            elapsed_sec
+        } else {
+            summary.measurement_elapsed_sec
+        };
+        DiagnosticEngine::evaluate_with_duration(&d, measured_sec, 1000)
     };
     let baseline_status = req.baseline.as_ref().map(|_| {
         if baseline_diff
@@ -581,7 +607,8 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         enabled_packs: plan.effective_packs.clone(),
         core_pmc_slots: plan.core_slots,
         mux_groups: plan.mux_groups,
-        interval_sec,
+        interval_sec: (interval_ms / 1000).max(1),
+        interval_ms,
         elapsed_sec,
         sample_count,
         evidence_gate_passed: pass,
@@ -794,7 +821,7 @@ fn selected_cpu_ids(req: &CaptureRequest) -> Option<BTreeSet<usize>> {
 
 fn os_window_matches(
     req: &CaptureRequest,
-    interval_sec: u64,
+    interval_ms: u64,
     window_ms: Option<(u64, u64)>,
     elapsed_sec: f64,
 ) -> bool {
@@ -803,8 +830,8 @@ fn os_window_matches(
         && window_ms == req.win32_window_ms
         && req
             .win32_sample_count
-            .checked_mul(interval_sec)
-            .is_some_and(|seconds| seconds as f64 == elapsed_sec)
+            .checked_mul(interval_ms)
+            .is_some_and(|ms| ms as f64 / 1000.0 == elapsed_sec)
 }
 
 fn valid_os_topology(req: &CaptureRequest) -> bool {
@@ -920,8 +947,7 @@ fn collect_pmu<B: PmuBackend>(
         "invalid or empty requested CPU coverage"
     );
     let all_ids: BTreeSet<_> = topology.cpu_ids().collect();
-    let interval_sec = req.interval_sec.unwrap_or(1);
-    let interval_ms = interval_sec * 1000;
+    let interval_ms = req.effective_interval_ms()?;
     let duration_ms = req
         .duration_sec
         .checked_mul(1000)
@@ -929,7 +955,7 @@ fn collect_pmu<B: PmuBackend>(
     let mut core_rows: BTreeMap<usize, CoreCsvRow> = BTreeMap::new();
     let mut l3_rows: BTreeMap<usize, CcxL3Row> = BTreeMap::new();
     let mut l3_complete = true;
-    let (mut elapsed_ms, mut measured, mut sample_count) = (0u64, 0u64, 0u64);
+    let (mut elapsed_ms, mut measured_ms, mut sample_count) = (0u64, 0u64, 0u64);
     let mut window_start = None;
     let mut last_timestamp = None;
     let mut options = CsvSampleOptions {
@@ -944,8 +970,9 @@ fn collect_pmu<B: PmuBackend>(
                 break;
             };
             anyhow::ensure!(
-                sample.interval_sec == interval_sec,
-                "PMU sample interval differs from requested interval"
+                sample.effective_interval_ms() == interval_ms,
+                "PMU sample interval differs from requested interval: {} ms observed, {interval_ms} ms requested",
+                sample.effective_interval_ms()
             );
             let start = sample
                 .timestamp_ms
@@ -965,7 +992,7 @@ fn collect_pmu<B: PmuBackend>(
             }
             last_timestamp = Some(sample.timestamp_ms);
             elapsed_ms = span;
-            options.interval_sec = sample.interval_sec as f64;
+            options.interval_sec = sample.effective_interval_sec();
             let Some(csv) = &sample.raw_csv_core else {
                 continue;
             };
@@ -1019,12 +1046,12 @@ fn collect_pmu<B: PmuBackend>(
                     }
                 });
             }
-            measured += sample.interval_sec;
+            measured_ms += interval_ms;
             sample_count += 1;
         }
         Ok(())
     })?;
-    let measured = measured as f64;
+    let measured = measured_ms as f64 / 1000.0;
     let base_mhz = req.config.base_mhz;
     let mut per_cpu: Vec<_> = core_rows.into_values().collect();
     for row in &mut per_cpu {
@@ -1196,7 +1223,7 @@ fn collect_pmu<B: PmuBackend>(
     let window_ms = window_start.zip(last_timestamp);
     let elapsed_sec = elapsed_ms as f64 / 1000.0;
     let os_aligned =
-        measured == elapsed_sec && os_window_matches(req, interval_sec, window_ms, elapsed_sec);
+        measured_ms == elapsed_ms && os_window_matches(req, interval_ms, window_ms, elapsed_sec);
     let (cpu_topology, complete_topology) = complete_cpu_topology(req, &core.per_cpu, os_aligned);
     let ccx_latency = parsed_l3
         .per_ccx

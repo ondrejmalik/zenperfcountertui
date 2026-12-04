@@ -332,14 +332,20 @@ fn render_top_line_2(frame: &mut Frame, area: Rect, app: &App) {
     let right = if area.width >= 102 {
         vec![Span::styled(
             format!(
-                "{thread_count} │ {}  {}s  #{} ",
-                app.cpu_label, app.interval_sec, app.snapshot.sample_count
+                "{thread_count} │ {}  req {}  #{} ",
+                app.cpu_label,
+                super::app::interval_label(app.interval_ms),
+                app.snapshot.sample_count
             ),
             Theme::dim().bg(Theme::BG_ELEV),
         )]
     } else {
         vec![Span::styled(
-            format!("{}s  #{} ", app.interval_sec, app.snapshot.sample_count),
+            format!(
+                "req {}  #{} ",
+                super::app::interval_label(app.interval_ms),
+                app.snapshot.sample_count
+            ),
             Theme::dim().bg(Theme::BG_ELEV),
         )]
     };

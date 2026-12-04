@@ -155,3 +155,24 @@ fn early_exit_after_valid_os_sample_returns_ok_with_exited_early_flag() {
     assert_eq!(report["target"]["exited_early"], true);
     assert_eq!(report["meta"]["sample_count"], 1);
 }
+
+#[test]
+fn subsecond_headless_json_reports_requested_interval_and_actual_elapsed() {
+    let request = CaptureRequest {
+        no_pmu: true,
+        duration_sec: 1,
+        interval_ms: Some(10),
+        win32_sample_count: 30,
+        win32_window_ms: Some((1_000, 1_300)),
+        ..Default::default()
+    };
+    let mut output = Vec::new();
+    let code = write_capture(&request, None, None, &mut output, None, 0.34).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(code.as_i32(), 0);
+    assert_eq!(report["meta"]["interval_ms"], 10);
+    assert_eq!(report["meta"]["interval_sec"], 1);
+    assert_eq!(report["meta"]["elapsed_sec"], 0.34);
+    assert_eq!(report["meta"]["sample_count"], 30);
+    assert_eq!(report["summary"]["measurement_elapsed_sec"], 0.0);
+}

@@ -27,7 +27,7 @@ use crate::{
             is_critical_os_process, EvictionDecision, EvictionPromptState, PmcContentionReport,
             PmcOccupantKind,
         },
-        PmuBackend, PmuCoordinator, PmuSample,
+        PmuBackend, PmuCoordinator, PmuSample, SAMPLING_INTERVALS_MS,
     },
 };
 
@@ -824,10 +824,27 @@ pub fn run_live_no_pmu_loop(
         matches!(interval_sec, 1 | 2 | 5),
         "bad --interval {interval_sec}"
     );
+    run_live_no_pmu_loop_ms(sampler, target, duration_sec, interval_sec * 1000)
+}
+
+/// Millisecond variant of the live OS capture loop.
+pub fn run_live_no_pmu_loop_ms(
+    sampler: &mut LiveWin32Sampler,
+    target: Option<&RetainedTarget>,
+    duration_sec: u64,
+    interval_ms: u64,
+) -> Result<NoPmuLoopOutcome> {
+    ensure!(
+        SAMPLING_INTERVALS_MS.contains(&interval_ms),
+        "bad --interval-ms {interval_ms}"
+    );
+    let duration_ms = duration_sec
+        .checked_mul(1000)
+        .context("capture duration overflows milliseconds")?;
     let start_epoch_ms = current_epoch_ms()?;
     let started = Instant::now();
     let total_duration = Duration::from_secs(duration_sec);
-    let max_intervals = duration_sec / interval_sec;
+    let max_intervals = duration_ms / interval_ms;
 
     sampler.begin(target);
 
@@ -835,9 +852,9 @@ pub fn run_live_no_pmu_loop(
     let mut target_missing_or_exited = false;
     let mut target_exited_early = false;
 
+    let mut last_tick = started;
     for idx in 0..max_intervals {
-        let interval_started = Instant::now();
-        let target_deadline = Duration::from_secs((idx + 1) * interval_sec);
+        let target_deadline = Duration::from_millis((idx + 1) * interval_ms);
         let wait_time = target_deadline.saturating_sub(started.elapsed());
         if !wait_time.is_zero() {
             let exited = wait_or_sleep(target, wait_time)?;
@@ -860,7 +877,14 @@ pub fn run_live_no_pmu_loop(
             }
         }
 
-        if sampler.sample_interval(target, interval_started.elapsed()) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(last_tick);
+        // A missed deadline must not generate a burst of synthetic OS samples.
+        if elapsed < Duration::from_millis(interval_ms) && wait_time.is_zero() {
+            continue;
+        }
+        last_tick = now;
+        if sampler.sample_interval(target, elapsed) {
             completed += 1;
             if completed == 1 {
                 if let Some(t) = target {
@@ -889,9 +913,7 @@ pub fn run_live_no_pmu_loop(
 
     let window_ms = (completed > 0)
         .then(|| {
-            let span_ms = completed
-                .checked_mul(interval_sec)
-                .and_then(|s| s.checked_mul(1000))?;
+            let span_ms = completed.checked_mul(interval_ms)?;
             Some((start_epoch_ms, start_epoch_ms.checked_add(span_ms)?))
         })
         .flatten();
@@ -1074,9 +1096,9 @@ pub enum LivePmuLoopOutcome {
 /// early target exit before vs. after valid samples.
 pub fn collect_live_pmu_session<B: PmuBackend, M: TargetMonitor>(
     coordinator: &mut PmuCoordinator<B>,
-    mut sampler: Option<&mut LiveWin32Sampler>,
+    sampler: Option<&mut LiveWin32Sampler>,
     target_handle: Option<&RetainedTarget>,
-    mut monitor: Option<&mut M>,
+    monitor: Option<&mut M>,
     duration_sec: u64,
     interval_sec: u64,
     policy: PollPolicy,
@@ -1085,7 +1107,35 @@ pub fn collect_live_pmu_session<B: PmuBackend, M: TargetMonitor>(
         matches!(interval_sec, 1 | 2 | 5),
         "bad --interval {interval_sec}"
     );
-    let interval_ms = interval_sec * 1000;
+    collect_live_pmu_session_ms(
+        coordinator,
+        sampler,
+        target_handle,
+        monitor,
+        duration_sec,
+        interval_sec * 1000,
+        policy,
+    )
+}
+
+/// Millisecond variant of the live PMU capture loop.
+pub fn collect_live_pmu_session_ms<B: PmuBackend, M: TargetMonitor>(
+    coordinator: &mut PmuCoordinator<B>,
+    mut sampler: Option<&mut LiveWin32Sampler>,
+    target_handle: Option<&RetainedTarget>,
+    mut monitor: Option<&mut M>,
+    duration_sec: u64,
+    interval_ms: u64,
+    mut policy: PollPolicy,
+) -> Result<LivePmuLoopOutcome> {
+    ensure!(
+        SAMPLING_INTERVALS_MS.contains(&interval_ms),
+        "bad --interval-ms {interval_ms}"
+    );
+    // Keep polling responsive at high sampling rates, while preserving zero-delay fixtures.
+    policy.empty_poll_delay = policy
+        .empty_poll_delay
+        .min(Duration::from_millis((interval_ms / 2).max(1)));
     let duration_ms = duration_sec
         .checked_mul(1000)
         .context("capture duration overflows milliseconds")?;
@@ -1111,16 +1161,18 @@ pub fn collect_live_pmu_session<B: PmuBackend, M: TargetMonitor>(
     let mut last_timestamp: Option<u64> = None;
     let mut elapsed_ms = 0u64;
     let mut os_intervals = 0u64;
-    let max_os_intervals = (duration_sec / interval_sec).max(1);
-    let os_interval_dur = Duration::from_secs(interval_sec);
+    let max_os_intervals = duration_ms / interval_ms;
+    let os_interval_dur = Duration::from_millis(interval_ms);
     let empty_poll_budget = if policy.empty_poll_delay.is_zero() {
         policy.max_consecutive_empty_polls
     } else {
         // Scale live poll budget so bounded multi-interval PMU runs (e.g. -d 17)
         // never hit a fixed 5-second empty-poll timeout before producing samples.
-        let wait_secs = duration_sec.saturating_add(interval_sec).saturating_add(20);
+        let wait_ms = duration_ms
+            .saturating_add(interval_ms)
+            .saturating_add(20_000);
         let delay_ms = policy.empty_poll_delay.as_millis().max(1);
-        let scaled = ((u128::from(wait_secs) * 1000) / delay_ms) as usize;
+        let scaled = usize::try_from(u128::from(wait_ms) / delay_ms).unwrap_or(usize::MAX);
         policy.max_consecutive_empty_polls.max(scaled)
     };
     let mut empty_polls = 0usize;
@@ -1153,8 +1205,9 @@ pub fn collect_live_pmu_session<B: PmuBackend, M: TargetMonitor>(
                 Ok(Some(sample)) => {
                     empty_polls = 0;
                     ensure!(
-                        sample.interval_sec == interval_sec,
-                        "PMU sample interval differs from requested interval"
+                        sample.effective_interval_ms() == interval_ms,
+                        "PMU sample interval differs from requested interval: {} ms observed, {interval_ms} ms requested",
+                        sample.effective_interval_ms()
                     );
                     let start = sample
                         .timestamp_ms
@@ -1270,11 +1323,15 @@ pub fn collect_live_pmu_session<B: PmuBackend, M: TargetMonitor>(
         }
     }
 
-    let win32_window_ms = if os_intervals > 0 {
-        window_start.zip(last_timestamp)
-    } else {
-        None
-    };
+    // At fast live cadences the OS sampler can miss deadlines independently
+    // of the PMU. A matching count alone cannot establish common boundaries.
+    // Keep OS observations, but withhold alignment evidence for these captures.
+    let win32_window_ms =
+        if os_intervals > 0 && (interval_ms >= 500 || policy.empty_poll_delay.is_zero()) {
+            window_start.zip(last_timestamp)
+        } else {
+            None
+        };
 
     Ok(LivePmuLoopOutcome::Completed {
         samples,
@@ -2461,6 +2518,58 @@ mod tests {
             }
             LivePmuLoopOutcome::Contention { .. } => panic!("unexpected contention"),
         }
+        assert!(!coordinator.backend().is_running());
+    }
+
+    #[test]
+    fn subsecond_live_capture_honors_duration_and_rejects_mismatched_interval() {
+        let policy = PollPolicy {
+            max_consecutive_empty_polls: 4,
+            empty_poll_delay: Duration::ZERO,
+        };
+        let make_sample = |timestamp_ms, interval_ms| PmuSample {
+            interval_ms: Some(interval_ms),
+            ..fixture_sample(timestamp_ms, 1)
+        };
+        let mut coordinator = PmuCoordinator::new(ScriptedPmuBackend::new(
+            (1..=101)
+                .map(|i| ScriptStep::Sample(make_sample(1_000 + i * 10, 10)))
+                .collect(),
+        ));
+        let outcome = collect_live_pmu_session_ms::<_, FakeMonitor>(
+            &mut coordinator,
+            None,
+            None,
+            None,
+            1,
+            10,
+            policy,
+        )
+        .unwrap();
+        let LivePmuLoopOutcome::Completed { samples, .. } = outcome else {
+            panic!("expected Completed");
+        };
+        assert_eq!(samples.len(), 100);
+        assert_eq!(samples.last().unwrap().timestamp_ms, 2_000);
+        assert!(!coordinator.backend().is_running());
+
+        let mut coordinator =
+            PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::Sample(
+                make_sample(1_016, 16),
+            )]));
+        let error = collect_live_pmu_session_ms::<_, FakeMonitor>(
+            &mut coordinator,
+            None,
+            None,
+            None,
+            1,
+            10,
+            policy,
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("16 ms observed, 10 ms requested"));
         assert!(!coordinator.backend().is_running());
     }
 
