@@ -1,0 +1,415 @@
+//! Stable RTSS/PerfLib source names. PMU counters cover sampled logical CPUs
+//! (the target affinity mask when attached), not the target's instructions alone.
+//! A held snapshot carries the last PMU observation; OS metrics remain independent.
+//! Rates and percentages use the units in their names; absence is never a zero.
+
+use std::fmt::Write as _;
+
+use zen2top_platform::core::csv_parser::{checked_ratio, checked_raw_count, CounterId};
+use zen2top_platform::win32::rtss::RTSS_CORRECTION_FORMULA;
+
+use super::app::LiveSnapshot;
+
+pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)> {
+    let core = &snapshot.core_metrics;
+    let t = &core.throughput;
+    let r = &core.retiring;
+    let s = &core.cpi_stack;
+    let c = &snapshot.core_counters;
+    let os = &snapshot.win32_etw;
+    let present = &os.present_etw;
+    let has = |name: &str| os.available_metrics.iter().any(|key| key == name);
+    let measured = |name: &str, value: f64| has(name).then_some(value);
+    let count =
+        |id, value| (c.has_counter(id) && checked_raw_count(value).is_ok()).then_some(value);
+    let mpki = |id, value| {
+        count(id, value)
+            .zip(count(CounterId::Inst, c.inst))
+            .and_then(|(events, inst)| checked_ratio(events * 1000.0, inst))
+    };
+    let opcache = count(CounterId::OcUops, c.oc_uops)
+        .zip(count(CounterId::DecUops, c.dec_uops))
+        .and_then(|(o, d)| checked_ratio(o * 100.0, o + d))
+        .map(|v| v.clamp(0.0, 100.0));
+    let usr = measured("cpu_usr_pct", os.cpu_usr_pct).and_then(observed);
+    let sys = measured("cpu_sys_pct", os.cpu_sys_pct).and_then(observed);
+    let frame_valid = has("fps") && present.fps.is_finite() && present.fps > 0.0;
+    let positive = |v: f64| (v > 0.0).then_some(v);
+
+    let mut result = vec![
+        ("PMU_IPC", t.ipc_valid.then_some(t.ipc)),
+        ("PMU_CPI", t.actual_cpi_valid.then_some(t.actual_cpi)),
+        (
+            "PMU_MInst_s",
+            t.inst_per_sec_valid.then_some(t.inst_per_sec / 1e6),
+        ),
+        (
+            "PMU_MCyc_s",
+            t.cyc_per_sec_valid.then_some(t.cyc_per_sec / 1e6),
+        ),
+        ("PMU_effective_GHz", snapshot.eff_ghz),
+        // May be the OS busy-time fallback, as in the live snapshot.
+        ("Sampled_scope_active_pct", snapshot.avg_c0_pct),
+        (
+            "PMU_retiring_exact_pct",
+            (r.valid && r.exact).then_some(r.pct),
+        ),
+        (
+            "PMU_retiring_estimated_pct",
+            (r.valid && !r.exact).then_some(r.pct),
+        ),
+        (
+            "PMU_modeled_CPI",
+            s.modeled_complete.then_some(s.modeled_cpi),
+        ),
+        (
+            "PMU_hidden_OoO_MLP_CPI",
+            (s.modeled_complete && s.actual_cpi_valid).then_some(s.hidden_ooo_mlp),
+        ),
+        ("PMU_L3_hit_pct", snapshot.l3_hit_pct),
+        ("PMU_L3_latency_cycles", snapshot.l3_lat_cyc),
+        ("PMU_L3_latency_ns", snapshot.l3_lat_ns),
+        (
+            "PMU_cross_CCX_fills_MPKI",
+            mpki(CounterId::DcCrossCcx, c.dc_cross_ccx),
+        ),
+        (
+            "PMU_serialized_locks_MPKI",
+            mpki(CounterId::LocksSerial, c.locks_serial),
+        ),
+        (
+            "PMU_STLF_interlocks_MPKI",
+            mpki(CounterId::StlfInterlock, c.stlf_interlock),
+        ),
+        (
+            "PMU_cache_line_splits_MPKI",
+            mpki(CounterId::MisalAccess, c.misal_access),
+        ),
+        ("PMU_opcache_hit_pct", opcache),
+        ("PMU_legacy_decode_pct", opcache.map(|v| 100.0 - v)),
+        ("Host_CPU_user_pct", usr),
+        ("Host_CPU_kernel_pct", sys),
+        (
+            "Host_CPU_busy_pct",
+            usr.zip(sys).map(|(u, s)| (u + s).min(100.0)),
+        ),
+        ("Host_GPU_3D_pct", os.gpu_3d_pct),
+        (
+            "Host_RAM_free_pct",
+            measured("free_ram_pct", os.free_ram_pct),
+        ),
+        ("Host_commit_pct", measured("commit_pct", os.commit_pct)),
+        (
+            // PDH Page Reads/sec measures read operations, not individual hard faults.
+            "Host_page_reads_s",
+            measured("hard_page_faults_per_sec", os.hard_page_faults_per_sec),
+        ),
+        (
+            // Win32 PageFaultCount includes both hard and soft faults.
+            "Target_page_faults_s",
+            measured("soft_page_faults_per_sec", os.soft_page_faults_per_sec),
+        ),
+        (
+            "Target_IO_read_MB_s",
+            measured("disk_read_mb_s", os.disk_read_mb_s),
+        ),
+        (
+            "Target_IO_write_MB_s",
+            measured("disk_write_mb_s", os.disk_write_mb_s),
+        ),
+        (
+            "Target_IO_read_ops_s",
+            measured("disk_read_iops", os.disk_read_iops),
+        ),
+        (
+            "Target_IO_write_ops_s",
+            measured("disk_write_iops", os.disk_write_iops),
+        ),
+        (
+            "Target_context_switches_s",
+            measured("ctx_sw_per_sec", os.ctx_sw_per_sec),
+        ),
+        (
+            "Target_sync_wait_pct",
+            measured("sync_wait_pct", os.sync_wait_pct),
+        ),
+        ("Target_working_set_MiB", os.target_ws_mib),
+        ("Target_private_working_set_MiB", os.target_private_ws_mib),
+        ("Target_shared_working_set_MiB", os.target_shared_ws_mib),
+        ("Target_huge_page_working_set_MiB", os.target_huge_mib),
+        ("Target_commit_MiB", os.target_commit_mib),
+        ("Target_peak_commit_MiB", os.target_peak_commit_mib),
+        // Present ETW follows the selected process and is unavailable without one.
+        ("Observed_FPS", frame_valid.then_some(present.fps)),
+        (
+            "Observed_frametime_avg_ms",
+            positive(present.frametime_avg_ms).filter(|_| frame_valid && has("frametime_avg_ms")),
+        ),
+        (
+            "Observed_frametime_p99_ms",
+            positive(present.frametime_p99_ms).filter(|_| frame_valid),
+        ),
+        (
+            "Observed_frametime_p999_ms",
+            positive(present.frametime_p999_ms).filter(|_| frame_valid),
+        ),
+        ("Observed_composed_flip_pct", os.composed_flip_pct),
+    ];
+    // Each exclusive tier has its own validity flag, including valid zero events.
+    for (mpki_name, cpi_name, tier) in [
+        (
+            "PMU_DRAM_demand_MPKI",
+            "PMU_DRAM_demand_modeled_CPI",
+            s.dram,
+        ),
+        (
+            "PMU_L3_hit_demand_MPKI",
+            "PMU_L3_hit_demand_modeled_CPI",
+            s.l3_hit,
+        ),
+        (
+            "PMU_L2D_exclusive_MPKI",
+            "PMU_L2D_exclusive_modeled_CPI",
+            s.l2_dc,
+        ),
+        (
+            "PMU_L2I_exclusive_MPKI",
+            "PMU_L2I_exclusive_modeled_CPI",
+            s.l2_ic,
+        ),
+        (
+            "PMU_L2I_to_L3_MPKI",
+            "PMU_L2I_to_L3_modeled_CPI",
+            s.l2_ic_l3,
+        ),
+        (
+            "PMU_branch_miss_MPKI",
+            "PMU_branch_miss_modeled_CPI",
+            s.branch,
+        ),
+        (
+            "PMU_L2_dTLB_walk_MPKI",
+            "PMU_L2_dTLB_walk_modeled_CPI",
+            s.l2_dtlb,
+        ),
+        (
+            "PMU_L2_iTLB_walk_MPKI",
+            "PMU_L2_iTLB_walk_modeled_CPI",
+            s.l2_itlb,
+        ),
+    ] {
+        result.push((mpki_name, tier.valid.then_some(tier.mpki)));
+        result.push((cpi_name, tier.valid.then_some(tier.cpi)));
+    }
+    for (name, value) in &mut result {
+        *value = value.and_then(observed);
+        if snapshot.pmu_unavailable_reason.is_some() && name.starts_with("PMU_") {
+            *value = None;
+        }
+    }
+    let has_pmu = result
+        .iter()
+        .any(|(name, value)| name.starts_with("PMU_") && value.is_some());
+    result.push((
+        "PMU_held",
+        has_pmu.then_some(u8::from(snapshot.pmu_held) as f64),
+    ));
+    result
+}
+
+fn observed(value: f64) -> Option<f64> {
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+/// OverlayEditor merge layout containing every supported source and no layers.
+pub(crate) fn source_layout() -> String {
+    let metrics = values(&LiveSnapshot::default());
+    let mut layout = format!("[General]\r\nSources={}\r\nLayers=0\r\n", metrics.len());
+    for (index, (name, _)) in metrics.into_iter().enumerate() {
+        write!(
+            layout,
+            "\r\n[Source{index}]\r\nProvider=PerfCounter\r\nName=zen2top {name}\r\n\
+             Units={}\r\nFormat=%.3f\r\nFormula={RTSS_CORRECTION_FORMULA}\r\nObjectName=zen2top\r\n\
+             InstanceName={name}\r\nCounterName=Value\r\nDynamic=1\r\n",
+            source_units(name)
+        )
+        .expect("writing to a String cannot fail");
+    }
+    layout
+}
+
+fn source_units(name: &str) -> &'static str {
+    // Match compound rate suffixes before the generic per-second suffix.
+    for (suffix, unit) in [
+        ("_MInst_s", "MInst/s"),
+        ("_MCyc_s", "MCyc/s"),
+        ("_MB_s", "MB/s"),
+        ("_ops_s", "ops/s"),
+        ("_pct", "%"),
+        ("_GHz", "GHz"),
+        ("_MiB", "MiB"),
+        ("_cycles", "cycles"),
+        ("_MPKI", "MPKI"),
+        ("_IPC", "inst/cycle"),
+        ("_CPI", "cycles/inst"),
+        ("_FPS", "FPS"),
+        ("_ms", "ms"),
+        ("_ns", "ns"),
+        ("_s", "1/s"),
+        ("_held", ""),
+    ] {
+        if name.ends_with(suffix) {
+            return unit;
+        }
+    }
+    ""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn metrics(snapshot: &LiveSnapshot) -> BTreeMap<&'static str, Option<f64>> {
+        values(snapshot).into_iter().collect()
+    }
+
+    #[test]
+    fn stable_names_and_default_snapshot_are_unavailable() {
+        let v = values(&LiveSnapshot::default());
+        let names: BTreeSet<_> = v.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names.len(), v.len());
+        assert!(names
+            .iter()
+            .all(|n| n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')));
+        assert!(v.iter().all(|(_, v)| v.is_none()));
+    }
+
+    #[test]
+    fn source_layout_matches_publisher_names_and_counter_paths() {
+        let expected = values(&LiveSnapshot::default());
+        let layout = source_layout();
+        let mut sections = layout.trim_end().split("\r\n\r\n");
+        assert_eq!(
+            sections.next().unwrap(),
+            format!("[General]\r\nSources={}\r\nLayers=0", expected.len())
+        );
+        let mut display_names = BTreeSet::new();
+        let mut instances = BTreeSet::new();
+        for (index, (name, _)) in expected.iter().enumerate() {
+            let mut lines = sections.next().unwrap().lines();
+            assert_eq!(lines.next().unwrap(), format!("[Source{index}]"));
+            let fields: BTreeMap<_, _> = lines.map(|line| line.split_once('=').unwrap()).collect();
+            assert_eq!(fields.len(), 9);
+            assert_eq!(fields["Provider"], "PerfCounter");
+            assert_eq!(fields["Name"], format!("zen2top {name}"));
+            assert!(display_names.insert(fields["Name"]));
+            assert_eq!(fields["Units"], source_units(name));
+            assert_eq!(fields["Format"], "%.3f");
+            assert_eq!(fields["Formula"], RTSS_CORRECTION_FORMULA);
+            assert_eq!(fields["ObjectName"], "zen2top");
+            assert_eq!(fields["InstanceName"], *name);
+            assert!(instances.insert(fields["InstanceName"]));
+            assert_eq!(fields["CounterName"], "Value");
+            assert_eq!(fields["Dynamic"], "1");
+            assert!(!fields.contains_key("InstanceIndex"));
+        }
+        assert!(sections.next().is_none());
+    }
+
+    #[test]
+    fn source_layout_units_distinguish_rates_and_dimensionless_flags() {
+        assert_eq!(source_units("PMU_MInst_s"), "MInst/s");
+        assert_eq!(source_units("PMU_MCyc_s"), "MCyc/s");
+        assert_eq!(source_units("Target_IO_read_MB_s"), "MB/s");
+        assert_eq!(source_units("Target_IO_read_ops_s"), "ops/s");
+        assert_eq!(source_units("Host_CPU_busy_pct"), "%");
+        assert_eq!(source_units("PMU_DRAM_demand_modeled_CPI"), "cycles/inst");
+        assert_eq!(source_units("PMU_L2_dTLB_walk_MPKI"), "MPKI");
+        assert_eq!(source_units("PMU_held"), "");
+        assert_eq!(source_units("Observed_frametime_p99_ms"), "ms");
+        assert_eq!(source_units("Target_working_set_MiB"), "MiB");
+    }
+
+    #[test]
+    fn held_pmu_values_and_independent_os_availability_preserve_measured_zero() {
+        let mut snapshot = LiveSnapshot {
+            pmu_held: true,
+            ..Default::default()
+        };
+        snapshot.core_metrics.throughput.ipc = 2.5;
+        snapshot.core_metrics.throughput.ipc_valid = true;
+        snapshot.core_metrics.throughput.inst_per_sec = 2.5e9;
+        snapshot.core_metrics.throughput.inst_per_sec_valid = true;
+        snapshot.core_metrics.cpi_stack.branch.valid = true;
+        snapshot
+            .win32_etw
+            .available_metrics
+            .push("cpu_usr_pct".into());
+        snapshot.win32_etw.cpu_sys_pct = 14.0; // Unavailable, despite a nonzero backing value.
+        let v = metrics(&snapshot);
+        assert_eq!(v["PMU_IPC"], Some(2.5));
+        assert_eq!(v["PMU_held"], Some(1.0));
+        assert_eq!(v["PMU_MInst_s"], Some(2500.0));
+        assert_eq!(v["PMU_branch_miss_MPKI"], Some(0.0));
+        assert_eq!(v["PMU_DRAM_demand_MPKI"], None);
+        assert_eq!(v["Host_CPU_user_pct"], Some(0.0));
+        assert_eq!(v["Host_CPU_kernel_pct"], None);
+        assert_eq!(v["Host_CPU_busy_pct"], None);
+        snapshot
+            .win32_etw
+            .available_metrics
+            .push("cpu_sys_pct".into());
+        assert_eq!(metrics(&snapshot)["Host_CPU_busy_pct"], Some(14.0));
+        snapshot.pmu_unavailable_reason = Some("collection stopped".into());
+        let v = metrics(&snapshot);
+        assert_eq!(v["PMU_IPC"], None);
+        assert_eq!(v["PMU_held"], None);
+        assert_eq!(v["Host_CPU_busy_pct"], Some(14.0));
+    }
+
+    #[test]
+    fn ratios_and_retiring_require_evidence_and_reject_invalid_values() {
+        let mut snapshot = LiveSnapshot {
+            eff_ghz: Some(f64::NAN),
+            l3_lat_ns: Some(-1.0),
+            ..Default::default()
+        };
+        snapshot.win32_etw.gpu_3d_pct = Some(f64::INFINITY);
+        snapshot.core_metrics.retiring.pct = 40.0;
+        snapshot.core_metrics.retiring.valid = true;
+        let c = &mut snapshot.core_counters;
+        c.inst = 1000.0;
+        c.oc_uops = 30.0;
+        c.dec_uops = 10.0;
+        c.locks_serial = 2.0;
+        c.present.insert_counter(CounterId::OcUops);
+        c.present.insert_counter(CounterId::Inst);
+        c.present.insert_counter(CounterId::LocksSerial);
+        let v = metrics(&snapshot);
+        assert_eq!(v["PMU_opcache_hit_pct"], None);
+        assert_eq!(v["PMU_serialized_locks_MPKI"], Some(2.0));
+        assert_eq!(v["PMU_retiring_exact_pct"], None);
+        assert_eq!(v["PMU_retiring_estimated_pct"], Some(40.0));
+        for key in [
+            "PMU_effective_GHz",
+            "PMU_L3_latency_ns",
+            "Host_GPU_3D_pct",
+            "PMU_modeled_CPI",
+        ] {
+            assert_eq!(v[key], None);
+        }
+        snapshot
+            .core_counters
+            .present
+            .insert_counter(CounterId::DecUops);
+        snapshot.core_counters.inst = 0.0;
+        snapshot.core_metrics.retiring.exact = true;
+        let v = metrics(&snapshot);
+        assert_eq!(v["PMU_opcache_hit_pct"], Some(75.0));
+        assert_eq!(v["PMU_legacy_decode_pct"], Some(25.0));
+        assert_eq!(v["PMU_serialized_locks_MPKI"], None);
+        assert_eq!(v["PMU_retiring_exact_pct"], Some(40.0));
+        assert_eq!(v["PMU_retiring_estimated_pct"], None);
+    }
+}

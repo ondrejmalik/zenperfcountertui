@@ -620,11 +620,15 @@ impl App {
         }
     }
 
+    pub(super) fn accepts_live_snapshot(&self) -> bool {
+        !self.target_transition_pending && self.sampling_changes_pending == 0
+    }
+
     /// Applies an asynchronous event from the background telemetry worker.
     pub fn apply_worker_event(&mut self, event: WorkerEvent) {
         match event {
             WorkerEvent::Snapshot(snap) => {
-                if !self.target_transition_pending && self.sampling_changes_pending == 0 {
+                if self.accepts_live_snapshot() {
                     if !snap.pmu_held {
                         self.history.push(&snap.core_metrics);
                         let active_packs = self

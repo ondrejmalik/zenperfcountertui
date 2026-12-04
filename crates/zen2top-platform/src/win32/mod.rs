@@ -8,6 +8,7 @@ pub mod modules;
 pub mod present_etw;
 pub mod privileges;
 pub mod process;
+pub mod rtss;
 pub mod sys_perf;
 pub mod threads;
 pub mod topology;

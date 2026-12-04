@@ -81,30 +81,31 @@ const PDH_CSTATUS_NEW_DATA: u32 = 1;
 // PDH_FMT_DOUBLE. On Windows the union has the size/alignment of a double.
 #[repr(C)]
 #[derive(Default)]
-struct FormattedCounterValue {
-    status: u32,
-    double_value: f64,
+pub(super) struct FormattedCounterValue {
+    pub(super) status: u32,
+    pub(super) double_value: f64,
 }
 
 // SAFETY: These signatures match the PDH ABI; query/counter handles are opaque
 // and are not ordinary CloseHandle-compatible Win32 handles.
 #[link(name = "pdh")]
 unsafe extern "system" {
-    fn PdhOpenQueryW(source: *const u16, user_data: usize, query: *mut RawHandle) -> i32;
-    fn PdhAddEnglishCounterW(
+    pub(super) fn PdhOpenQueryW(source: *const u16, user_data: usize, query: *mut RawHandle)
+        -> i32;
+    pub(super) fn PdhAddEnglishCounterW(
         query: RawHandle,
         path: *const u16,
         user_data: usize,
         counter: *mut RawHandle,
     ) -> i32;
-    fn PdhCollectQueryData(query: RawHandle) -> i32;
-    fn PdhGetFormattedCounterValue(
+    pub(super) fn PdhCollectQueryData(query: RawHandle) -> i32;
+    pub(super) fn PdhGetFormattedCounterValue(
         counter: RawHandle,
         format: u32,
         counter_type: *mut u32,
         value: *mut FormattedCounterValue,
     ) -> i32;
-    fn PdhCloseQuery(query: RawHandle) -> i32;
+    pub(super) fn PdhCloseQuery(query: RawHandle) -> i32;
 }
 
 fn pdh_status(operation: &str, status: i32) -> io::Result<()> {
