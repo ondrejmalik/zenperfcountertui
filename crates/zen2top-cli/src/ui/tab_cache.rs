@@ -506,7 +506,7 @@ mod tests {
             config: Zen2Config::default(),
             enabled_packs: packs.to_vec(),
             no_pmu: false,
-            interval_sec: 1,
+            interval_ms: 1000,
             target: TargetState::SystemWide,
             logical_cpus: Some(12),
             active_baseline: None,

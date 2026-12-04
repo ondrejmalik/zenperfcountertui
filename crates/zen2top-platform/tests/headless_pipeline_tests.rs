@@ -717,6 +717,115 @@ fn duration_bounds_capture_and_empty_samples_do_not_count_as_evidence() {
 }
 
 #[test]
+fn subsecond_pmu_capture_uses_exact_measurement_time_and_rejects_rounded_interval() {
+    let req = CaptureRequest {
+        duration_sec: 1,
+        interval_ms: Some(10),
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        ..Default::default()
+    };
+    let at = |t, core| PmuSample {
+        interval_ms: Some(10),
+        ..sample(t, 1, core, None)
+    };
+    let report = capture(
+        &req,
+        [at(10, Some(FIXED)), at(20, None), at(30, Some(FIXED))],
+    );
+    assert_eq!(report.meta.interval_ms, 10);
+    assert_eq!(report.meta.interval_sec, 1);
+    assert_eq!(report.meta.elapsed_sec, 0.03);
+    assert_eq!(report.meta.sample_count, 2);
+    assert_eq!(report.summary.measurement_elapsed_sec, 0.02);
+    assert_eq!(report.summary.inst_per_sec, 4e11);
+    let report = capture(&req, (1..=101).map(|i| at(i * 10, Some(FIXED))));
+    assert_eq!(report.meta.sample_count, 100);
+    assert_eq!(report.meta.elapsed_sec, 1.0);
+    assert_eq!(report.summary.measurement_elapsed_sec, 1.0);
+    assert!(!report.meta.evidence_gate_passed);
+    assert!(report.meta.evidence_gate_reason.contains("1.000/10.000 s"));
+    let mut coordinator = PmuCoordinator::new(QueuePmuBackend {
+        running: false,
+        samples: [PmuSample {
+            interval_ms: Some(16),
+            ..sample(16, 1, Some(FIXED), None)
+        }]
+        .into_iter()
+        .collect(),
+    });
+    let error = run_headless_capture(&req, Some(&mut coordinator), None, None).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("16 ms observed, 10 ms requested"));
+    assert!(!coordinator.backend().is_running());
+}
+
+#[test]
+fn subsecond_no_pmu_window_requires_exact_millisecond_alignment() {
+    let mut req = CaptureRequest {
+        no_pmu: true,
+        duration_sec: 1,
+        interval_ms: Some(125),
+        win32_sample_count: 3,
+        win32_window_ms: Some((1000, 1375)),
+        ..Default::default()
+    };
+    let (_, report) = run_no_pmu_capture(&req).unwrap();
+    assert_eq!(report.meta.interval_ms, 125);
+    assert_eq!(report.meta.elapsed_sec, 0.375);
+    assert_eq!(report.meta.sample_count, 3);
+    assert_eq!(report.summary.measurement_elapsed_sec, 0.0);
+    req.win32_window_ms = Some((1000, 1376));
+    assert!(run_no_pmu_capture(&req).is_err());
+    req.win32_sample_count = 9;
+    req.win32_window_ms = Some((1000, 2125));
+    assert!(run_no_pmu_capture(&req).is_err());
+    req.interval_sec = Some(1);
+    assert!(run_no_pmu_capture(&req).is_err());
+}
+
+#[test]
+fn fast_headless_advisor_requires_ten_seconds_of_evidence() {
+    let req = CaptureRequest {
+        duration_sec: 10,
+        interval_ms: Some(100),
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        ..Default::default()
+    };
+    let samples = |count| {
+        (1..=count).map(|i| PmuSample {
+            interval_ms: Some(100),
+            ..sample(i * 100, 1, Some(FIXED), None)
+        })
+    };
+    let short = capture(&req, samples(99));
+    assert_eq!(short.meta.sample_count, 99);
+    assert!(!short.meta.evidence_gate_passed);
+    assert!(short.meta.evidence_gate_reason.contains("9.900/10.000 s"));
+    let ready = capture(&req, samples(100));
+    assert_eq!(ready.meta.sample_count, 100);
+    assert!(ready.meta.evidence_gate_passed);
+
+    let mut req = CaptureRequest {
+        no_pmu: true,
+        duration_sec: 10,
+        interval_ms: Some(100),
+        avg_c0_override_pct: Some(75.0),
+        win32_sample_count: 99,
+        win32_window_ms: Some((1000, 10_900)),
+        ..Default::default()
+    };
+    let (_, short) = run_no_pmu_capture(&req).unwrap();
+    assert!(!short.meta.evidence_gate_passed);
+    assert_eq!(short.meta.sample_count, 99);
+    req.win32_sample_count = 100;
+    req.win32_window_ms = Some((1000, 11_000));
+    let (_, ready) = run_no_pmu_capture(&req).unwrap();
+    assert!(ready.meta.evidence_gate_passed);
+    assert_eq!(ready.meta.sample_count, 100);
+}
+
+#[test]
 fn counters_and_l3_availability_are_intersections_of_aligned_windows() {
     let req = CaptureRequest {
         duration_sec: 3,

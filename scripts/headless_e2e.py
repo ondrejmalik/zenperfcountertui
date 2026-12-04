@@ -328,8 +328,24 @@ def main() -> int:
         raise SystemExit(f"headless_e2e: incomplete OS interval was counted as telemetry: {short_report['meta']}")
 
     headless = [str(binary), "--headless", "--no-pmu"]
+    # Exercise fractional sampling through the actual CLI and JSON report.
+    for interval_ms in (100, 10):
+        rc, out, err = run_and_capture(headless + ["--duration", "1", "--interval-ms", str(interval_ms)])
+        if rc != 0:
+            raise SystemExit(f"headless_e2e: {interval_ms} ms capture failed: {rc}: {err}")
+        fast = json.loads(out)
+        fast_meta = fast["meta"]
+        if fast_meta.get("interval_ms") != interval_ms:
+            raise SystemExit(f"headless_e2e: wrong requested sampling interval: {fast_meta}")
+        if not 0 <= fast_meta["sample_count"] <= 1000 // interval_ms:
+            raise SystemExit(f"headless_e2e: impossible sample count: {fast_meta}")
+        if fast["summary"]["measurement_elapsed_sec"] != 0:
+            raise SystemExit("headless_e2e: fast no-PMU capture fabricated hardware measurement time")
+        if os.name == "nt" and interval_ms == 100 and fast_meta["sample_count"] < 2:
+            raise SystemExit(f"headless_e2e: 100 ms capture did not collect multiple OS samples: {fast_meta}")
     for arguments in (
         ["--interval", "3"], ["--preset", "bogus"], ["--packs", "branches,"], ["--duration", "0"],
+        ["--interval-ms", "0"], ["--interval-ms", "15"], ["--interval-ms", "100", "--interval", "1"],
         ["--affinity", "1"], ["--affinity", "1", "--target", str(os.getpid())],
         *(
             ["--affinity", mask, "--launch", sys.executable]

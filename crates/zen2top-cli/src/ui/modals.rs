@@ -13,7 +13,10 @@ use zen2top_platform::{
         pack_core_pmcs, pack_core_pmcs_for_family, MetricPack, PresetId, AMD_FAMILY_ZEN2,
         FREE_BASE_L3_EVENTS,
     },
-    pmu::contention::{EvictionDecision, PmcOccupantKind},
+    pmu::{
+        contention::{EvictionDecision, PmcOccupantKind},
+        SAMPLING_INTERVALS_MS,
+    },
 };
 
 use super::{
@@ -280,6 +283,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
         ModalKind::ProcessPicker => handle_process_picker(app, key, cmds),
         ModalKind::PackPicker => handle_pack_key(app, key, cmds),
         ModalKind::Baseline => handle_baseline_key(app, key, cmds),
+        ModalKind::IntervalPicker => handle_interval_key(app, key, cmds),
         ModalKind::Help => match key.code {
             KeyCode::Esc | KeyCode::Char('?') => {
                 app.open_modal = None;
@@ -597,6 +601,72 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
     rows
 }
 
+fn handle_interval_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
+    let last = SAMPLING_INTERVALS_MS.len() - 1;
+    match key.code {
+        KeyCode::Up => app.interval_selection = app.interval_selection.saturating_sub(1),
+        KeyCode::Down => app.interval_selection = (app.interval_selection + 1).min(last),
+        KeyCode::Home => app.interval_selection = 0,
+        KeyCode::End => app.interval_selection = last,
+        KeyCode::Enter => cmds.push(app.confirm_interval_picker()),
+        KeyCode::Esc => app.close_interval_picker(),
+        _ => return false,
+    }
+    true
+}
+
+fn interval_visible_range(app: &App, height: u16) -> (usize, usize, usize) {
+    let inner = usize::from(height.saturating_sub(2));
+    let headers = if inner >= 4 { 2 } else { 0 };
+    let capacity = inner
+        .saturating_sub(headers)
+        .min(SAMPLING_INTERVALS_MS.len());
+    let start = app
+        .interval_selection
+        .saturating_sub(capacity.saturating_sub(1))
+        .min(SAMPLING_INTERVALS_MS.len().saturating_sub(capacity));
+    (headers, start, capacity)
+}
+
+fn interval_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
+    let (headers, start, capacity) = interval_visible_range(app, height);
+    let mut rows = Vec::new();
+    if headers > 0 {
+        rows.push(Line::from(" ↑↓ Home/End | Enter Apply | Esc Cancel"));
+        rows.push(Line::from(Span::styled(
+            format!(
+                " Requested rates ({}-{} of {}); hardware may reject fast rates.",
+                start + 1,
+                start + capacity,
+                SAMPLING_INTERVALS_MS.len()
+            ),
+            Theme::dim(),
+        )));
+    }
+    for (index, &ms) in SAMPLING_INTERVALS_MS
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(capacity)
+    {
+        let current = if ms == app.interval_ms { "[x]" } else { "[ ]" };
+        let selected = index == app.interval_selection;
+        rows.push(Line::from(Span::styled(
+            format!(
+                " {} {current} {}",
+                if selected { ">" } else { " " },
+                super::app::interval_label(ms)
+            ),
+            if selected {
+                Theme::selected()
+            } else {
+                Theme::fg_style()
+            },
+        )));
+    }
+    rows
+}
+
 fn handle_baseline_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
     if let Some(path) = &mut app.baseline_path_input {
         match key.code {
@@ -645,7 +715,7 @@ fn handle_baseline_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerComman
         KeyCode::Char('x') => cmds.push(WorkerCommand::CancelTimedBaseline),
         KeyCode::Char('l' | 'L') => app.baseline_path_input = Some(String::new()),
         KeyCode::Char('B') => cmds.push(WorkerCommand::ClearBaseline),
-        KeyCode::Char('i') => cmds.push(app.cycle_interval()),
+        KeyCode::Char('i') => app.open_interval_picker(),
         KeyCode::Char('r') => {
             cmds.push(WorkerCommand::ResetWindow);
             app.open_modal = None;
@@ -687,9 +757,25 @@ fn baseline_lines(app: &App) -> Vec<Line<'static>> {
     };
     let mut rows = vec![
         Line::from(format!(
-            " [i] Interval {}s | [r] Reset | [n] No-PMU | [C] Calibrate | Space {}",
-            app.interval_sec,
+            " [i] Select requested {} | [r] Reset | [n] No-PMU | [C] Calibrate | Space {}",
+            super::app::interval_label(app.interval_ms),
             if app.paused { "Resume" } else { "Pause" }
+        )),
+        Line::from(Span::styled(
+            " 0.2-100 Hz requested; screen refresh ~20 Hz; hardware may reject fast rates.",
+            Theme::dim(),
+        )),
+        Line::from(format!(
+            " PMU interval: {}",
+            if app.no_pmu {
+                "disabled (Win32 only)".into()
+            } else if let Some(reason) = &app.snapshot.pmu_unavailable_reason {
+                reason.clone()
+            } else if app.snapshot.l3_interval_sec > 0.0 {
+                super::app::interval_label((app.snapshot.l3_interval_sec * 1000.0).round() as u64)
+            } else {
+                "awaiting valid measurement".into()
+            }
         )),
         Line::from(Span::styled(
             " [S] Pin & save | [T] 15s | [3] 30s | [x] Cancel capture",
@@ -818,7 +904,11 @@ pub fn handle_mouse(
     };
     let popup = if matches!(
         modal,
-        ModalKind::Help | ModalKind::PmcContention | ModalKind::Baseline | ModalKind::PackPicker
+        ModalKind::Help
+            | ModalKind::PmcContention
+            | ModalKind::Baseline
+            | ModalKind::PackPicker
+            | ModalKind::IntervalPicker
     ) {
         centered_rect(90, 90, area)
     } else {
@@ -841,6 +931,10 @@ pub fn handle_mouse(
             } else {
                 app.open_modal = None;
             }
+            return true;
+        }
+        if modal == ModalKind::IntervalPicker {
+            app.close_interval_picker();
             return true;
         }
         return false;
@@ -909,6 +1003,23 @@ pub fn handle_mouse(
             }
             false
         }
+        ModalKind::IntervalPicker => {
+            let (headers, start, capacity) = interval_visible_range(app, popup.height);
+            if row > popup.y
+                && row < popup.bottom().saturating_sub(1)
+                && col > popup.x
+                && col < popup.right().saturating_sub(1)
+            {
+                if let Some(offset) = usize::from(inner_y)
+                    .checked_sub(headers)
+                    .filter(|&offset| offset < capacity)
+                {
+                    app.interval_selection = start + offset;
+                    return true;
+                }
+            }
+            false
+        }
         ModalKind::Help => {
             if inner_y <= 1 {
                 let quarter = popup.width.saturating_sub(2) / 4;
@@ -934,7 +1045,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     let popup = if matches!(
         modal,
-        ModalKind::Help | ModalKind::PmcContention | ModalKind::Baseline | ModalKind::PackPicker
+        ModalKind::Help
+            | ModalKind::PmcContention
+            | ModalKind::Baseline
+            | ModalKind::PackPicker
+            | ModalKind::IntervalPicker
     ) {
         centered_rect(90, 90, area)
     } else {
@@ -949,6 +1064,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ),
         ModalKind::PackPicker => (" Metric Pack Picker ", pack_picker_lines(app, popup.height)),
         ModalKind::Baseline => (" Baseline & Sampler Controls ", baseline_lines(app)),
+        ModalKind::IntervalPicker => (
+            " Sampling Interval ",
+            interval_picker_lines(app, popup.height),
+        ),
         ModalKind::Help => (" zen2top Help & Reference ", help_view(app)),
         ModalKind::PmcContention => (
             " PMC Contention Warning [Default: Cancel] ",
@@ -997,7 +1116,7 @@ mod pack_picker_tests {
             config: Zen2Config::default(),
             enabled_packs: packs,
             no_pmu: false,
-            interval_sec: 1,
+            interval_ms: 1000,
             target: TargetState::SystemWide,
             logical_cpus: Some(12),
             active_baseline: None,
@@ -1229,7 +1348,7 @@ mod process_picker_tests {
             config: Zen2Config::default(),
             enabled_packs: PresetId::Full.packs().to_vec(),
             no_pmu: false,
-            interval_sec: 1,
+            interval_ms: 1000,
             target: TargetState::SystemWide,
             logical_cpus: Some(12),
             active_baseline: None,
@@ -1503,6 +1622,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " m  Metric pack / preset picker: Space/Enter apply; n No-PMU",
             " M  Cycle presets (outside Profiler)",
             " b  Baseline and sampler controls",
+            " i  Sampling interval picker (10-5000ms): ↑↓ Home/End, Enter apply, Esc cancel",
             " c  Toggle global CCX/SMT strip",
             " Space  Pause/resume where not used by current tab",
             " ↑/↓  Navigate rows",
@@ -1552,8 +1672,11 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
                 app.config.retiring.uops_per_inst
             )),
             Line::from(format!(
-                " Advisor gate: {} samples | C0 >= {}% | Inst/s >= {:.0}",
-                a.min_samples, a.min_avg_c0_pct, a.min_inst_per_sec
+                " Advisor gate: {} samples + {:.1}s | C0 >= {}% | Inst/s >= {:.0}",
+                a.min_samples.max(10),
+                a.min_samples.max(10) as f64 * 0.5,
+                a.min_avg_c0_pct,
+                a.min_inst_per_sec
             )),
             Line::from(" SMT: both siblings >= 15% C0; idle below 2% C0."),
             Line::from(" Advisor suppresses SMT contention above 85% physical-core load."),
@@ -1885,7 +2008,7 @@ mod help_eviction_tests {
             config: Zen2Config::default(),
             enabled_packs: PresetId::Full.packs().to_vec(),
             no_pmu: false,
-            interval_sec: 1,
+            interval_ms: 1000,
             target: TargetState::SystemWide,
             logical_cpus: Some(12),
             active_baseline: None,

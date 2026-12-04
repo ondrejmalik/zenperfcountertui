@@ -20,8 +20,9 @@ use zen2top_platform::{
     headless::{run_headless_capture, HeadlessCaptureReport},
     headless_host::{attach_target, outputs_alias, resolve_launch_path, spawn_child},
     live::{
-        collect_live_pmu_session, discover_topology, discover_uprof_pcm, run_live_no_pmu_loop,
-        LivePmuLoopOutcome, LiveWin32Sampler, PollPolicy, ReplayPmuBackend, RetainedTarget,
+        collect_live_pmu_session_ms, discover_topology, discover_uprof_pcm,
+        run_live_no_pmu_loop_ms, LivePmuLoopOutcome, LiveWin32Sampler, PollPolicy,
+        ReplayPmuBackend, RetainedTarget,
     },
     pmu::{contention::PmcContentionReport, uprof::UprofBackend, PmuCoordinator},
     symbols::{SymbolResolver, TieredSymbolResolver},
@@ -79,11 +80,12 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             .and_then(|text| parse_config(&text).ok())
             .unwrap_or_default()
     };
+    let interval_ms = cli.headless_interval_ms();
     let mut req = CaptureRequest {
         config,
         preset: cli.preset.unwrap_or_default(),
         packs: cli.packs.map(|selection| selection.0),
-        interval_sec: cli.interval,
+        interval_ms: Some(interval_ms),
         duration_sec: cli.duration,
         no_pmu: cli.no_pmu,
         include_profiler: cli.include_profiler,
@@ -102,7 +104,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     req.cpu_family = discovered.cpu_family;
     req.smt_pairs = discovered.smt_pairs.clone();
 
-    let interval_sec = req.interval_sec.unwrap_or(1);
+    let interval_sec = (interval_ms / 1000).max(1);
     let packs = req.config.resolve_default_packs(
         (!req.preset.is_empty()).then_some(req.preset.as_str()),
         req.packs.as_deref(),
@@ -130,10 +132,11 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         let options = CsvSampleOptions {
             affinity_mask: None,
             base_mhz: req.config.base_mhz,
-            interval_sec: interval_sec as f64,
+            interval_sec: interval_ms as f64 / 1000.0,
             topology: ccx_topology,
         };
         let backend = UprofBackend::new(uprof_exe, &plan, options, interval_sec)?
+            .with_live_interval_ms(interval_ms)?
             .with_capture_duration(req.duration_sec);
         Some(PmuCoordinator::new(backend))
     } else {
@@ -203,11 +206,11 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     let (code, mut report) = if req.target_missing_or_exited {
         run_headless_capture::<ReplayPmuBackend>(&req, None, None, resolver_ref)?
     } else if req.no_pmu {
-        let outcome = run_live_no_pmu_loop(
+        let outcome = run_live_no_pmu_loop_ms(
             &mut win32_sampler,
             retained_target.as_ref(),
             cli.duration,
-            interval_sec,
+            interval_ms,
         )?;
         let win32_result = win32_sampler.finalize();
         req.win32_etw = win32_result.win32_etw;
@@ -228,13 +231,13 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         let coordinator = live_pmu_coordinator
             .as_mut()
             .context("missing live PMU coordinator")?;
-        let outcome = collect_live_pmu_session::<_, RetainedTarget>(
+        let outcome = collect_live_pmu_session_ms::<_, RetainedTarget>(
             coordinator,
             Some(&mut win32_sampler),
             retained_target.as_ref(),
             None,
             cli.duration,
-            interval_sec,
+            interval_ms,
             PollPolicy::default(),
         )?;
         match outcome {

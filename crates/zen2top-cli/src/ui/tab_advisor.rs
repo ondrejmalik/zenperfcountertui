@@ -690,7 +690,7 @@ mod tests {
             config: Zen2Config::default(),
             enabled_packs: Vec::new(),
             no_pmu: true,
-            interval_sec: 1,
+            interval_ms: 1000,
             target: TargetState::SystemWide,
             logical_cpus: Some(12),
             active_baseline: None,
