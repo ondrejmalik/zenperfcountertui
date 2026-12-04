@@ -367,10 +367,8 @@ mod tests {
                 let path = wide(&format!("\\zen2top({name})\\Value"));
                 let mut c = ptr::null_mut();
                 // SAFETY: Query is live, path terminated and output writable.
-                assert_eq!(
-                    unsafe { PdhAddEnglishCounterW(q.0, path.as_ptr(), 0, &mut c) },
-                    0
-                );
+                let add_status = unsafe { PdhAddEnglishCounterW(q.0, path.as_ptr(), 0, &mut c) };
+                assert_eq!(add_status, 0);
                 c
             })
             .collect();
@@ -386,8 +384,8 @@ mod tests {
                         status: 0,
                         double_value: 0.0,
                     };
-                    // SAFETY: Counter is owned by live query and output matches PDH_FMT_DOUBLE.
                     let code =
+                        // SAFETY: Counter is owned by live query and output matches PDH_FMT_DOUBLE.
                         unsafe { PdhGetFormattedCounterValue(c, 0x200, ptr::null_mut(), &mut out) };
                     (code == 0 && out.status <= 1).then_some(out.double_value as u64)
                 })
