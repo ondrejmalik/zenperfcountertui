@@ -1,27 +1,288 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="prototype/assets/icon.svg" width="64" height="64" alt="zen2top icon">
 
-# ZENperfCounterTUI
+# zen2top (ZENperfCounterTUI)
 
-Created in [T3 Code](https://t3.codes).
+[![CI](https://github.com/ondrejmalik/zenperfcountertui/actions/workflows/ci.yml/badge.svg)](https://github.com/ondrejmalik/zenperfcountertui/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
+[![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-blue.svg)](#requirements)
 
-## Sampling rate
+A native Rust **hardware performance monitor and bottleneck advisor for AMD Zen 2 on Windows 11**, with an interactive terminal dashboard and a scriptable headless capture mode. Think of a CPU microarchitecture-aware `top`: inspect how efficiently the processor executes your workload, where cycles are being lost, and which hardware or OS conditions deserve investigation.
 
-Use `--interval-ms` in both interactive and headless mode, for example:
+zen2top combines real AMD performance monitoring counters (PMCs), Win32 process and system telemetry, and host latency calibration. It connects the low-level numbers to practical optimization hypotheses, with evidence, confidence, historical trends and A/B comparisons.
+
+## Why?
+
+CPU utilization alone cannot explain why a workload is slow. Two threads can both be at 100% utilization while one retires instructions efficiently and the other spends much of its time waiting for memory, recovering from branch mispredictions or competing with its SMT sibling.
+
+AMD Zen 2 exposes the hardware events needed to investigate these differences, but the counters have to be selected, multiplexed, interpreted and correlated with OS activity. zen2top brings that workflow into one tool:
+
+| Question | What zen2top shows |
+|---|---|
+| Is the CPU doing useful work? | Instructions per cycle (IPC), instructions/s, cycles/s, effective clock, retiring and per-core activity. |
+| Where might the cycles be going? | Estimated CPI breakdown: instruction fetch, branches, address translation, cache and DRAM, plus residual execution costs. |
+| Is the workload memory-bound? | Cache hierarchy misses, demand versus hardware prefetch traffic, L3 hit/latency observations and TLB pressure. |
+| Are threads fighting for resources? | CCX/SMT topology, per-thread CPU activity, affinity experiments, scheduler and synchronization indicators. |
+| Is the OS or GPU holding things up? | Available process memory, paging, I/O, priority, GPU and presentation/frametime telemetry. |
+| What should I optimize next? | Evidence-gated Advisor findings and healthy checks, with explanations and suggested investigation steps. |
+| Did the change help? | Saved counter baselines, comparable metrics and reproducible headless JSON captures. |
+
+No instrumentation or source changes to the profiled program are required for ordinary counter and OS telemetry.
+
+## Requirements
+
+- Windows 11 x64 and an AMD Zen 2 CPU (for example, desktop Ryzen 3000 Matisse). The hardware event definitions and CPI model are designed for Zen 2; other generations are not validated targets.
+- [AMD uProf](https://www.amd.com/en/developer/uprof.html) with its profiling driver and `AMDuProfPcm.exe` for hardware counter collection. The executable is discovered through `ZEN2TOP_UPROF_PCM`, PATH or standard AMD installation directories.
+- Sufficient Windows permissions for the requested counters, process inspection and ETW telemetry. Some operations need an elevated terminal.
+- A Unicode-capable terminal such as Windows Terminal for the interactive UI.
+
+For OS-only monitoring, use `--no-pmu`; AMD uProf is not needed in this mode. CPU hardware metrics remain unavailable.
+
+## Installation
+
+Build from source using stable Rust and the Windows MSVC build tools:
 
 ```powershell
-zen2top --interval-ms 100 --preset kitchen-sink
-zen2top --headless --interval-ms 100 --duration 5 --preset kitchen-sink
-zen2top --headless --no-pmu --interval-ms 10 --duration 5
+git clone https://github.com/ondrejmalik/zenperfcountertui.git
+cd zenperfcountertui
+cargo install --path crates/zen2top-cli --locked
+zen2top --help
 ```
 
-Supported intervals (ms): `10`, `16`, `20`, `25`, `30`, `40`, `50`, `60`, `80`, `100`, `120`, `125`, `200`, `240`, `250`, `500`, `1000`, `2000`, `5000` (100 Hz down to 0.2 Hz).
-Press `i` in the interactive UI or settings to choose a sampling interval; use the arrow keys and Enter to apply it, or Escape to cancel.
-The defaults are 500 ms interactive and 1000 ms headless. The legacy `--interval 1|2|5` remains supported and cannot be combined with `--interval-ms`.
+Alternatively, build without installing:
 
-These are requested sampling rates, not a guarantee of hardware data delivery at that rate. Very short windows may be limited by the uProf driver and counter multiplexing; use longer windows or fewer metric packs for reliable counter ratios. For example, try 100 ms or 200 ms with four mux groups, or 120 ms or 240 ms with three. Hardware samples are collected in batches, and incompatible fast PMU requests produce an explicit error. Use `--no-pmu` for OS-only sampling at any supported interval.
+```powershell
+cargo build --release --locked -p zen2top-cli
+.\target\release\zen2top.exe --help
+```
 
-## Overview metric history
+See [GitHub Releases](https://github.com/ondrejmalik/zenperfcountertui/releases) for published Windows x64 binaries, when available.
 
-On Overview (1), use Up/Down (or k/j) to select a stall or microarchitecture metric, Enter to view its history, and Escape to return. Each row has its own rolling history; the Top Stall graph changes which history it displays when the leading stall changes. Missing observations remain gaps. The solid reference line is the mean of the valid samples visible in the chart; the dashed reference is the saved baseline, when available.
+If uProf is installed in a nonstandard location, set the path explicitly for your terminal session:
 
-FOR AI Contributions read AGENTS.md
+```powershell
+$env:ZEN2TOP_UPROF_PCM = 'C:\path\to\AMDuProfPcm.exe'
+```
+
+## Quick start
+
+```powershell
+# Calibrate cache and memory latency assumptions on a quiet host (recommended)
+zen2top --calibrate
+
+# Live system-wide hardware and OS telemetry
+zen2top
+
+# Broad counter coverage; attach to a running process by name
+zen2top --target my_app.exe --preset kitchen-sink
+
+# Attach by PID and focus on address translation
+zen2top --target 1234 --preset tlb-only
+
+# OS-only monitoring without AMD uProf
+zen2top --no-pmu
+```
+
+A named target in the interactive UI can be selected before the program starts; zen2top waits for it while continuing system-wide monitoring. Press `p` to choose another process or `d` to detach.
+
+## Interactive dashboard
+
+The keyboard- and mouse-driven terminal UI uses `ratatui` and `crossterm`. Its seven tabs progress from the overall performance picture to more focused views:
+
+| Tab | View | What it is for |
+|---|---|---|
+| 1 | Overview | IPC, retiring, throughput, effective GHz, exclusive CPI stack, rolling Braille charts and optional per-core CCX/SMT strip. |
+| 2 | Cache | Active cache and prefetch metrics across the L1/L2/L3 hierarchy and DRAM. |
+| 3 | TLB | Instruction/data address translation, TLB misses and explicit Windows large-page configuration controls. |
+| 4 | Memory | Target virtual address map, page-size evidence, module and allocator inspection, including read-only mimalloc telemetry where supported. |
+| 5 | Advisor | Primary performance hypothesis, evidence, confidence, suggested actions and verified healthy conditions. |
+| 6 | Threads | Thread activity, SMT sibling contention, affinity sandbox and available GPU/presentation telemetry. |
+| 7 | Profiler | Reserved for live function-level ETW On/Off-CPU profiling and on-demand AMD IBS bursts; these engines are not implemented in the current TUI. |
+
+On Overview, select a stall or microarchitecture metric with Up/Down (or `k`/`j`), press Enter to inspect its own rolling history and Esc to return. The Top Stall chart follows the current leading stall. Missing observations remain gaps. The solid reference line is the mean of the valid visible samples, and the dashed line is the saved baseline when available.
+
+| Key | Action |
+|---|---|
+| `1`–`7`, Tab / Shift+Tab | Switch views. |
+| `p` / `d` | Pick a process / detach to system-wide mode. |
+| `m` / `M` | Open metric pack and preset picker / cycle presets. |
+| `i` | Select a sampling interval. |
+| `b` | Baselines and capture settings (pin, timed capture, load or clear). |
+| `c` | Toggle the CCX/SMT strip. |
+| `K` | Run host latency calibration. |
+| Enter (Advisor) | Jump to the view associated with a selected finding. |
+| `R` (Threads) | Revert affinity changes. |
+| `?` / `q` | Help and glossary / quit. |
+
+The browser-based [interactive prototype](prototype/zen2top_interactive_tui_prototype.html) is also included in the repository as a design reference; it is not the native live monitor.
+
+## Hardware counter presets and metric packs
+
+Zen 2 has six programmable core PMC slots per hardware counter group. zen2top combines related events into atomic metric packs, keeping dependent counters together, and packs them into the available groups. When more events are requested than fit simultaneously, uProf multiplexes groups over time. Fixed performance counters and separate L3 uncore events complement the core packs.
+
+| Preset | Coverage | When to use it |
+|---|---|---|
+| `full` | Broad cache, demand/prefetch, branches, TLB and retiring | General bottleneck analysis. |
+| `kitchen-sink` | All 12 packs | Broadest diagnostic coverage, including decode, locks and store/load hazards. |
+| `balanced` | Demand memory, cache hierarchy, branches, dTLB and locks | Routine monitoring with fewer events. |
+| `tlb-only` | iTLB, dTLB and exact retiring | Address translation and page-size experiments. |
+| `mem-ccx-lab` | Demand L3/DRAM, dTLB and serialized locks | Focused memory and synchronization experiments. |
+| `micro-arch` | Op-cache/decode, store-to-load forwarding, splits and locks | Front-end and execution-side experiments. |
+
+List the actual counter plans and group counts for the host:
+
+```powershell
+zen2top --print-presets
+```
+
+Or compose a custom selection using `--packs` (overrides the preset):
+
+```powershell
+zen2top --packs Branches,DcDemand,ExactRetiring
+zen2top --packs OpCacheDecode,StlfSplits,CrossCcxLocks
+```
+
+The canonical packs are `DcDemand`, `DcHwpf`, `L1L2Dc`, `L1L2Ic`, `L2Hwpf`, `Branches`, `ItlbFull`, `DtlbFull`, `CrossCcxLocks`, `OpCacheDecode`, `StlfSplits` and `ExactRetiring`. The Zen 2 counter plan omits the unsupported dedicated cross-CCX fill event; topology evidence is not a substitute for a direct measurement of that event.
+
+### Sampling rate
+
+Use `--interval-ms` in interactive or headless mode; the same setting is accessible with `i` in the TUI.
+
+```powershell
+zen2top --preset kitchen-sink --interval-ms 250
+zen2top --preset mem-ccx-lab --interval-ms 125
+zen2top --headless --no-pmu --interval-ms 100 --duration 15
+```
+
+Start with longer intervals for broad presets and reduce the interval for focused, non-multiplexed selections if the hardware supports it. The CLI accepts a discrete set of millisecond values; see `zen2top --help` for the supported choices and defaults. Legacy `--interval` takes seconds and cannot be combined with `--interval-ms`.
+
+Requested sampling frequency is not a guaranteed delivery rate. Hardware data arrives in batches; counter multiplexing and driver overhead can make very short windows unreliable. Incompatible PMU requests fail explicitly. OS-only sampling avoids hardware multiplexing.
+
+## How the CPI stack and Advisor work
+
+zen2top turns raw counter deltas into normalized metrics such as IPC, CPI and MPKI (misses per thousand instructions). For example:
+
+- `IPC = retired instructions / active cycles` describes throughput while the core is active.
+- `CPI = active cycles / retired instructions` describes the average cycles per instruction.
+- `MPKI = event count × 1000 / retired instructions` describes the frequency of misses or other selected events, independently of instruction volume.
+
+The CPI stack combines counter observations with calibrated or configured latency assumptions and separates overlapping cache tiers where evidence allows. Its categories estimate how much different events contribute to execution cost. A partial selection is a partial model, and residual CPI is not proof of a specific execution bottleneck. Retiring can also be estimated when the exact retiring pack is not selected.
+
+The Advisor evaluates hardware and OS signals together, requiring sufficient samples and activity before drawing supported conclusions. Findings include observed values, the reasoning behind the diagnosis, confidence, possible actions and, where available, estimated gain. The engine can withhold a verdict when the evidence is incomplete, report healthy observations, or suggest collecting a more focused preset. Its gain estimates are hypotheses for testing, not guaranteed speedups.
+
+For example, high demand DRAM MPKI with low IPC suggests investigating locality or dependent memory accesses. A different workload with high branch MPKI and a low memory stall contribution suggests a branch-focused investigation. Compare against a baseline and repeat with a narrower counter selection to test the hypothesis.
+
+## Headless profiling and automation
+
+Headless mode runs a bounded capture without opening the TUI. It supports system-wide monitoring, attachment to an existing process, and launching a workload with optional warmup and affinity.
+
+```powershell
+# System-wide capture to stdout (JSON)
+zen2top --headless --preset full --duration 15
+
+# Capture an existing process to a file
+zen2top --headless --target my_app.exe --preset kitchen-sink --duration 30 --json-report report.json
+
+# Launch a benchmark, pin it to logical CPU 4, and pass workload arguments
+zen2top --headless --launch .\benchmark.exe --affinity 0x10 --warmup 2 --duration 15 --json-report run.json -- --iterations 1000000
+
+# OS-only capture (no hardware PMCs)
+zen2top --headless --no-pmu --target 1234 --duration 15 --json-report os.json
+```
+
+The affinity mask is a nonzero Windows logical processor bitmask (decimal or hexadecimal, single processor group), applied before a launched child executes. Launch mode owns the child: a workload still running at the capture deadline is terminated and reaped. An attached existing process is not owned by zen2top.
+
+The versioned JSON report contains capture metadata (including actual elapsed time, sample count, preset, counter plan and evidence-gate status), target information, performance summaries, available Win32/ETW observations, Advisor findings and optional baseline/profiler fields. Unavailable observations are represented explicitly rather than assumed healthy or zero.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Capture completed and report written. |
+| 1 | Invalid arguments or runtime failure. |
+| 2 | Target unavailable or exited before valid samples were collected. |
+| 3 | PMC hardware occupied by another collector. |
+
+A successful capture does not imply the Advisor found no performance problems; inspect the JSON evidence and findings. The function profiler is planned; `--include-profiler` requests available profiler data/status rather than enabling a working stack sampler.
+
+### A/B comparisons
+
+Record a representative baseline, change one aspect of the workload (for example, a compiler option, allocation strategy or CPU affinity), then repeat under comparable conditions:
+
+```powershell
+zen2top --headless --preset kitchen-sink --launch .\baseline.exe --duration 30 --save-baseline baseline.json --json-report before.json
+zen2top --headless --preset kitchen-sink --launch .\candidate.exe --duration 30 --baseline baseline.json --json-report after.json
+```
+
+Baselines store raw cumulative counters and capture metadata. Comparable metrics can be recomputed and compared; incompatible or missing evidence must not be interpreted as a measured improvement. Keep the input, processor placement, counter plan, sampling conditions and warmup consistent, and repeat runs to reduce noise.
+
+### CLI reference
+
+| Flag | Description |
+|---|---|
+| `--target <NAME_OR_PID>` | Attach to a process. |
+| `--headless` | Capture and emit JSON without interactive UI. |
+| `--launch <EXE>` | Start a child for headless capture; child arguments follow `--`. |
+| `--affinity <MASK>` | Pin a launched child before execution. |
+| `--warmup <SEC>` | Wait before sampling a launched child. |
+| `--duration <SEC>` | Headless capture length (default 15). |
+| `--preset <SLUG>`, `--packs <CSV>` | Select hardware counter coverage. |
+| `--interval-ms <MS>`, `--interval <SEC>` | Request a sampling interval. |
+| `--no-pmu` | Collect OS telemetry without hardware PMCs. |
+| `--baseline <PATH>`, `--save-baseline <PATH>` | Load or save a baseline. |
+| `--json-report <PATH>` | Write headless JSON to a file (omit or use `-` for stdout). |
+| `--calibrate` | Measure host latencies and save configuration. |
+| `--config <PATH>` | Use a specific TOML configuration file. |
+| `--symbols <PATH>` | Load a `.zen2sym.json` symbol sidecar. |
+| `--print-presets` | List canonical presets as JSON. |
+| `--unlock-pmc` | Interactively inspect/confirm eviction of an eligible PMC occupant. |
+
+## Configuration and calibration
+
+Configuration is loaded from `--config`, then `ZEN2TOP_CONFIG_HOME/config.toml`, then `%APPDATA%\zen2top\config.toml` (or local `config.toml` if no app data directory is available).
+
+Run `zen2top --calibrate` on a quiet machine to measure cache and unloaded DRAM latency assumptions for the CPI model. Calibration is not a workload benchmark. Recalibrate when changing relevant hardware or memory configuration. A custom file can also set the default preset and Advisor evidence thresholds, for example:
+
+```toml
+default_preset = "kitchen-sink"
+
+[advisor]
+min_samples = 10
+min_avg_c0_pct = 10.0
+min_inst_per_sec = 1500000000.0
+```
+
+```powershell
+zen2top --config .\config.toml
+zen2top --calibrate --config .\config.toml
+```
+
+## Caveats and troubleshooting
+
+- **Counter scope:** uProf core/L3 counters describe hardware activity on the observed CPUs/CCXs. Attaching a process supplies target-specific OS observations and enables affinity-aware analysis, but other work on those CPUs can contribute to the counters. They are not per-function or exclusive per-process counts.
+- **Model limits:** Zen 2 does not provide Zen 4-style top-down pipeline accounting. CPI contributions, retiring estimates and potential gains are model-dependent; missing inputs, overlapping stalls, SMT and out-of-order execution limit attribution.
+- **Multiplexing:** different groups are measured in different time slices. Rapidly changing workloads can produce noisy ratios; use longer runs or focused packs and avoid comparing incompatible baselines.
+- **PMC ownership:** close other hardware profilers before sampling. Headless mode reports contention without evicting other collectors. If appropriate, run `zen2top --unlock-pmc` and review the confirmation. Never assume a reset or eviction is harmless to another capture.
+- **Unavailable telemetry:** insufficient permissions, unsupported events, driver failures or missing process/allocator data can limit the report. Try `--no-pmu` to isolate OS collection issues; it does not replace the missing hardware metrics.
+- **System changes:** ordinary monitoring and allocator inspection are read-only. Affinity experiments and the explicit IFEO large-page controls change process or Windows settings; review confirmations and restore settings when finished.
+
+## Architecture and development
+
+The Rust workspace separates counter math and diagnostic rules from Windows-specific collection and presentation:
+
+| Crate | Responsibility |
+|---|---|
+| [`zen2top-core`](crates/zen2top-core) | Metric packs, counter parsing, CPI model, calibration configuration, baselines and Advisor rules. |
+| [`zen2top-platform`](crates/zen2top-platform) | AMD uProf integration, PMU coordination, Win32/ETW collection, topology, allocator inspection and capture pipeline. |
+| [`zen2top-cli`](crates/zen2top-cli) | Command-line interface, JSON capture entry point and interactive dashboard. |
+
+The current focus is the live Windows TUI. Function-level On/Off-CPU stack sampling and on-demand IBS profiling belong to the subsequent profiler milestone. See [GOALS.md](GOALS.md) for the roadmap and [architecture rules](docs/ARCHITECTURE_RULES.md) for the technical design.
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets
+python scripts/ci.py all
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [TESTING.md](TESTING.md) for development and hardware validation. AI contributors should follow [AGENTS.md](AGENTS.md).
+
+## License
+
+MIT, as declared in the workspace manifest.
