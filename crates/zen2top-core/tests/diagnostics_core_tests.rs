@@ -352,6 +352,262 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
     );
 }
 
+fn high_ipc_input() -> DiagnosticInput {
+    let mut input = active_base_input();
+    input.enabled_packs = zen2top_core::packs::MetricPack::ALL.to_vec();
+    input.available_metrics.extend(
+        [
+            "ooo_hidden_cpi",
+            "tier_cpi.l3_hit",
+            "tier_cpi.l2_dc",
+            "tier_cpi.l2_ic",
+            "tier_cpi.l2_ic_l3",
+            "tier_cpi.branch",
+            "tier_cpi.l2_dtlb",
+            "tier_cpi.l2_itlb",
+            "dram_mpki",
+            "dem_dram_mpki",
+            "hwpf_dram_mpki",
+            "l2_pf_dram_mpki",
+            "l3_hit_pct",
+            "l3_lat_ns",
+            "l3_lat_cyc",
+            "l2_dc_excl_mpki",
+            "branch_miss_mpki",
+            "branch_miss_pct",
+            "l2_ic_miss_mpki",
+            "l1_ic_miss_mpki",
+            "l2_itlb_mpki",
+            "l2_dtlb_mpki",
+            "locks_serial_mpki",
+            "opcache_hit_pct",
+            "legacy_decode_pct",
+            "stlf_interlock_mpki",
+            "misal_access_mpki",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    input.ipc = 3.047;
+    input.actual_cpi = 1.0 / input.ipc;
+    input.retiring_pct = 52.0;
+    input.retiring_exact = true;
+    input.l3_hit_pct = 95.0;
+    input.l3_lat_ns = 30.0;
+    input.l3_lat_cyc = 120.0;
+    input.opcache_hit_pct = 98.1;
+    input.legacy_decode_pct = 1.9;
+    input.branch_miss_mpki = 1.0;
+    input.branch_miss_pct = 1.0;
+    input.l2_dc_excl_mpki = 1.0;
+    input.tier_cpi = TierCpiSummary {
+        l2_dc: 0.012,
+        l3_hit: 0.039,
+        branch: 0.017,
+        ..TierCpiSummary::default()
+    };
+    input.modeled_cpi = 0.068;
+    input
+}
+
+fn overlapping_memory_input() -> DiagnosticInput {
+    let mut input = high_ipc_input();
+    input.l2_dc_excl_mpki = 84.86;
+    input.tier_cpi.l2_dc = input.l2_dc_excl_mpki * 12.0 / 1000.0;
+    input.tier_cpi.l3_hit = 0.063;
+    input.modeled_cpi = input.tier_cpi.l2_dc + input.tier_cpi.l3_hit + input.tier_cpi.branch;
+    input.ooo_hidden_cpi = input.modeled_cpi - input.actual_cpi;
+    input
+}
+
+#[test]
+fn high_ipc_low_modeled_miss_cost_suggests_execution_without_claiming_ports() {
+    let report = DiagnosticEngine::evaluate(&high_ipc_input());
+    assert_eq!(report.verdict_id, "core_execution_bound");
+    assert!(report.proof.contains("IPC 3.05"));
+    assert!(report.proof.contains("Retiring 52.0%"));
+    assert!(report
+        .proof
+        .contains("execution ports and unmeasured stalls are not directly observed"));
+    assert!(report.proof.contains("cross-CCX fills unavailable"));
+    assert_eq!(report.findings.len(), 1);
+    let finding = &report.findings[0];
+    assert!(finding.is_primary_anchor);
+    assert!(finding.title.starts_with("Primary Hypothesis:"));
+    assert_eq!(finding.scope, ActionScope::CodeBuild);
+    assert_eq!(finding.confidence, Confidence::Med);
+    assert!(matches!(finding.est_gain, EstGain::Qualitative { .. }));
+}
+
+#[test]
+fn high_ipc_with_overlapping_memory_cost_does_not_claim_compute_only_or_saturation() {
+    let input = overlapping_memory_input();
+    let report = DiagnosticEngine::evaluate(&input);
+    assert_eq!(report.verdict_id, "core_execution_memory_overlap");
+    assert!(report.proof.contains("84.86 MPKI"));
+    assert!(report.proof.contains("0.770 CPI (overlap estimate)"));
+    assert!(report
+        .proof
+        .contains("cannot establish memory saturation or a compute-only ceiling"));
+    assert!(report.findings[0].is_primary_anchor);
+
+    let mut queueing = input;
+    queueing.l3_lat_ns = 100.0;
+    queueing.dram_mpki = 5.0;
+    queueing.dem_dram_mpki = 5.0;
+    queueing.tier_cpi.dram = 1.0;
+    queueing.modeled_cpi += 1.0;
+    queueing.ooo_hidden_cpi += 1.0;
+    assert_eq!(
+        DiagnosticEngine::evaluate(&queueing).verdict_id,
+        "memory_bandwidth_queueing"
+    );
+}
+
+#[test]
+fn execution_inference_rejects_missing_inconsistent_or_competing_evidence() {
+    for mut input in [high_ipc_input(), overlapping_memory_input()] {
+        for missing in [
+            "tier_cpi.l2_ic_l3",
+            "locks_serial_mpki",
+            "ooo_hidden_cpi",
+            "hwpf_dram_mpki",
+            "l2_dc_excl_mpki",
+            "stlf_interlock_mpki",
+        ] {
+            let mut incomplete = input.clone();
+            incomplete
+                .available_metrics
+                .retain(|metric| metric != missing);
+            assert_eq!(
+                DiagnosticEngine::evaluate(&incomplete).verdict_id,
+                "core_execution_partial_evidence",
+                "missing {missing}"
+            );
+        }
+        let mut partial = input.clone();
+        partial.modeled_cpi_partial = true;
+        assert_eq!(
+            DiagnosticEngine::evaluate(&partial).verdict_id,
+            "core_execution_partial_evidence"
+        );
+        let mut estimated = input.clone();
+        estimated.retiring_exact = false;
+        assert_eq!(
+            DiagnosticEngine::evaluate(&estimated).verdict_id,
+            "core_execution_partial_evidence"
+        );
+        let mut inconsistent = input.clone();
+        inconsistent.ooo_hidden_cpi += 0.1;
+        assert!(!DiagnosticEngine::evaluate(&inconsistent)
+            .verdict_id
+            .starts_with("core_execution"));
+        input.branch_miss_mpki = 20.0;
+        input.branch_miss_pct = 15.0;
+        input.tier_cpi.branch = 0.34;
+        assert_eq!(
+            DiagnosticEngine::evaluate(&input).verdict_id,
+            "branch_mispredict_bound"
+        );
+    }
+}
+
+#[test]
+fn missing_l3_evidence_exposes_configured_latency_fallback() {
+    let mut input = overlapping_memory_input();
+    input
+        .available_metrics
+        .retain(|metric| !matches!(metric.as_str(), "l3_lat_ns" | "l3_lat_cyc" | "l3_hit_pct"));
+    let report = DiagnosticEngine::evaluate(&input);
+    assert_eq!(report.verdict_id, "core_execution_memory_overlap");
+    assert!(report.proof.contains("configured latency fallback"));
+    assert!(report.proof.contains("L3 hit rate unavailable"));
+    assert!(report.proof.contains("L3 latency in ns unavailable"));
+    assert!(report.findings[0].title.starts_with("Primary Hypothesis:"));
+
+    // Even when the flag is set, a zero latency cannot supply live DRAM latency.
+    let mut input = high_ipc_input();
+    input.l3_lat_cyc = 0.0;
+    let report = DiagnosticEngine::evaluate(&input);
+    assert_eq!(report.verdict_id, "core_execution_bound");
+    assert!(report.proof.contains("configured latency fallback"));
+
+    let mut input = high_ipc_input();
+    input.l3_lat_ns = 90.0;
+    assert!(!DiagnosticEngine::evaluate(&input)
+        .verdict_id
+        .starts_with("core_execution"));
+    input.l3_lat_ns = 30.0;
+    input.l3_hit_pct = 60.0;
+    assert!(!DiagnosticEngine::evaluate(&input)
+        .verdict_id
+        .starts_with("core_execution"));
+}
+
+#[test]
+fn balanced_and_micro_arch_partial_presets_offer_qualified_next_capture() {
+    let mut balanced = high_ipc_input();
+    balanced.enabled_packs = PresetId::Balanced.packs().to_vec();
+    balanced.modeled_cpi_partial = true;
+    balanced.retiring_exact = false;
+    balanced.retiring_pct = 58.4;
+    balanced.available_metrics.retain(|metric| {
+        !matches!(
+            metric.as_str(),
+            "ooo_hidden_cpi"
+                | "opcache_hit_pct"
+                | "legacy_decode_pct"
+                | "stlf_interlock_mpki"
+                | "misal_access_mpki"
+                | "tier_cpi.l2_itlb"
+        )
+    });
+    let report = DiagnosticEngine::evaluate(&balanced);
+    assert_eq!(report.verdict_id, "core_execution_partial_evidence");
+    assert!(report.proof.contains("branch misses 1.00 MPKI"));
+    assert!(report.proof.contains("coverage is incomplete"));
+    assert!(report.proof.contains("estimated from IPC"));
+    assert_eq!(report.findings[0].confidence, Confidence::Low);
+    assert!(report.findings[0].action.contains("Kitchen Sink"));
+
+    let mut micro_arch = high_ipc_input();
+    micro_arch.enabled_packs = PresetId::MicroArch.packs().to_vec();
+    micro_arch.modeled_cpi_partial = true;
+    micro_arch.retiring_exact = false;
+    micro_arch.retiring_pct = 58.4;
+    micro_arch.available_metrics.retain(|metric| {
+        matches!(
+            metric.as_str(),
+            "avg_c0_pct"
+                | "inst_per_sec"
+                | "ipc"
+                | "actual_cpi"
+                | "retiring_pct"
+                | "opcache_hit_pct"
+                | "legacy_decode_pct"
+                | "stlf_interlock_mpki"
+                | "misal_access_mpki"
+                | "locks_serial_mpki"
+        )
+    });
+    let report = DiagnosticEngine::evaluate(&micro_arch);
+    assert_eq!(report.verdict_id, "core_execution_partial_evidence");
+    assert!(report.proof.contains("op-cache hit 98.1%"));
+    assert!(!report.proof.contains("branch misses"));
+    micro_arch
+        .available_metrics
+        .retain(|metric| metric != "opcache_hit_pct");
+    assert_eq!(
+        DiagnosticEngine::evaluate(&micro_arch).verdict_id,
+        "no_bottleneck_identified"
+    );
+    micro_arch.sample_count = 9;
+    let gated = DiagnosticEngine::evaluate(&micro_arch);
+    assert_eq!(gated.verdict_id, "insufficient_data");
+    assert!(gated.evidence_gate_reason.contains("longer active window"));
+    assert!(gated.findings.is_empty());
+}
+
 #[test]
 fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
     let mut mem = active_base_input();

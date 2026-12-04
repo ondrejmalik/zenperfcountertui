@@ -50,10 +50,16 @@ pub struct PresetSummary {
 
 /// Returns the six canonical quick presets and their actual bin-packing metadata.
 pub fn canonical_presets() -> Vec<PresetSummary> {
+    canonical_presets_for_family(None)
+}
+
+/// Returns preset metadata using the same family-specific event plan as capture.
+pub fn canonical_presets_for_family(cpu_family: Option<u32>) -> Vec<PresetSummary> {
     packs::PresetId::ALL
         .into_iter()
         .map(|preset| {
-            let plan = preset.plan();
+            let plan = packs::pack_core_pmcs_for_family(preset.packs(), cpu_family)
+                .expect("canonical preset contains a nonempty selection");
             PresetSummary {
                 slug: preset.slug().to_string(),
                 display_name: preset.display_name().to_string(),
@@ -97,6 +103,24 @@ mod tests {
                 packs::resolve_preset(&preset.slug).unwrap().packs()
             );
         }
+    }
+
+    #[test]
+    fn family_specific_presets_match_capture_plans() {
+        for family in [None, Some(0x17), Some(0x19)] {
+            let presets = canonical_presets_for_family(family);
+            for preset in presets {
+                let plan = packs::pack_core_pmcs_for_family(&preset.packs, family).unwrap();
+                assert_eq!(preset.core_pmc_slots, plan.core_slots);
+                assert_eq!(preset.mux_groups, plan.mux_groups);
+            }
+        }
+        let zen2 = canonical_presets_for_family(Some(0x17));
+        let kitchen_sink = zen2.iter().find(|p| p.slug == "kitchen-sink").unwrap();
+        assert_eq!(
+            (kitchen_sink.core_pmc_slots, kitchen_sink.mux_groups),
+            (23, 4)
+        );
     }
 
     #[test]

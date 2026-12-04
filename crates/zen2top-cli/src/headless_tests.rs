@@ -1,5 +1,56 @@
 use super::*;
+use clap::Parser;
 use zen2top_platform::pmu::contention::{classify_occupant, PmcOccupantKind};
+
+#[test]
+fn launch_affinity_parses_masks_and_preserves_child_arguments() {
+    for mask in ["16", "0x10", "0X10"] {
+        let cli = Cli::try_parse_from([
+            "zen2top",
+            "--headless",
+            "--launch",
+            "child.exe",
+            "--affinity",
+            mask,
+            "--",
+            "--affinity",
+            "0",
+            "arg with spaces",
+        ])
+        .unwrap();
+        assert_eq!(cli.affinity, Some(16));
+        assert_eq!(cli.launch_args, ["--affinity", "0", "arg with spaces"]);
+    }
+    for mask in ["0", "0x0", "0x", "0xgg", "+1", "18446744073709551616"] {
+        assert!(Cli::try_parse_from([
+            "zen2top",
+            "--headless",
+            "--launch",
+            "child.exe",
+            "--affinity",
+            mask,
+        ])
+        .is_err());
+    }
+    assert!(Cli::try_parse_from(["zen2top", "--headless", "--affinity", "1"]).is_err());
+    assert!(Cli::try_parse_from(["zen2top", "--launch", "child.exe", "--affinity", "1"]).is_err());
+}
+
+#[test]
+fn launch_affinity_conflicts_with_attach_even_without_launch() {
+    for args in [
+        ["--affinity", "1", "--target", "1234"],
+        ["--target", "1234", "--affinity", "1"],
+    ] {
+        let error = Cli::try_parse_from(
+            ["zen2top", "--headless", "--no-pmu"]
+                .into_iter()
+                .chain(args),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+}
 
 #[test]
 fn contention_writes_json_before_returning_exit_three() {

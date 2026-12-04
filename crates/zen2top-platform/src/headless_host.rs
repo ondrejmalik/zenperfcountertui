@@ -15,8 +15,19 @@ pub fn find_target(_target: &str) -> anyhow::Result<Option<(String, u32)>> {
 
 #[cfg(windows)]
 pub use windows::{
-    attach_target, find_target, resolve_launch_path, wait_for_target_exit, TargetProcess,
+    attach_target, find_target, resolve_launch_path, spawn_child, wait_for_target_exit,
+    TargetProcess,
 };
+
+/// Launch a child; affinity is supported only by the Windows host.
+#[cfg(not(windows))]
+pub fn spawn_child(
+    command: &mut std::process::Command,
+    affinity: Option<u64>,
+) -> anyhow::Result<std::process::Child> {
+    anyhow::ensure!(affinity.is_none(), "--affinity requires Windows");
+    Ok(command.spawn()?)
+}
 
 #[cfg(not(windows))]
 pub struct TargetProcess {
@@ -158,11 +169,19 @@ mod windows {
             ffi::{OsStrExt, OsStringExt},
             fs::OpenOptionsExt,
             io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+            process::CommandExt,
         },
         path::{Path, PathBuf},
+        process::{Child, Command},
     };
 
+    use anyhow::Context;
+
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
     const ERROR_NO_MORE_FILES: i32 = 18;
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_ID_INFO_CLASS: i32 = 18;
@@ -202,6 +221,157 @@ mod windows {
         ) -> i32;
         fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
         fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        fn GetCurrentProcess() -> RawHandle;
+        fn GetActiveProcessorGroupCount() -> u16;
+        fn GetProcessAffinityMask(
+            process: RawHandle,
+            process_mask: *mut usize,
+            system_mask: *mut usize,
+        ) -> i32;
+        fn SetProcessAffinityMask(process: RawHandle, mask: usize) -> i32;
+        fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn Thread32Next(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn OpenThread(access: u32, inherit: i32, tid: u32) -> RawHandle;
+        fn GetProcessIdOfThread(thread: RawHandle) -> u32;
+        fn ResumeThread(thread: RawHandle) -> u32;
+    }
+
+    /// Launch with the requested affinity already in effect when the initial
+    /// thread executes. Use Command for argument quoting, lookup and stdio.
+    pub fn spawn_child(command: &mut Command, affinity: Option<u64>) -> anyhow::Result<Child> {
+        let Some(mask) = affinity else {
+            return Ok(command.spawn()?);
+        };
+        let mask = usize::try_from(mask).context("affinity mask exceeds host pointer width")?;
+        anyhow::ensure!(mask != 0, "affinity mask must be nonzero");
+        // SAFETY: Both functions take no arguments; the process pseudo-handle is
+        // borrowed and must not be closed.
+        let (groups, current) = unsafe { (GetActiveProcessorGroupCount(), GetCurrentProcess()) };
+        anyhow::ensure!(
+            groups == 1,
+            "--affinity requires a single Windows processor group"
+        );
+        validate_affinity(current, mask)?;
+
+        let mut child = command.creation_flags(CREATE_SUSPENDED).spawn()?;
+        if let Err(error) = apply_and_resume(&child, mask) {
+            // A failed setup must never leave a suspended process behind.
+            if let Err(kill_error) = child.kill() {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    return Err(error.context(format!("terminate failed launch: {kill_error}")));
+                }
+            }
+            child.wait().context("reap failed launch")?;
+            return Err(error);
+        }
+        Ok(child)
+    }
+
+    fn validate_affinity(process: RawHandle, mask: usize) -> anyhow::Result<()> {
+        let mut process_mask = 0;
+        let mut system_mask = 0;
+        // SAFETY: Caller supplies a live process handle; both outputs are writable.
+        if unsafe { GetProcessAffinityMask(process, &mut process_mask, &mut system_mask) } == 0 {
+            return Err(io::Error::last_os_error()).context("query processor affinity");
+        }
+        anyhow::ensure!(
+            mask & !system_mask == 0,
+            "affinity mask {mask:#x} selects unavailable processors (system mask {system_mask:#x})"
+        );
+        Ok(())
+    }
+
+    fn apply_and_resume(child: &Child, mask: usize) -> anyhow::Result<()> {
+        let process = child.as_raw_handle();
+        validate_affinity(process, mask)?;
+        // SAFETY: The newly spawned child handle has PROCESS_SET_INFORMATION;
+        // the nonzero mask is restricted to the single active processor group.
+        if unsafe { SetProcessAffinityMask(process, mask) } == 0 {
+            return Err(io::Error::last_os_error()).context("set launched child affinity");
+        }
+        let thread = initial_thread(child.id())?;
+        // SAFETY: The handle is owned, identifies the new child's sole thread,
+        // and was opened with THREAD_SUSPEND_RESUME.
+        let count = unsafe { ResumeThread(thread.as_raw_handle()) };
+        if count == u32::MAX {
+            return Err(io::Error::last_os_error()).context("resume launched child");
+        }
+        anyhow::ensure!(
+            count == 1,
+            "unexpected initial thread suspend count {count}"
+        );
+        Ok(())
+    }
+
+    #[repr(C)]
+    struct ThreadEntry {
+        size: u32,
+        usage: u32,
+        tid: u32,
+        owner_pid: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    fn initial_thread(pid: u32) -> anyhow::Result<OwnedHandle> {
+        // Stable std::process::Child does not expose the initial thread handle.
+        // CREATE_SUSPENDED guarantees that the primary thread has not run, so
+        // require exactly one thread belonging to the retained process.
+        // SAFETY: TH32CS_SNAPTHREAD is a read-only system thread snapshot.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if raw as isize == -1 {
+            return Err(io::Error::last_os_error()).context("snapshot launched child threads");
+        }
+        // SAFETY: Successful snapshot creation returns an owned handle.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut entry = ThreadEntry {
+            size: size_of::<ThreadEntry>() as u32,
+            usage: 0,
+            tid: 0,
+            owner_pid: 0,
+            base_priority: 0,
+            delta_priority: 0,
+            flags: 0,
+        };
+        // SAFETY: The snapshot and correctly sized writable entry remain live.
+        let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+        let mut tid = None;
+        while found != 0 {
+            if entry.owner_pid == pid {
+                anyhow::ensure!(tid.is_none(), "launched child has multiple initial threads");
+                tid = Some(entry.tid);
+            }
+            entry.size = size_of::<ThreadEntry>() as u32;
+            // SAFETY: Reuse the live snapshot and initialized output entry.
+            found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_NO_MORE_FILES) {
+            return Err(error).context("enumerate launched child threads");
+        }
+        let tid = tid.context("launched child has no initial thread")?;
+        // SAFETY: Request only suspend/resume and identity query rights.
+        let raw = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                tid,
+            )
+        };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error()).context("open launched child initial thread");
+        }
+        // SAFETY: OpenThread returned an owned non-null handle.
+        let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: The thread handle is live and has query access. The caller
+        // retains the child process handle, preventing its PID from being reused.
+        let owner_pid = unsafe { GetProcessIdOfThread(thread.as_raw_handle()) };
+        anyhow::ensure!(
+            owner_pid == pid,
+            "initial thread no longer belongs to launched child"
+        );
+        Ok(thread)
     }
 
     /// Mirrors std::process::Command's Windows lookup for the inherited environment.

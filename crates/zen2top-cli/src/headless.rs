@@ -18,7 +18,7 @@ use zen2top_platform::{
         HeadlessExitCode,
     },
     headless::{run_headless_capture, HeadlessCaptureReport},
-    headless_host::{attach_target, outputs_alias, resolve_launch_path},
+    headless_host::{attach_target, outputs_alias, resolve_launch_path, spawn_child},
     live::{
         collect_live_pmu_session, discover_topology, discover_uprof_pcm, run_live_no_pmu_loop,
         LivePmuLoopOutcome, LiveWin32Sampler, PollPolicy, ReplayPmuBackend, RetainedTarget,
@@ -159,19 +159,22 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         .map(|exe| {
             // Preserve argv[0] and Command's original lookup: a bare name with a
             // non-.exe extension can resolve differently if passed as an explicit path.
-            let child = Command::new(exe)
+            let mut command = Command::new(exe);
+            command
                 .args(&cli.launch_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("launch {}", exe.display()))?;
-            req.target_pid = Some(child.id());
+                .stderr(Stdio::null());
+            let child = CaptureChild(
+                spawn_child(&mut command, cli.affinity)
+                    .with_context(|| format!("launch {}", exe.display()))?,
+            );
+            req.target_pid = Some(child.0.id());
             req.target_name = exe
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
-            retained_target = Some(RetainedTarget::from_child(&child)?);
-            Ok::<_, anyhow::Error>(CaptureChild(child))
+            retained_target = Some(RetainedTarget::from_child(&child.0)?);
+            Ok::<_, anyhow::Error>(child)
         })
         .transpose()?;
     if let Some(child) = &mut child {

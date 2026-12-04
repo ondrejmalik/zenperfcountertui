@@ -22,7 +22,7 @@ pub use headless::{
 
 use crate::core::PresetSummary;
 
-/// Returns all canonical Zen 2 PMU presets via the platform seam.
+/// Returns canonical presets with the host's effective PMC slot counts.
 pub fn list_presets() -> Vec<PresetSummary> {
-    core::canonical_presets()
+    core::canonical_presets_for_family(live::discover_topology().cpu_family)
 }

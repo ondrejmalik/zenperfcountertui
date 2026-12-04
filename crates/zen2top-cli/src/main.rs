@@ -36,6 +36,9 @@ struct Cli {
     /// Launch a child process to capture.
     #[arg(long, requires = "headless")]
     launch: Option<PathBuf>,
+    /// Pin a launched child before it runs (Windows single processor group; hex 0x10 or decimal).
+    #[arg(long, requires = "launch", conflicts_with = "target", value_parser = parse_affinity)]
+    affinity: Option<u64>,
     /// Arguments to pass to the launched process after --.
     #[arg(last = true, requires = "launch")]
     launch_args: Vec<std::ffi::OsString>,
@@ -91,6 +94,27 @@ fn parse_interval(input: &str) -> anyhow::Result<u64> {
     let seconds = input.parse()?;
     anyhow::ensure!(matches!(seconds, 1 | 2 | 5), "expected 1, 2, or 5");
     Ok(seconds)
+}
+
+fn parse_affinity(input: &str) -> anyhow::Result<u64> {
+    let mask = if let Some(hex) = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+    {
+        anyhow::ensure!(
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected a hexadecimal or decimal affinity mask"
+        );
+        u64::from_str_radix(hex, 16)?
+    } else {
+        anyhow::ensure!(
+            !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()),
+            "expected a hexadecimal or decimal affinity mask"
+        );
+        input.parse()?
+    };
+    anyhow::ensure!(mask != 0, "affinity mask must be nonzero");
+    Ok(mask)
 }
 
 fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {

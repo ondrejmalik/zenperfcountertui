@@ -72,10 +72,10 @@ crates/
 - **Target Mode (`--target <name|pid>`):** Attach immediately if running, or display a non-blocking `"Waiting for <target>..."` banner while streaming system-wide PMU data. Auto-attach on spawn; gracefully re-enter waiting state on exit.
 - **Interactive Process Picker (`p`):** Native Win32 list with fuzzy search (`/`), sortable by CPU%, Working Set, or Name (`s`), `Enter` to attach, `d`/`Esc` to detach.
 - **Host Latency Calibration (`--calibrate`):** ~1-second single-threaded pointer-chase at 16 KiB (L1), 256 KiB (L2), 8 MiB (L3), and 128 MiB (unloaded DRAM) plus a 50/50 random-branch loop that writes verified host latencies into `config.toml` (`calibrated = true`).
-- **Full CLI Flags:** `--target <name|pid>`, `--launch <exe> [-- <args...>]`, `--calibrate`, `--unlock-pmc` (interactive `[y/N]` prompt before evicting PMC occupants), `--preset <slug>`, `--packs <csv>`, `--interval <1|2|5>`, `--baseline <path.json>`, `--save-baseline <path.json>`, `--symbols <path>`, `--config <path.toml>`, `--no-pmu`, `--headless`, `--duration <sec>`, `--warmup <sec>`, `--json-report <path>`, `--include-profiler`, `--print-presets`.
+- **Full CLI Flags:** `--target <name|pid>`, `--launch <exe> [--affinity <mask>] [-- <args...>]`, `--calibrate`, `--unlock-pmc` (interactive `[y/N]` prompt before evicting PMC occupants), `--preset <slug>`, `--packs <csv>`, `--interval <1|2|5>`, `--baseline <path.json>`, `--save-baseline <path.json>`, `--symbols <path>`, `--config <path.toml>`, `--no-pmu`, `--headless`, `--duration <sec>`, `--warmup <sec>`, `--json-report <path>`, `--include-profiler`, `--print-presets`.
 - **Self-Explanatory Headless Mode (`--headless`):** Designed for automated testing (`TESTING.md`) and AI-agent profiling workflows (`SKILL.md`).
   - Runs the exact same PMU, Win32, ETW, Allocator, and `DiagnosticEngine` pipeline as the TUI without touching terminal raw mode (`crossterm` is never initialized).
-  - Supports `--target <name|pid>` (attach to running process), `--launch <exe> [-- <args...>]` (spawn child process, wait `--warmup <sec>` default `0`, attach automatically, sample for `--duration <sec>` default `15`, cleanly terminate child if still running when duration expires or stop early if child exits), or system-wide capture if neither is provided.
+  - Supports `--target <name|pid>` (attach to running process), `--launch <exe> [--affinity <mask>] [-- <args...>]` (spawn child process, optionally pin it before execution using a nonzero decimal or hexadecimal Windows single-processor-group mask, wait `--warmup <sec>` default `0`, attach automatically, sample for `--duration <sec>` default `15`, terminate and reap the child if still running when duration expires or stop early if child exits), or system-wide capture if neither is provided. Affinity is restricted to launched children.
   - Emits a single self-describing JSON document (`schema_version: 1`) to `--json-report <path>` (or stdout if `-` / omitted) containing:
     - `meta`: `schema_version`, `zen2top_version`, `timestamp_utc`, `calibrated`, `preset`, `enabled_packs`, `core_pmc_slots`, `mux_groups`, `interval_sec`, `elapsed_sec`, `sample_count`, `evidence_gate_passed`, `evidence_gate_reason`, `no_pmu`, `pmc_contention` (populated if PMCs were occupied).
     - `target`: `pid`, `name`, `exited_early`, `affinity_mask`, `allocator_detected`, `allocator_detection_method`, `rminject_eligibility`, `has_lock_memory_privilege`.
@@ -89,7 +89,7 @@ crates/
     - `1`: CLI argument error or unrecoverable runtime failure.
     - `2`: Target process was not found or exited before producing valid samples.
     - `3`: PMC hardware is occupied by another session/process (`--headless` never silently evicts; writes occupant details to `meta.pmc_contention` in the JSON report and prints remediation instructions for interactive `--unlock-pmc` or `--no-pmu`).
-  - `--print-presets` prints all preset slugs, included packs, Core PMC slot counts, and mux group counts as JSON/plain text so external tools and AI agents can discover valid flags without guessing.
+  - `--print-presets` prints all preset slugs, included packs, and effective host-specific Core PMC slot and mux group counts as JSON so external tools and AI agents can discover valid flags without guessing. The L3 summary fields are JSON `null` when unavailable (including partial-CCX affinity); a measured zero is numeric.
 
 ### 3.2 Modular Zen 2 PMU Pack Picker & 6-Slot Bin-Packing (`m`)
 Zen 2 has 6 programmable Core PMC registers per core. Fixed MSRs (`aperf`, `mperf`, `irperf`) and CCX L3 PMCs live in separate hardware domains (0 Core PMC slots).
@@ -118,6 +118,7 @@ Zen 2 has 6 programmable Core PMC registers per core. Fixed MSRs (`aperf`, `mper
 - **Zero-Split Bin-Packing Invariant:** Order Core PMCs into 6-slot bins via First-Fit Decreasing so no coupled pack ever straddles a 6-register boundary. If `bins > 1` and a non-final bin ends with 5 slots (`ItlbFull` (3) + a 2-slot pack without `ExactRetiring`), automatically pad the 6th slot with `ExactRetiring` (`0x4300C1`) at zero mux cost and display `[auto-pad]`.
 - **Driver Guardrail:** Enforce `enabled_core_pmcs >= 1` (AMD uProf requires at least one programmable Core PMC alongside fixed MSRs).
 - **6 Quick Presets (with canonical CLI slugs):** `full` (Full, 3-Mux, 18/18), `kitchen-sink` (Kitchen Sink, 4-Mux, 24/24), `balanced` (Balanced Daily, 2-Mux, 12/12), `tlb-only` (TLB-Only, 0-Mux, 6/6), `mem-ccx-lab` (Mem + CCX Lab, 0-Mux, 6/6), `micro-arch` (Micro-Arch, 0-Mux, 6/6).
+  These are nominal slot counts; on CPU family 0x17, the planner excludes unsupported event `0x430443` (e.g. Kitchen Sink uses 23 of 24 slots). Capture and preset discovery use the same effective plan.
 
 ### 3.3 Core Metrics, Pipeline Retiring % & Two-Line Exclusive CPI Stack
 - **Throughput + Efficiency Together:** Always show live `Inst/s` and `Cyc/s` alongside `IPC` so thread-count drops cannot disguise themselves as IPC gains.

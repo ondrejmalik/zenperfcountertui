@@ -2,6 +2,7 @@
 """Headless E2E verification harness for zen2top in an isolated scratch environment."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -75,6 +76,77 @@ def verify_unicode_target(headless: list[str], scratch: Path, env: dict[str, str
                     raise SystemExit(f"headless_e2e: incorrect Unicode target for {selector}: {target}")
         finally:
             process.terminate()
+
+
+def verify_launch_affinity(headless: list[str]) -> None:
+    # Query the host rather than assuming logical CPU 4 exists in CI.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.GetProcessAffinityMask.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
+    ]
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.GetActiveProcessorGroupCount.restype = ctypes.c_uint16
+    process_mask, system_mask = ctypes.c_size_t(), ctypes.c_size_t()
+    if not kernel.GetProcessAffinityMask(
+        kernel.GetCurrentProcess(), ctypes.byref(process_mask), ctypes.byref(system_mask)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    mask = process_mask.value & -process_mask.value
+    if kernel.GetActiveProcessorGroupCount() != 1:
+        rc, _, err = run_and_capture(headless + ["--launch", sys.executable, "--affinity", "1", "--", "-c", "raise SystemExit(99)"])
+        if rc != 1 or "single Windows processor group" not in err:
+            raise SystemExit(f"headless_e2e: multi-group affinity returned {rc}: {err}")
+        return
+    if not mask:
+        raise SystemExit("headless_e2e: host has no allowed affinity bit")
+    # The first user code observes the actual affinity; no report inference.
+    child_script = (
+        "import ctypes, json, os, pathlib, time; "
+        "k=ctypes.WinDLL('kernel32'); k.GetCurrentProcess.restype=ctypes.c_void_p; "
+        "k.GetProcessAffinityMask.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_size_t),ctypes.POINTER(ctypes.c_size_t)]; "
+        "p,s=ctypes.c_size_t(),ctypes.c_size_t(); "
+        "assert k.GetProcessAffinityMask(k.GetCurrentProcess(),ctypes.byref(p),ctypes.byref(s)); "
+        "pathlib.Path('child.tmp').write_text(json.dumps({'pid':os.getpid(),'mask':p.value})); "
+        "pathlib.Path('child.tmp').rename('affinity.json'); time.sleep(60)"
+    )
+    args = headless + ["--duration", "2", "--warmup", "1", "--launch", sys.executable]
+    with isolated_run(args + ["--affinity", hex(mask), "--", "-c", child_script]) as (sup, scratch):
+        marker = scratch / "affinity.json"
+        deadline = time.monotonic() + 10
+        while not marker.exists() and sup.proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not marker.exists():
+            sup.stop()
+            raise SystemExit("headless_e2e: pinned launch did not execute its first user code")
+        observed = json.loads(marker.read_text())
+        # Retain the exact process before the capture deadline; the supervisor's
+        # job must not be closed before we verify that zen2top itself stopped it.
+        handle = kernel.OpenProcess(0x00100000, 0, observed["pid"])
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            out, err = sup.proc.communicate(timeout=15)
+            if sup.proc.returncode != 0:
+                raise SystemExit(f"headless_e2e: pinned launch failed: {sup.proc.returncode}: {err}")
+            target = json.loads(out)["target"]
+            if observed["mask"] != mask or target["affinity_mask"] != mask or target["pid"] != observed["pid"]:
+                raise SystemExit(f"headless_e2e: incorrect launch affinity: child={observed}, target={target}")
+            if kernel.WaitForSingleObject(handle, 0) != 0:
+                raise SystemExit("headless_e2e: pinned child was not stopped by zen2top")
+        finally:
+            kernel.CloseHandle(handle)
+    unavailable = (~system_mask.value) & ((1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1)
+    if unavailable:
+        invalid = unavailable & -unavailable
+        with isolated_run(args + ["--affinity", hex(invalid), "--", "-c", child_script]) as (sup, scratch):
+            _, err = sup.proc.communicate(timeout=15)
+            if sup.proc.returncode != 1 or "unavailable processors" not in err or (scratch / "affinity.json").exists():
+                raise SystemExit(f"headless_e2e: unavailable affinity mask returned {sup.proc.returncode}: {err}")
 
 
 def verify_output_aliases(headless: list[str], scratch: Path, env: dict[str, str]) -> None:
@@ -215,8 +287,24 @@ def main() -> int:
     if meta.get("schema_version") != 1 or meta.get("no_pmu") is not True:
         print(f"headless_e2e: invalid headless report meta: {meta}", file=sys.stderr)
         return 1
+    balanced = next(p for p in presets if p["slug"] == "balanced")
+    for field in ("core_pmc_slots", "mux_groups"):
+        if meta[field] != balanced[field]:
+            raise SystemExit(f"headless_e2e: no-PMU plan differs from --print-presets: {field}: {meta[field]} != {balanced[field]}")
+    if any(report["summary"][field] is not None for field in ("l3_hit_pct", "l3_lat_cyc", "l3_lat_ns")):
+        raise SystemExit("headless_e2e: no-PMU capture fabricated L3 measurements")
     if time.monotonic() - started < 0.9 or meta["elapsed_sec"] < 0.9:
         raise SystemExit(f"headless_e2e: system-wide capture did not wait: {meta}")
+    rc, out, err = run_and_capture(
+        [str(binary), "--headless", "--no-pmu", "--preset", "kitchen-sink", "--duration", "1"]
+    )
+    if rc != 0:
+        raise SystemExit(f"headless_e2e: kitchen-sink capture failed: {rc}: {err}")
+    kitchen_sink = next(p for p in presets if p["slug"] == "kitchen-sink")
+    kitchen_meta = json.loads(out)["meta"]
+    for field in ("core_pmc_slots", "mux_groups"):
+        if kitchen_meta[field] != kitchen_sink[field]:
+            raise SystemExit(f"headless_e2e: kitchen-sink plan differs from --print-presets: {field}")
     if report["summary"]["measurement_elapsed_sec"] != 0:
         raise SystemExit("headless_e2e: no-PMU capture fabricated PMU measurement elapsed time")
     if os.name == "nt":
@@ -240,12 +328,20 @@ def main() -> int:
         raise SystemExit(f"headless_e2e: incomplete OS interval was counted as telemetry: {short_report['meta']}")
 
     headless = [str(binary), "--headless", "--no-pmu"]
-    for arguments in (["--interval", "3"], ["--preset", "bogus"], ["--packs", "branches,"], ["--duration", "0"]):
+    for arguments in (
+        ["--interval", "3"], ["--preset", "bogus"], ["--packs", "branches,"], ["--duration", "0"],
+        ["--affinity", "1"], ["--affinity", "1", "--target", str(os.getpid())],
+        *(
+            ["--affinity", mask, "--launch", sys.executable]
+            for mask in ("0", "0x0", "0x", "0xGG", "18446744073709551616")
+        ),
+    ):
         rc, _, err = run_and_capture(headless + arguments)
         if rc != 1 or arguments[0] not in err:
             raise SystemExit(f"headless_e2e: invalid arguments {arguments} returned {rc}: {err}")
 
     if os.name == "nt":
+        verify_launch_affinity(headless)
         rc, out, err = run_and_capture(headless + ["--target", "4294967295"])
         if rc != 2 or json.loads(out)["meta"]["evidence_gate_reason"] != "target_unavailable":
             raise SystemExit(f"headless_e2e: missing target returned {rc}: {err}")

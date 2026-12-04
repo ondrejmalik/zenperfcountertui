@@ -81,6 +81,13 @@ fn no_pmu_capture_emits_full_schema_v1_report_with_allocator_and_evidence_gate()
     assert!(report.meta.no_pmu);
     assert_eq!(report.meta.preset, "balanced");
     assert_eq!(report.meta.core_pmc_slots, 12);
+    assert_eq!(report.summary.l3_hit_pct, None);
+    assert_eq!(report.summary.l3_lat_cyc, None);
+    assert_eq!(report.summary.l3_lat_ns, None);
+    let json = serde_json::to_value(&report).unwrap();
+    for metric in ["l3_hit_pct", "l3_lat_cyc", "l3_lat_ns"] {
+        assert!(json["summary"].get(metric).unwrap().is_null());
+    }
     assert_eq!(report.meta.mux_groups, 2);
     assert!(!report.meta.evidence_gate_passed);
     assert_eq!(report.advisor.verdict_id, "insufficient_data");
@@ -186,8 +193,8 @@ ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=
     assert_eq!(report.meta.sample_count, 10);
     assert!(report.meta.evidence_gate_passed);
     assert!((report.summary.ipc - 2.0).abs() < 1e-6);
-    assert!((report.summary.l3_hit_pct - 80.0).abs() < 1e-6);
-    assert!((report.summary.l3_lat_cyc - 240.0).abs() < 1e-6);
+    assert!((report.summary.l3_hit_pct.unwrap() - 80.0).abs() < 1e-6);
+    assert!((report.summary.l3_lat_cyc.unwrap() - 240.0).abs() < 1e-6);
     assert_eq!(report.summary.ccx_summary.len(), 2);
     assert!(report.summary.smt_pairs.is_empty());
     assert!(report.baseline_diff.is_some());
@@ -603,6 +610,9 @@ fn partial_affinity_cannot_normalize_whole_ccx_uncore_counters() {
         .present
         .contains("l3_access"));
     assert_eq!(report.summary.ccx_summary[0].l3_lat_ns, None);
+    assert_eq!(report.summary.l3_hit_pct, None);
+    assert_eq!(report.summary.l3_lat_cyc, None);
+    assert_eq!(report.summary.l3_lat_ns, None);
 }
 
 #[test]
@@ -740,6 +750,35 @@ fn counters_and_l3_availability_are_intersections_of_aligned_windows() {
         .contains(&"l3_lat_ns".to_owned()));
     assert_eq!(report.summary.ccx_summary[0].l3_lat_ns, None);
     assert!(!report.summary.cpi_stack.dram_latency_live);
+    assert_eq!(report.summary.l3_hit_pct, None);
+    assert_eq!(report.summary.l3_lat_cyc, None);
+    assert_eq!(report.summary.l3_lat_ns, None);
+}
+
+#[test]
+fn observed_zero_l3_values_are_distinct_from_missing_values() {
+    let req = CaptureRequest {
+        duration_sec: 1,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        ..Default::default()
+    };
+    let report = capture(
+        &req,
+        [sample(
+            1000,
+            1,
+            Some(FIXED),
+            Some("ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,100,100,0,100\n"),
+        )],
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    for metric in ["l3_hit_pct", "l3_lat_cyc", "l3_lat_ns"] {
+        assert!(report
+            .summary
+            .available_metrics
+            .contains(&metric.to_owned()));
+        assert_eq!(json["summary"][metric].as_f64(), Some(0.0));
+    }
 }
 
 #[test]

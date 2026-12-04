@@ -462,7 +462,7 @@ impl DiagnosticEngine {
         let min_samples = input.config.advisor.min_samples.max(10);
         if input.sample_count < min_samples {
             let reason = format!(
-                "Collecting baseline evidence ({}/{min_samples} samples)...",
+                "Collecting baseline evidence ({}/{min_samples} samples); capture a longer active window.",
                 input.sample_count
             );
             return DiagnosticReport {
@@ -687,7 +687,9 @@ fn verdict_meta(verdict_id: &str) -> VerdictMeta {
         "tlb_translation_bound" => VerdictMeta { label: "TLB Translation Bound", scope: ActionScope::CodeOs, category: "TLB Translation", jump_tab: 3, action: "Back hot PE DLLs and heap arenas with 2 MiB large pages (Tab 3 / Tab 4)." },
         "smt_contention_bound" => VerdictMeta { label: "SMT Contention Bound", scope: ActionScope::OsTui, category: "SMT Contention", jump_tab: 6, action: "Clear hot thread affinity off occupied SMT sibling pairs onto idle physical cores." },
         "data_dependency_ilp_bound" => VerdictMeta { label: "Data-Dependency / ILP-Bound", scope: ActionScope::CodeBuild, category: "Core Execution / ILP", jump_tab: 7, action: "Break serial dependency chains: unroll accumulators, use contiguous arrays, enable PGO/LTO/AVX2. OS tweaks will not fix serial dependency latency." },
-        "core_execution_bound" => VerdictMeta { label: "Core Execution Bound", scope: ActionScope::CodeBuild, category: "Core Execution", jump_tab: 7, action: "Inspect hot loops in Tab 7 for AVX2 vectorization, instruction mix, and PGO opportunities." },
+        "core_execution_bound" => VerdictMeta { label: "Possible Core Execution Bound", scope: ActionScope::CodeBuild, category: "Core Execution", jump_tab: 7, action: "Inspect hot-loop assembly, instruction dependencies, SIMD width and execution throughput; compare cycles per unit of work in an A/B run." },
+        "core_execution_memory_overlap" => VerdictMeta { label: "Core Execution / Memory Overlap (Unresolved)", scope: ActionScope::CodeBuild, category: "Core Execution / Memory Overlap", jump_tab: 7, action: "Compare hot-loop instruction mix and cycles per unit of work at different working-set sizes; narrow PMU packs to memory traffic and latency, or use static assembly throughput analysis." },
+        "core_execution_partial_evidence" => VerdictMeta { label: "Possible Core Execution Limit (Partial Evidence)", scope: ActionScope::CodeBuild, category: "Core Execution", jump_tab: 7, action: "Capture Kitchen Sink for wider PMU coverage and exact retiring, then narrow to the relevant packs; inspect hot-loop assembly and compare cycles per unit of work." },
         "win32_dpc_irq_collision" => VerdictMeta { label: "Win32 DPC/IRQ Collision", scope: ActionScope::OsTui, category: "Interrupts & DPC", jump_tab: 6, action: "Move driver MSI-X affinity off hot workload cores or pin workload away from CPU0." },
         "win32_noisy_neighbor" => VerdictMeta { label: "Win32 Background CPU Contention", scope: ActionScope::OsTui, category: "Background Contention", jump_tab: 6, action: "Pause or lower priority of competing background processes." },
         "win32_priority_ecoqos" => VerdictMeta { label: "Win32 Priority / EcoQoS Throttling", scope: ActionScope::OsTui, category: "Scheduling & QoS", jump_tab: 6, action: "Disable Efficiency Mode (EcoQoS) and restore Normal or Above Normal priority." },
@@ -907,6 +909,15 @@ fn resolve_verdict(
         }
     }
     if !input.no_pmu {
+        if let Some((id, proof)) = high_ipc_execution_regime(input, findings) {
+            return (
+                id.into(),
+                verdict_meta(id).label.into(),
+                proof.clone(),
+                proof,
+                None,
+            );
+        }
         let t = &input.tier_cpi;
         let (ic_metric, ic_cpi) = match (
             input.has_metric("tier_cpi.l2_ic"),
@@ -1043,6 +1054,16 @@ fn resolve_verdict(
             Some(index),
         );
     }
+    if let Some(proof) = partial_execution_hint(input, findings) {
+        let id = "core_execution_partial_evidence";
+        return (
+            id.into(),
+            verdict_meta(id).label.into(),
+            proof.clone(),
+            proof,
+            None,
+        );
+    }
     let (id, label) = if input.no_pmu {
         ("win32_only_clear", "No Win32 bottleneck identified")
     } else {
@@ -1055,6 +1076,228 @@ fn resolve_verdict(
         "Available evidence does not establish a dominant bottleneck; unavailable metrics are not healthy observations.".into(),
         None,
     )
+}
+
+/// Shared coverage gate for the full execution hypothesis and partial evidence hint.
+fn execution_coverage_complete(input: &DiagnosticInput) -> bool {
+    use MetricPack::*;
+    let required_packs = [
+        DcDemand,
+        DcHwpf,
+        L2Hwpf,
+        L1L2Dc,
+        L1L2Ic,
+        Branches,
+        ItlbFull,
+        DtlbFull,
+        CrossCcxLocks,
+        OpCacheDecode,
+        StlfSplits,
+        ExactRetiring,
+    ];
+    let required_metrics = [
+        "ipc",
+        "actual_cpi",
+        "retiring_pct",
+        "modeled_cpi",
+        "ooo_hidden_cpi",
+        "tier_cpi.dram",
+        "tier_cpi.l3_hit",
+        "tier_cpi.l2_dc",
+        "tier_cpi.l2_ic",
+        "tier_cpi.l2_ic_l3",
+        "tier_cpi.branch",
+        "tier_cpi.l2_dtlb",
+        "tier_cpi.l2_itlb",
+        "dram_mpki",
+        "dem_dram_mpki",
+        "hwpf_dram_mpki",
+        "l2_pf_dram_mpki",
+        "l2_dc_excl_mpki",
+        "branch_miss_mpki",
+        "branch_miss_pct",
+        "l2_ic_miss_mpki",
+        "l1_ic_miss_mpki",
+        "l2_itlb_mpki",
+        "l2_dtlb_mpki",
+        "locks_serial_mpki",
+        "opcache_hit_pct",
+        "legacy_decode_pct",
+        "stlf_interlock_mpki",
+        "misal_access_mpki",
+    ];
+    required_packs.into_iter().all(|pack| input.has_pack(pack))
+        && input.has_metrics(&required_metrics)
+        && !input.modeled_cpi_partial
+        && input.retiring_exact
+}
+
+fn execution_l3_evidence(input: &DiagnosticInput) -> String {
+    let hit = if input.has_metric("l3_hit_pct") {
+        format!("L3 hit {:.1}%", input.l3_hit_pct)
+    } else {
+        "L3 hit rate unavailable".into()
+    };
+    let latency = if input.has_metric("l3_lat_ns") && input.l3_lat_ns > 0.0 {
+        format!("measured L3 latency {:.1} ns", input.l3_lat_ns)
+    } else {
+        "L3 latency in ns unavailable".into()
+    };
+    let fallback = if input.has_metric("l3_lat_cyc") && input.l3_lat_cyc > 0.0 {
+        ""
+    } else {
+        "; live L3 latency in cycles unavailable, any modeled DRAM CPI uses the configured latency fallback"
+    };
+    format!("{hit}; {latency}{fallback}")
+}
+
+/// Distinguish low modeled miss cost from substantial overlapped memory traffic.
+/// Neither regime measures execution ports or the fraction of cycles stalled.
+fn high_ipc_execution_regime(
+    input: &DiagnosticInput,
+    findings: &[Finding],
+) -> Option<(&'static str, String)> {
+    // Estimated retiring is derived from IPC and cannot independently support this inference.
+    // Do not exclude a competing anomaly, even when its modeled CPI is small.
+    if !execution_coverage_complete(input)
+        || input.ipc < 2.5
+        || input.actual_cpi <= 0.0
+        || (input.ipc * input.actual_cpi - 1.0).abs() > 0.05
+        || !(0.0..65.0).contains(&input.retiring_pct)
+        || input.retiring_pct == 0.0
+        || input.branch_miss_mpki >= 5.0
+        || input.branch_miss_pct >= 3.5
+        || input.l2_ic_miss_mpki >= 2.5
+        || input.l1_ic_miss_mpki >= 15.0
+        || input.l2_itlb_mpki >= 0.35
+        || input.l2_dtlb_mpki >= 0.5
+        || input.legacy_decode_pct >= 30.0
+        || input.opcache_hit_pct <= 70.0
+        || (input.opcache_hit_pct + input.legacy_decode_pct - 100.0).abs() >= 0.1
+        || input.locks_serial_mpki >= 0.5
+        || input.stlf_interlock_mpki >= 3.0
+        || input.misal_access_mpki >= 10.0
+        || (input.has_metric("l3_lat_ns") && input.l3_lat_ns >= 65.0)
+        || (input.has_metric("l3_hit_pct") && input.l3_hit_pct < 80.0)
+        || (input.has_metric("dc_cross_ccx_mpki") && input.dc_cross_ccx_mpki >= 0.5)
+        || findings
+            .iter()
+            .any(|f| !f.rule_id.starts_with("pmu.hygiene_"))
+    {
+        return None;
+    }
+    let t = &input.tier_cpi;
+    let frontend = t.branch + t.l2_ic + t.l2_ic_l3 + t.l2_itlb;
+    let memory = t.l2_dc + t.l3_hit + t.dram + t.l2_dtlb;
+    let actual = input.actual_cpi;
+    let modeled = input.modeled_cpi;
+    let hidden = input.ooo_hidden_cpi;
+    // All constituents must reconcile; a default or partial zero is not evidence.
+    if (frontend + memory - modeled).abs() > 0.01
+        || ((modeled - actual).max(0.0) - hidden).abs() > 0.01
+        || frontend > actual * 0.25
+        || t.l2_dtlb > actual * 0.25
+    {
+        return None;
+    }
+    let coverage = if input.has_metric("dc_cross_ccx_mpki") {
+        ""
+    } else {
+        "; cross-CCX fills unavailable"
+    };
+    let evidence = format!(
+        "IPC {:.2}, actual {:.3} CPI, modeled fetch/branch/iTLB {:.3} CPI, memory {:.3} CPI, L2 data-hit traffic {:.2} MPKI{coverage}; {}",
+        input.ipc, actual, frontend, memory, input.l2_dc_excl_mpki, execution_l3_evidence(input)
+    );
+    if modeled <= actual * 0.5 && input.dram_mpki < 1.5 {
+        Some((
+            "core_execution_bound",
+            format!("{evidence}; modeled miss costs are low relative to actual CPI. Core execution or L1-hit throughput may be limiting; execution ports and unmeasured stalls are not directly observed."),
+        ))
+    } else if hidden >= actual && memory >= actual * 2.0 {
+        // The modeled CPI exceeding actual CPI proves overlap within the latency model,
+        // not zero exposed memory cost or saturation of a particular resource.
+        Some((
+            "core_execution_memory_overlap",
+            format!("{evidence}; modeled minus actual is {hidden:.3} CPI (overlap estimate). Memory/MLP pressure and core execution are both plausible; overlap alone cannot establish memory saturation or a compute-only ceiling."),
+        ))
+    } else {
+        None
+    }
+}
+
+/// With partial presets, report only the observed frontend indicators. In particular,
+/// an estimated retiring percentage and absent memory counters cannot exclude memory stalls.
+fn partial_execution_hint(input: &DiagnosticInput, findings: &[Finding]) -> Option<String> {
+    use MetricPack::*;
+    if input.no_pmu
+        || !input.has_metrics(&["ipc", "actual_cpi", "retiring_pct"])
+        || input.ipc < 2.5
+        || input.actual_cpi <= 0.0
+        || (input.ipc * input.actual_cpi - 1.0).abs() > 0.05
+        || !(0.0..65.0).contains(&input.retiring_pct)
+        || input.retiring_pct == 0.0
+        || findings
+            .iter()
+            .any(|f| !f.rule_id.starts_with("pmu.hygiene_"))
+    {
+        return None;
+    }
+    // A single measured elevated metric blocks the suggestion even if its coupled
+    // counter is unavailable and therefore the normal anomaly rule could not fire.
+    if [
+        ("branch_miss_mpki", input.branch_miss_mpki, 5.0),
+        ("branch_miss_pct", input.branch_miss_pct, 3.5),
+        ("l2_ic_miss_mpki", input.l2_ic_miss_mpki, 2.5),
+        ("l1_ic_miss_mpki", input.l1_ic_miss_mpki, 15.0),
+        ("legacy_decode_pct", input.legacy_decode_pct, 30.0),
+        ("l2_itlb_mpki", input.l2_itlb_mpki, 0.35),
+        ("l2_dtlb_mpki", input.l2_dtlb_mpki, 0.5),
+        ("locks_serial_mpki", input.locks_serial_mpki, 0.5),
+        ("dc_cross_ccx_mpki", input.dc_cross_ccx_mpki, 0.5),
+        ("stlf_interlock_mpki", input.stlf_interlock_mpki, 3.0),
+        ("misal_access_mpki", input.misal_access_mpki, 10.0),
+        ("dram_mpki", input.dram_mpki, 3.0),
+        ("l3_lat_ns", input.l3_lat_ns, 65.0),
+    ]
+    .into_iter()
+    .any(|(metric, value, limit)| input.has_metric(metric) && value >= limit)
+        || (input.has_metric("opcache_hit_pct") && input.opcache_hit_pct <= 70.0)
+        || (input.has_metric("l3_hit_pct") && input.l3_hit_pct < 80.0)
+    {
+        return None;
+    }
+    let mut observed = Vec::new();
+    if input.has_pack(Branches) && input.has_metrics(&["branch_miss_mpki", "branch_miss_pct"]) {
+        observed.push(format!(
+            "branch misses {:.2} MPKI ({:.2}%)",
+            input.branch_miss_mpki, input.branch_miss_pct
+        ));
+    }
+    if input.has_pack(L1L2Ic) && input.has_metrics(&["l1_ic_miss_mpki", "l2_ic_miss_mpki"]) {
+        observed.push(format!(
+            "L1I/L2I misses {:.2}/{:.2} MPKI",
+            input.l1_ic_miss_mpki, input.l2_ic_miss_mpki
+        ));
+    }
+    if input.has_pack(OpCacheDecode)
+        && input.has_metrics(&["opcache_hit_pct", "legacy_decode_pct"])
+        && (input.opcache_hit_pct + input.legacy_decode_pct - 100.0).abs() < 0.1
+    {
+        observed.push(format!("op-cache hit {:.1}%", input.opcache_hit_pct));
+    }
+    if observed.is_empty() {
+        return None;
+    }
+    if execution_coverage_complete(input) {
+        return None;
+    }
+    let estimated = if input.retiring_exact {
+        ""
+    } else {
+        " Retiring is estimated from IPC and supplies no independent slot evidence."
+    };
+    Some(format!("IPC {:.2}; observed {} below anomaly thresholds. Counter coverage is incomplete; memory/MLP or execution throughput could limit performance, and execution ports are not measured.{estimated} {}.", input.ipc, observed.join(", "), execution_l3_evidence(input)))
 }
 
 fn ilp_exclusion(input: &DiagnosticInput, findings: &[Finding], healthy: &[HealthyCheck]) -> bool {
@@ -1177,20 +1420,26 @@ fn build_primary_anchor(
 ) -> Finding {
     let meta = verdict_meta(verdict_id);
     let is_ilp = verdict_id == "data_dependency_ilp_bound";
+    let is_execution = matches!(
+        verdict_id,
+        "core_execution_bound"
+            | "core_execution_memory_overlap"
+            | "core_execution_partial_evidence"
+    );
     Finding {
         rule_id: if is_ilp { "exclusion.data_dependency_ilp".into() } else { format!("anchor.{verdict_id}") },
         category: meta.category.into(),
         is_primary_anchor: true,
         severity: Severity::Md,
         scope: meta.scope,
-        confidence: Confidence::Med,
+        confidence: if verdict_id == "core_execution_partial_evidence" { Confidence::Low } else { Confidence::Med },
         impact: if is_ilp { (1.1 - input.ipc).max(0.1) * 100.0 } else { 0.0 },
-        title: if is_ilp { "Possible Core Execution / ILP Ceiling".into() } else { format!("Primary Bottleneck: {verdict_label}") },
+        title: if is_ilp { "Possible Core Execution / ILP Ceiling".into() } else if is_execution { format!("Primary Hypothesis: {verdict_label}") } else { format!("Primary Bottleneck: {verdict_label}") },
         key_metric: proof.into(),
-        est_gain: EstGain::Qualitative { label: if is_ilp { "Code ILP" } else { "Regime" }.into(), detail: proof.into() },
+        est_gain: EstGain::Qualitative { label: if is_ilp { "Code ILP" } else if is_execution { "Cycles / work" } else { "Regime" }.into(), detail: proof.into() },
         why: proof.into(),
         action: meta.action.into(),
-        cascade: if is_ilp { "Inspect hot code to determine whether serial dependencies or execution-port throughput limit IPC." } else { "Enable additional PMU packs or inspect Tab 7 stack samples for deeper root-cause attribution." }.into(),
+        cascade: if is_ilp { "Inspect hot code to determine whether serial dependencies or execution-port throughput limit IPC." } else if is_execution { "Compare instruction throughput and memory traffic per unit of useful work to isolate execution, cache throughput or latency; gains are not established by this capture." } else { "Enable additional PMU packs or inspect Tab 7 stack samples for deeper root-cause attribution." }.into(),
         jump_tab: meta.jump_tab,
         observed_metrics: vec![("Evidence".into(), proof.into())],
         profiler_note: None,
