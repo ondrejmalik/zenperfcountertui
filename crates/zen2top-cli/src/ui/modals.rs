@@ -15,7 +15,7 @@ use zen2top_platform::{
     },
     pmu::{
         contention::{EvictionDecision, PmcOccupantKind},
-        SAMPLING_INTERVALS_MS,
+        recommended_sampling_interval_ms, sampling_interval_available,
     },
 };
 
@@ -362,20 +362,34 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
 
 const PACK_PICKER_ROWS: usize = MetricPack::ALL.len() + PresetId::ALL.len();
 
-fn apply_pack_selection(app: &mut App, packs: &[MetricPack], cmds: &mut Vec<WorkerCommand>) {
+fn apply_pack_selection(
+    app: &mut App,
+    packs: &[MetricPack],
+    preset_selected: bool,
+    cmds: &mut Vec<WorkerCommand>,
+) {
     match pack_core_pmcs_for_family(packs, app.cpu_family) {
         Ok(plan) => {
             let label = format_plan_top_bar_label(Some(&plan), app.no_pmu);
             app.enabled_packs = plan.selected_packs.clone();
+            if preset_selected
+                || (!app.no_pmu && !sampling_interval_available(app.interval_ms, plan.mux_groups))
+            {
+                app.interval_ms = recommended_sampling_interval_ms(plan.mux_groups);
+            }
             app.pack_plan = (!app.no_pmu).then_some(plan);
             app.status_message = Some(if app.no_pmu {
                 "Pack selection saved; enable PMU with n.".into()
             } else {
-                format!("Applied: {label}")
+                format!(
+                    "Applied: {label} - {}",
+                    super::app::interval_label(app.interval_ms)
+                )
             });
             cmds.push(WorkerCommand::ApplyPacks {
                 packs: app.enabled_packs.clone(),
                 no_pmu: app.no_pmu,
+                interval_ms: app.interval_ms,
             });
         }
         Err(_) => {
@@ -407,7 +421,7 @@ fn handle_pack_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) 
         KeyCode::Char(ch @ '1'..='9') => {
             let idx = (ch as usize) - ('1' as usize);
             if let Some(&preset) = PresetId::ALL.get(idx) {
-                apply_pack_selection(app, preset.packs(), cmds);
+                apply_pack_selection(app, preset.packs(), true, cmds);
             } else {
                 return false;
             }
@@ -420,11 +434,11 @@ fn handle_pack_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) 
                 } else {
                     selected.push(pack);
                 }
-                apply_pack_selection(app, &selected, cmds);
+                apply_pack_selection(app, &selected, false, cmds);
             } else if let Some(&preset) =
                 PresetId::ALL.get(app.selected_row.saturating_sub(MetricPack::ALL.len()))
             {
-                apply_pack_selection(app, preset.packs(), cmds);
+                apply_pack_selection(app, preset.packs(), true, cmds);
             }
         }
         _ => return false,
@@ -579,12 +593,13 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
                 .is_some_and(|p| p.selected_packs == preset_plan.selected_packs);
             let mark = if active { "[x]" } else { "[ ]" };
             let text = format!(
-                " {mark} [{}] Preset: {:<22} {} slots / {} bins ({:.0}%)",
+                " {mark} [{}] Preset: {:<22} {} slots / {} bins ({:.0}%) | {}ms default",
                 preset_idx + 1,
                 preset.display_name(),
                 preset_plan.core_slots,
                 preset_plan.mux_groups,
-                preset_plan.duty_cycle_pct
+                preset_plan.duty_cycle_pct,
+                recommended_sampling_interval_ms(preset_plan.mux_groups)
             );
             rows.push(Line::from(Span::styled(
                 text,
@@ -602,7 +617,7 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
 }
 
 fn handle_interval_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
-    let last = SAMPLING_INTERVALS_MS.len() - 1;
+    let last = app.interval_choices().len().saturating_sub(1);
     match key.code {
         KeyCode::Up => app.interval_selection = app.interval_selection.saturating_sub(1),
         KeyCode::Down => app.interval_selection = (app.interval_selection + 1).min(last),
@@ -620,11 +635,11 @@ fn interval_visible_range(app: &App, height: u16) -> (usize, usize, usize) {
     let headers = if inner >= 4 { 2 } else { 0 };
     let capacity = inner
         .saturating_sub(headers)
-        .min(SAMPLING_INTERVALS_MS.len());
+        .min(app.interval_choices().len());
     let start = app
         .interval_selection
         .saturating_sub(capacity.saturating_sub(1))
-        .min(SAMPLING_INTERVALS_MS.len().saturating_sub(capacity));
+        .min(app.interval_choices().len().saturating_sub(capacity));
     (headers, start, capacity)
 }
 
@@ -635,15 +650,17 @@ fn interval_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
         rows.push(Line::from(" ↑↓ Home/End | Enter Apply | Esc Cancel"));
         rows.push(Line::from(Span::styled(
             format!(
-                " Requested rates ({}-{} of {}); hardware may reject fast rates.",
+                " Available rates ({}-{} of {}); default {}.",
                 start + 1,
                 start + capacity,
-                SAMPLING_INTERVALS_MS.len()
+                app.interval_choices().len(),
+                super::app::interval_label(app.recommended_interval_ms())
             ),
             Theme::dim(),
         )));
     }
-    for (index, &ms) in SAMPLING_INTERVALS_MS
+    for (index, &ms) in app
+        .interval_choices()
         .iter()
         .enumerate()
         .skip(start)
@@ -653,9 +670,14 @@ fn interval_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
         let selected = index == app.interval_selection;
         rows.push(Line::from(Span::styled(
             format!(
-                " {} {current} {}",
+                " {} {current} {}{}",
                 if selected { ">" } else { " " },
-                super::app::interval_label(ms)
+                super::app::interval_label(ms),
+                if ms == app.recommended_interval_ms() {
+                    " (recommended)"
+                } else {
+                    ""
+                }
             ),
             if selected {
                 Theme::selected()
@@ -762,7 +784,7 @@ fn baseline_lines(app: &App) -> Vec<Line<'static>> {
             if app.paused { "Resume" } else { "Pause" }
         )),
         Line::from(Span::styled(
-            " 0.2-100 Hz requested; screen refresh ~20 Hz; hardware may reject fast rates.",
+            " 1-8 Hz requested; screen refresh ~20 Hz; hardware may reject fast rates.",
             Theme::dim(),
         )),
         Line::from(format!(
@@ -1151,7 +1173,8 @@ mod pack_picker_tests {
             key(&mut app, KeyCode::Char('n')),
             vec![WorkerCommand::ApplyPacks {
                 packs: vec![MetricPack::DcDemand],
-                no_pmu: true
+                no_pmu: true,
+                interval_ms: 1000,
             }]
         );
         assert!(app.no_pmu);
@@ -1160,7 +1183,8 @@ mod pack_picker_tests {
             key(&mut app, KeyCode::Char('n')),
             vec![WorkerCommand::ApplyPacks {
                 packs: vec![MetricPack::DcDemand],
-                no_pmu: false
+                no_pmu: false,
+                interval_ms: 1000,
             }]
         );
         assert!(!app.no_pmu);
@@ -1175,7 +1199,8 @@ mod pack_picker_tests {
             key(&mut app, KeyCode::Enter),
             vec![WorkerCommand::ApplyPacks {
                 packs: MetricPack::ALL.to_vec(),
-                no_pmu: false
+                no_pmu: false,
+                interval_ms: recommended_sampling_interval_ms(4),
             }]
         );
         let plan = app.pack_plan.as_ref().unwrap();
@@ -1205,6 +1230,7 @@ mod pack_picker_tests {
             vec![WorkerCommand::ApplyPacks {
                 packs: MetricPack::ALL.to_vec(),
                 no_pmu: true,
+                interval_ms: recommended_sampling_interval_ms(4),
             }]
         );
         assert!(app.no_pmu && app.pack_plan.is_none());
@@ -1622,7 +1648,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " m  Metric pack / preset picker: Space/Enter apply; n No-PMU",
             " M  Cycle presets (outside Profiler)",
             " b  Baseline and sampler controls",
-            " i  Sampling interval picker (10-5000ms): ↑↓ Home/End, Enter apply, Esc cancel",
+            " i  Sampling interval picker (125-1000ms): ↑↓ Home/End, Enter apply, Esc cancel",
             " c  Toggle global CCX/SMT strip",
             " Space  Pause/resume where not used by current tab",
             " ↑/↓  Navigate rows",

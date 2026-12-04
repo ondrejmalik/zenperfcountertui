@@ -17,7 +17,7 @@ use zen2top_platform::{
     headless::Win32EtwSummary,
     pmu::{
         contention::{EvictionPromptState, PmcContentionReport},
-        SAMPLING_INTERVALS_MS,
+        recommended_sampling_interval_ms, sampling_interval_available, SAMPLING_INTERVALS_MS,
     },
 };
 
@@ -226,6 +226,7 @@ pub enum WorkerCommand {
     ApplyPacks {
         packs: Vec<MetricPack>,
         no_pmu: bool,
+        interval_ms: u64,
     },
     AttachTarget(String),
     AttachPid {
@@ -528,17 +529,39 @@ impl App {
         let preset = PresetId::ALL[next_idx];
         self.no_pmu = false;
         self.enabled_packs = preset.packs().to_vec();
-        self.pack_plan = Some(preset.plan());
-        self.set_status(format!("Switched preset: {}", preset.display_name()));
+        self.pack_plan = pack_core_pmcs_for_family(&self.enabled_packs, self.cpu_family).ok();
+        self.interval_ms = self.recommended_interval_ms();
+        self.set_status(format!(
+            "Switched preset: {} - {}",
+            preset.display_name(),
+            interval_label(self.interval_ms)
+        ));
         WorkerCommand::ApplyPacks {
             packs: self.enabled_packs.clone(),
             no_pmu: false,
+            interval_ms: self.interval_ms,
         }
+    }
+
+    pub fn recommended_interval_ms(&self) -> u64 {
+        let groups = pack_core_pmcs_for_family(&self.enabled_packs, self.cpu_family)
+            .map_or(0, |plan| plan.mux_groups);
+        recommended_sampling_interval_ms(groups)
+    }
+
+    pub fn interval_choices(&self) -> Vec<u64> {
+        let groups = self.pack_plan.as_ref().map_or(4, |plan| plan.mux_groups);
+        SAMPLING_INTERVALS_MS
+            .iter()
+            .copied()
+            .filter(|&ms| self.no_pmu || sampling_interval_available(ms, groups))
+            .collect()
     }
 
     pub fn open_interval_picker(&mut self) {
         self.interval_return_to_baseline = self.open_modal == Some(ModalKind::Baseline);
-        self.interval_selection = SAMPLING_INTERVALS_MS
+        self.interval_selection = self
+            .interval_choices()
             .iter()
             .position(|&ms| ms == self.interval_ms)
             .unwrap_or(0);
@@ -553,7 +576,11 @@ impl App {
     }
 
     pub fn confirm_interval_picker(&mut self) -> WorkerCommand {
-        self.interval_ms = SAMPLING_INTERVALS_MS[self.interval_selection];
+        self.interval_ms = self
+            .interval_choices()
+            .get(self.interval_selection)
+            .copied()
+            .unwrap_or_else(|| self.recommended_interval_ms());
         self.close_interval_picker();
         self.set_status(format!(
             "Requested sampling: {}",
@@ -578,6 +605,9 @@ impl App {
         } else {
             pack_core_pmcs_for_family(&self.enabled_packs, self.cpu_family).ok()
         };
+        if !self.interval_choices().contains(&self.interval_ms) {
+            self.interval_ms = self.recommended_interval_ms();
+        }
         self.set_status(if self.no_pmu {
             "Switched to No-PMU (Win32-only) mode"
         } else {
@@ -586,6 +616,7 @@ impl App {
         WorkerCommand::ApplyPacks {
             packs: self.enabled_packs.clone(),
             no_pmu: self.no_pmu,
+            interval_ms: self.interval_ms,
         }
     }
 

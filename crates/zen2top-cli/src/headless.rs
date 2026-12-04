@@ -80,7 +80,12 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             .and_then(|text| parse_config(&text).ok())
             .unwrap_or_default()
     };
-    let interval_ms = cli.headless_interval_ms();
+    let discovered = discover_topology();
+    let packs = config.resolve_default_packs(
+        cli.preset.as_deref(),
+        cli.packs.as_ref().map(|selection| selection.0.as_slice()),
+    )?;
+    let interval_ms = cli.sampling_interval_ms(&packs, discovered.cpu_family)?;
     let mut req = CaptureRequest {
         config,
         preset: cli.preset.unwrap_or_default(),
@@ -99,16 +104,11 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             .transpose()?,
         ..Default::default()
     };
-    let discovered = discover_topology();
     req.topology = discovered.ccx_topology.clone();
     req.cpu_family = discovered.cpu_family;
     req.smt_pairs = discovered.smt_pairs.clone();
 
     let interval_sec = (interval_ms / 1000).max(1);
-    let packs = req.config.resolve_default_packs(
-        (!req.preset.is_empty()).then_some(req.preset.as_str()),
-        req.packs.as_deref(),
-    )?;
     let plan = pack_core_pmcs_for_family(&packs, req.cpu_family)?;
 
     let resolver = cli

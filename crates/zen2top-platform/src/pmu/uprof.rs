@@ -1,6 +1,6 @@
 //! Direct AMD uProf PCM collection using bounded, completed time-series reports.
 
-use super::{PmuBackend, PmuSample, SAMPLING_INTERVALS_MS};
+use super::{PmuBackend, PmuSample, SUPPORTED_SAMPLING_INTERVALS_MS};
 use crate::core::{
     csv_parser::{parse_report_core_csv, parse_report_l3_csv, CsvSampleOptions},
     packs::{pack_core_pmcs_for_family, PackPlan, FREE_BASE_L3_EVENTS},
@@ -141,8 +141,8 @@ impl UprofBackend {
     /// Selects the requested logging interval for live or bounded collection.
     pub fn with_live_interval_ms(mut self, interval_ms: u64) -> Result<Self> {
         ensure!(
-            SAMPLING_INTERVALS_MS.contains(&interval_ms),
-            "PCM interval must be one of {SAMPLING_INTERVALS_MS:?} ms"
+            SUPPORTED_SAMPLING_INTERVALS_MS.contains(&interval_ms),
+            "PCM interval must be one of {SUPPORTED_SAMPLING_INTERVALS_MS:?} ms"
         );
         preferred_mux_interval(interval_ms, self.config.core_groups)?;
         self.log_interval_ms = interval_ms;
@@ -410,7 +410,7 @@ fn cli_args(interval_sec: u64) -> Result<Vec<OsString>> {
 
 fn cli_args_with_ms(interval_ms: u64, duration_sec: u64) -> Result<Vec<OsString>> {
     ensure!(
-        SAMPLING_INTERVALS_MS.contains(&interval_ms),
+        SUPPORTED_SAMPLING_INTERVALS_MS.contains(&interval_ms),
         "unsupported PCM interval"
     );
     ensure!(
@@ -440,7 +440,7 @@ fn cli_args_with_ms(interval_ms: u64, duration_sec: u64) -> Result<Vec<OsString>
 
 /// Fast logging periods must contain whole rotations of all configured core
 /// event sets. Preserve the existing collector defaults at 500 ms and slower.
-fn preferred_mux_interval(interval_ms: u64, core_groups: u64) -> Result<Option<u64>> {
+pub(super) fn preferred_mux_interval(interval_ms: u64, core_groups: u64) -> Result<Option<u64>> {
     if interval_ms >= 500 {
         return Ok(None);
     }
@@ -1360,11 +1360,10 @@ mod tests {
 
     #[test]
     fn millisecond_options_preserve_legacy_field_and_logging_args() {
-        assert_eq!(SAMPLING_INTERVALS_MS.len(), 19);
-        assert!(SAMPLING_INTERVALS_MS
+        assert!(SUPPORTED_SAMPLING_INTERVALS_MS
             .windows(2)
             .all(|pair| pair[0] < pair[1]));
-        for &ms in SAMPLING_INTERVALS_MS {
+        for &ms in SUPPORTED_SAMPLING_INTERVALS_MS {
             let backend = backend(PathBuf::from("fixture"), 5)
                 .with_live_interval_ms(ms)
                 .unwrap();
@@ -1384,6 +1383,7 @@ mod tests {
         assert_eq!(preferred_mux_interval(10, 1).unwrap(), Some(10));
         assert_eq!(preferred_mux_interval(16, 1).unwrap(), Some(16));
         assert_eq!(preferred_mux_interval(20, 4).unwrap(), Some(5));
+        assert_eq!(preferred_mux_interval(256, 4).unwrap(), Some(16));
         for ms in [30, 60, 120, 240] {
             let mux = preferred_mux_interval(ms, 3).unwrap().unwrap();
             assert_eq!(ms % (3 * mux), 0);

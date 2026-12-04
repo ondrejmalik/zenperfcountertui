@@ -238,8 +238,8 @@ fn config_toml_handles_empty_partial_and_round_trip() {
     assert!((default_cfg.base_mhz - 3800.0).abs() < f64::EPSILON);
     assert_eq!(default_cfg.logical_cpus, 12);
     assert!(!default_cfg.calibrated);
-    assert_eq!(default_cfg.default_preset, "balanced");
-    assert_eq!(default_cfg.default_packs, PresetId::Balanced.packs());
+    assert_eq!(default_cfg.default_preset, "kitchen-sink");
+    assert_eq!(default_cfg.default_packs, PresetId::KitchenSink.packs());
     assert!((default_cfg.module_min_mib - 4.0).abs() < f64::EPSILON);
     assert!((default_cfg.latencies.l1_hit - 4.0).abs() < f64::EPSILON);
     assert!((default_cfg.latencies.l2_hit - 12.0).abs() < f64::EPSILON);

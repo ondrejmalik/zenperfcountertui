@@ -291,7 +291,6 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         cli.preset.as_deref(),
         cli.packs.as_ref().map(|selection| selection.0.as_slice()),
     )?;
-    let interval_ms = cli.interactive_interval_ms();
     let active_baseline = cli
         .baseline
         .as_deref()
@@ -303,6 +302,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         .transpose()?;
 
     let topology = discover_topology();
+    let interval_ms = cli.sampling_interval_ms(&enabled_packs, topology.cpu_family)?;
     let initial_target = cli
         .target
         .as_deref()
@@ -2080,9 +2080,14 @@ fn handle_worker_command(
                 state.start_pmu_if_enabled(event_tx);
             }
         }
-        WorkerCommand::ApplyPacks { packs, no_pmu } => {
+        WorkerCommand::ApplyPacks {
+            packs,
+            no_pmu,
+            interval_ms,
+        } => {
             state.enabled_packs = packs;
             state.no_pmu = no_pmu;
+            state.interval_ms = interval_ms;
             state.reset_window();
             state.start_pmu_if_enabled(event_tx);
         }
@@ -3093,7 +3098,9 @@ mod tests {
     #[test]
     fn sampling_picker_selects_every_supported_interval_and_resets_observations() {
         let mut app = make_test_app();
-        app.interval_ms = 5000;
+        app.no_pmu = true;
+        app.pack_plan = None;
+        app.interval_ms = 1000;
         app.handle_key(key(KeyCode::Char('b')));
         assert_eq!(app.open_modal, Some(ModalKind::Baseline));
         let (tx, _rx) = mpsc::sync_channel(8);
@@ -3126,15 +3133,15 @@ mod tests {
         assert!(app.handle_key(key(KeyCode::Char('i'))).is_empty());
         assert!(app.handle_key(key(KeyCode::End)).is_empty());
         let last = render_lines(&app, 80, 12).join("\n");
-        assert!(last.contains("> [x] 5000ms (0.2Hz)"));
+        assert!(last.contains("> [x] 1000ms (1Hz)"));
         assert!(app.handle_key(key(KeyCode::Home)).is_empty());
         let first = render_lines(&app, 80, 12).join("\n");
-        assert!(first.contains("> [ ] 10ms (100Hz)"));
+        assert!(first.contains("> [ ] 125ms (8Hz)"));
         assert!(app.handle_key(key(KeyCode::Up)).is_empty());
         assert_eq!(app.interval_selection, 0);
         assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
         assert_eq!(app.open_modal, Some(ModalKind::Baseline));
-        assert_eq!(app.interval_ms, 5000);
+        assert_eq!(app.interval_ms, 1000);
         assert!(app.handle_key(key(KeyCode::Esc)).is_empty());
         assert!(app.handle_key(key(KeyCode::Char('i'))).is_empty());
         assert_eq!(app.open_modal, Some(ModalKind::IntervalPicker));
@@ -3153,10 +3160,63 @@ mod tests {
         assert!(app.handle_key(key(KeyCode::Home)).is_empty());
         assert_eq!(
             app.handle_key(key(KeyCode::Enter)),
-            vec![WorkerCommand::SetInterval(10)]
+            vec![WorkerCommand::SetInterval(125)]
         );
         assert_eq!(app.open_modal, None);
-        assert_eq!(app::interval_label(30), "30ms (33.33Hz)");
+        assert_eq!(app::interval_label(300), "300ms (3.33Hz)");
+    }
+
+    #[test]
+    fn preset_selection_uses_one_atomic_command_and_filters_intervals() {
+        use zen2top_platform::pmu::{
+            recommended_sampling_interval_ms, sampling_interval_available,
+        };
+        let mut app = make_test_app();
+        app.set_cpu_family(Some(zen2top_platform::core::packs::AMD_FAMILY_ZEN2));
+        for (index, preset) in PresetId::ALL.iter().enumerate() {
+            app.interval_ms = 1000;
+            app.open_modal = Some(ModalKind::PackPicker);
+            let cmd = app.handle_key(key(KeyCode::Char(char::from(b'1' + index as u8))));
+            let groups = app.pack_plan.as_ref().unwrap().mux_groups;
+            let ms = recommended_sampling_interval_ms(groups);
+            assert_eq!(app.enabled_packs, preset.packs());
+            assert_eq!(app.interval_ms, ms);
+            assert_eq!(
+                cmd,
+                [WorkerCommand::ApplyPacks {
+                    packs: preset.packs().to_vec(),
+                    no_pmu: false,
+                    interval_ms: ms
+                }]
+            );
+            let (tx, _rx) = mpsc::sync_channel(8);
+            let mut worker = make_test_worker();
+            worker.topology.cpu_family = app.cpu_family;
+            // Avoid starting a real PMU collector in a unit test.
+            assert!(handle_worker_command(
+                WorkerCommand::ApplyPacks {
+                    packs: preset.packs().to_vec(),
+                    no_pmu: true,
+                    interval_ms: ms
+                },
+                &mut worker,
+                &tx
+            ));
+            assert_eq!(worker.interval_ms, ms);
+            assert!(app
+                .interval_choices()
+                .iter()
+                .all(|&value| sampling_interval_available(value, groups)));
+            assert!(app.interval_choices().contains(&ms));
+            if groups == 4 {
+                assert!(!app.interval_choices().contains(&250));
+            }
+        }
+        app.open_modal = None;
+        let cmd = app.fast_cycle_preset();
+        assert!(
+            matches!(cmd, WorkerCommand::ApplyPacks { interval_ms, .. } if interval_ms == app.recommended_interval_ms())
+        );
     }
 
     fn baseline_fixture_worker(interval: u64) -> WorkerState {

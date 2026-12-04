@@ -116,7 +116,7 @@ fn no_pmu_ignores_missing_uprof_and_measures_real_win32_window() {
         );
     }
 
-    // --duration 1 --interval 2 has 0 full intervals -> sample_count must stay 0.
+    // The public CLI no longer permits sampling below 1 Hz.
     let out_short = zen2top_cmd(&scratch)
         .env("ZEN2TOP_UPROF_PCM", &bogus_uprof)
         .args([
@@ -131,10 +131,8 @@ fn no_pmu_ignores_missing_uprof_and_measures_real_win32_window() {
         ])
         .output()
         .expect("run short interval capture");
-    assert_eq!(out_short.status.code(), Some(0));
-    let short_report = parse_json(&out_short);
-    assert_eq!(short_report["meta"]["sample_count"], 0);
-    assert_eq!(short_report["summary"]["measurement_elapsed_sec"], 0.0);
+    assert_eq!(out_short.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_short.stderr).contains("--interval"));
 }
 
 #[test]

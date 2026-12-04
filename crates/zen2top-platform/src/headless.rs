@@ -232,7 +232,7 @@ impl CaptureRequest {
         );
         if let Some(ms) = self.interval_ms {
             anyhow::ensure!(
-                SAMPLING_INTERVALS_MS.contains(&ms),
+                SUPPORTED_SAMPLING_INTERVALS_MS.contains(&ms),
                 "bad --interval-ms {ms}"
             );
             return Ok(ms);

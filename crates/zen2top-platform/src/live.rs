@@ -27,7 +27,7 @@ use crate::{
             is_critical_os_process, EvictionDecision, EvictionPromptState, PmcContentionReport,
             PmcOccupantKind,
         },
-        PmuBackend, PmuCoordinator, PmuSample, SAMPLING_INTERVALS_MS,
+        PmuBackend, PmuCoordinator, PmuSample, SUPPORTED_SAMPLING_INTERVALS_MS,
     },
 };
 
@@ -835,7 +835,7 @@ pub fn run_live_no_pmu_loop_ms(
     interval_ms: u64,
 ) -> Result<NoPmuLoopOutcome> {
     ensure!(
-        SAMPLING_INTERVALS_MS.contains(&interval_ms),
+        SUPPORTED_SAMPLING_INTERVALS_MS.contains(&interval_ms),
         "bad --interval-ms {interval_ms}"
     );
     let duration_ms = duration_sec
@@ -1129,7 +1129,7 @@ pub fn collect_live_pmu_session_ms<B: PmuBackend, M: TargetMonitor>(
     mut policy: PollPolicy,
 ) -> Result<LivePmuLoopOutcome> {
     ensure!(
-        SAMPLING_INTERVALS_MS.contains(&interval_ms),
+        SUPPORTED_SAMPLING_INTERVALS_MS.contains(&interval_ms),
         "bad --interval-ms {interval_ms}"
     );
     // Keep polling responsive at high sampling rates, while preserving zero-delay fixtures.

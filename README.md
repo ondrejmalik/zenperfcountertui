@@ -148,12 +148,12 @@ The canonical packs are `DcDemand`, `DcHwpf`, `L1L2Dc`, `L1L2Ic`, `L2Hwpf`, `Bra
 Use `--interval-ms` in interactive or headless mode; the same setting is accessible with `i` in the TUI.
 
 ```powershell
-zen2top --preset kitchen-sink --interval-ms 250
+zen2top --preset kitchen-sink
 zen2top --preset mem-ccx-lab --interval-ms 125
-zen2top --headless --no-pmu --interval-ms 100 --duration 15
+zen2top --headless --no-pmu --interval-ms 125 --duration 15
 ```
 
-Start with longer intervals for broad presets and reduce the interval for focused, non-multiplexed selections if the hardware supports it. The CLI accepts a discrete set of millisecond values; see `zen2top --help` for the supported choices and defaults. Legacy `--interval` takes seconds and cannot be combined with `--interval-ms`.
+Kitchen Sink is the default for new configurations. Supported sampling intervals are 125, 150, 200, 250, 256, 300, 400, 500, 750 and 1000 ms (1-8 Hz). The default rate follows the selected preset's actual core counter group count, and selecting a preset in the TUI resets the rate to its recommendation. The picker hides incompatible PMU rates and choices faster than the tested recommendation; OS-only mode offers all rates. Explicit CLI intervals override the recommendation, but must be available for the selected counter plan. The legacy `--interval 1` is equivalent to `--interval-ms 1000` and cannot be combined with it.
 
 Requested sampling frequency is not a guaranteed delivery rate. Hardware data arrives in batches; counter multiplexing and driver overhead can make very short windows unreliable. Incompatible PMU requests fail explicitly. OS-only sampling avoids hardware multiplexing.
 

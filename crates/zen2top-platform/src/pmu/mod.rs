@@ -6,10 +6,81 @@ pub mod uprof;
 use serde::{Deserialize, Serialize};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-/// Supported requested PMU sampling periods in milliseconds.
-pub const SAMPLING_INTERVALS_MS: &[u64] = &[
-    10, 16, 20, 25, 30, 40, 50, 60, 80, 100, 120, 125, 200, 240, 250, 500, 1000, 2000, 5000,
+/// Practical sampling periods offered by the CLI and interactive settings.
+pub const SAMPLING_INTERVALS_MS: &[u64] = &[125, 150, 200, 250, 256, 300, 400, 500, 750, 1000];
+
+/// Backend periods, including historical options retained for existing API callers and fixtures.
+pub(crate) const SUPPORTED_SAMPLING_INTERVALS_MS: &[u64] = &[
+    10, 16, 20, 25, 30, 40, 50, 60, 80, 100, 120, 125, 150, 200, 240, 250, 256, 300, 400, 500, 750,
+    1000, 2000, 5000,
 ];
+
+/// Whether the backend accepts this interval for the actual number of core event groups.
+/// A non-multiplexed plan has one group. For user-facing choices, filter
+/// `SAMPLING_INTERVALS_MS` with this helper.
+pub fn sampling_interval_compatible(ms: u64, core_groups: u8) -> bool {
+    core_groups > 0
+        && SUPPORTED_SAMPLING_INTERVALS_MS.contains(&ms)
+        && uprof::preferred_mux_interval(ms, u64::from(core_groups)).is_ok()
+}
+
+/// Default sampling period for a selected plan, using its actual core event group count.
+/// Tested on Ryzen 5 3600X with uProf 6.0; conservative for three groups.
+pub fn recommended_sampling_interval_ms(core_groups: u8) -> u64 {
+    match core_groups {
+        1 => 125,
+        2 => 150,
+        4 => 256,
+        _ => 500,
+    }
+}
+
+/// User-facing PMU choice: a supported period, at least the tested recommendation,
+/// with a compatible counter rotation. Slower periods are not guaranteed on every driver.
+pub fn sampling_interval_available(ms: u64, core_groups: u8) -> bool {
+    SAMPLING_INTERVALS_MS.contains(&ms)
+        && ms >= recommended_sampling_interval_ms(core_groups)
+        && sampling_interval_compatible(ms, core_groups)
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn practical_choices_respect_whole_core_group_rotations() {
+        assert_eq!(
+            SAMPLING_INTERVALS_MS,
+            &[125, 150, 200, 250, 256, 300, 400, 500, 750, 1000]
+        );
+        for (groups, expected) in [
+            (1, SAMPLING_INTERVALS_MS),
+            (2, &[150, 200, 250, 256, 300, 400, 500, 750, 1000][..]),
+            (3, &[150, 300, 500, 750, 1000][..]),
+            (4, &[200, 256, 300, 400, 500, 750, 1000][..]),
+        ] {
+            let compatible: Vec<_> = SAMPLING_INTERVALS_MS
+                .iter()
+                .copied()
+                .filter(|&ms| sampling_interval_compatible(ms, groups))
+                .collect();
+            assert_eq!(compatible.as_slice(), expected);
+            let recommended = recommended_sampling_interval_ms(groups);
+            assert!(compatible.contains(&recommended));
+            assert_eq!(
+                SAMPLING_INTERVALS_MS
+                    .iter()
+                    .copied()
+                    .find(|&ms| sampling_interval_available(ms, groups)),
+                Some(recommended)
+            );
+        }
+        assert!(sampling_interval_compatible(10, 1));
+        assert!(sampling_interval_compatible(5000, 4));
+        assert!(!sampling_interval_compatible(11, 1));
+        assert!(!sampling_interval_compatible(500, 0));
+    }
+}
 
 /// One raw PMU telemetry sample emitted by a `PmuBackend`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

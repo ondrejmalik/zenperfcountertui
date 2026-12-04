@@ -17,7 +17,7 @@ fn cli_parses_headless_flags() {
         "--warmup",
         "2",
         "--interval",
-        "5",
+        "1",
         "--packs",
         "branches,exact-retiring",
         "--",
@@ -29,7 +29,7 @@ fn cli_parses_headless_flags() {
     assert!(cli.no_pmu);
     assert_eq!(cli.preset.as_deref(), Some("tlb-only"));
     assert_eq!(cli.duration, 1);
-    assert_eq!(cli.interval, Some(5));
+    assert_eq!(cli.interval, Some(1));
     assert_eq!(cli.warmup, Some(2));
     assert_eq!(
         cli.packs.unwrap().0,
@@ -53,23 +53,46 @@ fn omitted_preset_preserves_configuration_and_zero_duration_is_invalid() {
 }
 
 #[test]
-fn exact_sampling_intervals_preserve_legacy_defaults_and_reject_conflicts() {
+fn practical_sampling_intervals_use_plan_defaults_and_reject_conflicts() {
+    use zen2top_platform::{
+        core::packs::{pack_core_pmcs_for_family, PresetId, AMD_FAMILY_ZEN2},
+        pmu::{
+            recommended_sampling_interval_ms, sampling_interval_available, SAMPLING_INTERVALS_MS,
+        },
+    };
     let default = Cli::try_parse_from(["zen2top"]).unwrap();
-    assert_eq!(default.interactive_interval_ms(), 500);
-    assert_eq!(default.headless_interval_ms(), 1000);
-    let legacy = Cli::try_parse_from(["zen2top", "--interval", "1"]).unwrap();
-    assert_eq!(legacy.interactive_interval_ms(), 500);
-    assert_eq!(legacy.headless_interval_ms(), 1000);
-    for &ms in zen2top_platform::pmu::SAMPLING_INTERVALS_MS {
-        let value = ms.to_string();
-        let cli = Cli::try_parse_from(["zen2top", "--interval-ms", &value]).unwrap();
-        assert_eq!(cli.interactive_interval_ms(), ms);
-        assert_eq!(cli.headless_interval_ms(), ms);
+    let family = Some(AMD_FAMILY_ZEN2);
+    for preset in PresetId::ALL {
+        let packs = preset.packs();
+        let groups = pack_core_pmcs_for_family(packs, family).unwrap().mux_groups;
+        let recommended = default.sampling_interval_ms(packs, family).unwrap();
+        assert_eq!(recommended, recommended_sampling_interval_ms(groups));
+        assert!(sampling_interval_available(recommended, groups));
+        for &ms in SAMPLING_INTERVALS_MS {
+            let value = ms.to_string();
+            let cli = Cli::try_parse_from(["zen2top", "--interval-ms", &value]).unwrap();
+            assert_eq!(
+                cli.sampling_interval_ms(packs, family).is_ok(),
+                sampling_interval_available(ms, groups)
+            );
+            let os = Cli::try_parse_from(["zen2top", "--no-pmu", "--interval-ms", &value]).unwrap();
+            assert_eq!(os.sampling_interval_ms(packs, family).unwrap(), ms);
+        }
     }
-    for invalid in ["0", "1", "9", "15", "501", "10000", "-10", "nan"] {
+    let legacy = Cli::try_parse_from(["zen2top", "--interval", "1"]).unwrap();
+    assert_eq!(
+        legacy
+            .sampling_interval_ms(PresetId::KitchenSink.packs(), family)
+            .unwrap(),
+        1000
+    );
+    for invalid in ["0", "10", "100", "120", "501", "2000", "5000", "-10", "nan"] {
         assert!(Cli::try_parse_from(["zen2top", "--interval-ms", invalid]).is_err());
     }
-    assert!(Cli::try_parse_from(["zen2top", "--interval", "2", "--interval-ms", "100"]).is_err());
+    for invalid in ["2", "5"] {
+        assert!(Cli::try_parse_from(["zen2top", "--interval", invalid]).is_err());
+    }
+    assert!(Cli::try_parse_from(["zen2top", "--interval", "1", "--interval-ms", "125"]).is_err());
 }
 
 #[test]

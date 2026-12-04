@@ -122,8 +122,8 @@ impl Default for Zen2Config {
             retiring: RetiringConfig::default(),
             profiler: ProfilerConfig::default(),
             calibrated: false,
-            default_preset: PresetId::Balanced.slug().to_string(),
-            default_packs: PresetId::Balanced.packs().to_vec(),
+            default_preset: PresetId::KitchenSink.slug().to_string(),
+            default_packs: PresetId::KitchenSink.packs().to_vec(),
             module_min_mib: 4.0,
         }
     }

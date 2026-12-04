@@ -317,19 +317,9 @@ def main() -> int:
     elif meta["sample_count"] != 0:
         raise SystemExit("headless_e2e: unmeasured wall time was counted as telemetry")
 
-    # Verify --duration 1 --interval 2 completes 0 full intervals so unmeasured wall time is never counted.
-    rc_short, out_short, err_short = run_and_capture(
-        [str(binary), "--headless", "--no-pmu", "--duration", "1", "--interval", "2", "--json-report", "-"]
-    )
-    if rc_short != 0:
-        raise SystemExit(f"headless_e2e: short-window capture failed (rc={rc_short}): {err_short}")
-    short_report = json.loads(out_short)
-    if short_report["meta"]["sample_count"] != 0 or short_report["summary"]["measurement_elapsed_sec"] != 0:
-        raise SystemExit(f"headless_e2e: incomplete OS interval was counted as telemetry: {short_report['meta']}")
-
     headless = [str(binary), "--headless", "--no-pmu"]
     # Exercise fractional sampling through the actual CLI and JSON report.
-    for interval_ms in (100, 10):
+    for interval_ms in (125, 750):
         rc, out, err = run_and_capture(headless + ["--duration", "1", "--interval-ms", str(interval_ms)])
         if rc != 0:
             raise SystemExit(f"headless_e2e: {interval_ms} ms capture failed: {rc}: {err}")
@@ -341,11 +331,11 @@ def main() -> int:
             raise SystemExit(f"headless_e2e: impossible sample count: {fast_meta}")
         if fast["summary"]["measurement_elapsed_sec"] != 0:
             raise SystemExit("headless_e2e: fast no-PMU capture fabricated hardware measurement time")
-        if os.name == "nt" and interval_ms == 100 and fast_meta["sample_count"] < 2:
-            raise SystemExit(f"headless_e2e: 100 ms capture did not collect multiple OS samples: {fast_meta}")
+        if os.name == "nt" and interval_ms == 125 and fast_meta["sample_count"] < 2:
+            raise SystemExit(f"headless_e2e: 125 ms capture did not collect multiple OS samples: {fast_meta}")
     for arguments in (
-        ["--interval", "3"], ["--preset", "bogus"], ["--packs", "branches,"], ["--duration", "0"],
-        ["--interval-ms", "0"], ["--interval-ms", "15"], ["--interval-ms", "100", "--interval", "1"],
+        ["--interval", "2"], ["--interval", "5"], ["--interval", "3"], ["--preset", "bogus"], ["--packs", "branches,"], ["--duration", "0"],
+        ["--interval-ms", "0"], ["--interval-ms", "15"], ["--interval-ms", "100"], ["--interval-ms", "2000"], ["--interval-ms", "125", "--interval", "1"],
         ["--affinity", "1"], ["--affinity", "1", "--target", str(os.getpid())],
         *(
             ["--affinity", mask, "--launch", sys.executable]
@@ -411,7 +401,7 @@ def main() -> int:
 
     child = [sys.executable, "--duration", "2", "--", "-c"]
     command = headless + [
-        "--preset", "tlb-only", "--interval", "2", "--json-report", "reports/capture.json",
+        "--preset", "tlb-only", "--interval", "1", "--json-report", "reports/capture.json",
         "--include-profiler", "--warmup", "1", "--launch",
         *child, "import pathlib, sys, time; pathlib.Path('child.txt').write_text(sys.argv[1]); time.sleep(60)",
         "trailing argument with spaces",
@@ -424,11 +414,11 @@ def main() -> int:
         report = json.loads((scratch / "reports/capture.json").read_text(encoding="utf-8"))
         if not {"meta", "target", "summary", "win32_etw", "advisor"} <= report.keys():
             raise SystemExit(f"headless_e2e: incomplete JSON v1 report: {report.keys()}")
-        if report["meta"]["interval_sec"] != 2:
+        if report["meta"]["interval_sec"] != 1:
             raise SystemExit(f"headless_e2e: unexpected capture metadata: {report['meta']}")
         if os.name == "nt":
-            if report["meta"]["sample_count"] != 1 or report["summary"]["measurement_elapsed_sec"] != 0:
-                raise SystemExit(f"headless_e2e: expected 1 measured OS interval: {report['meta']}")
+            if report["meta"]["sample_count"] != 2 or report["summary"]["measurement_elapsed_sec"] != 0:
+                raise SystemExit(f"headless_e2e: expected 2 measured OS intervals: {report['meta']}")
             avail = set(report["win32_etw"].get("available_metrics", []))
             if not {"cpu_usr_pct", "free_ram_pct", "priority_class"} <= avail:
                 raise SystemExit(f"headless_e2e: launched target missing live Win32 metrics: {avail}")

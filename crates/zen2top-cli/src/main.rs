@@ -54,11 +54,11 @@ struct Cli {
     /// Comma-separated metric packs overriding the preset.
     #[arg(long, value_parser = parse_packs)]
     packs: Option<PackSelection>,
-    /// Sampling interval in seconds (1, 2, or 5).
+    /// Sampling interval in seconds (1); use --interval-ms for faster rates.
     #[arg(long, value_parser = parse_interval)]
     interval: Option<u64>,
-    /// Exact sampling interval in milliseconds (10, 16, 20, 25, 30, 40, 50, 60, 80, 100, 120, 125, 200, 240, 250, 500, 1000, 2000, or 5000).
-    /// Default: 500 in the interactive UI, 1000 in headless mode. Short windows may be limited by PMU multiplexing.
+    /// Sampling interval in milliseconds (125, 150, 200, 250, 256, 300, 400, 500, 750, or 1000).
+    /// Default: recommended interval for the selected preset. PMU multiplexing restricts available rates.
     #[arg(long, conflicts_with = "interval", value_parser = parse_interval_ms)]
     interval_ms: Option<u64>,
     /// Compare the capture with a saved baseline.
@@ -96,7 +96,10 @@ fn parse_preset(input: &str) -> anyhow::Result<String> {
 
 fn parse_interval(input: &str) -> anyhow::Result<u64> {
     let seconds = input.parse()?;
-    anyhow::ensure!(matches!(seconds, 1 | 2 | 5), "expected 1, 2, or 5");
+    anyhow::ensure!(
+        seconds == 1,
+        "expected 1 second; use --interval-ms for faster rates"
+    );
     Ok(seconds)
 }
 
@@ -111,16 +114,33 @@ fn parse_interval_ms(input: &str) -> anyhow::Result<u64> {
 }
 
 impl Cli {
-    fn interactive_interval_ms(&self) -> u64 {
-        self.interval_ms.unwrap_or_else(|| match self.interval {
-            None | Some(1) => 500,
-            Some(seconds) => seconds * 1000,
-        })
-    }
-
-    fn headless_interval_ms(&self) -> u64 {
-        self.interval_ms
-            .unwrap_or_else(|| self.interval.unwrap_or(1) * 1000)
+    fn sampling_interval_ms(
+        &self,
+        packs: &[MetricPack],
+        family: Option<u32>,
+    ) -> anyhow::Result<u64> {
+        use zen2top_platform::{
+            core::packs::pack_core_pmcs_for_family,
+            pmu::{
+                recommended_sampling_interval_ms, sampling_interval_available,
+                SAMPLING_INTERVALS_MS,
+            },
+        };
+        let groups = pack_core_pmcs_for_family(packs, family)?.mux_groups;
+        let ms = self
+            .interval_ms
+            .or(self.interval.map(|seconds| seconds * 1000))
+            .unwrap_or_else(|| recommended_sampling_interval_ms(groups));
+        anyhow::ensure!(
+            self.no_pmu || sampling_interval_available(ms, groups),
+            "PMU cannot use {ms} ms with {groups} core counter groups; available intervals: {:?}",
+            SAMPLING_INTERVALS_MS
+                .iter()
+                .copied()
+                .filter(|&value| sampling_interval_available(value, groups))
+                .collect::<Vec<_>>()
+        );
+        Ok(ms)
     }
 }
 
