@@ -240,6 +240,7 @@ Baselines store raw cumulative counters and capture metadata. Comparable metrics
 | `--interval-ms <MS>`, `--interval <SEC>` | Request a sampling interval. |
 | `--no-pmu` | Collect OS telemetry without hardware PMCs. |
 | `--rtss` | Publish live metrics as selectable Windows Performance Counter sources in RTSS OverlayEditor (one-time provider registration required). |
+| `--rtss-singleton` | Experimental named-counter RTSS publisher that supports late startup and restart; requires separate singleton registration and migrated layout (see [RTSS setup](scripts/rtss/README.md)). Also selects singleton paths with `--rtss-export-sources`. |
 | `--rtss-export-sources <FILE>` | Export a source-only `.ovl` file with the names, units, and formulas for merging into an existing RTSS layout. |
 | `--baseline <PATH>`, `--save-baseline <PATH>` | Load or save a baseline. |
 | `--json-report <PATH>` | Write headless JSON to a file (omit or use `-` for stdout). |

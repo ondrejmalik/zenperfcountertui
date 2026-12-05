@@ -9,6 +9,7 @@ pub mod present_etw;
 pub mod privileges;
 pub mod process;
 pub mod rtss;
+mod rtss_singleton_catalog;
 pub mod sys_perf;
 pub mod threads;
 pub mod topology;

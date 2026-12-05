@@ -31,8 +31,11 @@ struct Cli {
     #[arg(long)]
     no_pmu: bool,
     /// Publish live metrics to RTSS OverlayEditor through Windows Performance Counters.
-    #[arg(long, conflicts_with_all = ["headless", "calibrate", "unlock_pmc", "print_presets"])]
+    #[arg(long, conflicts_with_all = ["rtss_singleton", "headless", "calibrate", "unlock_pmc", "print_presets"])]
     rtss: bool,
+    /// Publish using fixed named counters, or select those paths for --rtss-export-sources.
+    #[arg(long, conflicts_with_all = ["rtss", "headless", "calibrate", "unlock_pmc", "print_presets"])]
+    rtss_singleton: bool,
     /// Write a source-only RTSS OverlayEditor layout to a new .ovl file.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["rtss", "headless", "calibrate", "unlock_pmc", "print_presets"])]
     rtss_export_sources: Option<PathBuf>,
@@ -181,7 +184,12 @@ fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                 .create_new(true)
                 .open(path)
                 .with_context(|| format!("create new RTSS source layout {}", path.display()))?;
-            file.write_all(ui::rtss_metrics::source_layout().as_bytes())
+            let layout = if cli.rtss_singleton {
+                ui::rtss_metrics::singleton_source_layout()
+            } else {
+                ui::rtss_metrics::source_layout()
+            };
+            file.write_all(layout.as_bytes())
                 .with_context(|| format!("write RTSS source layout {}", path.display()))?;
             println!("RTSS sources written to {}", path.display());
             return Ok(HeadlessExitCode::Ok);

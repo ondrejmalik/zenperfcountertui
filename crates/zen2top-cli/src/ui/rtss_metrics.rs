@@ -6,7 +6,9 @@
 use std::fmt::Write as _;
 
 use zen2top_platform::core::csv_parser::{checked_ratio, checked_raw_count, CounterId};
-use zen2top_platform::win32::rtss::RTSS_CORRECTION_FORMULA;
+use zen2top_platform::win32::rtss::{
+    KEEPALIVE_SOURCE_NAME, RTSS_CORRECTION_FORMULA, SINGLETON_OBJECT,
+};
 
 use super::app::LiveSnapshot;
 
@@ -238,6 +240,32 @@ pub(crate) fn source_layout() -> String {
     layout
 }
 
+/// Fixed counter paths do not depend on dynamic instance enumeration. A
+/// continuously available system counter keeps RTSS's aggregate PDH query
+/// successful even when zen2top is not running, so stale values are cleared.
+pub(crate) fn singleton_source_layout() -> String {
+    let metrics = values(&LiveSnapshot::default());
+    let mut layout = format!("[General]\r\nSources={}\r\nLayers=0\r\n", metrics.len() + 1);
+    for (index, (name, _)) in metrics.iter().enumerate() {
+        write!(
+            layout,
+            "\r\n[Source{index}]\r\nProvider=PerfCounter\r\nName=zen2top {name}\r\n\
+             Units={}\r\nFormat=%.3f\r\nFormula={RTSS_CORRECTION_FORMULA}\r\n\
+             ObjectName={SINGLETON_OBJECT}\r\nCounterName={name}\r\nDynamic=1\r\n",
+            source_units(name)
+        )
+        .expect("writing to a String cannot fail");
+    }
+    write!(
+        layout,
+        "\r\n[Source{}]\r\nProvider=PerfCounter\r\nName={KEEPALIVE_SOURCE_NAME}\r\n\
+         ObjectName=Memory\r\nCounterName=Available Bytes\r\nDynamic=1\r\n",
+        metrics.len()
+    )
+    .expect("writing to a String cannot fail");
+    layout
+}
+
 fn source_units(name: &str) -> &'static str {
     // Match compound rate suffixes before the generic per-second suffix.
     for (suffix, unit) in [
@@ -314,6 +342,37 @@ mod tests {
             assert_eq!(fields["Dynamic"], "1");
             assert!(!fields.contains_key("InstanceIndex"));
         }
+        assert!(sections.next().is_none());
+    }
+
+    #[test]
+    fn singleton_layout_matches_fixed_catalog_and_has_pdh_keepalive() {
+        use zen2top_platform::win32::rtss::SINGLETON_METRICS;
+        let names: Vec<_> = values(&LiveSnapshot::default())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, SINGLETON_METRICS);
+        let layout = singleton_source_layout();
+        let mut sections = layout.trim_end().split("\r\n\r\n");
+        assert_eq!(
+            sections.next().unwrap(),
+            format!("[General]\r\nSources={}\r\nLayers=0", names.len() + 1)
+        );
+        for (index, name) in names.iter().enumerate() {
+            let mut lines = sections.next().unwrap().lines();
+            assert_eq!(lines.next().unwrap(), format!("[Source{index}]"));
+            let fields: BTreeMap<_, _> = lines.map(|line| line.split_once('=').unwrap()).collect();
+            assert_eq!(fields["ObjectName"], SINGLETON_OBJECT);
+            assert_eq!(fields["CounterName"], *name);
+            assert_eq!(fields["Formula"], RTSS_CORRECTION_FORMULA);
+            assert_eq!(fields["Dynamic"], "1");
+            assert!(!fields.contains_key("InstanceName"));
+            assert!(!fields.contains_key("InstanceIndex"));
+        }
+        let keepalive = sections.next().unwrap();
+        assert!(keepalive.contains("Name=zen2top PDH keepalive\r\n"));
+        assert!(keepalive.contains("ObjectName=Memory\r\nCounterName=Available Bytes\r\n"));
         assert!(sections.next().is_none());
     }
 

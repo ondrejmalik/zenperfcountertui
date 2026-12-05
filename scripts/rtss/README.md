@@ -1,5 +1,47 @@
 # Windows performance counters for RTSS
 
+## Fixed named-counter mode (experimental)
+
+The original multi-instance provider can leave some RTSS PDH handles bound to
+missing instances when zen2top starts after RTSS. The optional singleton
+provider has a distinct GUID and object name, `zen2topMetrics`, with one
+registered counter per metric and no instance names. Its IDs are append-only.
+The original provider and layouts remain supported by `--rtss`.
+
+From an elevated native PowerShell, install the new registration once:
+
+```powershell
+.\scripts\rtss\manage.ps1 Install -Singleton
+zen2top --rtss-singleton
+```
+
+Convert an existing text .ovl layout without overwriting it:
+
+```powershell
+.\scripts\rtss\migrate-singleton.ps1 existing.ovl existing-singleton.ovl
+```
+
+Load the converted layout once in OverlayEditor. Keep it alongside the
+original if the layout references relative image files. For a new source-only
+layout, use `zen2top --rtss-singleton --rtss-export-sources singleton-sources.ovl`.
+Both approaches retain the existing scaling and unavailable-value formula, and
+add an unused `Memory\Available Bytes` source. Do not remove that source: the
+RTSS SDK only invalidates unavailable counters when its aggregate PDH query
+succeeds, so this system counter prevents stale display on publisher shutdown.
+No zen2top service or startup task is needed. The registration metadata stays
+installed, but zen2top only supplies values while running.
+
+The Windows registration is independent of the legacy provider:
+`typeperf -q zen2topMetrics` should list all 61 named counters even when
+zen2top is not running. To remove it, run
+`scripts/rtss/manage.ps1 Uninstall -Singleton`.
+
+The ignored Windows integration test
+`cargo test -p zen2top-platform rtss_singleton_late_start_restart -- --ignored`
+requires this registration and an idle publisher. It opens one PDH query
+before the provider starts and checks all counters through two complete
+start/stop cycles, including unavailable marker transitions.
+
 Run these commands from the repository root in native 64-bit PowerShell. A
 Windows 10/11 SDK with `ctrpp.exe` and `rc.exe`, and Visual Studio C++ Build
 Tools, are required. The script discovers the installed tools automatically.

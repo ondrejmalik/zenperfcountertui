@@ -7,9 +7,12 @@ use std::{
 };
 
 use super::handle::SafeHandle;
+pub use super::rtss_singleton_catalog::METRICS as SINGLETON_METRICS;
 
 pub const UNAVAILABLE_RAW: u64 = 1 << 40;
 pub const RTSS_CORRECTION_FORMULA: &str = "x / (1000 * (x < 1099511627776.0))";
+pub const SINGLETON_OBJECT: &str = "zen2topMetrics";
+pub const KEEPALIVE_SOURCE_NAME: &str = "zen2top PDH keepalive";
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +34,19 @@ const COUNTERSET: Guid = Guid {
     data2: 0xf8b7,
     data3: 0x4f86,
     data4: [0x94, 0x83, 0xd3, 0x9c, 0xf2, 0xd0, 0x5c, 0x51],
+};
+
+const SINGLETON_PROVIDER: Guid = Guid {
+    data1: 0x68d42d12,
+    data2: 0x06d9,
+    data3: 0x4b3a,
+    data4: [0x8a, 0xd7, 0xa2, 0x50, 0xb2, 0x19, 0xf7, 0xd3],
+};
+const SINGLETON_COUNTERSET: Guid = Guid {
+    data1: 0xd2fc5d07,
+    data2: 0x690b,
+    data3: 0x4ed6,
+    data4: [0xa9, 0xe3, 0x90, 0xcf, 0xf0, 0x6b, 0xde, 0x23],
 };
 
 #[repr(C)]
@@ -306,6 +322,173 @@ impl Drop for Publisher {
     }
 }
 
+const SINGLETON_COUNT: usize = SINGLETON_METRICS.len();
+
+#[repr(C)]
+struct SingletonTemplate {
+    counterset: CountersetInfo,
+    counters: [CounterInfo; SINGLETON_COUNT],
+}
+
+fn singleton_template() -> SingletonTemplate {
+    SingletonTemplate {
+        counterset: CountersetInfo {
+            counterset_guid: SINGLETON_COUNTERSET,
+            provider_guid: SINGLETON_PROVIDER,
+            num_counters: SINGLETON_COUNT as u32,
+            instance_type: 0, // PERF_COUNTERSET_SINGLE_INSTANCE
+        },
+        counters: std::array::from_fn(|i| CounterInfo {
+            id: (i + 1) as u32,
+            ..template().counter
+        }),
+    }
+}
+
+fn check_singleton_registration() -> Result<()> {
+    let mut provider = Guid {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+    let mut actual = 0;
+    // SAFETY: Local query with a valid GUID and a writable 16-byte output.
+    status(unsafe {
+        PerfQueryCounterSetRegistrationInfo(
+            ptr::null(),
+            &SINGLETON_COUNTERSET,
+            8,
+            0,
+            (&mut provider as *mut Guid).cast(),
+            16,
+            &mut actual,
+        )
+    })
+    .context("register singleton RTSS provider using scripts/rtss/manage.ps1 Install -Singleton")?;
+    anyhow::ensure!(
+        actual == 16 && provider == SINGLETON_PROVIDER,
+        "unexpected singleton provider registration"
+    );
+    // PERF_COUNTERSET_REG_INFO is 32 bytes, followed by 48 bytes per counter.
+    let mut buf = [0u64; 4 + 6 * SINGLETON_COUNT];
+    let size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: The buffer is aligned and writable for exactly size bytes.
+    status(unsafe {
+        PerfQueryCounterSetRegistrationInfo(
+            ptr::null(),
+            &SINGLETON_COUNTERSET,
+            1,
+            0,
+            buf.as_mut_ptr().cast(),
+            size,
+            &mut actual,
+        )
+    })
+    .context("query singleton counter schema")?;
+    anyhow::ensure!(
+        actual == size && buf[3] == SINGLETON_COUNT as u64,
+        "incompatible singleton counter schema; reinstall provider"
+    );
+    for (i, counter) in buf[4..].chunks_exact(6).enumerate() {
+        anyhow::ensure!(
+            counter[0] == (0x00010100u64 << 32 | (i + 1) as u64)
+                && counter[2] >> 32 == (-3i32 as u32) as u64,
+            "incompatible singleton counter ID {}; reinstall provider",
+            i + 1
+        );
+    }
+    Ok(())
+}
+
+/// One singleton counterset with fixed counter IDs and no dynamic instance paths.
+/// A pre-existing PDH query can bind these names even while zen2top is absent.
+pub struct SingletonPublisher {
+    handle: NonNull<c_void>,
+    instance: Option<NonNull<c_void>>,
+    previous: [u64; SINGLETON_COUNT],
+    _guard: SafeHandle,
+}
+
+impl SingletonPublisher {
+    pub fn new() -> Result<Self> {
+        let guard = exclusive_guard()?;
+        check_singleton_registration()?;
+        let mut guid = SINGLETON_PROVIDER;
+        let mut raw = ptr::null_mut();
+        // SAFETY: GUID and writable output live for the duration of the call.
+        status(unsafe { PerfStartProvider(&mut guid, None, &mut raw) })
+            .context("start singleton RTSS provider")?;
+        let mut publisher = Self {
+            handle: NonNull::new(raw).context("PerfStartProvider returned null")?,
+            instance: None,
+            previous: [0; SINGLETON_COUNT],
+            _guard: guard,
+        };
+        let mut info = singleton_template();
+        // SAFETY: repr(C) header is followed by SINGLETON_COUNT counter descriptors.
+        status(unsafe {
+            PerfSetCounterSetInfo(
+                raw,
+                (&mut info as *mut SingletonTemplate).cast(),
+                std::mem::size_of::<SingletonTemplate>() as u32,
+            )
+        })
+        .context("set singleton RTSS schema")?;
+        let name = [0u16];
+        // SAFETY: Provider is live; empty UTF-16 instance name is terminated.
+        let instance = unsafe { PerfCreateInstance(raw, &SINGLETON_COUNTERSET, name.as_ptr(), 0) };
+        publisher.instance = Some(
+            NonNull::new(instance)
+                .ok_or_else(std::io::Error::last_os_error)
+                .context("create singleton RTSS instance")?,
+        );
+        publisher.publish(&[])?;
+        Ok(publisher)
+    }
+
+    pub fn publish(&mut self, values: &[(&str, Option<f64>)]) -> Result<()> {
+        validate(values)?;
+        let mut desired = [UNAVAILABLE_RAW; SINGLETON_COUNT];
+        for &(name, value) in values {
+            let i = SINGLETON_METRICS
+                .iter()
+                .position(|&n| n == name)
+                .with_context(|| format!("unknown singleton metric {name}"))?;
+            desired[i] = encode(value);
+        }
+        let instance = self.instance.context("singleton RTSS instance absent")?;
+        for (i, value) in desired.into_iter().enumerate() {
+            if self.previous[i] == value {
+                continue;
+            }
+            // SAFETY: Instance is live and ID addresses a registered u64 counter.
+            status(unsafe {
+                PerfSetULongLongCounterValue(
+                    self.handle.as_ptr(),
+                    instance.as_ptr(),
+                    (i + 1) as u32,
+                    value,
+                )
+            })
+            .with_context(|| format!("update singleton metric {}", SINGLETON_METRICS[i]))?;
+            self.previous[i] = value;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SingletonPublisher {
+    fn drop(&mut self) {
+        if let Some(instance) = self.instance {
+            // SAFETY: Instance is uniquely owned by this live provider.
+            let _ = unsafe { PerfDeleteInstance(self.handle.as_ptr(), instance.as_ptr()) };
+        }
+        // SAFETY: The provider is uniquely owned and live.
+        let _ = unsafe { PerfStopProvider(self.handle.as_ptr()) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +498,28 @@ mod tests {
     fn rtss_schema_layout() {
         assert_eq!(std::mem::size_of::<Template>(), 72);
         assert_eq!(std::mem::offset_of!(Template, counter), 40);
+    }
+
+    #[test]
+    fn singleton_schema_matches_manifest_ids() {
+        let info = singleton_template();
+        assert_eq!(
+            std::mem::size_of::<SingletonTemplate>(),
+            40 + 32 * SINGLETON_COUNT
+        );
+        assert_eq!(std::mem::offset_of!(SingletonTemplate, counters), 40);
+        let manifest = include_str!("../../../../scripts/rtss/zen2top-singleton.man");
+        assert!(manifest.contains("instances=\"single\""));
+        let counters: Vec<_> = manifest
+            .lines()
+            .filter(|line| line.trim_start().starts_with("<counter id="))
+            .collect();
+        assert_eq!(counters.len(), SINGLETON_COUNT);
+        for (i, name) in SINGLETON_METRICS.iter().enumerate() {
+            assert!(counters[i].contains(&format!("id=\"{}\"", i + 1)));
+            assert!(counters[i].contains(&format!("name=\"{name}\"")));
+            assert_eq!(info.counters[i].id, (i + 1) as u32);
+        }
     }
 
     #[test]
@@ -343,6 +548,84 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: The query is owned and live.
             let _ = unsafe { PdhCloseQuery(self.0) };
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed singleton zen2top Windows counter registration"]
+    fn rtss_singleton_late_start_restart() {
+        let mut raw = ptr::null_mut();
+        // SAFETY: Null source selects local live counters; raw is writable.
+        assert_eq!(unsafe { PdhOpenQueryW(ptr::null(), 0, &mut raw) }, 0);
+        let q = Query(raw);
+        let add = |path: &str| {
+            let path = wide(path);
+            let mut counter = ptr::null_mut();
+            // SAFETY: Query is live, path terminated and output writable.
+            let code = unsafe { PdhAddEnglishCounterW(q.0, path.as_ptr(), 0, &mut counter) };
+            assert_eq!(code, 0);
+            assert!(!counter.is_null());
+            counter
+        };
+        let _keepalive = add("\\Memory\\Available Bytes");
+        let counters: Vec<_> = SINGLETON_METRICS
+            .iter()
+            .map(|name| add(&format!("\\{SINGLETON_OBJECT}\\{name}")))
+            .collect();
+        let expect = |expected: Option<&[u64]>| {
+            let start = Instant::now();
+            loop {
+                // SAFETY: Query and counter handles remain live until q is dropped.
+                assert_eq!(unsafe { PdhCollectQueryData(q.0) }, 0);
+                let actual: Vec<_> = counters
+                    .iter()
+                    .map(|&counter| {
+                        let mut out = FormattedCounterValue {
+                            status: 0,
+                            double_value: 0.0,
+                        };
+                        // SAFETY: Counter is owned by the live query, output matches PDH_FMT_DOUBLE.
+                        let code = unsafe {
+                            PdhGetFormattedCounterValue(counter, 0x200, ptr::null_mut(), &mut out)
+                        };
+                        (code == 0 && out.status <= 1).then_some(out.double_value as u64)
+                    })
+                    .collect();
+                let matches = match expected {
+                    Some(values) => actual
+                        .iter()
+                        .zip(values)
+                        .all(|(actual, &expected)| *actual == Some(expected)),
+                    None => actual.iter().all(Option::is_none),
+                };
+                if matches {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "PDH: {actual:?}, expected {expected:?}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        expect(None);
+        for generation in 1..=2 {
+            let mut p = SingletonPublisher::new().unwrap();
+            assert!(SingletonPublisher::new().is_err());
+            let values: Vec<_> = SINGLETON_METRICS
+                .iter()
+                .enumerate()
+                .map(|(i, &name)| (name, Some((generation * 100 + i) as f64)))
+                .collect();
+            p.publish(&values).unwrap();
+            let expected: Vec<_> = values.iter().map(|(_, v)| encode(*v)).collect();
+            expect(Some(&expected));
+            p.publish(&[]).unwrap();
+            expect(Some(&[UNAVAILABLE_RAW; SINGLETON_COUNT]));
+            p.publish(&values).unwrap();
+            expect(Some(&expected));
+            drop(p);
+            expect(None);
         }
     }
 

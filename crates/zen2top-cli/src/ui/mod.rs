@@ -276,19 +276,47 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
     }
 }
 
+#[cfg(windows)]
+enum RtssPublisher {
+    Legacy(zen2top_platform::win32::rtss::Publisher),
+    Singleton(Box<zen2top_platform::win32::rtss::SingletonPublisher>),
+}
+
+#[cfg(windows)]
+impl RtssPublisher {
+    fn publish(&mut self, values: &[(&str, Option<f64>)]) -> anyhow::Result<()> {
+        match self {
+            Self::Legacy(publisher) => publisher.publish(values),
+            Self::Singleton(publisher) => publisher.publish(values),
+        }
+    }
+}
+
 /// Launches the interactive TUI shell. Never called in `--headless` mode.
 pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     #[cfg(windows)]
-    let mut rtss = if cli.rtss {
-        let mut publisher = zen2top_platform::win32::rtss::Publisher::new()
-            .context("initialize RTSS data provider (see scripts/rtss and README.md)")?;
+    let mut rtss = if cli.rtss || cli.rtss_singleton {
+        let mut publisher = if cli.rtss_singleton {
+            RtssPublisher::Singleton(Box::new(
+                zen2top_platform::win32::rtss::SingletonPublisher::new()
+                    .context("initialize singleton RTSS provider")?,
+            ))
+        } else {
+            RtssPublisher::Legacy(
+                zen2top_platform::win32::rtss::Publisher::new()
+                    .context("initialize RTSS data provider (see scripts/rtss and README.md)")?,
+            )
+        };
         publisher.publish(&rtss_metrics::values(&app::LiveSnapshot::default()))?;
         Some(publisher)
     } else {
         None
     };
     #[cfg(not(windows))]
-    anyhow::ensure!(!cli.rtss, "RTSS data publishing requires Windows");
+    anyhow::ensure!(
+        !cli.rtss && !cli.rtss_singleton,
+        "RTSS data publishing requires Windows"
+    );
     let config = if let Some(path) = cli.config.as_deref() {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         parse_config(&text).with_context(|| format!("parse {}", path.display()))?
