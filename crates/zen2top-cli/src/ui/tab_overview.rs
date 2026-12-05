@@ -98,8 +98,8 @@ fn text_line(frame: &mut Frame, area: Rect, line: Line<'_>) {
 
 // Keep these in sync with the compact RTSS stall-stack palette.
 const STALL_BR: Color = Color::Rgb(174, 136, 223);
-const STALL_ITLB: Color = Color::Rgb(153, 217, 169);
-const STALL_DTLB: Color = Color::Rgb(71, 166, 115);
+const STALL_ITLB: Color = Color::Rgb(50, 201, 182);
+const STALL_DTLB: Color = Color::Rgb(168, 214, 91);
 const STALL_L2I: Color = Color::Rgb(142, 194, 245);
 const STALL_L2D: Color = Color::Rgb(66, 132, 204);
 const STALL_L2I_MISS: Color = Color::Rgb(245, 204, 128);
