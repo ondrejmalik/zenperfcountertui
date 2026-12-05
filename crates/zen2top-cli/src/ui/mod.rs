@@ -3063,11 +3063,14 @@ mod tests {
             vec![Some(10.0), Some(1.0)]
         );
         assert_eq!(
-            app.history.overview("L3 Hit Demand").unwrap().to_vec(),
+            app.history
+                .overview("Data: LLC/peer cache")
+                .unwrap()
+                .to_vec(),
             vec![Some(2.0), Some(20.0)]
         );
         let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.overview_detail, Some("L3 Hit Demand"));
+        assert_eq!(app.overview_detail, Some("Data: LLC/peer cache"));
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.overview_detail, None);
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
@@ -4119,7 +4122,7 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
             "expected win32.composed_flip finding"
         );
 
-        // Applying WorkerEvent::Calibrated immediately updates L3/L3I multipliers on Tab 1
+        // Applying WorkerEvent::Calibrated immediately updates data-cache / instruction-miss multipliers on Tab 1
         // even before a new PMU sample arrives.
         let mut app = App::new(AppInit {
             config: Zen2Config::default(),

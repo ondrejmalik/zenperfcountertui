@@ -156,12 +156,14 @@ pub struct CpiStack {
     pub actual_cpi: f64,
     /// Flush group: pipeline restarts (branch mispredicts, iTLB walks).
     pub branch: TierStall,
-    /// Fetch group: overlappable instruction-cache fetch pressure (incl. L1i HWPF / wrong-path).
+    /// Fetch group: modeled instruction-cache fetch pressure (incl. L1i HWPF / wrong-path).
     pub l2_ic: TierStall,
+    /// L2 instruction misses priced at assumed L3 latency, not observed L3 instruction hits.
     pub l2_ic_l3: TierStall,
     pub l2_itlb: TierStall,
     /// MLP group: back-end misses the out-of-order core can overlap.
     pub l2_dc: TierStall,
+    /// Demand data refills from other caches, including LLC/peer cache on Zen 2.
     pub l3_hit: TierStall,
     pub dram: TierStall,
     pub l2_dtlb: TierStall,
@@ -170,7 +172,7 @@ pub struct CpiStack {
     pub fetch_cpi: f64,
     pub mlp_cpi: f64,
     pub modeled_cpi: f64,
-    /// `max(0, modeled - actual)`: stall time hidden by OoO / memory-level parallelism.
+    /// `max(0, modeled - actual)`: aggregate model excess, not measured per-tier hidden cycles.
     pub hidden_ooo_mlp: f64,
     /// `true` when the DRAM tier used the live measured `l3_lat` instead of the config fallback.
     pub dram_latency_live: bool,
