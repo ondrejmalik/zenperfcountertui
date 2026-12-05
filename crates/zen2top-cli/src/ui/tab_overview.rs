@@ -1238,9 +1238,9 @@ fn render_cpi_stack(
                 last_group = Some(row.group);
                 if divider {
                     mod_spans.push(Span::styled(
-                        "┃",
+                        "▌",
                         Style::default()
-                            .fg(Theme::BG)
+                            .fg(Theme::FG_BRIGHT)
                             .bg(row.color)
                             .add_modifier(Modifier::BOLD),
                     ));
@@ -2013,7 +2013,17 @@ mod tests {
             }
         }
         assert_eq!(colors, expected);
-        assert_eq!(text[y as usize].matches('┃').count(), 3);
+        assert_eq!(text[y as usize].matches('▌').count(), 3);
+        assert_eq!(
+            (0..buf.area.width)
+                .filter(|&x| {
+                    let cell = &buf[(x, y)];
+                    cell.symbol() == "▌" && cell.fg == Theme::FG_BRIGHT
+                })
+                .count(),
+            3,
+            "all group separators must be bright, not dark gaps"
+        );
         assert!(text.join("\n").contains("Model bound: DATA 47%"));
     }
 
