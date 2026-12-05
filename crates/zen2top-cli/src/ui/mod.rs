@@ -277,46 +277,90 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
 }
 
 #[cfg(windows)]
-enum RtssPublisher {
-    Legacy(zen2top_platform::win32::rtss::Publisher),
-    Singleton(Box<zen2top_platform::win32::rtss::SingletonPublisher>),
+fn update_rtss(
+    app: &App,
+    changed: bool,
+    last_sample: &mut Option<Instant>,
+    mut publish: impl FnMut(&[(&str, Option<f64>)]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // Reset observations on scope changes, pauses, and prolonged sampling gaps.
+    let ready = !app.paused && app.accepts_live_snapshot() && app.snapshot.sample_count > 0;
+    if ready && changed {
+        publish(&rtss_metrics::values(&app.snapshot))?;
+        *last_sample = Some(Instant::now());
+    } else if last_sample.is_some_and(|last| {
+        !ready
+            || last.elapsed() > Duration::from_millis(app.interval_ms.saturating_mul(4).max(5_000))
+    }) {
+        publish(&[])?;
+        *last_sample = None;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
-impl RtssPublisher {
-    fn publish(&mut self, values: &[(&str, Option<f64>)]) -> anyhow::Result<()> {
-        match self {
-            Self::Legacy(publisher) => publisher.publish(values),
-            Self::Singleton(publisher) => publisher.publish(values),
-        }
+fn run_rtss_stream(
+    app: &mut App,
+    event_rx: &Receiver<WorkerEvent>,
+    duration: Option<Duration>,
+    stop: impl Fn() -> bool,
+    mut publish: impl FnMut(&[(&str, Option<f64>)]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let mut last_sample = None;
+    while !stop() && duration.is_none_or(|limit| started.elapsed() < limit) {
+        let timeout = duration.map_or(UI_POLL_INTERVAL, |limit| {
+            UI_POLL_INTERVAL.min(limit.saturating_sub(started.elapsed()))
+        });
+        let changed = match event_rx.recv_timeout(timeout) {
+            Ok(ev) => {
+                match &ev {
+                    WorkerEvent::StatusNotice(message)
+                    | WorkerEvent::PmcRecovery { message, .. } => {
+                        eprintln!("zen2top: {message}");
+                    }
+                    WorkerEvent::Contention { .. } => {
+                        eprintln!("zen2top: PMU contention; streaming available Win32 metrics only. Use the TUI to review recovery.");
+                    }
+                    _ => {}
+                }
+                let changed =
+                    app.accepts_live_snapshot() && matches!(&ev, WorkerEvent::Snapshot(_));
+                app.apply_worker_event(ev);
+                changed
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("telemetry worker disconnected")
+            }
+        };
+        update_rtss(app, changed, &mut last_sample, &mut publish)?;
     }
+    Ok(())
 }
 
-/// Launches the interactive TUI shell. Never called in `--headless` mode.
+/// Runs the shared live telemetry worker with a TUI or a headless RTSS consumer.
 pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     #[cfg(windows)]
-    let mut rtss = if cli.rtss || cli.rtss_singleton {
-        let mut publisher = if cli.rtss_singleton {
-            RtssPublisher::Singleton(Box::new(
-                zen2top_platform::win32::rtss::SingletonPublisher::new()
-                    .context("initialize singleton RTSS provider")?,
-            ))
-        } else {
-            RtssPublisher::Legacy(
-                zen2top_platform::win32::rtss::Publisher::new()
-                    .context("initialize RTSS data provider (see scripts/rtss and README.md)")?,
-            )
-        };
+    let stop = if cli.headless {
+        Some(
+            zen2top_platform::win32::console_stop::ConsoleStop::new()
+                .context("install RTSS console interrupt handler")?,
+        )
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let mut rtss = if cli.rtss {
+        let mut publisher =
+            zen2top_platform::win32::rtss::Publisher::new().context("initialize RTSS provider")?;
         publisher.publish(&rtss_metrics::values(&app::LiveSnapshot::default()))?;
         Some(publisher)
     } else {
         None
     };
     #[cfg(not(windows))]
-    anyhow::ensure!(
-        !cli.rtss && !cli.rtss_singleton,
-        "RTSS data publishing requires Windows"
-    );
+    anyhow::ensure!(!cli.rtss, "RTSS data publishing requires Windows");
     let config = if let Some(path) = cli.config.as_deref() {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         parse_config(&text).with_context(|| format!("parse {}", path.display()))?
@@ -387,6 +431,20 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     );
 
     let loop_result = (|| -> anyhow::Result<()> {
+        #[cfg(windows)]
+        if let Some(stop) = &stop {
+            let publisher = rtss
+                .as_mut()
+                .context("headless RTSS publisher not initialized")?;
+            eprintln!("zen2top: streaming RTSS metrics without TUI; Ctrl+C to stop.");
+            return run_rtss_stream(
+                &mut app,
+                &event_rx,
+                cli.duration.map(Duration::from_secs),
+                || stop.requested(),
+                |values| publisher.publish(values),
+            );
+        }
         let mut guard = TerminalGuard::enter()?;
         let mut last_confirmation_area = guard.draw(&mut app)?;
         #[cfg(windows)]
@@ -420,21 +478,9 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
 
             #[cfg(windows)]
             if let Some(publisher) = rtss.as_mut() {
-                // Reset observations on pause, target or sampling changes, and
-                // never leave an old measurement published indefinitely.
-                let ready =
-                    !app.paused && app.accepts_live_snapshot() && app.snapshot.sample_count > 0;
-                if ready && rtss_changed {
-                    publisher.publish(&rtss_metrics::values(&app.snapshot))?;
-                    rtss_last_sample = Some(Instant::now());
-                } else if rtss_last_sample.is_some_and(|last| {
-                    !ready
-                        || last.elapsed()
-                            > Duration::from_millis(app.interval_ms.saturating_mul(4).max(5_000))
-                }) {
-                    publisher.publish(&[])?;
-                    rtss_last_sample = None;
-                }
+                update_rtss(&app, rtss_changed, &mut rtss_last_sample, |values| {
+                    publisher.publish(values)
+                })?;
             }
 
             if event::poll(UI_POLL_INTERVAL).context("poll terminal events")? {
@@ -517,10 +563,13 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         Ok(())
     })();
 
+    #[cfg(windows)]
+    drop(rtss);
     let _ = cmd_tx.send(WorkerCommand::Shutdown);
-    let _ = worker_handle.join();
+    let worker_result = worker_handle.join();
 
     loop_result?;
+    anyhow::ensure!(worker_result.is_ok(), "telemetry worker panicked");
     Ok(HeadlessExitCode::Ok)
 }
 
@@ -3063,6 +3112,66 @@ mod tests {
         assert_eq!(app.snapshot.sample_count, 1);
         assert_eq!(app.snapshot.eff_ghz, Some(4.15));
         assert_eq!(app.history.ipc.latest(), Some(1.42));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn headless_rtss_stream_publishes_and_clears_on_scope_change() {
+        let mut app = make_test_app();
+        let (tx, rx) = mpsc::sync_channel::<WorkerEvent>(4);
+        let mut snap = LiveSnapshot {
+            sample_count: 1,
+            ..LiveSnapshot::default()
+        };
+        snap.core_metrics.throughput.ipc = 1.42;
+        snap.core_metrics.throughput.ipc_valid = true;
+        tx.send(WorkerEvent::Snapshot(Box::new(snap))).unwrap();
+        tx.send(WorkerEvent::TargetChanged {
+            target: TargetState::SystemWide,
+            affinity_mask: None,
+            ifeo_target: None,
+        })
+        .unwrap();
+        let count = std::cell::Cell::new(0);
+        run_rtss_stream(
+            &mut app,
+            &rx,
+            Some(Duration::from_secs(1)),
+            || count.get() == 2,
+            |values| {
+                if count.get() == 0 {
+                    assert!(values
+                        .iter()
+                        .any(|&(name, value)| name == "PMU_IPC" && value == Some(1.42)));
+                } else {
+                    assert!(values.is_empty());
+                }
+                count.set(count.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count.get(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn headless_rtss_stream_stops_on_deadline_or_interrupt_and_reports_disconnect() {
+        let mut app = make_test_app();
+        let (tx, rx) = mpsc::sync_channel::<WorkerEvent>(1);
+        let start = Instant::now();
+        run_rtss_stream(
+            &mut app,
+            &rx,
+            Some(Duration::from_millis(20)),
+            || false,
+            |_| panic!("no samples"),
+        )
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        run_rtss_stream(&mut app, &rx, None, || true, |_| panic!("already stopped")).unwrap();
+        drop(tx);
+        assert!(run_rtss_stream(&mut app, &rx, None, || false, |_| Ok(())).is_err());
     }
 
     #[test]

@@ -28,7 +28,7 @@ fn cli_parses_headless_flags() {
     assert!(cli.headless);
     assert!(cli.no_pmu);
     assert_eq!(cli.preset.as_deref(), Some("tlb-only"));
-    assert_eq!(cli.duration, 1);
+    assert_eq!(cli.duration, Some(1));
     assert_eq!(cli.interval, Some(1));
     assert_eq!(cli.warmup, Some(2));
     assert_eq!(
@@ -49,6 +49,7 @@ fn cli_print_presets_returns_ok() {
 fn omitted_preset_preserves_configuration_and_zero_duration_is_invalid() {
     let cli = Cli::try_parse_from(["zen2top", "--headless", "--no-pmu"]).unwrap();
     assert!(cli.preset.is_none());
+    assert_eq!(cli.capture_duration(), 15);
     assert!(Cli::try_parse_from(["zen2top", "--headless", "--duration", "0"]).is_err());
 }
 
@@ -123,25 +124,37 @@ fn cli_parses_calibrate_and_unlock_pmc_and_rejects_conflicts() {
 }
 
 #[test]
-fn rtss_flags_are_explicit_and_exclude_headless() {
+fn rtss_flags_select_singleton_and_allow_headless_streaming() {
     assert!(!Cli::try_parse_from(["zen2top"]).unwrap().rtss);
     assert!(Cli::try_parse_from(["zen2top", "--rtss"]).unwrap().rtss);
+    let streaming = Cli::try_parse_from(["zen2top", "--rtss", "--headless"]).unwrap();
+    assert!(streaming.rtss && streaming.headless);
+    assert_eq!(streaming.duration, None);
+    let bounded =
+        Cli::try_parse_from(["zen2top", "--rtss", "--headless", "--duration", "3"]).unwrap();
+    assert_eq!(bounded.duration, Some(3));
+    assert!(Cli::try_parse_from(["zen2top", "--rtss-legacy"]).is_err());
+    assert!(
+        Cli::try_parse_from(["zen2top", "--rtss", "--headless", "--json-report", "-"]).is_err()
+    );
     let export = Cli::try_parse_from(["zen2top", "--rtss-export-sources", "sources.ovl"]).unwrap();
     assert_eq!(
         export.rtss_export_sources.as_deref(),
         Some(std::path::Path::new("sources.ovl"))
     );
-    for flag in [
-        "--headless",
-        "--calibrate",
-        "--unlock-pmc",
-        "--print-presets",
-    ] {
+    for flag in ["--calibrate", "--unlock-pmc", "--print-presets"] {
         assert!(Cli::try_parse_from(["zen2top", "--rtss", flag]).is_err());
         assert!(
             Cli::try_parse_from(["zen2top", "--rtss-export-sources", "sources.ovl", flag]).is_err()
         );
     }
+    assert!(Cli::try_parse_from([
+        "zen2top",
+        "--rtss-export-sources",
+        "sources.ovl",
+        "--headless"
+    ])
+    .is_err());
     assert!(
         Cli::try_parse_from(["zen2top", "--rtss", "--rtss-export-sources", "sources.ovl"]).is_err()
     );

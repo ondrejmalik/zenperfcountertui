@@ -223,27 +223,10 @@ fn observed(value: f64) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
-/// OverlayEditor merge layout containing every supported source and no layers.
-pub(crate) fn source_layout() -> String {
-    let metrics = values(&LiveSnapshot::default());
-    let mut layout = format!("[General]\r\nSources={}\r\nLayers=0\r\n", metrics.len());
-    for (index, (name, _)) in metrics.into_iter().enumerate() {
-        write!(
-            layout,
-            "\r\n[Source{index}]\r\nProvider=PerfCounter\r\nName=zen2top {name}\r\n\
-             Units={}\r\nFormat=%.3f\r\nFormula={RTSS_CORRECTION_FORMULA}\r\nObjectName=zen2top\r\n\
-             InstanceName={name}\r\nCounterName=Value\r\nDynamic=1\r\n",
-            source_units(name)
-        )
-        .expect("writing to a String cannot fail");
-    }
-    layout
-}
-
 /// Fixed counter paths do not depend on dynamic instance enumeration. A
 /// continuously available system counter keeps RTSS's aggregate PDH query
 /// successful even when zen2top is not running, so stale values are cleared.
-pub(crate) fn singleton_source_layout() -> String {
+pub(crate) fn source_layout() -> String {
     let metrics = values(&LiveSnapshot::default());
     let mut layout = format!("[General]\r\nSources={}\r\nLayers=0\r\n", metrics.len() + 1);
     for (index, (name, _)) in metrics.iter().enumerate() {
@@ -314,38 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn source_layout_matches_publisher_names_and_counter_paths() {
-        let expected = values(&LiveSnapshot::default());
-        let layout = source_layout();
-        let mut sections = layout.trim_end().split("\r\n\r\n");
-        assert_eq!(
-            sections.next().unwrap(),
-            format!("[General]\r\nSources={}\r\nLayers=0", expected.len())
-        );
-        let mut display_names = BTreeSet::new();
-        let mut instances = BTreeSet::new();
-        for (index, (name, _)) in expected.iter().enumerate() {
-            let mut lines = sections.next().unwrap().lines();
-            assert_eq!(lines.next().unwrap(), format!("[Source{index}]"));
-            let fields: BTreeMap<_, _> = lines.map(|line| line.split_once('=').unwrap()).collect();
-            assert_eq!(fields.len(), 9);
-            assert_eq!(fields["Provider"], "PerfCounter");
-            assert_eq!(fields["Name"], format!("zen2top {name}"));
-            assert!(display_names.insert(fields["Name"]));
-            assert_eq!(fields["Units"], source_units(name));
-            assert_eq!(fields["Format"], "%.3f");
-            assert_eq!(fields["Formula"], RTSS_CORRECTION_FORMULA);
-            assert_eq!(fields["ObjectName"], "zen2top");
-            assert_eq!(fields["InstanceName"], *name);
-            assert!(instances.insert(fields["InstanceName"]));
-            assert_eq!(fields["CounterName"], "Value");
-            assert_eq!(fields["Dynamic"], "1");
-            assert!(!fields.contains_key("InstanceIndex"));
-        }
-        assert!(sections.next().is_none());
-    }
-
-    #[test]
     fn singleton_layout_matches_fixed_catalog_and_has_pdh_keepalive() {
         use zen2top_platform::win32::rtss::SINGLETON_METRICS;
         let names: Vec<_> = values(&LiveSnapshot::default())
@@ -353,7 +304,7 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert_eq!(names, SINGLETON_METRICS);
-        let layout = singleton_source_layout();
+        let layout = source_layout();
         let mut sections = layout.trim_end().split("\r\n\r\n");
         assert_eq!(
             sections.next().unwrap(),

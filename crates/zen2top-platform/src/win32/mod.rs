@@ -1,5 +1,6 @@
 //! Native Windows telemetry primitives. All handles are owned and closed by RAII.
 
+pub mod console_stop;
 pub mod gpu;
 pub mod handle;
 pub mod io;
