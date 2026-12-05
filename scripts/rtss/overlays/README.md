@@ -8,6 +8,13 @@ as described in [the RTSS setup guide](../README.md).
 - `minimal_centered_overlay_side_by_side.ovl`: side-by-side metrics.
 - `minimal_centered_overlay_cache_levels.ovl`: cache-level breakdown.
 
-These are user-supplied layouts, preserved byte-for-byte. They may also
-require MSI Afterburner hardware sources, the Monocraft Nerd Font, and
-machine-specific source selection. Live rendering is not covered by CI.
+These user-supplied layouts have been migrated to the
+`zen2topMetrics` singleton provider. Their visual layers, source names,
+formulas and non-zen2top sources are preserved. Keep the unused
+`zen2top PDH keepalive` source so RTSS can invalidate stale readings when
+zen2top stops. Use `zen2top --rtss --headless` to publish without opening the
+TUI.
+
+They may also require MSI Afterburner hardware sources, the Monocraft Nerd
+Font, and machine-specific source selection. Live rendering is not covered
+by CI.

@@ -159,16 +159,16 @@ Requested sampling frequency is not a guaranteed delivery rate. Hardware data ar
 
 ## RTSS OverlayEditor data sources (Windows)
 
-zen2top can publish its live measurements to RivaTuner Statistics Server (RTSS) as Windows Performance Counters. You can add the sources to your own OverlayEditor layout and choose the colors, graphs, formatting, and polling period independently. It does not modify RTSS profiles or inject code into games.
+zen2top can publish its live measurements to RivaTuner Statistics Server (RTSS) as fixed named Windows Performance Counters. RTSS can start first and recover the values when zen2top starts or restarts. You can add the sources to your own OverlayEditor layout and choose the colors, graphs, formatting, and polling period independently. It does not modify RTSS profiles or inject code into games.
 
 1. Once, from an elevated 64-bit PowerShell with the Windows SDK and Visual Studio C++ Build Tools installed, run `powershell -NoProfile -File scripts/rtss/manage.ps1 Install` from the repository. This registers only the zen2top counter provider. To remove the registration, use the same command with `Uninstall`.
-2. Start zen2top with `zen2top --rtss` (optionally `--target game.exe`, `--preset ...`, or `--interval-ms ...`). Keep it running while using the overlay. The normal terminal dashboard remains available.
+2. Start zen2top with `zen2top --rtss` (optionally `--target game.exe`, `--preset ...`, or `--interval-ms ...`). Use `zen2top --rtss --headless` to publish the same measurements without the dashboard, until Ctrl+C or an optional `--duration <SEC>` elapses.
 3. Generate a source-only file with `zen2top --rtss-export-sources zen2top-sources.ovl`. In RTSS, enable/open **Setup > Plugins > OverlayEditor.dll**, then use **Layouts > Merge** (Ctrl+M) and select the file. It adds preconfigured data sources, not any visual layers. Save and reopen the merged layout to refresh the counter queries. Save your existing layout separately before merging if you want to keep an untouched copy. Add the imported values to your text and graph layers as desired.
-4. To add only a single source manually, open **Data sources > Add**, select **Windows performance counter**, expand `zen2top`, and add `Value`. In the source's **Setup**, select the named metric instance and enable **Dynamic**; give the source a descriptive display name, units, and format. Set its **Correction formula** to `x / (1000 * (x < 1099511627776.0))` (RTSS reads the raw fixed-point integer). If the object is absent after installation, reopen OverlayEditor/RTSS while zen2top is publishing.
+4. Load a bundled layout from [scripts/rtss/overlays](scripts/rtss/overlays), or migrate an older custom layout with `scripts/rtss/migrate-singleton.ps1 old.ovl new.ovl`. For manual sources, select object `zen2topMetrics`, then the named counter (e.g. `PMU_IPC`), with no instance name. Enable **Dynamic** and set the correction formula to `x / (1000 * (x < 1099511627776.0))`. Keep the additional `Memory\Available Bytes` keepalive source so RTSS clears measurements when zen2top exits. See the [RTSS setup guide](scripts/rtss/README.md) for details.
 
 Metric names identify their units and scope. Examples include `PMU_IPC`, `PMU_CPI`, `PMU_MInst_s`, `PMU_effective_GHz`, `PMU_L3_hit_pct`, `PMU_L3_latency_ns`, `PMU_DRAM_demand_MPKI`, `Host_CPU_busy_pct`, `Host_GPU_3D_pct`, and `Observed_frametime_avg_ms`. `Target_` metrics refer to an attached process (memory values are the latest successful observation), `Host_` metrics describe the host (GPU is the busiest 3D engine), and `PMU_` core metrics cover the sampled logical CPUs (the target's affinity when attached), not exclusively the target's execution. Shared L3 measurements cover the reported CCXs. `Observed_` frame metrics follow the ETW capture scope.
 
-All metric instances stay registered while zen2top runs. Missing measurements use a reserved raw marker that the exported formula maps to unavailable, never zero. RTSS raw lifetime statistics (before correction) can include that marker; use corrected graph/sliding-window statistics instead. Measurements are rounded to three decimal places by the provider. `PMU_held` indicates whether the PMU values are cached while waiting for the next measurement. RTSS controls the graph history and refresh rate; polling faster than zen2top samples does not produce additional measurements. Pausing, changing the target or sampling settings, and exiting clear outdated sources. This option is currently for the live TUI, not `--headless` captures.
+All metric names are registered even when zen2top is not running. Missing measurements use a reserved raw marker that the exported formula maps to unavailable, never zero. RTSS raw lifetime statistics (before correction) can include that marker; use corrected graph/sliding-window statistics instead. Measurements are rounded to three decimal places by the provider. `PMU_held` indicates whether the PMU values are cached while waiting for the next measurement. RTSS controls the graph history and refresh rate; polling faster than zen2top samples does not produce additional measurements. Pausing, changing the target or sampling settings, and exiting clear outdated sources. Headless RTSS streaming is distinct from standalone JSON captures.
 
 ## How the CPI stack and Advisor work
 
@@ -231,15 +231,15 @@ Baselines store raw cumulative counters and capture metadata. Comparable metrics
 | Flag | Description |
 |---|---|
 | `--target <NAME_OR_PID>` | Attach to a process. |
-| `--headless` | Capture and emit JSON without interactive UI. |
+| `--headless` | Capture and emit JSON without interactive UI; with `--rtss`, stream live metrics without the TUI. |
 | `--launch <EXE>` | Start a child for headless capture; child arguments follow `--`. |
 | `--affinity <MASK>` | Pin a launched child before execution. |
 | `--warmup <SEC>` | Wait before sampling a launched child. |
-| `--duration <SEC>` | Headless capture length (default 15). |
+| `--duration <SEC>` | Headless capture length (default 15); optional time limit for RTSS headless streaming (otherwise runs until Ctrl+C). |
 | `--preset <SLUG>`, `--packs <CSV>` | Select hardware counter coverage. |
 | `--interval-ms <MS>`, `--interval <SEC>` | Request a sampling interval. |
 | `--no-pmu` | Collect OS telemetry without hardware PMCs. |
-| `--rtss` | Publish live metrics as selectable Windows Performance Counter sources in RTSS OverlayEditor (one-time provider registration required). |
+| `--rtss` | Publish fixed named Windows performance counters for RTSS, supporting late startup and restart (one-time registration required). |
 | `--rtss-export-sources <FILE>` | Export a source-only `.ovl` file with the names, units, and formulas for merging into an existing RTSS layout. |
 | `--baseline <PATH>`, `--save-baseline <PATH>` | Load or save a baseline. |
 | `--json-report <PATH>` | Write headless JSON to a file (omit or use `-` for stdout). |
