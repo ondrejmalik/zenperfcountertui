@@ -188,44 +188,29 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         cum.and_then(|r| r.dem_dram_mpki),
         base.and_then(|r| r.dem_dram_mpki),
     );
-    if app.has_pack(MetricPack::CrossCcxLocks) {
+    // Family 17h has no independent PMCx043 umask 0x04 count.
+    // Keep the row for supported families; never display it on Zen 1/2.
+    if app.has_pack(MetricPack::CrossCcxLocks) && app.cpu_family != Some(0x17) {
         let ccx_mpki = mpki_of(c, CounterId::DcCrossCcx, c.dc_cross_ccx);
-        let ccx_avg = cum.and_then(|r| r.dc_cross_ccx_mpki);
-        // On AMD Family 17h (Zen 1 / Zen 2), PMCx043 umask 0x04 does not exist in silicon;
-        // cross-CCX cache fills are folded into L3 Hit Demand (0x430243).
-        let zen2_folded = app.cpu_family == Some(0x17)
-            && ccx_mpki.unwrap_or(0.0) == 0.0
-            && ccx_avg.unwrap_or(0.0) == 0.0;
-        let ccx_cpi = (!zen2_folded)
-            .then(|| ccx_mpki.map(|m| (m / 1000.0) * app.config.latencies.cross_ccx))
-            .flatten();
+        let ccx_cpi = ccx_mpki.map(|m| (m / 1000.0) * app.config.latencies.cross_ccx);
         rows.push(StallRow {
             name: "Cross-CCX Fills",
             short: "CCX",
             group: StallGroup::Auxiliary,
             color: Theme::ORANGE,
-            mpki: if zen2_folded { None } else { ccx_mpki },
-            avg_mpki: if zen2_folded { None } else { ccx_avg },
-            base_mpki: if zen2_folded {
-                None
-            } else {
-                base.and_then(|r| r.dc_cross_ccx_mpki)
-            },
+            mpki: ccx_mpki,
+            avg_mpki: cum.and_then(|r| r.dc_cross_ccx_mpki),
+            base_mpki: base.and_then(|r| r.dc_cross_ccx_mpki),
             cpi: ccx_cpi,
-            latency_cyc: (!zen2_folded && ccx_cpi.is_some())
-                .then_some(app.config.latencies.cross_ccx),
-            note: if zen2_folded {
-                Some("Zen 2: in LLC/peer refills")
-            } else {
-                Some("Auxiliary; excluded from stack")
-            },
+            latency_cyc: ccx_cpi.map(|_| app.config.latencies.cross_ccx),
+            note: Some("Auxiliary; excluded from stack"),
         });
     }
     push_tier(
         &mut rows,
         MetricPack::DcDemand,
         "Data: LLC/peer cache",
-        "D:LLC",
+        "LLC/peer",
         StallGroup::Data,
         Theme::GREEN,
         &stack.l3_hit,
@@ -235,8 +220,8 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
     push_tier(
         &mut rows,
         MetricPack::L1L2Dc,
-        "Data: L2 (excl)",
-        "D:L2",
+        "L2d hit (est)",
+        "L2d hit",
         StallGroup::Data,
         Theme::BLUE,
         &stack.l2_dc,
@@ -246,8 +231,8 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
     push_tier(
         &mut rows,
         MetricPack::L1L2Ic,
-        "Fetch: L2 (excl)",
-        "I:L2",
+        "L2i hit (est)",
+        "L2i hit",
         StallGroup::Fetch,
         Theme::MAGENTA,
         &stack.l2_ic,
@@ -265,8 +250,8 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
     push_tier(
         &mut rows,
         MetricPack::L1L2Ic,
-        "Fetch: L2 miss (L3 est)",
-        "I:>L2",
+        "L2i miss (L3 est)",
+        "L2i miss",
         StallGroup::Fetch,
         Theme::PINK,
         &stack.l2_ic_l3,
@@ -880,10 +865,30 @@ fn hatched_segment(width: usize, label: &str, fg: Color, bg: Color) -> Span<'sta
 /// Keep the modeled stack and overlay in the same fixed semantic order.
 fn stack_order(row: &StallRow) -> Option<usize> {
     [
-        "Br", "iTLB", "dTLB", "I:L2", "I:>L2", "D:L2", "D:LLC", "DRAM",
+        "Br", "iTLB", "dTLB", "L2i hit", "L2i miss", "L2d hit", "LLC/peer", "DRAM",
     ]
     .iter()
     .position(|short| *short == row.short)
+}
+
+/// Dominant modeled pressure, not a measured exclusive pipeline bottleneck.
+fn dominant_pressure(
+    groups: &[(&'static str, f64, Color); 4],
+) -> Option<(&'static str, f64, Color)> {
+    let total: f64 = groups.iter().map(|(_, cpi, _)| cpi).sum();
+    let &(label, max, color) = groups.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if total <= 0.0 || !total.is_finite() {
+        return None;
+    }
+    let ties = groups
+        .iter()
+        .filter(|(_, cpi, _)| (*cpi - max).abs() <= max * 1e-9)
+        .count();
+    Some(if ties > 1 {
+        ("MIXED", max / total * 100.0, Theme::FG)
+    } else {
+        (label, max / total * 100.0, color)
+    })
 }
 
 fn render_cpi_stack(
@@ -960,29 +965,34 @@ fn render_cpi_stack(
         .and_then(|(h, m)| checked_ratio(h * 100.0, m));
     let partial = modeled.is_some() && !complete;
 
-    // Header line with left summary and right compact tier color legend.
-    let mut left_hdr = vec![Span::styled(
-        if partial {
-            " Modeled CPI Stack (partial)"
-        } else {
-            " Modeled CPI Stack"
-        },
-        Theme::bright(),
-    )];
-    left_hdr.push(Span::styled(" │ ", Theme::muted()));
-    left_hdr.push(Span::styled("Actual ", Theme::dim()));
-    left_hdr.push(Span::styled(
-        actual.map_or_else(|| "N/A".into(), |v| format!("{v:.2}")),
-        Theme::bright(),
-    ));
-    left_hdr.push(Span::styled(" │ ", Theme::muted()));
-    left_hdr.push(Span::styled("Modeled ", Theme::dim()));
-    left_hdr.push(Span::styled(
-        modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}")),
-        Theme::bright(),
-    ));
-    left_hdr.push(Span::styled(" │ ", Theme::muted()));
-    left_hdr.push(Span::styled("Model excess ", Theme::dim()));
+    let groups = [
+        ("BR", branch_cpi, Theme::ORANGE),
+        ("TLB", tlb_cpi, Theme::CYAN),
+        ("FETCH", fetch_cpi, Theme::PINK),
+        ("DATA", data_cpi, Theme::GREEN),
+    ];
+    // Put the dominant group first, so it remains visible on narrow terminals.
+    // The title and model-bound qualifier explicitly distinguish estimates.
+    let mut left_hdr = vec![Span::styled(" Model bound: ", Theme::bright())];
+    if let Some((label, share, color)) = dominant_pressure(&groups) {
+        left_hdr.push(Span::styled(
+            if label == "MIXED" {
+                label.to_string()
+            } else {
+                format!("{label} {share:.0}%")
+            },
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        left_hdr.push(Span::styled(
+            if complete { "NONE" } else { "N/A" },
+            Theme::muted(),
+        ));
+    }
+    if partial {
+        left_hdr.push(Span::styled(" (partial)", Theme::muted()));
+    }
+    left_hdr.push(Span::styled(" │ CPI stack │ Model excess ", Theme::dim()));
     let hidden_str = match (hidden, hidden_pct, hidden_lower_bound) {
         (Some(h), Some(p), true) => format!("≥{h:.2} (≥{p:.0}%)"),
         (Some(h), None, true) => format!("≥{h:.2}"),
@@ -1219,23 +1229,36 @@ fn render_cpi_stack(
                 widths[i] += 1;
                 rem -= 1;
             }
+            let mut last_group = None;
             for (row, w) in ordered.iter().zip(widths) {
                 if w == 0 {
                     continue;
                 }
+                let divider = last_group.is_some_and(|group| group != row.group);
+                last_group = Some(row.group);
+                if divider {
+                    mod_spans.push(Span::styled(
+                        "┃",
+                        Style::default()
+                            .fg(Theme::BG)
+                            .bg(row.color)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                let content_w = w - usize::from(divider);
                 let pct = ((row.cpi.unwrap_or(0.0) / total_mod) * 100.0).round() as u32;
                 let full_lbl = format!("{} {pct}%", row.short);
                 let pct_lbl = format!("{pct}%");
-                let seg_lbl = if w >= full_lbl.len() + 2 {
+                let seg_lbl = if content_w >= full_lbl.len() + 2 {
                     full_lbl
-                } else if w > row.short.len() {
+                } else if content_w >= row.short.len() {
                     row.short.to_string()
-                } else if w >= pct_lbl.len() {
+                } else if content_w >= pct_lbl.len() {
                     pct_lbl
                 } else {
                     String::new()
                 };
-                mod_spans.push(bar_segment(w, &seg_lbl, row.color, Theme::BG));
+                mod_spans.push(bar_segment(content_w, &seg_lbl, row.color, Theme::BG));
                 drawn += w;
             }
         }
@@ -1934,7 +1957,7 @@ mod tests {
         let mut app = app();
         app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
         let expected = [
-            "Br", "iTLB", "dTLB", "I:L2", "I:>L2", "D:L2", "D:LLC", "DRAM",
+            "Br", "iTLB", "dTLB", "L2i hit", "L2i miss", "L2d hit", "LLC/peer", "DRAM",
         ];
         for cpi in [0.1, 10.0] {
             app.snapshot.core_metrics.cpi_stack.dram = tier(1.0, cpi);
@@ -1990,6 +2013,30 @@ mod tests {
             }
         }
         assert_eq!(colors, expected);
+        assert_eq!(text[y as usize].matches('┃').count(), 3);
+        assert!(text.join("\n").contains("Model bound: DATA 47%"));
+    }
+
+    #[test]
+    fn dominant_model_pressure_uses_group_sum_and_discloses_partial() {
+        let mut app = app();
+        app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
+        let s = &mut app.snapshot.core_metrics.cpi_stack;
+        s.branch = tier(1.0, 0.8);
+        s.l2_itlb = tier(1.0, 0.5);
+        s.l2_dtlb = tier(1.0, 0.5);
+        let text = rows(&render_buf(&app, 120, 30)).join("\n");
+        assert!(text.contains("Model bound: TLB 56% (partial)"), "{text}");
+        let s = &mut app.snapshot.core_metrics.cpi_stack;
+        s.branch.cpi = 1.0;
+        let text = rows(&render_buf(&app, 120, 30)).join("\n");
+        assert!(text.contains("Model bound: MIXED (partial)"), "{text}");
+        let s = &mut app.snapshot.core_metrics.cpi_stack;
+        s.branch.cpi = 0.0;
+        s.l2_itlb.cpi = 0.0;
+        s.l2_dtlb.cpi = 0.0;
+        let text = rows(&render_buf(&app, 120, 30)).join("\n");
+        assert!(text.contains("Model bound: N/A (partial)"), "{text}");
     }
 
     #[test]
@@ -2173,7 +2220,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_renders_l2_ic_to_l3_tier_and_zen2_cross_ccx_note() {
+    fn overview_renders_l2_ic_miss_and_hides_zen2_cross_ccx() {
         let mut app = App::new(AppInit {
             config: Zen2Config::default(),
             enabled_packs: PresetId::Balanced.packs().to_vec(),
@@ -2185,7 +2232,7 @@ mod tests {
         });
         app.cpu_family = Some(0x17);
         app.snapshot.core_counters.inst = 1_000_000_000.0;
-        app.snapshot.core_counters.dc_cross_ccx = 0.0;
+        app.snapshot.core_counters.dc_cross_ccx = 2_000_000.0;
         app.snapshot
             .core_counters
             .present
@@ -2212,7 +2259,7 @@ mod tests {
 
         let text = rows(&render_buf(&app, 140, 34)).join("\n");
         assert!(
-            text.contains("Fetch: L2 miss (L3 est) (41.5c)"),
+            text.contains("L2i miss (L3 est) (41.5c)"),
             "missing L2→L3 I-Cache row with active cycle multiplier: {text}"
         );
         assert!(
@@ -2224,12 +2271,12 @@ mod tests {
             "L2I/L3I must be grouped under Fetch rather than Flush: {text}"
         );
         assert!(
-            text.contains("I:>L2"),
-            "missing I:>L2 legend/bar tag: {text}"
+            text.contains("L2i miss"),
+            "missing L2i miss legend/bar tag: {text}"
         );
         assert!(
-            text.contains("Zen 2: in LLC/peer refills"),
-            "missing Zen 2 Cross-CCX explanation: {text}"
+            !text.contains("Cross-CCX Fills"),
+            "unsupported Zen 2 Cross-CCX row must be absent: {text}"
         );
 
         // Partial stack with modeled > actual shows >= lower bound for OoO/MLP overlap,
@@ -2257,10 +2304,6 @@ mod tests {
         app.cpu_family = Some(0x19);
         app.snapshot.core_counters.dc_cross_ccx = 2_000_000.0;
         let zen3_text = rows(&render_buf(&app, 140, 34)).join("\n");
-        assert!(
-            !zen3_text.contains("Zen 2: in LLC/peer refills"),
-            "Zen 3 should not show Zen 2 note: {zen3_text}"
-        );
         assert!(
             zen3_text.contains("Cross-CCX Fills"),
             "Zen 3 should render Cross-CCX row: {zen3_text}"
