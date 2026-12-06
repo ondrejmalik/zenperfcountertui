@@ -31,6 +31,7 @@ unsafe extern "system" {
 pub enum PmcOccupantKind {
     EtwPmcSession,
     CompetingProcess,
+    HardwarePmcReset,
     UnknownProtectedHolder,
 }
 
@@ -196,6 +197,12 @@ fn identity_refusal(occupant: &PmcOccupant) -> Option<&'static str> {
             }
             None
         }
+        PmcOccupantKind::HardwarePmcReset => {
+            if !valid_identity(&occupant.name) {
+                return Some("Refused: missing or invalid hardware PMC reset identity.");
+            }
+            None
+        }
     }
 }
 
@@ -294,10 +301,12 @@ impl EvictionPromptState {
                     && match occupant.kind {
                         PmcOccupantKind::CompetingProcess => {
                             other.kind != PmcOccupantKind::EtwPmcSession
+                                && other.kind != PmcOccupantKind::HardwarePmcReset
                                 && occupant.pid == other.pid
                         }
                         PmcOccupantKind::EtwPmcSession => {
                             other.kind != PmcOccupantKind::CompetingProcess
+                                && other.kind != PmcOccupantKind::HardwarePmcReset
                                 && occupant
                                     .session_name
                                     .as_deref()
@@ -305,6 +314,10 @@ impl EvictionPromptState {
                                     .is_some_and(|(a, b)| {
                                         session_names_same_or_ambiguous(a, b, compare)
                                     })
+                        }
+                        PmcOccupantKind::HardwarePmcReset => {
+                            other.kind == PmcOccupantKind::HardwarePmcReset
+                                && occupant.name.eq_ignore_ascii_case(&other.name)
                         }
                         PmcOccupantKind::UnknownProtectedHolder => false,
                     }
@@ -425,7 +438,7 @@ where
 }
 
 #[cfg(windows)]
-pub use native::LivePmcContention;
+pub use native::{probe_hardware_pmcs_free, LivePmcContention};
 
 #[cfg(windows)]
 mod native {
@@ -435,26 +448,41 @@ mod native {
     use std::{
         collections::BTreeMap,
         ffi::c_void,
-        fs::File,
-        io,
+        fs::{self, File},
+        io::{self, Read},
         mem::{offset_of, size_of},
         os::windows::io::{AsRawHandle, RawHandle},
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
         ptr, slice,
-        sync::Mutex,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc, Mutex,
+        },
         thread::{self, JoinHandle},
         time::{Duration, Instant},
     };
 
     const ERROR_MORE_DATA: u32 = 234;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+    const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
+    const ERROR_WMI_INSTANCE_NOT_FOUND: u32 = 4201;
     const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xc0000004u32 as i32;
     const STATUS_BUFFER_TOO_SMALL: i32 = 0xc0000023u32 as i32;
     const STATUS_BUFFER_OVERFLOW: i32 = 0x80000005u32 as i32;
     const SYSTEM_EXTENDED_HANDLE_INFORMATION: u32 = 64;
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;
+    const TRACE_PMC_EVENT_LIST_INFO: u32 = 8;
+    const TRACE_PMC_COUNTER_LIST_INFO: u32 = 9;
     const TRACE_PMC_SESSION_INFORMATION: u32 = 27;
     const EVENT_TRACE_CONTROL_STOP: u32 = 1;
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_STOP: u32 = 0x0020;
+    const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
+    const SERVICE_STOPPED: u32 = 1;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_DUP_HANDLE: u32 = 0x0040;
     const PROCESS_TERMINATE: u32 = 0x0001;
@@ -463,14 +491,25 @@ mod native {
     const WAIT_TIMEOUT: u32 = 258;
     const WAIT_OBJECT_0: u32 = 0;
     const TERMINATION_TIMEOUT_MS: u32 = 5000;
+    const SERVICE_TRANSITION_TIMEOUT: Duration = Duration::from_secs(5);
+    const UPROF_RESET_TIMEOUT: Duration = Duration::from_secs(15);
     const DEVICE_PROBE_TIMEOUT_MS: u32 = 250;
-    const DEVICE_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
+    const DEVICE_SCAN_TIMEOUT: Duration = Duration::from_secs(5);
     const FILE_TYPE_UNKNOWN: u32 = 0;
     const FILE_TYPE_CHAR: u32 = 2;
     const MAX_NATIVE_QUERY: usize = 64 * 1024 * 1024;
     const MAX_ETW_SESSIONS: usize = 1024;
     const MAX_CANDIDATE_HANDLES: usize = 4096;
-    const DEVICE_NAMES: [&str; 2] = [r"\Device\AMDCpuProfiler0", r"\Device\AMDPCore0"];
+    const DEVICE_NAMES: [&str; 3] = [
+        r"\Device\AMDCpuProfiler0",
+        r"\Device\AMDPCore0",
+        r"\Device\AMDPowerProfiler0",
+    ];
+    // Only stop the user-mode AMDProfilerService; never stop AMDProfilerLoadService
+    // or kernel drivers (AMDPcore/AMDCpuProfiler), because unloading AMDPcore while
+    // dependent drivers are loaded pins it in PsLoadedModuleList until reboot.
+    const AMD_PROFILER_USER_SERVICES: [&str; 1] = ["AMDProfilerService"];
+    static NEXT_UNLOCK_DIR: AtomicU64 = AtomicU64::new(0);
 
     // The WNODE_HEADER union fields are represented by their 64-bit members.
     // These declarations follow the SDK's wmistr.h and evntrace.h layouts.
@@ -558,7 +597,19 @@ mod native {
         high: u32,
     }
 
-    // SAFETY: Signatures match the Windows SDK's ETW and process APIs.
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct ServiceStatus {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
+    }
+
+    // SAFETY: Signatures match the Windows SDK's ETW and SCM APIs.
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn QueryAllTracesW(
@@ -579,6 +630,43 @@ mod native {
             properties: *mut TraceProperties,
             code: u32,
         ) -> u32;
+        fn OpenSCManagerW(
+            machine_name: *const u16,
+            database_name: *const u16,
+            desired_access: u32,
+        ) -> RawHandle;
+        fn OpenServiceW(scm: RawHandle, service_name: *const u16, desired_access: u32)
+            -> RawHandle;
+        fn ControlService(service: RawHandle, control: u32, status: *mut ServiceStatus) -> i32;
+        fn QueryServiceStatus(service: RawHandle, status: *mut ServiceStatus) -> i32;
+        fn CloseServiceHandle(object: RawHandle) -> i32;
+    }
+
+    /// RAII wrapper for Win32 Service Control Manager handles (`SC_HANDLE`).
+    struct SafeScHandle(RawHandle);
+
+    impl SafeScHandle {
+        fn new(raw: RawHandle) -> Result<Self> {
+            if raw.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(Self(raw))
+        }
+
+        fn as_raw(&self) -> RawHandle {
+            self.0
+        }
+    }
+
+    impl Drop for SafeScHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: self.0 is a live SC_HANDLE owned uniquely by this wrapper.
+                unsafe {
+                    CloseServiceHandle(self.0);
+                }
+            }
+        }
     }
 
     // SAFETY: Signatures match the SDK's kernel32 process/handle APIs.
@@ -747,10 +835,40 @@ mod native {
         }
 
         fn has_distinguishing_evidence(&self) -> bool {
-            // Logger IDs can be reused; the GUID may also be a shared
-            // provider GUID. Neither alone distinguishes session instances.
-            self.timestamp != 0 || self.logger_thread_id != 0
+            // Kernel/real-time ETW sessions (such as Circular Kernel Context Logger
+            // or NT Kernel Logger) legitimately report timestamp=0 and logger_thread_id=0
+            // while carrying a non-zero session GUID. Require at least one live identity
+            // field alongside the session name and logger ID.
+            self.timestamp != 0 || self.logger_thread_id != 0 || self.guid != [0u8; 16]
         }
+    }
+
+    fn is_shs_session_name(name: &str) -> bool {
+        name.len() >= 4 && name.as_bytes()[..4].eq_ignore_ascii_case(b"shs-")
+    }
+
+    fn query_session_has_pmc(handle: u64) -> bool {
+        let mut buffer = QueryBuffer::new(1024);
+        for class in [TRACE_PMC_COUNTER_LIST_INFO, TRACE_PMC_EVENT_LIST_INFO] {
+            let mut actual = 0;
+            // SAFETY: handle is a live ETW session handle and buffer is writable for its capacity.
+            let status = unsafe {
+                TraceQueryInformation(
+                    handle,
+                    class,
+                    buffer.as_mut_ptr(),
+                    buffer.capacity_bytes() as u32,
+                    &mut actual,
+                )
+            };
+            if (status == 0 && actual > 0)
+                || status == ERROR_MORE_DATA
+                || status == ERROR_INSUFFICIENT_BUFFER
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn query_traces() -> Result<Vec<TraceIdentity>> {
@@ -812,6 +930,15 @@ mod native {
     struct TraceEvidence {
         identity: TraceIdentity,
         sources: Vec<u32>,
+        /// True when matched via per-session PMC query or Windows `SHS-*` session name
+        /// even if `TracePmcSessionInformation` did not list source IDs.
+        pmc_session_heuristic: bool,
+    }
+
+    impl TraceEvidence {
+        fn has_pmc_evidence(&self) -> bool {
+            !self.sources.is_empty() || self.pmc_session_heuristic
+        }
     }
 
     fn match_traces(
@@ -831,6 +958,7 @@ mod native {
             evidence.push(TraceEvidence {
                 identity: identity.clone(),
                 sources,
+                pmc_session_heuristic: false,
             });
         }
         Ok(evidence)
@@ -839,14 +967,41 @@ mod native {
     fn discover_traces() -> Result<Vec<TraceEvidence>> {
         // Bracket source enumeration with trace enumeration to reject churn.
         let before = query_traces()?;
-        let sources = query_pmc_sources()?;
+        let sources_result = query_pmc_sources();
         let after = query_traces()?;
-        let evidence = match_traces(after, sources)?;
+        let mut evidence = match &sources_result {
+            Ok(sources) => match_traces(after.clone(), sources.clone())?,
+            Err(_) => Vec::new(),
+        };
         for entry in &evidence {
             ensure!(
                 before.iter().any(|trace| trace == &entry.identity),
                 "ETW PMC logger identity changed during discovery"
             );
+        }
+        // Also inspect active sessions via per-session PMC counter/event queries
+        // and Windows System Health Service (`SHS-*`) sessions that may hold
+        // hardware PMCs outside class-27 reporting.
+        for trace in &after {
+            if evidence
+                .iter()
+                .any(|e| e.identity.logger_id() == trace.logger_id())
+            {
+                continue;
+            }
+            if !before.iter().any(|old| old == trace) {
+                continue;
+            }
+            if query_session_has_pmc(trace.handle) || is_shs_session_name(&trace.name) {
+                evidence.push(TraceEvidence {
+                    identity: trace.clone(),
+                    sources: Vec::new(),
+                    pmc_session_heuristic: true,
+                });
+            }
+        }
+        if evidence.is_empty() {
+            sources_result?;
         }
         Ok(evidence)
     }
@@ -989,26 +1144,38 @@ mod native {
     }
 
     fn candidate_profiler(name: &str) -> bool {
-        // Candidate selection limits object-name queries on arbitrary File handles.
-        // A name is never sufficient evidence of a holder.
+        // Prioritized known AMD and Windows profiler executables.
+        // All other non-critical processes are also scanned for AMD PMC driver handles;
+        // a name alone is never sufficient evidence of a holder.
         [
             "AMDuProfPcm.exe",
             "AMDuProfCLI.exe",
             "AMDuProf.exe",
+            "AMDuProfUI.exe",
             "AMDuProfSys.exe",
+            "AMDuProfPcm64.exe",
+            "AMDuProfCLI64.exe",
             "AMDProfilerService.exe",
             "AMDProfilerLoadService.exe",
+            "vtune.exe",
+            "amplxe-cl.exe",
+            "amplxe-runss.exe",
+            "sep.exe",
+            "xperf.exe",
+            "wpr.exe",
+            "wprui.exe",
+            "PerfView.exe",
         ]
         .iter()
         .any(|candidate| name.eq_ignore_ascii_case(candidate))
     }
 
-    fn evictable_profiler(name: &str) -> bool {
-        // A persistent AMD service or GUI may open the driver without owning
-        // the conflicting counters. Restrict termination to known collectors.
-        ["AMDuProfPcm.exe", "AMDuProfCLI.exe"]
-            .iter()
-            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+    fn amd_service_name_for_executable(name: &str) -> Option<&'static str> {
+        if name.eq_ignore_ascii_case("AMDProfilerService.exe") {
+            Some("AMDProfilerService")
+        } else {
+            None
+        }
     }
 
     fn is_pmc_device(name: &str) -> bool {
@@ -1095,7 +1262,125 @@ mod native {
 
     static DEVICE_PROBE: ProbeSlot = ProbeSlot(Mutex::new(None));
 
+    enum ProbeCommand {
+        SetProcess(SafeHandle),
+        Inspect(usize),
+    }
+
+    struct ProbeSession<'a> {
+        slot: std::sync::MutexGuard<'a, Option<JoinHandle<ProbeResult>>>,
+        cmd_tx: Option<mpsc::Sender<ProbeCommand>>,
+        resp_rx: mpsc::Receiver<ProbeResult>,
+        aborted: bool,
+    }
+
+    impl ProbeSession<'_> {
+        fn send_and_wait(
+            &mut self,
+            command: ProbeCommand,
+            deadline: Instant,
+        ) -> Result<ProbeResult> {
+            ensure!(!self.aborted, DeviceProbeAborted);
+            let timeout_ms = probe_timeout_ms(deadline).context(DeviceProbeAborted)?;
+            let tx = self.cmd_tx.as_ref().context(DeviceProbeAborted)?;
+            if tx.send(command).is_err() {
+                self.aborted = true;
+                return Err(anyhow!("Device probe worker exited unexpectedly"))
+                    .context(DeviceProbeAborted);
+            }
+            match self
+                .resp_rx
+                .recv_timeout(Duration::from_millis(u64::from(timeout_ms)))
+            {
+                Ok(result) => Ok(result),
+                Err(_) => {
+                    // Retain the single worker handle in ProbeSlot without joining it.
+                    self.aborted = true;
+                    self.cmd_tx.take();
+                    Err(anyhow!("Device probe timed out; holder is opaque"))
+                        .context(DeviceProbeAborted)
+                }
+            }
+        }
+
+        fn set_process(&mut self, process: &SafeHandle, deadline: Instant) -> Result<()> {
+            // SAFETY: GetCurrentProcess returns a borrowed pseudo handle.
+            let current = unsafe { GetCurrentProcess() };
+            let source = duplicate_handle(current, process.as_raw_handle() as usize)?;
+            let _ = self.send_and_wait(ProbeCommand::SetProcess(source), deadline)?;
+            Ok(())
+        }
+
+        fn inspect(&mut self, handle_value: usize, deadline: Instant) -> Result<ProbeResult> {
+            self.send_and_wait(ProbeCommand::Inspect(handle_value), deadline)
+        }
+    }
+
+    impl Drop for ProbeSession<'_> {
+        fn drop(&mut self) {
+            self.cmd_tx.take();
+            if self.aborted {
+                return;
+            }
+            if let Some(worker) = self.slot.as_ref() {
+                if wait_probe(worker, DEVICE_PROBE_TIMEOUT_MS) == WAIT_OBJECT_0 {
+                    let _ = self.slot.take().expect("signaled worker").join();
+                }
+            }
+        }
+    }
+
     impl ProbeSlot {
+        fn start_session(&self) -> Result<ProbeSession<'_>> {
+            let mut slot = self.0.try_lock().map_err(|_| {
+                anyhow!(
+                    "Device probe unavailable; another inspection is active or the slot is poisoned"
+                )
+            })?;
+            if let Some(worker) = slot.as_ref() {
+                ensure!(
+                    wait_probe(worker, 0) == WAIT_OBJECT_0,
+                    "Previous device probe still outstanding; holder is opaque"
+                );
+                let _ = slot.take().expect("checked worker").join();
+            }
+            let (cmd_tx, cmd_rx) = mpsc::channel::<ProbeCommand>();
+            let (resp_tx, resp_rx) = mpsc::channel::<ProbeResult>();
+            let worker = thread::Builder::new()
+                .name("zen2top-device-probe".to_owned())
+                .spawn(move || {
+                    let mut source: Option<SafeHandle> = None;
+                    while let Ok(command) = cmd_rx.recv() {
+                        let result = match command {
+                            ProbeCommand::SetProcess(handle) => {
+                                source = Some(handle);
+                                Ok(None)
+                            }
+                            ProbeCommand::Inspect(value) => match &source {
+                                Some(proc_handle) => {
+                                    duplicate_handle(proc_handle.as_raw_handle(), value)
+                                        .and_then(inspect_device_handle)
+                                }
+                                None => Err(anyhow!("Device probe process missing")),
+                            },
+                        };
+                        if resp_tx.send(result).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None)
+                })
+                .context("Cannot start device probe")?;
+            *slot = Some(worker);
+            Ok(ProbeSession {
+                slot,
+                cmd_tx: Some(cmd_tx),
+                resp_rx,
+                aborted: false,
+            })
+        }
+
+        #[cfg(test)]
         fn run<F, J>(&self, timeout_ms: u32, prepare: F) -> Result<ProbeResult>
         where
             F: FnOnce() -> Result<J>,
@@ -1143,11 +1428,8 @@ mod native {
     }
 
     fn inspect_device_handle(handle: SafeHandle) -> ProbeResult {
-        // The numeric source handle may have been recycled after the snapshot.
-        ensure!(
-            query_object_string(&handle, OBJECT_TYPE_INFORMATION)? == "File",
-            "Candidate handle is no longer a File object"
-        );
+        // Check GetFileType first to skip disk files and named pipes before
+        // calling NtQueryObject(OBJECT_NAME_INFORMATION).
         // SAFETY: The error slot is thread-local and the duplicated handle is live.
         let (kind, error) = unsafe {
             SetLastError(0);
@@ -1158,11 +1440,14 @@ mod native {
             kind != FILE_TYPE_UNKNOWN || error == 0,
             "GetFileType failed (Win32 {error})"
         );
-        // Avoid name queries on disk and pipe handles even in the isolated
-        // worker. Device-like handle callbacks remain potentially blocking.
         if kind != FILE_TYPE_UNKNOWN && kind != FILE_TYPE_CHAR {
             return Ok(None);
         }
+        // The numeric source handle may have been recycled after the snapshot.
+        ensure!(
+            query_object_string(&handle, OBJECT_TYPE_INFORMATION)? == "File",
+            "Candidate handle is no longer a File object"
+        );
         let name = query_object_string(&handle, OBJECT_NAME_INFORMATION)?;
         Ok(is_pmc_device(&name).then_some(name))
     }
@@ -1184,46 +1469,25 @@ mod native {
         Ok(remaining.min(u128::from(DEVICE_PROBE_TIMEOUT_MS)) as u32)
     }
 
-    fn probe_device(process: &SafeHandle, value: usize, deadline: Instant) -> Result<ProbeResult> {
-        let timeout = probe_timeout_ms(deadline).context(DeviceProbeAborted)?;
-        DEVICE_PROBE
-            .run(timeout, || {
-                // SAFETY: GetCurrentProcess returns a borrowed pseudo handle.
-                let current = unsafe { GetCurrentProcess() };
-                // Copy only the already retained process handle on the caller.
-                // The worker creates and closes the potentially blocking device
-                // duplicate itself, even if the caller times out.
-                let source = duplicate_handle(current, process.as_raw_handle() as usize)?;
-                Ok(move || {
-                    let handle = duplicate_handle(source.as_raw_handle(), value)?;
-                    drop(source);
-                    inspect_device_handle(handle)
-                })
-            })
-            .context(DeviceProbeAborted)
-    }
-
     fn inspect_driver_handles(
+        session: &mut ProbeSession<'_>,
         process: &SafeHandle,
-        pid: u32,
-        handles: &[HandleEntry],
-        file_type: u16,
+        handles: &[usize],
         deadline: Instant,
     ) -> Result<Vec<String>> {
+        if handles.is_empty() {
+            return Ok(Vec::new());
+        }
+        session.set_process(process, deadline)?;
         let mut devices = Vec::new();
         let mut incomplete = false;
-        for (index, entry) in handles
-            .iter()
-            .filter(|entry| entry.pid == pid as usize && entry.object_type == file_type)
-            .enumerate()
-        {
+        for (index, &handle_value) in handles.iter().enumerate() {
             ensure!(
                 index < MAX_CANDIDATE_HANDLES,
                 "Candidate handle inspection limit reached"
             );
-            // A timeout or occupied slot invalidates the entire candidate,
-            // even if an earlier handle matched. Do not retry in this scan.
-            match probe_device(process, entry.handle, deadline)? {
+            // A timeout or occupied slot invalidates the entire scan.
+            match session.inspect(handle_value, deadline)? {
                 Ok(Some(name)) => {
                     if !devices
                         .iter()
@@ -1254,11 +1518,14 @@ mod native {
     }
 
     fn inspect_process(
+        session: &mut ProbeSession<'_>,
         pid: u32,
-        handles: &[HandleEntry],
-        file_type: u16,
+        proc_handles: &[usize],
         deadline: Instant,
     ) -> Result<Option<(PmcOccupant, ProcessEvidence)>> {
+        if proc_handles.is_empty() {
+            return Ok(None);
+        }
         let process = open_instance(
             pid,
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE | SYNCHRONIZE,
@@ -1269,12 +1536,11 @@ mod native {
             .into_string()
             .map_err(|_| anyhow!("Invalid UTF-16 candidate process path"))?;
         let name = executable_basename(&path).context("Invalid candidate process name")?;
-        ensure!(
-            candidate_profiler(name),
-            "Candidate process identity changed"
-        );
+        if is_critical_os_process(name) || is_critical_os_process(&path) {
+            return Ok(None);
+        }
         let creation = creation_time(&process)?;
-        let devices = inspect_driver_handles(&process, pid, handles, file_type, deadline)?;
+        let devices = inspect_driver_handles(session, &process, proc_handles, deadline)?;
         if devices.is_empty() {
             return Ok(None);
         }
@@ -1289,15 +1555,13 @@ mod native {
             Some(path.clone()),
             None,
         );
-        if !evictable_profiler(name) {
-            occupant.evictable = false;
-            occupant.refusal_reason = Some(
-                "Refused: AMD service or non-collector application; a driver handle does not prove exclusive PMC ownership.".to_owned(),
-            );
-        } else if pid == std::process::id() || is_critical(&process).unwrap_or(true) {
+        if pid == std::process::id()
+            || is_critical(&process).unwrap_or(true)
+            || name.eq_ignore_ascii_case("AMDProfilerLoadService.exe")
+        {
             occupant.evictable = false;
             occupant.refusal_reason =
-                Some("Refused: current, critical, or protected process.".to_owned());
+                Some("Refused: current, critical, or protected driver-loader process.".to_owned());
         }
         Ok(Some((
             occupant,
@@ -1313,31 +1577,329 @@ mod native {
 
     fn discover_processes() -> Result<(Vec<(PmcOccupant, ProcessEvidence)>, bool)> {
         let deadline = Instant::now() + DEVICE_SCAN_TIMEOUT;
+        let current_pid = std::process::id();
         let candidates = process::enumerate_processes()?;
         let probe = File::open("NUL").context("Open harmless File type probe")?;
         let handles = query_handles()?;
         let file_type = file_object_type(&handles, &probe)?;
+        let mut by_pid: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for entry in &handles {
+            if entry.object_type == file_type {
+                if let Ok(pid) = u32::try_from(entry.pid) {
+                    if pid != 0 && pid != 4 && pid != current_pid {
+                        by_pid.entry(pid).or_default().push(entry.handle);
+                    }
+                }
+            }
+        }
+        // Scan known AMD / profiler executables first, then all remaining non-critical
+        // user processes that own File handles.
+        let mut ordered: Vec<(u32, bool)> = Vec::new();
+        for candidate in &candidates {
+            if candidate.pid == 0
+                || candidate.pid == 4
+                || candidate.pid == current_pid
+                || is_critical_os_process(&candidate.name)
+            {
+                continue;
+            }
+            if by_pid.contains_key(&candidate.pid) && candidate_profiler(&candidate.name) {
+                ordered.push((candidate.pid, true));
+            }
+        }
+        for candidate in &candidates {
+            if candidate.pid == 0
+                || candidate.pid == 4
+                || candidate.pid == current_pid
+                || is_critical_os_process(&candidate.name)
+                || candidate_profiler(&candidate.name)
+            {
+                continue;
+            }
+            if by_pid.contains_key(&candidate.pid) {
+                ordered.push((candidate.pid, false));
+            }
+        }
+
         let mut evidence = Vec::new();
         let mut incomplete = false;
-        for candidate in candidates
-            .iter()
-            .filter(|candidate| candidate_profiler(&candidate.name))
-        {
-            match inspect_process(candidate.pid, &handles, file_type, deadline) {
+        if ordered.is_empty() {
+            return Ok((evidence, false));
+        }
+        let mut session = DEVICE_PROBE.start_session().context(DeviceProbeAborted)?;
+        for (pid, is_known_profiler) in ordered {
+            let Some(proc_handles) = by_pid.get(&pid) else {
+                continue;
+            };
+            match inspect_process(&mut session, pid, proc_handles, deadline) {
                 Ok(Some(entry)) => evidence.push(entry),
                 Ok(None) => {}
                 // A failed bounded probe invalidates driver discovery for
                 // this scan. Do not retry even if the worker has since exited.
                 Err(error) if error.is::<DeviceProbeAborted>() => return Err(error),
-                Err(_) => incomplete = true,
+                Err(_) => {
+                    // Protected OS/PPL processes commonly deny PROCESS_DUP_HANDLE;
+                    // only flag incomplete discovery when a known profiler failed inspection.
+                    if is_known_profiler {
+                        incomplete = true;
+                    }
+                }
             }
         }
         Ok((evidence, incomplete))
     }
 
+    fn to_wide_nul(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain([0]).collect()
+    }
+
+    fn open_scm() -> Result<SafeScHandle> {
+        // SAFETY: Null machine/database selects local active SCM database.
+        SafeScHandle::new(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) })
+            .context("OpenSCManagerW failed")
+    }
+
+    fn query_service_state(service: &SafeScHandle) -> Result<u32> {
+        let mut status = ServiceStatus::default();
+        // SAFETY: service handle is live and status is writable.
+        if unsafe { QueryServiceStatus(service.as_raw(), &mut status) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(status.current_state)
+    }
+
+    fn stop_service_if_running(service_name: &str) -> Result<bool> {
+        let scm = open_scm()?;
+        let wide = to_wide_nul(service_name);
+        // SAFETY: scm is live and wide is NUL-terminated UTF-16.
+        let raw = unsafe {
+            OpenServiceW(
+                scm.as_raw(),
+                wide.as_ptr(),
+                SERVICE_STOP | SERVICE_QUERY_STATUS,
+            )
+        };
+        let service = match SafeScHandle::new(raw) {
+            Ok(handle) => handle,
+            Err(err) => {
+                if err
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32)
+                {
+                    return Ok(false);
+                }
+                return Err(err).with_context(|| format!("open service {service_name}"));
+            }
+        };
+        if query_service_state(&service)? == SERVICE_STOPPED {
+            return Ok(false);
+        }
+        let mut status = ServiceStatus::default();
+        // SAFETY: service handle has SERVICE_STOP and status is writable.
+        if unsafe { ControlService(service.as_raw(), SERVICE_CONTROL_STOP, &mut status) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE as i32) {
+                return Ok(false);
+            }
+            return Err(err).with_context(|| format!("stop service {service_name}"));
+        }
+        let deadline = Instant::now() + SERVICE_TRANSITION_TIMEOUT;
+        while Instant::now() < deadline {
+            if query_service_state(&service)? == SERVICE_STOPPED {
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err(anyhow!(
+            "Timed out waiting for service {service_name} to stop"
+        ))
+    }
+
+    struct TempUnlockDir(PathBuf);
+
+    impl TempUnlockDir {
+        fn create() -> Result<Self> {
+            let pid = std::process::id();
+            let seq = NEXT_UNLOCK_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("zen2top-pmc-unlock-{pid}-{seq}"));
+            fs::create_dir(&dir)
+                .with_context(|| format!("create temporary PMC unlock dir {}", dir.display()))?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for TempUnlockDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Canonical AMDuProfPcm 6.0 single-group INI configs covering all 6 programmable
+    // Zen 2 Core PMC slots (+ fixed MSRs) and all 4 CCX L3 PMC slots.
+    const CORE_RESET_INI: &str = "\
+Arch, ZN
+Section, zen2top PMC reset
+0x430794, 0x430084, 0x430785, 0x430F45, 0x43F045, 0x4300C1, core_group1
+Value, v_inst, core_group1, 0xfffffffc
+Value, v_aperf, core_group1, 0xfffffffe
+Value, v_mperf, core_group1, 0xfffffffd
+Value, v_itlb_l1_miss, core_group1, 0x430794
+Value, v_itlb_l2_miss, core_group1, 0x430084
+Value, v_itlb_all_miss, core_group1, 0x430785
+Value, v_dtlb_l1_miss, core_group1, 0x430F45
+Value, v_dtlb_l2_miss, core_group1, 0x43F045
+Value, v_ret_uops, core_group1, 0x4300C1
+Formula, inst, inst, v_inst
+Formula, aperf, aperf, v_aperf
+Formula, mperf, mperf, v_mperf
+Formula, itlb_l1_miss, itlb_l1_miss, v_itlb_l1_miss
+Formula, itlb_l2_miss, itlb_l2_miss, v_itlb_l2_miss
+Formula, itlb_all_miss, itlb_all_miss, v_itlb_all_miss
+Formula, dtlb_l1_miss, dtlb_l1_miss, v_dtlb_l1_miss
+Formula, dtlb_l2_miss, dtlb_l2_miss, v_dtlb_l2_miss
+Formula, ret_uops, ret_uops, v_ret_uops
+";
+
+    const L3_RESET_INI: &str = "\
+Arch, ZN
+Section, zen2top L3 PMC reset
+0xFF0F00000040FF04, 0xFF0F000000400104, 0xFF0F000000400090, 0xFF0F000000401F9A, 0x0, 0x0, l3_group
+Value, v_l3_access, l3_group, 0xFF0F00000040FF04
+Value, v_l3_miss, l3_group, 0xFF0F000000400104
+Value, v_l3_lat, l3_group, 0xFF0F000000400090
+Value, v_l3_mtype, l3_group, 0xFF0F000000401F9A
+Formula, l3_access, l3_access, v_l3_access
+Formula, l3_miss, l3_miss, v_l3_miss
+Formula, l3_lat, l3_lat, v_l3_lat
+Formula, l3_mtype, l3_mtype, v_l3_mtype
+";
+
+    fn run_uprof_pmc_probe(
+        executable: &Path,
+        config_arg: &str,
+        reset_hw_counters: bool,
+    ) -> Result<()> {
+        let dir = TempUnlockDir::create()?;
+        fs::write(dir.0.join("core.ini"), CORE_RESET_INI).context("write PMC reset core.ini")?;
+        fs::write(dir.0.join("l3.ini"), L3_RESET_INI).context("write PMC reset l3.ini")?;
+        let log_path = dir.0.join("collector.log");
+        let stdout_file = File::create(&log_path).context("create PMC unlock log")?;
+        let stderr_file = stdout_file
+            .try_clone()
+            .context("clone PMC unlock log handle")?;
+
+        let mut command = Command::new(executable);
+        command
+            .current_dir(&dir.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .args(["collect", "--config", config_arg]);
+        if reset_hw_counters {
+            command.arg("-r");
+        }
+        command.args([
+            "-d",
+            "1",
+            "-I",
+            "125",
+            "-T",
+            "--drop-first-sample",
+            "0",
+            "--drop-last-sample",
+            "0",
+            "-P",
+            "0",
+            "-O",
+            ".",
+        ]);
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("launch {} for hardware PMC unlock", executable.display()))?;
+        let deadline = Instant::now() + UPROF_RESET_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait().context("wait for AMDuProfPcm")? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!(
+                    "AMDuProfPcm hardware PMC {} timed out after {}s",
+                    if reset_hw_counters { "reset" } else { "probe" },
+                    UPROF_RESET_TIMEOUT.as_secs()
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        let mut log = String::new();
+        if let Ok(file) = File::open(&log_path) {
+            let _ = file.take(32 * 1024).read_to_string(&mut log);
+        }
+        if !status.success() {
+            let driver_hint = if log
+                .to_ascii_lowercase()
+                .contains("failed to initialize countmode api")
+            {
+                " (AMD uProf kernel drivers AMDPcore/AMDCpuProfiler may not be loaded; reboot or repair AMD uProf)"
+            } else {
+                ""
+            };
+            return Err(anyhow!(
+                "AMDuProfPcm {} failed ({status}){driver_hint}: {}",
+                if reset_hw_counters {
+                    "-r hardware reclaim"
+                } else {
+                    "verification probe"
+                },
+                log.trim()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifies that all 6 Zen 2 Core PMCs and 4 L3 PMCs can be acquired cleanly
+    /// without `-r` (non-destructive post-unlock verification).
+    pub fn probe_hardware_pmcs_free(executable: &Path) -> Result<()> {
+        run_uprof_pmc_probe(executable, "core=./core.ini,l3=./l3.ini", false)
+    }
+
+    #[derive(Debug, Clone)]
+    struct HardwareResetEvidence {
+        uprof_pcm: PathBuf,
+    }
+
+    fn discover_hardware_reclaim() -> Option<HardwareResetEvidence> {
+        crate::live::discover_uprof_pcm()
+            .ok()
+            .map(|uprof_pcm| HardwareResetEvidence { uprof_pcm })
+    }
+
+    fn reclaim_hardware_pmcs(evidence: &HardwareResetEvidence) -> Result<()> {
+        let exe = &evidence.uprof_pcm;
+        let first_err = match run_uprof_pmc_probe(exe, "core=./core.ini,l3=./l3.ini", true) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+
+        // Fallback: stop user-mode AMDProfilerService (if running), wait briefly,
+        // then reclaim Core and L3 domains separately and together via `-r`.
+        for svc in AMD_PROFILER_USER_SERVICES {
+            let _ = stop_service_if_running(svc);
+        }
+        thread::sleep(Duration::from_millis(250));
+        let _ = run_uprof_pmc_probe(exe, "core=./core.ini", true);
+        let _ = run_uprof_pmc_probe(exe, "l3=./l3.ini", true);
+        run_uprof_pmc_probe(exe, "core=./core.ini,l3=./l3.ini", true).with_context(|| {
+            format!("Hardware PMC reclaim failed (initial -r attempt: {first_err:#})")
+        })
+    }
+
     enum Evidence {
         Trace(TraceEvidence),
         Process(ProcessEvidence),
+        HardwareReset(HardwareResetEvidence),
     }
 
     /// Live evidence associated with one contention warning. Keep this value
@@ -1349,15 +1911,28 @@ mod native {
     }
 
     impl LivePmcContention {
-        /// Discover possible holders after a real PMU busy failure.
-        /// Access denial and unsupported queries are represented as opaque holders.
+        /// Discover possible holders and hardware PMC reclaim capability after a PMU busy failure.
+        /// Access denial and unsupported queries are represented honestly alongside available actions.
         pub fn discover() -> Self {
-            Self::from_discovery(discover_traces(), discover_processes())
+            Self::from_discovery_with_reclaim(
+                discover_traces(),
+                discover_processes(),
+                discover_hardware_reclaim(),
+            )
         }
 
+        #[cfg(test)]
         fn from_discovery(
             traces: Result<Vec<TraceEvidence>>,
             processes: Result<(Vec<(PmcOccupant, ProcessEvidence)>, bool)>,
+        ) -> Self {
+            Self::from_discovery_with_reclaim(traces, processes, None)
+        }
+
+        fn from_discovery_with_reclaim(
+            traces: Result<Vec<TraceEvidence>>,
+            processes: Result<(Vec<(PmcOccupant, ProcessEvidence)>, bool)>,
+            hardware_reset: Option<HardwareResetEvidence>,
         ) -> Self {
             let mut evidence = Vec::new();
             let mut unknown = Vec::new();
@@ -1398,6 +1973,16 @@ mod native {
                 }
                 Err(error) => unknown.push(format!("Driver handles: {error:#}")),
             }
+            if let Some(reset) = hardware_reset {
+                let occupant = classify_occupant(
+                    PmcOccupantKind::HardwarePmcReset,
+                    "AMD Zen 2 Core (6/6) + L3 (4/4) Hardware PMCs",
+                    None,
+                    Some(reset.uprof_pcm.display().to_string()),
+                    None,
+                );
+                evidence.push((occupant, Evidence::HardwareReset(reset)));
+            }
             let mut occupants: Vec<_> = evidence
                 .iter()
                 .map(|(occupant, _)| occupant.clone())
@@ -1422,8 +2007,8 @@ mod native {
                 report: PmcContentionReport {
                     detected: true,
                     occupants,
-                    summary: "PMC hardware counters are busy. Identified targets have live ETW source or known AMD driver handle evidence; this indicates possible contenders, not proof of exclusive ownership. Other holders may be opaque.".to_owned(),
-                    remediation: "Review the exact targets before confirming. Stopping an ETW session interrupts tracing; terminating a profiler can lose its work. Retry, close the competing profiler manually, or use --no-pmu.".to_owned(),
+                    summary: "PMC hardware counters are busy or locked. Eligible targets below can be evicted (active ETW PMC sessions, competing AMD profiler processes, and/or hardware PMC counter reclaim via AMDuProfPcm -r).".to_owned(),
+                    remediation: "Review the exact targets before confirming. Stopping ETW sessions interrupts tracing; terminating competing profilers can lose unsaved work; resetting hardware PMCs (`AMDuProfPcm -r`) reclaims Core+L3 counters from any hidden or stuck holder. Retry or use --no-pmu.".to_owned(),
                 },
                 evidence,
             }
@@ -1477,13 +2062,22 @@ mod native {
             match evidence {
                 Evidence::Trace(trace) => stop_trace(trace),
                 Evidence::Process(process) => terminate_profiler(process),
+                Evidence::HardwareReset(reset) => reclaim_hardware_pmcs(reset),
             }
         }
     }
 
     fn stop_trace(trace: &TraceEvidence) -> Result<()> {
         let name: Vec<_> = trace.identity.name.encode_utf16().chain([0]).collect();
-        verify_trace(trace, &discover_traces()?)?;
+        let current = discover_traces()?;
+        if !current
+            .iter()
+            .any(|candidate| candidate.identity.name == trace.identity.name)
+        {
+            // Session already stopped between discovery and confirmation.
+            return Ok(());
+        }
+        verify_trace(trace, &current)?;
         let mut buffer = TraceBuffer::new();
         // SAFETY: The exact revalidated session name is NUL-terminated and the
         // properties buffer is initialized. Using the name avoids stopping a
@@ -1499,7 +2093,7 @@ mod native {
             )
         };
         ensure!(
-            status == 0,
+            status == 0 || status == ERROR_WMI_INSTANCE_NOT_FOUND,
             "ETW session stop failed (Win32 {status}); retry or use --no-pmu"
         );
         Ok(())
@@ -1509,7 +2103,7 @@ mod native {
         ensure!(
             valid_session_identity(&trace.identity.name)
                 && trace.identity.has_distinguishing_evidence()
-                && !trace.sources.is_empty(),
+                && trace.has_pmc_evidence(),
             "ETW PMC session lacks distinguishing identity or source evidence"
         );
         ensure!(
@@ -1525,11 +2119,13 @@ mod native {
 
     fn terminate_profiler(evidence: &ProcessEvidence) -> Result<()> {
         ensure!(
-            evidence.pid != std::process::id()
-                && is_alive(&evidence.process)
-                && !is_critical_os_process(&evidence.path),
+            evidence.pid != std::process::id() && !is_critical_os_process(&evidence.path),
             "Process is no longer a safe eviction target"
         );
+        if !is_alive(&evidence.process) {
+            // Process already exited cleanly before termination.
+            return Ok(());
+        }
         // Re-open with termination rights only after confirmation, and retain the
         // original process object while validating its creation time and image.
         let handle = open_instance(
@@ -1548,18 +2144,23 @@ mod native {
             .into_os_string()
             .into_string()
             .map_err(|_| anyhow!("Invalid UTF-16 profiler path"))?;
+        let basename = executable_basename(&path).context("Invalid profiler process name")?;
         ensure!(
-            path == evidence.path
-                && executable_basename(&path).is_some_and(evictable_profiler)
-                && !is_critical_os_process(&path)
-                && !is_critical(&handle)?,
+            path == evidence.path && !is_critical_os_process(&path) && !is_critical(&handle)?,
             "Critical or changed profiler process"
         );
         let deadline = Instant::now() + DEVICE_SCAN_TIMEOUT;
         let probe = File::open("NUL")?;
         let handles = query_handles()?;
         let file_type = file_object_type(&handles, &probe)?;
-        let devices = inspect_driver_handles(&handle, evidence.pid, &handles, file_type, deadline)?;
+        let proc_handles: Vec<usize> = handles
+            .iter()
+            .filter(|entry| entry.pid == evidence.pid as usize && entry.object_type == file_type)
+            .map(|entry| entry.handle)
+            .collect();
+        let mut session = DEVICE_PROBE.start_session().context(DeviceProbeAborted)?;
+        let devices = inspect_driver_handles(&mut session, &handle, &proc_handles, deadline)?;
+        drop(session);
         ensure!(
             devices.iter().any(|device| evidence
                 .devices
@@ -1567,14 +2168,26 @@ mod native {
                 .any(|old| device.eq_ignore_ascii_case(old))),
             "Profiler no longer holds the observed PMC driver"
         );
-        ensure!(
-            is_alive(&evidence.process) && is_alive(&handle) && !is_critical(&handle)?,
-            "Profiler became critical or exited"
-        );
+        if !is_alive(&evidence.process) || !is_alive(&handle) {
+            return Ok(());
+        }
+        ensure!(!is_critical(&handle)?, "Profiler became critical");
+
+        // Stop AMD profiler Windows services gracefully via SCM before falling back to TerminateProcess.
+        if let Some(service_name) = amd_service_name_for_executable(basename) {
+            let _ = stop_service_if_running(service_name);
+            if !is_alive(&handle) {
+                return Ok(());
+            }
+        }
+
         // SAFETY: This exact retained process instance has been confirmed by the
         // caller, revalidated, and checked against both OS critical status and
         // the blocklist. Termination never uses an unverified PID or name.
         if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } == 0 {
+            if !is_alive(&handle) {
+                return Ok(());
+            }
             return Err(io::Error::last_os_error())
                 .context("Confirmed profiler termination failed");
         }
@@ -1678,12 +2291,23 @@ mod native {
             assert!(parse_object_name(&object[..object.len() - 1]).is_err());
             object[word..2 * word].copy_from_slice(&usize::MAX.to_le_bytes());
             assert!(parse_object_name(&object).is_err());
+            assert!(is_pmc_device(r"\Device\AMDPowerProfiler0"));
             assert!(!is_pmc_device(r"\Device\AMDCpuProfiler0\other"));
             assert!(!is_pmc_device(r"\Device\AMDCpuProfiler01"));
             assert!(candidate_profiler("amduprofpcm.EXE"));
             assert!(!candidate_profiler("unrelated-amduprofpcm.exe"));
-            assert!(evictable_profiler("AMDuProfPcm.exe"));
-            assert!(evictable_profiler("AMDuProfCLI.exe"));
+            assert_eq!(
+                amd_service_name_for_executable("AMDProfilerService.exe"),
+                Some("AMDProfilerService")
+            );
+            assert_eq!(
+                amd_service_name_for_executable("amdprofilerloadservice.EXE"),
+                None
+            );
+            assert_eq!(amd_service_name_for_executable("AMDuProfPcm.exe"), None);
+            assert!(is_shs_session_name("SHS-01234567"));
+            assert!(is_shs_session_name("shs-test"));
+            assert!(!is_shs_session_name("EventLog-System"));
             for name in [
                 "AMDProfilerLoadService.exe",
                 "AMDProfilerService.exe",
@@ -1691,7 +2315,6 @@ mod native {
                 "AMDuProfSys.exe",
             ] {
                 assert!(candidate_profiler(name));
-                assert!(!evictable_profiler(name));
             }
         }
 
@@ -1781,9 +2404,11 @@ mod native {
             let mut identity = trace("No-instance-evidence", 7);
             identity.logger_thread_id = 0;
             identity.timestamp = 0;
+            identity.guid = [0; 16];
             let evidence = TraceEvidence {
                 identity,
                 sources: vec![1],
+                pmc_session_heuristic: false,
             };
             assert!(verify_trace(&evidence, std::slice::from_ref(&evidence)).is_err());
             let live = LivePmcContention::from_discovery(Ok(vec![evidence]), Ok((vec![], false)));
@@ -1807,6 +2432,68 @@ mod native {
                 live.apply_confirmed(&state, false).unwrap(),
                 EvictionDecision::RefusedUnsafeOccupant
             );
+        }
+
+        #[test]
+        fn kernel_realtime_etw_session_with_guid_is_evictable() {
+            let mut identity = trace("Circular Kernel Context Logger", 2);
+            identity.logger_thread_id = 0;
+            identity.timestamp = 0;
+            let evidence = TraceEvidence {
+                identity,
+                sources: vec![19],
+                pmc_session_heuristic: false,
+            };
+            assert!(verify_trace(&evidence, std::slice::from_ref(&evidence)).is_ok());
+            let live = LivePmcContention::from_discovery(Ok(vec![evidence]), Ok((vec![], false)));
+            assert_eq!(live.report().occupants.len(), 1);
+            assert!(live.report().occupants[0].evictable);
+        }
+
+        #[test]
+        fn hardware_pmc_reset_ini_uses_canonical_single_group_uprof_format() {
+            assert!(CORE_RESET_INI.starts_with("Arch, ZN\nSection, "));
+            assert!(CORE_RESET_INI.contains(
+                "0x430794, 0x430084, 0x430785, 0x430F45, 0x43F045, 0x4300C1, core_group1\n"
+            ));
+            assert!(CORE_RESET_INI.contains("Value, v_inst, core_group1, 0xfffffffc\n"));
+            assert!(CORE_RESET_INI.contains("Formula, ret_uops, ret_uops, v_ret_uops\n"));
+            assert!(L3_RESET_INI.starts_with("Arch, ZN\nSection, "));
+            assert!(L3_RESET_INI.contains(
+                "0xFF0F00000040FF04, 0xFF0F000000400104, 0xFF0F000000400090, 0xFF0F000000401F9A, 0x0, 0x0, l3_group\n"
+            ));
+            assert!(L3_RESET_INI.contains("Formula, l3_mtype, l3_mtype, v_l3_mtype\n"));
+        }
+
+        #[test]
+        fn hardware_pmc_reset_target_is_evictable_when_no_holder_identified() {
+            let live = LivePmcContention::from_discovery_with_reclaim(
+                Ok(vec![]),
+                Ok((vec![], false)),
+                Some(HardwareResetEvidence {
+                    uprof_pcm: PathBuf::from(r"C:\Program Files\AMD\AMDuProf\bin\AMDuProfPcm.exe"),
+                }),
+            );
+            let report = live.report();
+            assert_eq!(report.occupants.len(), 1);
+            assert_eq!(report.occupants[0].kind, PmcOccupantKind::HardwarePmcReset);
+            assert!(report.occupants[0].evictable);
+            let mut state = EvictionPromptState::new(report.clone());
+            let mut executor = TestExecutor::default();
+            assert_eq!(
+                live.apply_with(&state, false, &mut executor).unwrap(),
+                EvictionDecision::Declined
+            );
+            state.set_confirm(true);
+            assert_eq!(
+                live.apply_with(&state, true, &mut executor).unwrap(),
+                EvictionDecision::HeadlessExitContention
+            );
+            assert_eq!(
+                live.apply_with(&state, false, &mut executor).unwrap(),
+                EvictionDecision::ConfirmedEvict
+            );
+            assert_eq!(executor.0, 1);
         }
 
         #[test]
@@ -1851,6 +2538,7 @@ mod native {
             let original = TraceEvidence {
                 identity: trace("Ordinary-name", 7),
                 sources: vec![1],
+                pmc_session_heuristic: false,
             };
             let live =
                 LivePmcContention::from_discovery(Ok(vec![original.clone()]), Ok((vec![], false)));

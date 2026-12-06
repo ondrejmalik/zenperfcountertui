@@ -33,6 +33,16 @@ fn session(name: Option<&str>) -> PmcOccupant {
     )
 }
 
+fn hardware_reset(name: &str) -> PmcOccupant {
+    classify_occupant(
+        PmcOccupantKind::HardwarePmcReset,
+        name,
+        None,
+        Some(r"C:\Program Files\AMD\AMDuProf\bin\AMDuProfPcm.exe".to_owned()),
+        None,
+    )
+}
+
 fn unknown() -> PmcOccupant {
     classify_occupant(
         PmcOccupantKind::UnknownProtectedHolder,
@@ -108,6 +118,9 @@ fn malformed_and_unknown_occupants_are_refused_even_with_forged_flags() {
         session(Some("")),
         session(Some("  ")),
         session(Some("SHS-test\0other")),
+        hardware_reset(""),
+        hardware_reset("   "),
+        hardware_reset("AMD\0reset"),
     ] {
         assert_refused(
             prompt(true, vec![forged(occupant)]),
@@ -373,4 +386,43 @@ fn serialized_prompt_cannot_bypass_explicit_confirmation() {
         EvictionDecision::Declined
     );
     assert!(executor.0.is_empty());
+}
+
+#[test]
+fn hardware_pmc_reset_target_respects_default_no_headless_and_critical_refusal() {
+    let reset = hardware_reset("AMD Zen 2 Core (6/6) + L3 (4/4) Hardware PMCs");
+    assert!(reset.evictable);
+    assert_eq!(reset.refusal_reason, None);
+
+    let mut state = prompt(true, vec![reset.clone()]);
+    let mut executor = RecordingExecutor::default();
+    assert_eq!(
+        apply_confirmed_eviction(&state, false, &mut executor).unwrap(),
+        EvictionDecision::Declined
+    );
+    state.set_confirm(true);
+    assert_eq!(
+        apply_confirmed_eviction(&state, true, &mut executor).unwrap(),
+        EvictionDecision::HeadlessExitContention
+    );
+    assert!(executor.0.is_empty());
+    assert_eq!(
+        apply_confirmed_eviction(&state, false, &mut executor).unwrap(),
+        EvictionDecision::ConfirmedEvict
+    );
+    assert_eq!(executor.0, vec![reset.clone()]);
+
+    // Duplicate reset targets fail closed.
+    assert_refused(
+        prompt(true, vec![reset.clone(), reset.clone()]),
+        EvictionDecision::RefusedUnsafeOccupant,
+    );
+
+    // Presence of a critical OS process still refuses the whole prompt.
+    let mut critical_state = prompt(true, vec![reset, process(Some(4), "lsass.exe", None)]);
+    critical_state.set_confirm(true);
+    assert_eq!(
+        critical_state.resolve_interactive(),
+        EvictionDecision::RefusedCriticalProcess
+    );
 }

@@ -1851,7 +1851,7 @@ fn eviction_details(app: &App) -> Vec<String> {
     let mut rows = vec![
         " Impact: stopping collectors interrupts their recording.".into(),
         " Terminating a process can lose its unsaved work.".into(),
-        " Methods: TerminateProcess for processes; ControlTraceW for ETW sessions.".into(),
+        " Methods: TerminateProcess, ControlTraceW(STOP), AMDuProfPcm -r.".into(),
         " Only eligible occupants can be evicted; protected/ambiguous holders are refused.".into(),
         " Identity text uses escapes for non-ASCII/control characters and backslashes.".into(),
         format!(" {}", identity_text(&report.summary)),
@@ -1882,6 +1882,9 @@ fn eviction_details(app: &App) -> Vec<String> {
                     .as_deref()
                     .map_or_else(|| "(missing identity)".into(), identity_text)
             ),
+            PmcOccupantKind::HardwarePmcReset => {
+                format!(" Hardware PMC reset: {}", identity_text(&occupant.name))
+            }
             PmcOccupantKind::UnknownProtectedHolder => {
                 format!(
                     " Unknown/protected holder: {}",
@@ -1922,6 +1925,9 @@ fn eviction_details(app: &App) -> Vec<String> {
                 }
                 PmcOccupantKind::EtwPmcSession => {
                     "   Method: stop exact ETW session (ControlTraceW).".into()
+                }
+                PmcOccupantKind::HardwarePmcReset => {
+                    "   Method: force-reclaim Core+L3 PMCs (AMDuProfPcm -r).".into()
                 }
                 PmcOccupantKind::UnknownProtectedHolder => "   Method: none.".into(),
             });

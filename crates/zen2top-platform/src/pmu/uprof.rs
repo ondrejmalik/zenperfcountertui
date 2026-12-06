@@ -782,6 +782,9 @@ fn busy_diagnostic(log: &str) -> bool {
         // argument, its alternate explanation (target exited) cannot apply.
         || (log.contains("failed to start the profile run")
             && log.contains("counters are not already claimed by another profiler"))
+        // uProf 6.0 also fails CountMode configuration when hardware Core/L3 PMCs
+        // or the AMD uProf kernel driver state are occupied/stuck from another client.
+        || log.contains("failed to configure countmode api")
 }
 
 fn access_diagnostic(log: &str) -> bool {
@@ -807,15 +810,6 @@ fn collection_error(status: ExitStatus, diagnostic: &str) -> anyhow::Error {
         #[cfg(not(windows))]
         return anyhow!(
             "AMDuProfPcm reports busy PMC hardware ({status}): {}",
-            diagnostic.trim()
-        );
-    }
-    if diagnostic
-        .to_ascii_lowercase()
-        .contains("failed to configure countmode api")
-    {
-        return anyhow!(
-            "AMDuProfPcm driver CountMode configuration failed ({status}); the AMD uProf driver state may be busy or stuck from an interrupted session. Run `AMDuProfPcm.exe -r` (or restart the AMD Profiler service), or use --no-pmu: {}",
             diagnostic.trim()
         );
     }
@@ -1818,6 +1812,9 @@ mod tests {
     fn actual_collector_failure_messages_are_classified() {
         let startup = "Failed to start the profile run. Configuration succeeded, so check that the counters are not already claimed by another profiler and that the target is still alive.";
         assert!(busy_diagnostic(startup));
+        assert!(busy_diagnostic(
+            "[FATAL] [CFG] 12: Collector engine configuration failed. Failed to configure CountMode API: General failure."
+        ));
         assert!(busy_diagnostic("ERROR: PMC is already in use"));
         assert!(!busy_diagnostic("Failed to load configuration"));
         assert!(!busy_diagnostic("SMT contention"));

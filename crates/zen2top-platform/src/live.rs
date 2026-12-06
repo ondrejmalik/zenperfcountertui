@@ -1516,9 +1516,26 @@ pub fn run_unlock_pmc_live(
     {
         let live = crate::pmu::contention::LivePmcContention::discover();
         let report = live.report().clone();
-        run_unlock_pmc_flow(report, input, output, |state| {
+        let outcome = run_unlock_pmc_flow(report, input, output, |state| {
             live.apply_confirmed(state, false)
-        })
+        })?;
+        if outcome.decision == EvictionDecision::ConfirmedEvict {
+            if let Ok(exe) = discover_uprof_pcm() {
+                writeln!(
+                    output,
+                    "Verifying non-reset Core (6/6) + L3 (4/4) PMC acquisition..."
+                )?;
+                output.flush()?;
+                crate::pmu::contention::probe_hardware_pmcs_free(&exe).with_context(|| {
+                    "PMC eviction completed, but hardware counters could not be verified free; another persistent daemon or hypervisor may be reclaiming them"
+                })?;
+                writeln!(
+                    output,
+                    "Verified: AMD Zen 2 Core (6/6) + L3 (4/4) hardware PMCs are unlocked and ready."
+                )?;
+            }
+        }
+        Ok(outcome)
     }
     #[cfg(not(windows))]
     {
@@ -1552,6 +1569,7 @@ where
             let kind = match occ.kind {
                 PmcOccupantKind::EtwPmcSession => "ETW PMC Session",
                 PmcOccupantKind::CompetingProcess => "Competing Process",
+                PmcOccupantKind::HardwarePmcReset => "Hardware PMC Reset",
                 PmcOccupantKind::UnknownProtectedHolder => "Unknown / Protected Holder",
             };
             let eligible = evictable.iter().any(|cand| std::ptr::eq(*cand, occ));
@@ -1575,13 +1593,24 @@ where
             if let Some(session) = &occ.session_name {
                 writeln!(output, "      etw_session: {session}")?;
             }
+            if eligible {
+                let method = match occ.kind {
+                    PmcOccupantKind::EtwPmcSession => "ControlTraceW(EVENT_TRACE_CONTROL_STOP)",
+                    PmcOccupantKind::CompetingProcess => "SCM stop / TerminateProcess",
+                    PmcOccupantKind::HardwarePmcReset => {
+                        "AMDuProfPcm -r (Core 6/6 + L3 4/4 hardware reclaim)"
+                    }
+                    PmcOccupantKind::UnknownProtectedHolder => "none",
+                };
+                writeln!(output, "      method: {method}")?;
+            }
             writeln!(output, "      status: {status}")?;
         }
     }
 
     writeln!(
         output,
-        "Warning: Evicting an active ETW session interrupts tracing; terminating a competing profiler may lose its unsaved work."
+        "Warning: Evicting an active ETW session interrupts tracing; terminating a competing profiler may lose its unsaved work; resetting hardware PMCs (`AMDuProfPcm -r`) reclaims Core+L3 counters from any hidden or stuck holder."
     )?;
     writeln!(output, "Remediation: {}", state.report().remediation)?;
 
