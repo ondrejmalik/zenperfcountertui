@@ -74,12 +74,11 @@ jobs:
       - name: Run full verification, ratchet, and headless smoke test
         shell: pwsh
         run: python scripts/ci.py all
-      - name: Build release binary and generate SHA256SUMS
+      - name: Build PGO + fat-LTO + lld-link + ext-tsp release binary and generate SHA256SUMS
         shell: pwsh
         run: |
-          cargo build --release --locked -p zen2top-cli --bin zen2top
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\zen2top.exe dist\zen2top-windows-x64.exe
+          rustup component add llvm-tools
+          python scripts/build_pgo_release.py --output dist/zen2top-windows-x64.exe
           "release-commit=$env:GITHUB_SHA" | Out-File -FilePath dist\BUILD_INFO.txt -Encoding utf8
           python -c "import hashlib, pathlib; d = pathlib.Path('dist'); lines = [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}' for p in sorted(d.iterdir()) if p.is_file() and p.name != 'SHA256SUMS']; (d / 'SHA256SUMS').write_text('\n'.join(lines) + '\n', encoding='utf-8')"
       - name: Write release metadata for the trusted publisher
