@@ -652,7 +652,7 @@ fn measurement_hygiene_uses_canonical_comparison_over_legacy_ipc() {
     ];
     let baseline = BaselineSnapshot {
         enabled_packs: packs.to_vec(),
-        core_pmc_slots: 8,
+        core_pmc_slots: 10,
         mux_groups: 2,
         sample_count: 10,
         elapsed_sec: 10.0,

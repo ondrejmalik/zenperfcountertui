@@ -72,8 +72,11 @@ pub enum CounterId {
     DcHwpfL3,
     DecUops,
     Inst,
+    L1DcAccess,
     L1DcMiss,
     L1DtlbMissL2Hit,
+    L1IcAccess,
+    L1IcFetchMiss,
     L1IcMiss,
     L1ItlbHit,
     L1ItlbMissL2Hit,
@@ -97,7 +100,7 @@ pub enum CounterId {
 
 impl CounterId {
     // Alphabetical order preserves the previous serialized BTreeSet order.
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 35] = [
         Self::Aperf,
         Self::BranchMiss,
         Self::Branches,
@@ -109,8 +112,11 @@ impl CounterId {
         Self::DcHwpfL3,
         Self::DecUops,
         Self::Inst,
+        Self::L1DcAccess,
         Self::L1DcMiss,
         Self::L1DtlbMissL2Hit,
+        Self::L1IcAccess,
+        Self::L1IcFetchMiss,
         Self::L1IcMiss,
         Self::L1ItlbHit,
         Self::L1ItlbMissL2Hit,
@@ -145,8 +151,11 @@ impl CounterId {
             Self::DcHwpfL3 => "dc_hwpf_l3",
             Self::DecUops => "dec_uops",
             Self::Inst => "inst",
+            Self::L1DcAccess => "l1_dc_access",
             Self::L1DcMiss => "l1_dc_miss",
             Self::L1DtlbMissL2Hit => "l1_dtlb_miss_l2_hit",
+            Self::L1IcAccess => "l1_ic_access",
+            Self::L1IcFetchMiss => "l1_ic_fetch_miss",
             Self::L1IcMiss => "l1_ic_miss",
             Self::L1ItlbHit => "l1_itlb_hit",
             Self::L1ItlbMissL2Hit => "l1_itlb_miss_l2_hit",
@@ -182,8 +191,11 @@ impl CounterId {
             "dc_hwpf_l3" => Some(Self::DcHwpfL3),
             "dec_uops" => Some(Self::DecUops),
             "inst" => Some(Self::Inst),
+            "l1_dc_access" => Some(Self::L1DcAccess),
             "l1_dc_miss" => Some(Self::L1DcMiss),
             "l1_dtlb_miss_l2_hit" => Some(Self::L1DtlbMissL2Hit),
+            "l1_ic_access" => Some(Self::L1IcAccess),
+            "l1_ic_fetch_miss" => Some(Self::L1IcFetchMiss),
             "l1_ic_miss" => Some(Self::L1IcMiss),
             "l1_itlb_hit" => Some(Self::L1ItlbHit),
             "l1_itlb_miss_l2_hit" => Some(Self::L1ItlbMissL2Hit),
@@ -313,8 +325,14 @@ pub struct CoreCounters {
     pub dc_dem_dram: f64,
     pub dc_hwpf_l3: f64,
     pub dc_hwpf_dram: f64,
+    #[serde(default)]
+    pub l1_dc_access: f64,
     pub l1_dc_miss: f64,
     pub l2_dc_miss: f64,
+    #[serde(default)]
+    pub l1_ic_access: f64,
+    #[serde(default)]
+    pub l1_ic_fetch_miss: f64,
     pub l1_ic_miss: f64,
     pub l2_ic_miss: f64,
     pub l2_pf_l3: f64,
@@ -360,8 +378,11 @@ impl CoreCounters {
             (CounterId::DcDemDram, self.dc_dem_dram),
             (CounterId::DcHwpfL3, self.dc_hwpf_l3),
             (CounterId::DcHwpfDram, self.dc_hwpf_dram),
+            (CounterId::L1DcAccess, self.l1_dc_access),
             (CounterId::L1DcMiss, self.l1_dc_miss),
             (CounterId::L2DcMiss, self.l2_dc_miss),
+            (CounterId::L1IcAccess, self.l1_ic_access),
+            (CounterId::L1IcFetchMiss, self.l1_ic_fetch_miss),
             (CounterId::L1IcMiss, self.l1_ic_miss),
             (CounterId::L2IcMiss, self.l2_ic_miss),
             (CounterId::L2PfL3, self.l2_pf_l3),
@@ -399,8 +420,11 @@ impl CoreCounters {
         self.dc_dem_dram += o.dc_dem_dram;
         self.dc_hwpf_l3 += o.dc_hwpf_l3;
         self.dc_hwpf_dram += o.dc_hwpf_dram;
+        self.l1_dc_access += o.l1_dc_access;
         self.l1_dc_miss += o.l1_dc_miss;
         self.l2_dc_miss += o.l2_dc_miss;
+        self.l1_ic_access += o.l1_ic_access;
+        self.l1_ic_fetch_miss += o.l1_ic_fetch_miss;
         self.l1_ic_miss += o.l1_ic_miss;
         self.l2_ic_miss += o.l2_ic_miss;
         self.l2_pf_l3 += o.l2_pf_l3;
@@ -428,8 +452,11 @@ impl CoreCounters {
             "0x430843" => CounterId::DcDemDram,
             "0x43025a" => CounterId::DcHwpfL3,
             "0x43085a" => CounterId::DcHwpfDram,
+            "0x430729" => CounterId::L1DcAccess,
             "0x43c860" => CounterId::L1DcMiss,
             "0x430864" => CounterId::L2DcMiss,
+            "0x430080" => CounterId::L1IcAccess,
+            "0x430764" => CounterId::L1IcFetchMiss,
             "0x431060" => CounterId::L1IcMiss,
             "0x430164" => CounterId::L2IcMiss,
             "0x431f71" => CounterId::L2PfL3,
@@ -462,8 +489,11 @@ impl CoreCounters {
             CounterId::DcDemDram => self.dc_dem_dram = v,
             CounterId::DcHwpfL3 => self.dc_hwpf_l3 = v,
             CounterId::DcHwpfDram => self.dc_hwpf_dram = v,
+            CounterId::L1DcAccess => self.l1_dc_access = v,
             CounterId::L1DcMiss => self.l1_dc_miss = v,
             CounterId::L2DcMiss => self.l2_dc_miss = v,
+            CounterId::L1IcAccess => self.l1_ic_access = v,
+            CounterId::L1IcFetchMiss => self.l1_ic_fetch_miss = v,
             CounterId::L1IcMiss => self.l1_ic_miss = v,
             CounterId::L2IcMiss => self.l2_ic_miss = v,
             CounterId::L2PfL3 => self.l2_pf_l3 = v,

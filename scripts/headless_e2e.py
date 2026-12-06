@@ -262,14 +262,22 @@ def verify_launch_aliases(headless: list[str], scratch: Path, env: dict[str, str
 def main() -> int:
     binary = build_zen2top()
 
-    # 1. Verify --print-presets outputs the 6 canonical Zen 2 presets as JSON.
+    # 1. Verify --print-presets outputs the 7 canonical Zen 2 presets as JSON.
     rc, out, err = run_and_capture([str(binary), "--print-presets"])
     if rc != 0:
         print(f"headless_e2e: --print-presets failed (rc={rc}): {err}", file=sys.stderr)
         return 1
     presets = json.loads(out)
     slugs = [p["slug"] for p in presets]
-    expected_slugs = ["full", "kitchen-sink", "balanced", "tlb-only", "mem-ccx-lab", "micro-arch"]
+    expected_slugs = [
+        "full",
+        "kitchen-sink",
+        "kitchen-sink-l1i",
+        "balanced",
+        "tlb-only",
+        "mem-ccx-lab",
+        "micro-arch",
+    ]
     if slugs != expected_slugs:
         print(f"headless_e2e: unexpected preset slugs: {slugs}", file=sys.stderr)
         return 1

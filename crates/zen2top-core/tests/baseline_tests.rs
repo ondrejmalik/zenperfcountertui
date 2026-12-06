@@ -21,8 +21,11 @@ fn sample_counters() -> RawCumulativeCounters {
             "dc_dem_dram",
             "dc_hwpf_l3",
             "dc_hwpf_dram",
+            "l1_dc_access",
             "l1_dc_miss",
             "l2_dc_miss",
+            "l1_ic_access",
+            "l1_ic_fetch_miss",
             "l1_ic_miss",
             "l2_ic_miss",
             "l2_pf_l3",
@@ -57,8 +60,11 @@ fn sample_counters() -> RawCumulativeCounters {
         dc_dem_dram: 2_000_000,
         dc_hwpf_l3: 3_000_000,
         dc_hwpf_dram: 1_000_000,
+        l1_dc_access: 2_000_000_000,
         l1_dc_miss: 50_000_000,
         l2_dc_miss: 10_000_000,
+        l1_ic_access: 1_000_000_000,
+        l1_ic_fetch_miss: 8_000_000,
         l1_ic_miss: 8_000_000,
         l2_ic_miss: 2_000_000,
         l2_pf_l3: 4_000_000,
@@ -182,7 +188,7 @@ fn baseline_plan_metadata_matches_canonical_effective_plan() {
         .as_array_mut()
         .unwrap()
         .push(serde_json::json!("ExactRetiring"));
-    effective["core_pmc_slots"] = serde_json::json!(10);
+    effective["core_pmc_slots"] = serde_json::json!(11);
     effective["mux_groups"] = serde_json::json!(2);
     assert!(deserialize_baseline_json(&effective.to_string()).is_ok());
     assert!(deserialize_baseline_json(r#"{"mux_groups":1,"core_pmc_slots":6}"#).is_err());
@@ -285,7 +291,7 @@ fn mux_warnings_and_clean_zero_mux_status() {
             MetricPack::Branches,
             MetricPack::L1L2Dc,
         ],
-        core_pmc_slots: 8,
+        core_pmc_slots: 10,
         mux_groups: 2,
         counters: sample_counters(),
         sample_count: 10,
@@ -322,7 +328,7 @@ fn small_delta_warning_uses_only_defined_comparable_metrics() {
             MetricPack::Branches,
             MetricPack::L1L2Dc,
         ],
-        core_pmc_slots: 8,
+        core_pmc_slots: 10,
         mux_groups: 2,
         elapsed_sec: 1.0,
         sample_count: 1,
@@ -582,4 +588,42 @@ fn raw_baseline_validation_preserves_valid_zero_and_absent_legacy_fields() {
     assert_eq!(ipc.baseline, 2.0);
     assert_eq!(ipc.current, 4.0);
     assert_eq!(ipc.delta_pct, Some(100.0));
+}
+
+#[test]
+fn l1_and_l2_hit_rates_derive_from_cumulative_totals_and_compare() {
+    let base = BaselineSnapshot {
+        name: "l1-base".into(),
+        enabled_packs: vec![MetricPack::L1L2Dc, MetricPack::L1L2Ic, MetricPack::L1IcHit],
+        elapsed_sec: 10.0,
+        sample_count: 10,
+        counters: sample_counters(),
+        ..BaselineSnapshot::default()
+    };
+    let rates = base.counters.derived_rates(&base.enabled_packs);
+    // sample_counters: l1_dc_access = 2B, l1_dc_miss = 50M -> 97.5% L1D hit; l2_dc_miss = 10M -> 80% L2D hit
+    // l1_ic_access = 1B, l1_ic_fetch_miss = 8M -> 99.2% L1I hit; l1_ic_miss = 8M, l2_ic_miss = 2M -> 75% L2I hit
+    assert!((rates.l1_dc_hit_pct.unwrap() - 97.5).abs() < 1e-9);
+    assert!((rates.l2_dc_hit_pct.unwrap() - 80.0).abs() < 1e-9);
+    assert!((rates.l1_ic_hit_pct.unwrap() - 99.2).abs() < 1e-9);
+    assert!((rates.l2_ic_hit_pct.unwrap() - 75.0).abs() < 1e-9);
+
+    let mut cur = base.clone();
+    cur.counters.l1_dc_miss = 100_000_000; // 95.0%
+    cur.counters.l1_ic_fetch_miss = 16_000_000; // 98.4%
+    let diff = compare_baselines(&base, &cur);
+    let l1d = diff
+        .deltas
+        .iter()
+        .find(|d| d.key == "l1_dc_hit_pct")
+        .expect("l1_dc_hit_pct delta");
+    assert!((l1d.baseline - 97.5).abs() < 1e-9);
+    assert!((l1d.current - 95.0).abs() < 1e-9);
+    let l1i = diff
+        .deltas
+        .iter()
+        .find(|d| d.key == "l1_ic_hit_pct")
+        .expect("l1_ic_hit_pct delta");
+    assert!((l1i.baseline - 99.2).abs() < 1e-9);
+    assert!((l1i.current - 98.4).abs() < 1e-9);
 }

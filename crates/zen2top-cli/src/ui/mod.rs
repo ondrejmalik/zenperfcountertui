@@ -835,8 +835,11 @@ fn raw_baseline_sample(
     copy_counter!(counters, DcDemDram, dc_dem_dram);
     copy_counter!(counters, DcHwpfL3, dc_hwpf_l3);
     copy_counter!(counters, DcHwpfDram, dc_hwpf_dram);
+    copy_counter!(counters, L1DcAccess, l1_dc_access);
     copy_counter!(counters, L1DcMiss, l1_dc_miss);
     copy_counter!(counters, L2DcMiss, l2_dc_miss);
+    copy_counter!(counters, L1IcAccess, l1_ic_access);
+    copy_counter!(counters, L1IcFetchMiss, l1_ic_fetch_miss);
     copy_counter!(counters, L1IcMiss, l1_ic_miss);
     copy_counter!(counters, L2IcMiss, l2_ic_miss);
     copy_counter!(counters, L2PfL3, l2_pf_l3);
@@ -914,8 +917,11 @@ fn merge_raw_baseline(
     merge_counter!(dc_dem_dram);
     merge_counter!(dc_hwpf_l3);
     merge_counter!(dc_hwpf_dram);
+    merge_counter!(l1_dc_access);
     merge_counter!(l1_dc_miss);
     merge_counter!(l2_dc_miss);
+    merge_counter!(l1_ic_access);
+    merge_counter!(l1_ic_fetch_miss);
     merge_counter!(l1_ic_miss);
     merge_counter!(l2_ic_miss);
     merge_counter!(l2_pf_l3);
@@ -2468,8 +2474,11 @@ fn core_counters_from_cumulative(c: &RawCumulativeCounters) -> CoreCounters {
         dc_dem_dram: c.dc_dem_dram as f64,
         dc_hwpf_l3: c.dc_hwpf_l3 as f64,
         dc_hwpf_dram: c.dc_hwpf_dram as f64,
+        l1_dc_access: c.l1_dc_access as f64,
         l1_dc_miss: c.l1_dc_miss as f64,
         l2_dc_miss: c.l2_dc_miss as f64,
+        l1_ic_access: c.l1_ic_access as f64,
+        l1_ic_fetch_miss: c.l1_ic_fetch_miss as f64,
         l1_ic_miss: c.l1_ic_miss as f64,
         l2_ic_miss: c.l2_ic_miss as f64,
         l2_pf_l3: c.l2_pf_l3 as f64,
@@ -2961,7 +2970,7 @@ mod tests {
         // Top chrome line 1: brand, target, pack plan, GHz, baseline, LIVE state
         assert!(lines[0].contains("zen2top"));
         assert!(lines[0].contains("SYSTEM-WIDE"));
-        assert!(lines[0].contains("Full 3-Mux (33%)"));
+        assert!(lines[0].contains("Full 4-Mux (25%)"));
         assert!(lines[0].contains("4.22 GHz"));
         assert!(lines[0].contains("Base: none"));
         assert!(lines[0].contains("LIVE"));
@@ -3277,7 +3286,7 @@ mod tests {
 
         let wide = render_lines(&app, 140, 24);
         assert!(wide[0].contains("workload.exe (4242)"));
-        assert!(wide[0].contains("[MUX DIFF (3-Mux vs 2-Mux)]"));
+        assert!(wide[0].contains("[MUX DIFF (4-Mux vs 2-Mux)]"));
         assert!(wide[0].contains("PAUSED"));
         assert!(wide[1].contains("Affinity 6T"));
 

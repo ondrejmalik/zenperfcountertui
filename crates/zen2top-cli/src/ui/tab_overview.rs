@@ -321,6 +321,58 @@ fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Uarch
     let lat = &app.config.latencies;
     let mut rows = Vec::new();
 
+    if app.has_pack(MetricPack::L1L2Dc) {
+        let access = counter_obs(c, CounterId::L1DcAccess, c.l1_dc_access);
+        let miss = counter_obs(c, CounterId::L1DcMiss, c.l1_dc_miss);
+        let l1d_hit_pct = miss
+            .zip(access)
+            .and_then(|(m, a)| checked_ratio(m * 100.0, a))
+            .map(|m| (100.0 - m).clamp(0.0, 100.0));
+        rows.push(UarchRow {
+            name: "L1D Hit %",
+            short: "L1D",
+            unit: "%",
+            live: l1d_hit_pct,
+            avg: cum.and_then(|r| r.l1_dc_hit_pct),
+            base: base.and_then(|r| r.l1_dc_hit_pct),
+            higher_is_better: true,
+            bound_cpi: None,
+            bound_prefix: "",
+            hatched: false,
+            scale_max: 100.0,
+            color: if l1d_hit_pct.is_some_and(|v| v < 90.0) {
+                Theme::YELLOW
+            } else {
+                Theme::GREEN
+            },
+        });
+    }
+    if app.has_pack(MetricPack::L1IcHit) {
+        let access = counter_obs(c, CounterId::L1IcAccess, c.l1_ic_access);
+        let miss = counter_obs(c, CounterId::L1IcFetchMiss, c.l1_ic_fetch_miss);
+        let l1i_hit_pct = miss
+            .zip(access)
+            .and_then(|(m, a)| checked_ratio(m * 100.0, a))
+            .map(|m| (100.0 - m).clamp(0.0, 100.0));
+        rows.push(UarchRow {
+            name: "L1I Hit %",
+            short: "L1I",
+            unit: "%",
+            live: l1i_hit_pct,
+            avg: cum.and_then(|r| r.l1_ic_hit_pct),
+            base: base.and_then(|r| r.l1_ic_hit_pct),
+            higher_is_better: true,
+            bound_cpi: None,
+            bound_prefix: "",
+            hatched: false,
+            scale_max: 100.0,
+            color: if l1i_hit_pct.is_some_and(|v| v < 90.0) {
+                Theme::YELLOW
+            } else {
+                Theme::GREEN
+            },
+        });
+    }
     if app.has_pack(MetricPack::CrossCcxLocks) {
         let live = mpki_of(c, CounterId::LocksSerial, c.locks_serial);
         let bound = live.map(|m| (m / 1000.0) * lat.lock_floor);
@@ -617,11 +669,15 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     }
 
     let pmu = !app.no_pmu;
+    let has_any_tier = stall_rows
+        .iter()
+        .any(|r| stack_order(r).is_some() && r.cpi.is_some());
     let has_decode = pmu
         && app.has_pack(MetricPack::OpCacheDecode)
         && uarch_rows
             .iter()
             .any(|r| r.name == "Op-Cache Hit %" && r.live.is_some());
+    let has_l3_bar = pmu && has_any_tier && observed(app.snapshot.l3_hit_pct).is_some();
     let has_uarch_bar = pmu
         && uarch_rows
             .iter()
@@ -632,8 +688,11 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             .iter()
             .any(|r| stack_order(r).is_some() && r.cpi.is_some_and(|v| v > 0.0));
     // Reserve a second, aligned line for the group boundary ticks and shares.
-    let stack_height =
-        3u16 + u16::from(has_group_rail) + u16::from(has_uarch_bar) + u16::from(has_decode);
+    let stack_height = 3u16
+        + u16::from(has_group_rail)
+        + u16::from(has_uarch_bar)
+        + u16::from(has_decode)
+        + u16::from(has_l3_bar);
     let footer_height = u16::from(area.height >= 8) * 2;
     let table_min = if area.height >= 16 { 5u16 } else { 0u16 };
     let desired_graph_h = ((usize::from(area.height) * 30) / 100).clamp(5, 10) as u16;
@@ -664,8 +723,11 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         app,
         &stall_rows,
         &uarch_rows,
-        has_decode,
-        has_group_rail,
+        StackTracks {
+            decode: has_decode,
+            l3_bar: has_l3_bar,
+            group_rail: has_group_rail,
+        },
     );
 
     if area.height >= 2 {
@@ -923,14 +985,65 @@ fn dominant_pressure(
     })
 }
 
+fn l3_hit_bar_line(bar_w: usize, hit_pct: Option<f64>, show_fallback_hint: bool) -> Line<'static> {
+    let hit_str = hit_pct.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%"));
+    let mut l3_spans = vec![Span::styled(
+        format!(" L3 Hit  {hit_str:>6} "),
+        Theme::dim(),
+    )];
+    if let Some(hit) = hit_pct {
+        let hit = hit.clamp(0.0, 100.0);
+        let miss = (100.0 - hit).clamp(0.0, 100.0);
+        let hit_w = ((hit / 100.0) * bar_w as f64).round() as usize;
+        let miss_w = bar_w.saturating_sub(hit_w);
+        let miss_color = if miss >= 20.0 {
+            Theme::RED
+        } else {
+            Theme::YELLOW
+        };
+        let hit_lbl = if hit_w >= 14 {
+            format!("L3 Hit {hit:.1}%")
+        } else if hit_w >= 6 {
+            format!("{hit:.0}%")
+        } else {
+            String::new()
+        };
+        let miss_lbl = if miss_w >= 12 {
+            format!("Miss {miss:.1}%")
+        } else if miss_w >= 5 {
+            format!("{miss:.0}%")
+        } else {
+            String::new()
+        };
+        l3_spans.push(bar_segment(hit_w, &hit_lbl, Theme::GREEN, Theme::BG));
+        l3_spans.push(bar_segment(miss_w, &miss_lbl, miss_color, Theme::BG));
+        l3_spans.push(Span::styled(
+            format!("  Hit {hit:.1}% │ Miss {miss:.1}%"),
+            Theme::dim(),
+        ));
+    } else if show_fallback_hint {
+        l3_spans.push(Span::styled(
+            " Press 'm' to enable CPI stall packs",
+            Theme::dim(),
+        ));
+    }
+    Line::from(l3_spans)
+}
+
+#[derive(Clone, Copy)]
+struct StackTracks {
+    decode: bool,
+    l3_bar: bool,
+    group_rail: bool,
+}
+
 fn render_cpi_stack(
     frame: &mut Frame,
     mut area: Rect,
     app: &App,
     stall_rows: &[StallRow],
     uarch_rows: &[UarchRow],
-    has_decode: bool,
-    has_group_rail: bool,
+    tracks: StackTracks,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -1102,7 +1215,7 @@ fn render_cpi_stack(
         .max(uarch_total)
         .max(0.01);
     let mut group_summary = Vec::new();
-    if !has_group_rail {
+    if !tracks.group_rail {
         for (label, value, color) in groups {
             if let Some(share) = modeled
                 .and_then(|m| checked_ratio(value * 100.0, m))
@@ -1194,39 +1307,11 @@ fn render_cpi_stack(
     let total_mod = ordered.iter().filter_map(|r| r.cpi).sum::<f64>();
     if ordered.is_empty() && !has_any_tier {
         // Free-Base fallback: show L3 Hit% vs Miss% bar when no stall packs are active.
-        let hit_pct = observed(app.snapshot.l3_hit_pct);
-        let hit_str = hit_pct.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%"));
-        let mut l3_spans = vec![Span::styled(
-            format!(" L3 Hit  {hit_str:>6} "),
-            Theme::dim(),
-        )];
-        if let Some(hit) = hit_pct {
-            let miss = (100.0 - hit).clamp(0.0, 100.0);
-            let hit_w = ((hit / 100.0) * bar_w as f64).round() as usize;
-            let miss_w = bar_w.saturating_sub(hit_w);
-            let hit_lbl = if hit_w >= 14 {
-                format!("L3 Hit {hit:.1}%")
-            } else if hit_w >= 6 {
-                format!("{hit:.0}%")
-            } else {
-                String::new()
-            };
-            let miss_lbl = if miss_w >= 12 {
-                format!("Miss {miss:.1}%")
-            } else if miss_w >= 5 {
-                format!("{miss:.0}%")
-            } else {
-                String::new()
-            };
-            l3_spans.push(bar_segment(hit_w, &hit_lbl, Theme::GREEN, Theme::BG));
-            l3_spans.push(bar_segment(miss_w, &miss_lbl, Theme::YELLOW, Theme::BG));
-        } else {
-            l3_spans.push(Span::styled(
-                " Press 'm' to enable CPI stall packs",
-                Theme::dim(),
-            ));
-        }
-        text_line(frame, take(&mut area, 1), Line::from(l3_spans));
+        text_line(
+            frame,
+            take(&mut area, 1),
+            l3_hit_bar_line(bar_w, observed(app.snapshot.l3_hit_pct), true),
+        );
     } else {
         let modeled_val_str = modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}"));
         let prefix = format!(" Modeled {modeled_val_str:>6} ");
@@ -1298,7 +1383,7 @@ fn render_cpi_stack(
         }
         mod_spans.extend(group_summary);
         text_line(frame, take(&mut area, 1), Line::from(mod_spans));
-        if has_group_rail && area.height > 0 {
+        if tracks.group_rail && area.height > 0 {
             let mut rail = vec![Span::raw(" ".repeat(prefix.chars().count()))];
             for (i, (group, width)) in group_runs.iter().enumerate() {
                 let (label, color) = stall_group_label(*group);
@@ -1366,7 +1451,7 @@ fn render_cpi_stack(
     }
 
     // Optional Track 4: Op-Cache vs Legacy Decode bar with embedded labels
-    if has_decode && area.height > 0 {
+    if tracks.decode && area.height > 0 {
         if let Some(op_row) = uarch_rows.iter().find(|r| r.name == "Op-Cache Hit %") {
             if let Some(op_pct) = op_row.live {
                 let leg_pct = (100.0 - op_pct).clamp(0.0, 100.0);
@@ -1407,6 +1492,15 @@ fn render_cpi_stack(
                 text_line(frame, take(&mut area, 1), Line::from(spans));
             }
         }
+    }
+
+    // Dedicated Track 5: Always-On Free-Base L3 Hit% vs Miss% bar when stall packs are active.
+    if tracks.l3_bar && has_any_tier && area.height > 0 {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            l3_hit_bar_line(bar_w, observed(app.snapshot.l3_hit_pct), false),
+        );
     }
 }
 
@@ -2370,6 +2464,61 @@ mod tests {
         assert!(
             zen3_text.contains("Cross-CCX Fills"),
             "Zen 3 should render Cross-CCX row: {zen3_text}"
+        );
+    }
+
+    #[test]
+    fn kitchen_sink_renders_dedicated_l3_hit_miss_bar_and_l1_hit_rates() {
+        let mut app = app();
+        app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
+        app.set_cpu_family(Some(0x17));
+        app.snapshot.l3_hit_pct = Some(86.4);
+        app.snapshot.core_metrics.cpi_stack.actual_cpi = 1.2;
+        app.snapshot.core_metrics.cpi_stack.actual_cpi_valid = true;
+        app.snapshot.core_metrics.cpi_stack.dram = tier(4.0, 0.9);
+        app.snapshot.core_counters.present = [
+            CounterId::Inst,
+            CounterId::L1DcAccess,
+            CounterId::L1DcMiss,
+            CounterId::L1IcAccess,
+            CounterId::L1IcFetchMiss,
+        ]
+        .into_iter()
+        .collect();
+        app.snapshot.core_counters.inst = 1_000_000.0;
+        app.snapshot.core_counters.l1_dc_access = 200_000.0;
+        app.snapshot.core_counters.l1_dc_miss = 5_000.0; // 97.5%
+        app.snapshot.core_counters.l1_ic_access = 100_000.0;
+        app.snapshot.core_counters.l1_ic_fetch_miss = 8_000.0; // 92.0%
+
+        let ks_text = rows(&render_buf(&app, 140, 36)).join("\n");
+        assert!(
+            ks_text.contains("Modeled"),
+            "Kitchen Sink must render Modeled stack: {ks_text}"
+        );
+        assert!(
+            ks_text.contains("L3 Hit")
+                && ks_text.contains("86.4%")
+                && ks_text.contains("Miss 13.6%"),
+            "Kitchen Sink must also render dedicated L3 Hit/Miss bar: {ks_text}"
+        );
+        assert!(
+            ks_text.contains("L1D Hit %") && ks_text.contains("97.5%"),
+            "Kitchen Sink must show L1D Hit %: {ks_text}"
+        );
+        assert!(
+            !ks_text.contains("L1I Hit %"),
+            "Kitchen Sink (4-Mux) must omit optional L1I Hit %: {ks_text}"
+        );
+
+        app.enabled_packs = PresetId::KitchenSinkL1.packs().to_vec();
+        app.set_cpu_family(Some(0x17));
+        let l1i_text = rows(&render_buf(&app, 140, 36)).join("\n");
+        assert!(
+            l1i_text.contains("L1D Hit %")
+                && l1i_text.contains("L1I Hit %")
+                && l1i_text.contains("92.0%"),
+            "Kitchen Sink + L1I (5-Mux) must show both L1D and L1I Hit %: {l1i_text}"
         );
     }
 }

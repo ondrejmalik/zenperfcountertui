@@ -508,7 +508,7 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
     };
     let mut rows = vec![
         Line::from(Span::styled(
-            " ↑↓ Select │ Space/Enter Toggle │ 1-6 Presets │ n No-PMU │ Esc Close",
+            " ↑↓ Select │ Space/Enter Toggle │ 1-7 Presets │ n No-PMU │ Esc Close",
             Theme::dim(),
         )),
         summary_line,
@@ -1193,12 +1193,13 @@ mod pack_picker_tests {
     #[test]
     fn selects_preset_and_keeps_coupled_bins_within_six_slots() {
         let mut app = app(vec![MetricPack::DcDemand]);
+        app.set_cpu_family(Some(0x17));
         app.selected_row = MetricPack::ALL.len() + 1;
         assert!(screen(&app).contains("Kitchen Sink"));
         assert_eq!(
             key(&mut app, KeyCode::Enter),
             vec![WorkerCommand::ApplyPacks {
-                packs: MetricPack::ALL.to_vec(),
+                packs: PresetId::KitchenSink.packs().to_vec(),
                 no_pmu: false,
                 interval_ms: recommended_sampling_interval_ms(4),
             }]
@@ -1208,6 +1209,20 @@ mod pack_picker_tests {
         assert_eq!(plan.mux_groups, 4);
         assert!(plan.bins.iter().all(|bin| bin.used <= 6));
         assert!(screen(&app).contains("6/6 6/6 6/6 6/6"));
+        // Selecting Kitchen Sink + L1I adds the optional 5th mux group for L1I hit rate.
+        app.selected_row = MetricPack::ALL.len() + 2;
+        assert!(screen(&app).contains("Kitchen Sink + L1I"));
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            vec![WorkerCommand::ApplyPacks {
+                packs: PresetId::KitchenSinkL1.packs().to_vec(),
+                no_pmu: false,
+                interval_ms: recommended_sampling_interval_ms(5),
+            }]
+        );
+        let plan_l1i = app.pack_plan.as_ref().unwrap();
+        assert_eq!(plan_l1i.core_slots, 26);
+        assert_eq!(plan_l1i.mux_groups, 5);
         key(&mut app, KeyCode::End);
         assert!(screen(&app).contains("Micro-Arch"));
         key(&mut app, KeyCode::Home);
@@ -1221,6 +1236,7 @@ mod pack_picker_tests {
             MetricPack::DcDemand,
             MetricPack::Branches,
         ]);
+        app.set_cpu_family(Some(0x17));
         assert!(app.pack_plan.as_ref().unwrap().auto_padded_retiring);
         assert!(screen(&app).contains("+ auto retiring"));
         key(&mut app, KeyCode::Char('n'));
@@ -1228,7 +1244,7 @@ mod pack_picker_tests {
         assert_eq!(
             key(&mut app, KeyCode::Enter),
             vec![WorkerCommand::ApplyPacks {
-                packs: MetricPack::ALL.to_vec(),
+                packs: PresetId::KitchenSink.packs().to_vec(),
                 no_pmu: true,
                 interval_ms: recommended_sampling_interval_ms(4),
             }]
@@ -1295,8 +1311,9 @@ mod pack_picker_tests {
         );
         app.active_baseline.as_mut().unwrap().enabled_packs =
             PresetId::KitchenSink.packs().to_vec();
-        app.active_baseline.as_mut().unwrap().core_pmc_slots = 24;
-        app.active_baseline.as_mut().unwrap().mux_groups = 4;
+        let ks_plan = app.pack_plan.as_ref().unwrap();
+        app.active_baseline.as_mut().unwrap().core_pmc_slots = ks_plan.core_slots;
+        app.active_baseline.as_mut().unwrap().mux_groups = ks_plan.mux_groups;
         assert!(!screen(&app).contains("MUX DIFF"));
         assert_eq!(key(&mut app, KeyCode::Char('n')).len(), 1);
         assert!(screen(&app).contains("Mux comparison unavailable"));
@@ -1612,10 +1629,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
         )),
     ];
     let entries: &[&str] = match tab {
-        2 => &[
-            " Fixed MSRs: aperf, mperf, irperf (0 core slots)",
-            " CCX L3 counters occupy a separate hardware domain.",
-        ],
+        2 => &[" Fixed MSRs: aperf, mperf, irperf (0 core slots) | CCX L3: separate domain"],
         3 => &[
             " IPC = retired instructions / active cycles (aperf).",
             " CPI = active cycles / retired instructions.",

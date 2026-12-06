@@ -80,7 +80,7 @@ fn no_pmu_capture_emits_full_schema_v1_report_with_allocator_and_evidence_gate()
     assert_eq!(report.meta.schema_version, 1);
     assert!(report.meta.no_pmu);
     assert_eq!(report.meta.preset, "balanced");
-    assert_eq!(report.meta.core_pmc_slots, 12);
+    assert_eq!(report.meta.core_pmc_slots, 14);
     assert_eq!(report.summary.l3_hit_pct, None);
     assert_eq!(report.summary.l3_lat_cyc, None);
     assert_eq!(report.summary.l3_lat_ns, None);
@@ -88,7 +88,7 @@ fn no_pmu_capture_emits_full_schema_v1_report_with_allocator_and_evidence_gate()
     for metric in ["l3_hit_pct", "l3_lat_cyc", "l3_lat_ns"] {
         assert!(json["summary"].get(metric).unwrap().is_null());
     }
-    assert_eq!(report.meta.mux_groups, 2);
+    assert_eq!(report.meta.mux_groups, 3);
     assert!(!report.meta.evidence_gate_passed);
     assert_eq!(report.advisor.verdict_id, "insufficient_data");
     assert_eq!(
@@ -473,7 +473,7 @@ fn headless_advisor_and_baseline_share_non_ipc_mux_warning() {
         elapsed_sec: 10.0,
         sample_count: 10,
         enabled_packs: packs.clone(),
-        core_pmc_slots: 8,
+        core_pmc_slots: 10,
         mux_groups: 2,
         counters: RawCumulativeCounters {
             cpu_ids: [0].into_iter().collect(),

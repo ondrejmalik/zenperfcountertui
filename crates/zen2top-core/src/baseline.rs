@@ -34,8 +34,11 @@ pub struct RawCumulativeCounters {
     pub dc_dem_dram: u64,
     pub dc_hwpf_l3: u64,
     pub dc_hwpf_dram: u64,
+    pub l1_dc_access: u64,
     pub l1_dc_miss: u64,
     pub l2_dc_miss: u64,
+    pub l1_ic_access: u64,
+    pub l1_ic_fetch_miss: u64,
     pub l1_ic_miss: u64,
     pub l2_ic_miss: u64,
     pub l2_pf_l3: u64,
@@ -74,8 +77,11 @@ impl Default for RawCumulativeCounters {
             dc_dem_dram: 0,
             dc_hwpf_l3: 0,
             dc_hwpf_dram: 0,
+            l1_dc_access: 0,
             l1_dc_miss: 0,
             l2_dc_miss: 0,
+            l1_ic_access: 0,
+            l1_ic_fetch_miss: 0,
             l1_ic_miss: 0,
             l2_ic_miss: 0,
             l2_pf_l3: 0,
@@ -113,6 +119,14 @@ pub struct DerivedBaselineRates {
     pub hwpf_dram_mpki: Option<f64>,
     pub l3_hit_mpki: Option<f64>,
     pub l2_dc_excl_mpki: Option<f64>,
+    #[serde(default)]
+    pub l1_dc_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub l1_ic_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub l2_dc_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub l2_ic_hit_pct: Option<f64>,
     pub l2_ic_miss_mpki: Option<f64>,
     pub l1_ic_miss_mpki: Option<f64>,
     pub l2_pf_dram_mpki: Option<f64>,
@@ -175,8 +189,11 @@ impl RawCumulativeCounters {
             ("dc_dem_dram", self.dc_dem_dram),
             ("dc_hwpf_l3", self.dc_hwpf_l3),
             ("dc_hwpf_dram", self.dc_hwpf_dram),
+            ("l1_dc_access", self.l1_dc_access),
             ("l1_dc_miss", self.l1_dc_miss),
             ("l2_dc_miss", self.l2_dc_miss),
+            ("l1_ic_access", self.l1_ic_access),
+            ("l1_ic_fetch_miss", self.l1_ic_fetch_miss),
             ("l1_ic_miss", self.l1_ic_miss),
             ("l2_ic_miss", self.l2_ic_miss),
             ("l2_pf_l3", self.l2_pf_l3),
@@ -306,6 +323,46 @@ impl RawCumulativeCounters {
                         &["l1_dc_miss", "l2_dc_miss"],
                         self.l1_dc_miss.saturating_sub(self.l2_dc_miss),
                     )
+                })
+                .flatten(),
+            l1_dc_hit_pct: has_pack(MetricPack::L1L2Dc)
+                .then(|| {
+                    self.ratio(
+                        &["l1_dc_access", "l1_dc_miss"],
+                        self.l1_dc_miss as f64 * 100.0,
+                        self.l1_dc_access as f64,
+                    )
+                    .map(|miss| (100.0 - miss).clamp(0.0, 100.0))
+                })
+                .flatten(),
+            l1_ic_hit_pct: has_pack(MetricPack::L1IcHit)
+                .then(|| {
+                    self.ratio(
+                        &["l1_ic_access", "l1_ic_fetch_miss"],
+                        self.l1_ic_fetch_miss as f64 * 100.0,
+                        self.l1_ic_access as f64,
+                    )
+                    .map(|miss| (100.0 - miss).clamp(0.0, 100.0))
+                })
+                .flatten(),
+            l2_dc_hit_pct: has_pack(MetricPack::L1L2Dc)
+                .then(|| {
+                    self.ratio(
+                        &["l1_dc_miss", "l2_dc_miss"],
+                        self.l2_dc_miss as f64 * 100.0,
+                        self.l1_dc_miss as f64,
+                    )
+                    .map(|miss| (100.0 - miss).clamp(0.0, 100.0))
+                })
+                .flatten(),
+            l2_ic_hit_pct: has_pack(MetricPack::L1L2Ic)
+                .then(|| {
+                    self.ratio(
+                        &["l1_ic_miss", "l2_ic_miss"],
+                        self.l2_ic_miss as f64 * 100.0,
+                        self.l1_ic_miss as f64,
+                    )
+                    .map(|miss| (100.0 - miss).clamp(0.0, 100.0))
                 })
                 .flatten(),
             l2_ic_miss_mpki: mpki(MetricPack::L1L2Ic, "l2_ic_miss", self.l2_ic_miss),
@@ -581,6 +638,18 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
             "L2 D-Cache Excl MPKI",
             b.l2_dc_excl_mpki,
             c.l2_dc_excl_mpki,
+        ),
+        (
+            "l1_dc_hit_pct",
+            "L1 D-Cache Hit %",
+            b.l1_dc_hit_pct,
+            c.l1_dc_hit_pct,
+        ),
+        (
+            "l1_ic_hit_pct",
+            "L1 I-Cache Hit %",
+            b.l1_ic_hit_pct,
+            c.l1_ic_hit_pct,
         ),
         (
             "l2_ic_miss_mpki",

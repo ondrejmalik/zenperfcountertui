@@ -55,6 +55,24 @@ fn counter_mpki(snap: &LiveSnapshot, id: CounterId, count: f64) -> Option<f64> {
     checked_ratio(count * 1000.0, c.inst)
 }
 
+fn hit_pct(
+    snap: &LiveSnapshot,
+    miss_id: CounterId,
+    miss: f64,
+    access_id: CounterId,
+    access: f64,
+) -> Option<f64> {
+    let c = &snap.core_counters;
+    if !c.has_counter(miss_id)
+        || !c.has_counter(access_id)
+        || checked_raw_count(miss).is_err()
+        || checked_raw_count(access).is_err()
+    {
+        return None;
+    }
+    checked_ratio(miss * 100.0, access).map(|m| (100.0 - m).clamp(0.0, 100.0))
+}
+
 fn mpki_to_rate(snap: &LiveSnapshot, mpki: Option<f64>) -> Option<f64> {
     let tp = &snap.core_metrics.throughput;
     if !tp.inst_per_sec_valid {
@@ -112,16 +130,67 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     let cum = snap.cumulative_rates.as_ref();
 
     let has_l1l2_ic = app.has_pack(MetricPack::L1L2Ic);
+    let has_l1_ic_hit = app.has_pack(MetricPack::L1IcHit);
     let has_l1l2_dc = app.has_pack(MetricPack::L1L2Dc);
     let has_dc_dem = app.has_pack(MetricPack::DcDemand);
     let has_dc_hwpf = app.has_pack(MetricPack::DcHwpf);
     let has_l2_hwpf = app.has_pack(MetricPack::L2Hwpf);
+
+    let l1_dc_hit = has_l1l2_dc
+        .then(|| {
+            hit_pct(
+                snap,
+                CounterId::L1DcMiss,
+                c.l1_dc_miss,
+                CounterId::L1DcAccess,
+                c.l1_dc_access,
+            )
+        })
+        .flatten();
+    let l2_dc_hit = has_l1l2_dc
+        .then(|| {
+            hit_pct(
+                snap,
+                CounterId::L2DcMiss,
+                c.l2_dc_miss,
+                CounterId::L1DcMiss,
+                c.l1_dc_miss,
+            )
+        })
+        .flatten();
+    let l1_ic_hit = has_l1_ic_hit
+        .then(|| {
+            hit_pct(
+                snap,
+                CounterId::L1IcFetchMiss,
+                c.l1_ic_fetch_miss,
+                CounterId::L1IcAccess,
+                c.l1_ic_access,
+            )
+        })
+        .flatten();
+    let l2_ic_hit = has_l1l2_ic
+        .then(|| {
+            hit_pct(
+                snap,
+                CounterId::L2IcMiss,
+                c.l2_ic_miss,
+                CounterId::L1IcMiss,
+                c.l1_ic_miss,
+            )
+        })
+        .flatten();
 
     let mut rows: Vec<CacheRow> = Vec::new();
 
     if has_l1l2_ic {
         let l1 = counter_mpki(snap, CounterId::L1IcMiss, c.l1_ic_miss);
         let l2 = counter_mpki(snap, CounterId::L2IcMiss, c.l2_ic_miss);
+        let note = match (l1_ic_hit, l2_ic_hit) {
+            (Some(h1), _) => format!("Hit {h1:.1}% │ L2->L3 {}", fmt_mpki(l2)),
+            (None, Some(h2)) => format!("L2 Hit {h2:.1}% │ L2->L3 {}", fmt_mpki(l2)),
+            (None, None) => format!("L2->L3: {} MPKI", fmt_mpki(l2)),
+        };
         rows.push(CacheRow {
             label: "L1 -> L2 I-Cache",
             rate: mpki_to_rate(snap, l1),
@@ -130,12 +199,29 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             total: l1,
             base_total: base.as_ref().and_then(|b| b.l1_ic_miss_mpki),
             is_dram_like: false,
-            note: format!("L2->L3: {} MPKI", fmt_mpki(l2)),
+            note,
+        });
+    } else if has_l1_ic_hit {
+        let l1_fetch = counter_mpki(snap, CounterId::L1IcFetchMiss, c.l1_ic_fetch_miss);
+        rows.push(CacheRow {
+            label: "L1 I-Cache Fetch",
+            rate: mpki_to_rate(snap, l1_fetch),
+            demand: l1_fetch,
+            hwpf: None,
+            total: l1_fetch,
+            base_total: None,
+            is_dram_like: false,
+            note: l1_ic_hit.map_or_else(|| "N/A".into(), |h| format!("Hit {h:.1}%")),
         });
     }
     if has_l1l2_dc {
         let l1 = counter_mpki(snap, CounterId::L1DcMiss, c.l1_dc_miss);
         let l2 = counter_mpki(snap, CounterId::L2DcMiss, c.l2_dc_miss);
+        let note = match (l1_dc_hit, l2_dc_hit) {
+            (Some(h1), _) => format!("Hit {h1:.1}% │ L2->L3 {}", fmt_mpki(l2)),
+            (None, Some(h2)) => format!("L2 Hit {h2:.1}% │ L2->L3 {}", fmt_mpki(l2)),
+            (None, None) => format!("L2->L3: {} MPKI", fmt_mpki(l2)),
+        };
         rows.push(CacheRow {
             label: "L1 -> L2 D-Cache",
             rate: mpki_to_rate(snap, l1),
@@ -144,7 +230,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             total: l1,
             base_total: None,
             is_dram_like: false,
-            note: format!("L2->L3: {} MPKI", fmt_mpki(l2)),
+            note,
         });
     }
     if has_dc_dem || has_dc_hwpf {
@@ -350,6 +436,66 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         .style(Theme::bg());
     frame.render_widget(table, take(&mut area, table_h));
 
+    // L1/L2 Hit Rate summary strip (when L1/L2 cache packs are active)
+    if (has_l1l2_dc || has_l1_ic_hit || has_l1l2_ic) && area.height > 1 {
+        let mut l1_spans: Vec<Span<'static>> = Vec::new();
+        let push_sep = |spans: &mut Vec<Span<'static>>| {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" │ ", Theme::muted()));
+            }
+        };
+        if has_l1l2_dc {
+            push_sep(&mut l1_spans);
+            l1_spans.push(Span::styled(" L1D Hit Rate: ", Theme::dim()));
+            l1_spans.push(Span::styled(
+                l1_dc_hit.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%")),
+                l1_dc_hit.map_or_else(Theme::dim, |v| severity_style(v, 90.0, 80.0, true)),
+            ));
+            if let Some(h2) = l2_dc_hit {
+                l1_spans.push(Span::styled(format!(" (L2D {h2:.1}%)"), Theme::dim()));
+            }
+        }
+        if has_l1_ic_hit {
+            push_sep(&mut l1_spans);
+            let prefix = if l1_spans.is_empty() {
+                " L1I Hit Rate: "
+            } else {
+                "L1I Hit Rate: "
+            };
+            l1_spans.push(Span::styled(prefix, Theme::dim()));
+            l1_spans.push(Span::styled(
+                l1_ic_hit.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%")),
+                l1_ic_hit.map_or_else(Theme::dim, |v| severity_style(v, 90.0, 80.0, true)),
+            ));
+            if let Some(h2) = l2_ic_hit {
+                l1_spans.push(Span::styled(format!(" (L2I {h2:.1}%)"), Theme::dim()));
+            }
+        } else if has_l1l2_ic {
+            push_sep(&mut l1_spans);
+            let prefix = if l1_spans.is_empty() {
+                " L1I Hit: "
+            } else {
+                "L1I Hit: "
+            };
+            l1_spans.push(Span::styled(prefix, Theme::dim()));
+            if let Some(h2) = l2_ic_hit {
+                l1_spans.push(Span::styled(
+                    format!("enable L1I Hit (+Mux) via 'm' (L2I {h2:.1}%)"),
+                    Theme::muted(),
+                ));
+            } else {
+                l1_spans.push(Span::styled(
+                    "enable L1I Hit (+Mux) via 'm'",
+                    Theme::muted(),
+                ));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(l1_spans)).style(Theme::bg()),
+            take(&mut area, 1),
+        );
+    }
+
     // L3 Summary strip
     if area.height > 0 {
         let l3_acc_rate = observed(snap.l3_access).and_then(|a| {
@@ -514,6 +660,9 @@ mod tests {
         let counters = CoreCounters {
             present: [
                 CounterId::Inst,
+                CounterId::L1DcAccess,
+                CounterId::L1IcAccess,
+                CounterId::L1IcFetchMiss,
                 CounterId::L1IcMiss,
                 CounterId::L2IcMiss,
                 CounterId::L1DcMiss,
@@ -528,6 +677,9 @@ mod tests {
             .into_iter()
             .collect(),
             inst: 2_000_000.0,
+            l1_dc_access: 2_000_000.0,
+            l1_ic_access: 1_000_000.0,
+            l1_ic_fetch_miss: 90_000.0,
             l1_ic_miss: 100_000.0,
             l2_ic_miss: 20_000.0,
             l1_dc_miss: 80_000.0,
@@ -576,6 +728,7 @@ mod tests {
     fn active_cache_packs_render_hierarchy_l3_summary_and_braille_graphs() {
         let app = app_with_packs(&[
             MetricPack::L1L2Ic,
+            MetricPack::L1IcHit,
             MetricPack::L1L2Dc,
             MetricPack::DcDemand,
             MetricPack::DcHwpf,
@@ -586,6 +739,8 @@ mod tests {
             "CACHE HIERARCHY",
             "L1 -> L2 I-Cache",
             "L1 -> L2 D-Cache",
+            "L1D Hit Rate: 96.0%",
+            "L1I Hit Rate: 91.0%",
             "D-Cache -> L3 Hit",
             "D-Cache -> DRAM",
             "L2 HWPF -> L3",

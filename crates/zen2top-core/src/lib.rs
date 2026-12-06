@@ -48,7 +48,7 @@ pub struct PresetSummary {
     pub mux_groups: u8,
 }
 
-/// Returns the six canonical quick presets and their actual bin-packing metadata.
+/// Returns the canonical quick presets and their actual bin-packing metadata.
 pub fn canonical_presets() -> Vec<PresetSummary> {
     canonical_presets_for_family(None)
 }
@@ -78,13 +78,14 @@ mod tests {
     #[test]
     fn canonical_presets_match_spec_slugs_and_slot_counts() {
         let presets = canonical_presets();
-        assert_eq!(presets.len(), 6);
+        assert_eq!(presets.len(), 7);
         let slugs: Vec<&str> = presets.iter().map(|p| p.slug.as_str()).collect();
         assert_eq!(
             slugs,
             vec![
                 "full",
                 "kitchen-sink",
+                "kitchen-sink-l1i",
                 "balanced",
                 "tlb-only",
                 "mem-ccx-lab",
@@ -94,7 +95,7 @@ mod tests {
         for (preset, (slots, groups)) in
             presets
                 .iter()
-                .zip([(18, 3), (24, 4), (12, 2), (6, 1), (6, 1), (6, 1)])
+                .zip([(19, 4), (25, 5), (27, 5), (14, 3), (6, 1), (6, 1), (6, 1)])
         {
             assert_eq!(preset.core_pmc_slots, slots);
             assert_eq!(preset.mux_groups, groups);
@@ -119,7 +120,12 @@ mod tests {
         let kitchen_sink = zen2.iter().find(|p| p.slug == "kitchen-sink").unwrap();
         assert_eq!(
             (kitchen_sink.core_pmc_slots, kitchen_sink.mux_groups),
-            (23, 4)
+            (24, 4)
+        );
+        let kitchen_sink_l1i = zen2.iter().find(|p| p.slug == "kitchen-sink-l1i").unwrap();
+        assert_eq!(
+            (kitchen_sink_l1i.core_pmc_slots, kitchen_sink_l1i.mux_groups),
+            (26, 5)
         );
     }
 
