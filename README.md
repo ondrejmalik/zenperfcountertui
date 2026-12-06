@@ -153,9 +153,9 @@ zen2top --preset mem-ccx-lab --interval-ms 125
 zen2top --headless --no-pmu --interval-ms 125 --duration 15
 ```
 
-Kitchen Sink is the default for new configurations. Supported sampling intervals are 125, 150, 200, 250, 256, 300, 400, 500, 750 and 1000 ms (1-8 Hz). The default rate follows the selected preset's actual core counter group count, and selecting a preset in the TUI resets the rate to its recommendation. The picker hides incompatible PMU rates and choices faster than the tested recommendation; OS-only mode offers all rates. Explicit CLI intervals override the recommendation, but must be available for the selected counter plan. The legacy `--interval 1` is equivalent to `--interval-ms 1000` and cannot be combined with it.
+Kitchen Sink is the default for new configurations. Supported sampling intervals are 125, 150, 192, 200, 240, 250, 256, 300, 400, 500, 750 and 1000 ms (1-8 Hz). The default rate follows the selected preset's actual core counter group count (125 ms for 0-Mux, 150 ms for 2-Mux, 192 ms for 3-Mux Full, 256 ms for 4-Mux Kitchen Sink), and selecting a preset in the TUI resets the rate to its recommendation. The picker hides incompatible PMU rates and choices faster than the tested recommendation; OS-only mode offers all rates. Explicit CLI intervals override the recommendation, but must be available for the selected counter plan. The legacy `--interval 1` is equivalent to `--interval-ms 1000` and cannot be combined with it.
 
-Requested sampling frequency is not a guaranteed delivery rate. Hardware data arrives in batches; counter multiplexing and driver overhead can make very short windows unreliable. Incompatible PMU requests fail explicitly. OS-only sampling avoids hardware multiplexing.
+Requested sampling frequency is not a guaranteed delivery rate. Interactive TUI and `--rtss` modes stream live per-interval rows continuously via `AMDuProfPcm top` without per-second process restarts; bounded `--headless --duration` captures collect a single contiguous time-series run. Counter multiplexing and driver timer quantization can shift individual row durations slightly, so rates are computed from each sample's measured elapsed interval. Incompatible PMU requests fail explicitly. OS-only sampling avoids hardware multiplexing.
 
 ## RTSS OverlayEditor data sources (Windows)
 

@@ -63,7 +63,7 @@ struct Cli {
     /// Sampling interval in seconds (1); use --interval-ms for faster rates.
     #[arg(long, value_parser = parse_interval)]
     interval: Option<u64>,
-    /// Sampling interval in milliseconds (125, 150, 200, 250, 256, 300, 400, 500, 750, or 1000).
+    /// Sampling interval in milliseconds (125, 150, 192, 200, 240, 250, 256, 300, 400, 500, 750, or 1000).
     /// Default: recommended interval for the selected preset. PMU multiplexing restricts available rates.
     #[arg(long, conflicts_with = "interval", value_parser = parse_interval_ms)]
     interval_ms: Option<u64>,

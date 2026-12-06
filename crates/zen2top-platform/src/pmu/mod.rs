@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Practical sampling periods offered by the CLI and interactive settings.
-pub const SAMPLING_INTERVALS_MS: &[u64] = &[125, 150, 200, 250, 256, 300, 400, 500, 750, 1000];
+pub const SAMPLING_INTERVALS_MS: &[u64] =
+    &[125, 150, 192, 200, 240, 250, 256, 300, 400, 500, 750, 1000];
 
 /// Backend periods, including historical options retained for existing API callers and fixtures.
 pub(crate) const SUPPORTED_SAMPLING_INTERVALS_MS: &[u64] = &[
-    10, 16, 20, 25, 30, 40, 50, 60, 80, 100, 120, 125, 150, 200, 240, 250, 256, 300, 400, 500, 750,
-    1000, 2000, 5000,
+    10, 16, 20, 25, 30, 40, 50, 60, 80, 100, 120, 125, 150, 192, 200, 240, 250, 256, 300, 400, 500,
+    750, 1000, 2000, 5000,
 ];
 
 /// Whether the backend accepts this interval for the actual number of core event groups.
@@ -25,11 +26,12 @@ pub fn sampling_interval_compatible(ms: u64, core_groups: u8) -> bool {
 }
 
 /// Default sampling period for a selected plan, using its actual core event group count.
-/// Tested on Ryzen 5 3600X with uProf 6.0; conservative for three groups.
+/// Tested on Ryzen 5 3600X with uProf 6.0 using drift-free mux slices (16 ms / 5 ms).
 pub fn recommended_sampling_interval_ms(core_groups: u8) -> u64 {
     match core_groups {
         1 => 125,
         2 => 150,
+        3 => 192,
         4 => 256,
         _ => 500,
     }
@@ -51,13 +53,16 @@ mod sampling_tests {
     fn practical_choices_respect_whole_core_group_rotations() {
         assert_eq!(
             SAMPLING_INTERVALS_MS,
-            &[125, 150, 200, 250, 256, 300, 400, 500, 750, 1000]
+            &[125, 150, 192, 200, 240, 250, 256, 300, 400, 500, 750, 1000]
         );
         for (groups, expected) in [
             (1, SAMPLING_INTERVALS_MS),
-            (2, &[150, 200, 250, 256, 300, 400, 500, 750, 1000][..]),
-            (3, &[150, 300, 500, 750, 1000][..]),
-            (4, &[200, 256, 300, 400, 500, 750, 1000][..]),
+            (
+                2,
+                &[150, 192, 200, 240, 250, 256, 300, 400, 500, 750, 1000][..],
+            ),
+            (3, &[150, 192, 240, 300, 500, 750, 1000][..]),
+            (4, &[192, 200, 240, 256, 300, 400, 500, 750, 1000][..]),
         ] {
             let compatible: Vec<_> = SAMPLING_INTERVALS_MS
                 .iter()

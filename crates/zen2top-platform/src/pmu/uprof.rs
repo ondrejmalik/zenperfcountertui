@@ -1,4 +1,5 @@
-//! Direct AMD uProf PCM collection using bounded, completed time-series reports.
+//! Direct AMD uProf PCM collection using continuous live `top` streaming and
+//! bounded, completed time-series `collect` reports.
 
 use super::{PmuBackend, PmuSample, SUPPORTED_SAMPLING_INTERVALS_MS};
 use crate::core::{
@@ -26,6 +27,8 @@ const LOG_LIMIT: u64 = 64 * 1024;
 const POLL_DELAY: Duration = Duration::from_millis(10);
 const REPORT_GRACE: Duration = Duration::from_secs(10);
 const STOP_GRACE: Duration = Duration::from_secs(2);
+const TOP_ROTATE_BYTES: u64 = 32 * 1024 * 1024;
+const TOP_LINE_LIMIT: usize = 512 * 1024;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 /// A busy diagnostic, with the original live discovery evidence retained.
@@ -69,11 +72,12 @@ impl fmt::Display for UprofContentionError {
 #[cfg(windows)]
 impl std::error::Error for UprofContentionError {}
 
-/// Live PCM backend. The installed uProf 6.0 collector produces per-CPU
-/// time-series CSV reports on completion; no live-flush behavior is assumed.
-/// Each bounded child run emits all valid contiguous full intervals into an
-/// internal queue so callers can poll non-blockingly and run Win32 OS sampling
-/// concurrently with hardware PMU collection.
+/// Live PCM backend. Supports two collection modes on uProf 6.0:
+/// - Bounded `collect` runs (default, used for `--headless --duration <sec>` and
+///   existing fixtures) that emit all valid contiguous full intervals on exit.
+/// - Continuous live `top` streaming (`.with_live_streaming()`, used by the TUI
+///   and `--rtss`) that tails `report-top.csv` row-by-row with zero per-second
+///   process restarts and releases hardware PMCs cleanly on stop.
 pub struct UprofBackend {
     executable: PathBuf,
     config: CollectorConfig,
@@ -81,6 +85,7 @@ pub struct UprofBackend {
     interval_sec: u64,
     log_interval_ms: u64,
     requested_duration_sec: Option<u64>,
+    live_streaming: bool,
     completed_bounded: bool,
     active: bool,
     run: Option<OwnedRun>,
@@ -128,6 +133,7 @@ impl UprofBackend {
             interval_sec,
             log_interval_ms: interval_sec * 1000,
             requested_duration_sec: None,
+            live_streaming: false,
             completed_bounded: false,
             active: false,
             run: None,
@@ -155,6 +161,18 @@ impl UprofBackend {
     /// so all requested intervals are collected contiguously in one `AMDuProfPcm` run.
     pub fn with_capture_duration(mut self, duration_sec: u64) -> Self {
         self.requested_duration_sec = (duration_sec > 0).then_some(duration_sec);
+        if self.requested_duration_sec.is_some() {
+            self.live_streaming = false;
+        }
+        self
+    }
+
+    /// Enables continuous live `AMDuProfPcm top` streaming for interactive TUI / RTSS
+    /// sessions, avoiding per-second collector restarts and multi-tick metric stalls.
+    pub fn with_live_streaming(mut self) -> Self {
+        if self.requested_duration_sec.is_none() {
+            self.live_streaming = true;
+        }
         self
     }
 
@@ -205,7 +223,6 @@ impl UprofBackend {
 
     fn launch(&mut self) -> Result<()> {
         ensure!(self.run.is_none(), "previous PCM child still owned");
-        let run_duration = self.effective_run_duration();
         let dir = RunDirectory::create()?;
         fs::write(dir.0.join("core.ini"), &self.config.core).context("write PCM core config")?;
         fs::write(dir.0.join("l3.ini"), &self.config.l3).context("write PCM L3 config")?;
@@ -215,6 +232,28 @@ impl UprofBackend {
         } else {
             self.executable.clone()
         };
+        if self.live_streaming && self.requested_duration_sec.is_none() {
+            #[cfg(windows)]
+            let sentinel = Some(SentinelProcess::spawn()?);
+            #[cfg(not(windows))]
+            let sentinel = None;
+            let sentinel_pid = sentinel.as_ref().map(SentinelProcess::id);
+            let mut command = Command::new(executable);
+            command.args(top_cli_args_with_ms(
+                self.log_interval_ms,
+                self.config.core_groups,
+                sentinel_pid,
+            )?);
+            let live_state = LiveTopState::new(sentinel);
+            self.run = Some(OwnedRun::spawn_live_top(
+                command,
+                dir,
+                self.log_interval_ms,
+                live_state,
+            )?);
+            return Ok(());
+        }
+        let run_duration = self.effective_run_duration();
         let mut command = Command::new(executable);
         command.args(cli_args_with_ms(self.log_interval_ms, run_duration)?);
         if let Some(mux_ms) = preferred_mux_interval(self.log_interval_ms, self.config.core_groups)?
@@ -235,6 +274,9 @@ impl UprofBackend {
         }
         if self.run.is_none() {
             self.launch()?;
+        }
+        if self.run.as_ref().is_some_and(|run| run.live_top.is_some()) {
+            return self.try_collect_live_top();
         }
         let run = self.run.as_mut().context("missing PCM child")?;
         let Some(status) = run.try_wait_until_deadline()? else {
@@ -311,6 +353,76 @@ impl UprofBackend {
             self.completed_bounded = true;
         }
         self.stop_completed_run()?;
+        Ok(self.pending.pop_front())
+    }
+
+    fn try_collect_live_top(&mut self) -> Result<Option<PmuSample>> {
+        let mut rotated = false;
+        let exited_status = {
+            let run = self.run.as_mut().context("missing PCM child")?;
+            let top = run.live_top.as_mut().context("missing PCM live state")?;
+            if top.report_path.is_none() {
+                top.report_path = find_top_report_csv(&run.dir.0)?;
+            }
+            let status = run.child.try_wait().context("check PCM child status")?;
+            if status.is_some() {
+                run.exited = true;
+                if top.report_path.is_none() {
+                    top.report_path = find_top_report_csv(&run.dir.0)?;
+                }
+            }
+            let ctx = LiveTopContext {
+                options: &self.options,
+                config: &self.config,
+                interval_sec: self.interval_sec,
+                clock_origin: self.clock_origin,
+                epoch_ms: self.epoch_ms,
+            };
+            let drained = if let Some(path) = top.report_path.clone() {
+                drain_live_top_csv(&path, top, &ctx, &mut self.last_emitted_end_ms)?
+            } else {
+                Vec::new()
+            };
+            if !drained.is_empty() {
+                top.last_activity = Instant::now();
+                self.pending.extend(drained);
+            }
+            if status.is_none() {
+                let stall_timeout = REPORT_GRACE.max(Duration::from_millis(
+                    self.log_interval_ms.saturating_mul(4),
+                ));
+                ensure!(
+                    top.last_activity.elapsed() < stall_timeout,
+                    "AMDuProfPcm live stream timed out waiting for samples"
+                );
+                if top.file_offset >= TOP_ROTATE_BYTES {
+                    rotated = true;
+                }
+            }
+            status
+        };
+        if let Some(status) = exited_status {
+            let diagnostic = self
+                .run
+                .as_ref()
+                .context("missing PCM child")?
+                .diagnostic()?;
+            if !status.success() || busy_diagnostic(&diagnostic) || access_diagnostic(&diagnostic) {
+                return Err(collection_error(status, &diagnostic));
+            }
+            if self.pending.is_empty() {
+                bail!(
+                    "AMDuProfPcm live stream exited unexpectedly ({status}): {}",
+                    diagnostic.trim()
+                );
+            }
+            self.stop_completed_run()?;
+            return Ok(self.pending.pop_front());
+        }
+        if rotated {
+            self.stop_completed_run()?;
+            self.launch()?;
+        }
         Ok(self.pending.pop_front())
     }
 
@@ -438,15 +550,47 @@ fn cli_args_with_ms(interval_ms: u64, duration_sec: u64) -> Result<Vec<OsString>
     .into())
 }
 
+fn top_cli_args_with_ms(
+    interval_ms: u64,
+    core_groups: u64,
+    sentinel_pid: Option<u32>,
+) -> Result<Vec<OsString>> {
+    ensure!(
+        SUPPORTED_SAMPLING_INTERVALS_MS.contains(&interval_ms),
+        "unsupported PCM interval"
+    );
+    let mut args: Vec<OsString> = vec![
+        "top".into(),
+        "--config".into(),
+        "core=./core.ini,l3=./l3.ini".into(),
+        "-A".into(),
+        "core,ccx".into(),
+        "-I".into(),
+        interval_ms.to_string().into(),
+        "-O".into(),
+        ".".into(),
+    ];
+    if let Some(mux_ms) = preferred_mux_interval(interval_ms, core_groups)? {
+        args.push("-t".into());
+        args.push(mux_ms.to_string().into());
+    }
+    if let Some(pid) = sentinel_pid {
+        args.push("--cli-launch-pid".into());
+        args.push(pid.to_string().into());
+    }
+    Ok(args)
+}
+
 /// Fast logging periods must contain whole rotations of all configured core
 /// event sets. Preserve the existing collector defaults at 500 ms and slower.
 pub(super) fn preferred_mux_interval(interval_ms: u64, core_groups: u64) -> Result<Option<u64>> {
     if interval_ms >= 500 {
         return Ok(None);
     }
-    // Choose the slowest suitable tested rotation slice to limit driver reads.
-    // A mux interval must divide the requested logging period in full cycles.
-    [16, 10, 5, 2]
+    // Prefer 16 ms (matches Windows's 15.625 ms tick) and 5 ms (triggers high-res
+    // driver timing with <0.5% drift). Avoid 10 ms on Windows because 15.625 ms
+    // timer quantization stretches 10 ms slices by ~10-15%.
+    [16, 5, 2]
         .into_iter()
         .find(|&mux_ms| core_groups > 0 && interval_ms % (core_groups * mux_ms) == 0)
         .map(Some)
@@ -638,6 +782,350 @@ impl Drop for RunDirectory {
     }
 }
 
+#[cfg(windows)]
+struct SentinelProcess {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+}
+
+#[cfg(windows)]
+impl SentinelProcess {
+    fn spawn() -> Result<Self> {
+        use std::os::windows::process::CommandExt;
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let sort_exe = system_root.join("System32").join("sort.exe");
+        let mut command = Command::new(&sort_exe);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("spawn PCM lifecycle sentinel {}", sort_exe.display()))?;
+        let stdin = child.stdin.take();
+        Ok(Self { child, stdin })
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn stop(&mut self) {
+        // Closing stdin sends immediate EOF so sort.exe exits (~1 ms) and
+        // signals `AMDuProfPcm top --cli-launch-pid` to release hardware PMCs.
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => thread::sleep(POLL_DELAY),
+                _ => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SentinelProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(not(windows))]
+struct SentinelProcess;
+
+#[cfg(not(windows))]
+impl SentinelProcess {
+    fn id(&self) -> u32 {
+        0
+    }
+
+    fn stop(&mut self) {}
+}
+
+struct TopHeaderMapping {
+    expected_columns: usize,
+    core_counters: Vec<String>,
+    core_rows: Vec<(usize, Vec<usize>)>,
+    l3_counters: Vec<String>,
+    l3_rows: Vec<(usize, Vec<usize>)>,
+}
+
+impl TopHeaderMapping {
+    fn parse(
+        header_line: &str,
+        options: &CsvSampleOptions,
+        config: &CollectorConfig,
+    ) -> Result<Self> {
+        let cols: Vec<&str> = header_line.split(',').map(str::trim).collect();
+        ensure!(
+            cols.first().copied() == Some("Relative Time(ms)") && cols.len() > 1,
+            "invalid PCM top CSV header"
+        );
+        let mut core_map: BTreeMap<usize, BTreeMap<String, usize>> = BTreeMap::new();
+        let mut l3_map: BTreeMap<usize, BTreeMap<String, usize>> = BTreeMap::new();
+        for (idx, col) in cols.iter().enumerate().skip(1) {
+            let mut parts = col.split_whitespace();
+            let (Some(domain), Some(device), Some(counter), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if domain == "core" {
+                if let Some(id_str) = device.strip_prefix("core_") {
+                    let cpu_id: usize = id_str
+                        .parse()
+                        .with_context(|| format!("invalid PCM top CPU column: {col}"))?;
+                    ensure!(
+                        core_map
+                            .entry(cpu_id)
+                            .or_default()
+                            .insert(counter.to_owned(), idx)
+                            .is_none(),
+                        "duplicate PCM top core counter column: {col}"
+                    );
+                }
+            } else if domain == "l3" {
+                if let Some(id_str) = device.strip_prefix("ccx_") {
+                    let ccx_id: usize = id_str
+                        .parse()
+                        .with_context(|| format!("invalid PCM top CCX column: {col}"))?;
+                    ensure!(
+                        l3_map
+                            .entry(ccx_id)
+                            .or_default()
+                            .insert(counter.to_owned(), idx)
+                            .is_none(),
+                        "duplicate PCM top L3 counter column: {col}"
+                    );
+                }
+            }
+        }
+        let expected_cpus: BTreeSet<usize> = options.topology.cpu_ids().collect();
+        let expected_ccxs: BTreeSet<usize> = expected_cpus
+            .iter()
+            .filter_map(|&cpu| options.topology.ccx_for_cpu(cpu))
+            .collect();
+        ensure!(
+            core_map.keys().copied().eq(expected_cpus),
+            "PCM top report missing logical CPU coverage"
+        );
+        ensure!(
+            l3_map.keys().copied().eq(expected_ccxs),
+            "PCM top report missing CCX coverage"
+        );
+        let core_counters: Vec<String> = config.core_counters.iter().cloned().collect();
+        let mut core_rows = Vec::with_capacity(core_map.len());
+        for (cpu_id, counters) in core_map {
+            let actual: BTreeSet<&str> = counters.keys().map(String::as_str).collect();
+            let expected: BTreeSet<&str> =
+                config.core_counters.iter().map(String::as_str).collect();
+            ensure!(
+                actual == expected,
+                "PCM top core counter coverage differs for CPU {cpu_id} (missing: {:?}; extra: {:?})",
+                expected.difference(&actual).collect::<Vec<_>>(),
+                actual.difference(&expected).collect::<Vec<_>>()
+            );
+            let indices = core_counters.iter().map(|name| counters[name]).collect();
+            core_rows.push((cpu_id, indices));
+        }
+        let l3_counters: Vec<String> = config.l3_counters.iter().cloned().collect();
+        let mut l3_rows = Vec::with_capacity(l3_map.len());
+        for (ccx_id, counters) in l3_map {
+            let actual: BTreeSet<&str> = counters.keys().map(String::as_str).collect();
+            let expected: BTreeSet<&str> = config.l3_counters.iter().map(String::as_str).collect();
+            ensure!(
+                actual == expected,
+                "PCM top L3 counter coverage differs for CCX {ccx_id} (missing: {:?}; extra: {:?})",
+                expected.difference(&actual).collect::<Vec<_>>(),
+                actual.difference(&expected).collect::<Vec<_>>()
+            );
+            let indices = l3_counters.iter().map(|name| counters[name]).collect();
+            l3_rows.push((ccx_id, indices));
+        }
+        Ok(Self {
+            expected_columns: cols.len(),
+            core_counters,
+            core_rows,
+            l3_counters,
+            l3_rows,
+        })
+    }
+
+    fn format_row(&self, line: &str) -> Result<(u64, String, String)> {
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        ensure!(
+            cols.len() == self.expected_columns,
+            "PCM top row width {} differs from header width {}",
+            cols.len(),
+            self.expected_columns
+        );
+        let rel_ms: u64 = cols[0]
+            .parse()
+            .with_context(|| format!("invalid PCM top relative timestamp: {}", cols[0]))?;
+        let mut core_csv = format!("cpu,{}\n", self.core_counters.join(","));
+        for (cpu_id, indices) in &self.core_rows {
+            let _ = write!(core_csv, "{cpu_id}");
+            for &idx in indices {
+                core_csv.push(',');
+                core_csv.push_str(cols[idx]);
+            }
+            core_csv.push('\n');
+        }
+        let mut l3_csv = format!("ccx,{}\n", self.l3_counters.join(","));
+        for (ccx_id, indices) in &self.l3_rows {
+            let _ = write!(l3_csv, "{ccx_id}");
+            for &idx in indices {
+                l3_csv.push(',');
+                l3_csv.push_str(cols[idx]);
+            }
+            l3_csv.push('\n');
+        }
+        Ok((rel_ms, core_csv, l3_csv))
+    }
+}
+
+struct LiveTopState {
+    sentinel: Option<SentinelProcess>,
+    report_path: Option<PathBuf>,
+    file_offset: u64,
+    line_buf: Vec<u8>,
+    header: Option<TopHeaderMapping>,
+    last_rel_ms: Option<u64>,
+    last_activity: Instant,
+}
+
+impl LiveTopState {
+    fn new(sentinel: Option<SentinelProcess>) -> Self {
+        Self {
+            sentinel,
+            report_path: None,
+            file_offset: 0,
+            line_buf: Vec::new(),
+            header: None,
+            last_rel_ms: None,
+            last_activity: Instant::now(),
+        }
+    }
+}
+
+fn find_top_report_csv(directory: &Path) -> Result<Option<PathBuf>> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("AMDuProfPcm-Top_")
+        {
+            let candidate = entry.path().join("report-top.csv");
+            if candidate.is_file() {
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    Ok(None)
+}
+
+struct LiveTopContext<'a> {
+    options: &'a CsvSampleOptions,
+    config: &'a CollectorConfig,
+    interval_sec: u64,
+    clock_origin: Instant,
+    epoch_ms: u64,
+}
+
+fn drain_live_top_csv(
+    path: &Path,
+    top: &mut LiveTopState,
+    ctx: &LiveTopContext<'_>,
+    last_emitted_end_ms: &mut Option<u64>,
+) -> Result<Vec<PmuSample>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+    };
+    file.seek(SeekFrom::Start(top.file_offset))?;
+    let mut chunk = Vec::new();
+    file.take(REPORT_LIMIT).read_to_end(&mut chunk)?;
+    if chunk.is_empty() {
+        return Ok(Vec::new());
+    }
+    top.file_offset = top
+        .file_offset
+        .checked_add(chunk.len() as u64)
+        .context("PCM live report offset overflow")?;
+    top.line_buf.extend_from_slice(&chunk);
+    ensure!(
+        top.line_buf.len() <= TOP_LINE_LIMIT * 4,
+        "PCM live report line buffer exceeded limit"
+    );
+
+    let mut samples = Vec::new();
+    let now_elapsed = u64::try_from(Instant::now().duration_since(ctx.clock_origin).as_millis())
+        .context("PCM clock exceeds u64 milliseconds")?;
+    let now_epoch_ms = ctx
+        .epoch_ms
+        .checked_add(now_elapsed)
+        .context("PCM clock overflow")?;
+
+    while let Some(pos) = top.line_buf.iter().position(|&b| b == b'\n') {
+        let raw_line: Vec<u8> = top.line_buf.drain(..=pos).collect();
+        let line = std::str::from_utf8(&raw_line)
+            .context("invalid UTF-8 in PCM top CSV")?
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if top.header.is_none() {
+            if !line.starts_with("Relative Time(ms),") {
+                continue;
+            }
+            top.header = Some(TopHeaderMapping::parse(line, ctx.options, ctx.config)?);
+            continue;
+        }
+        let header = top.header.as_ref().expect("header parsed");
+        let (rel_ms, core_csv, l3_csv) = header.format_row(line)?;
+        let Some(prev_ms) = top.last_rel_ms else {
+            // Row 0 establishes the time origin; its window duration is unknown.
+            top.last_rel_ms = Some(rel_ms);
+            continue;
+        };
+        if rel_ms == prev_ms {
+            continue;
+        }
+        let dt_ms = rel_ms
+            .checked_sub(prev_ms)
+            .context("PCM live timestamps run backwards")?;
+        top.last_rel_ms = Some(rel_ms);
+
+        let mut sample_opts = ctx.options.clone();
+        sample_opts.interval_sec = dt_ms as f64 / 1000.0;
+        let parsed =
+            parse_report_core_csv(&core_csv, &sample_opts).context("validate PCM live core CSV")?;
+        parse_report_l3_csv(&l3_csv, parsed.total.eff_ghz).context("validate PCM live L3 CSV")?;
+
+        let min_end_ms = last_emitted_end_ms.map_or(dt_ms, |prev| prev.saturating_add(dt_ms));
+        let timestamp_ms = now_epoch_ms.max(min_end_ms);
+        *last_emitted_end_ms = Some(timestamp_ms);
+        samples.push(PmuSample {
+            timestamp_ms,
+            raw_csv_core: Some(core_csv),
+            raw_csv_l3: Some(l3_csv),
+            interval_sec: ctx.interval_sec,
+            interval_ms: Some(dt_ms),
+        });
+    }
+    Ok(samples)
+}
+
 struct OwnedRun {
     child: Child,
     dir: RunDirectory,
@@ -645,6 +1133,8 @@ struct OwnedRun {
     started: Instant,
     deadline: Instant,
     exited: bool,
+    live_top: Option<LiveTopState>,
+    stop_grace: Duration,
 }
 
 impl OwnedRun {
@@ -674,6 +1164,43 @@ impl OwnedRun {
             started,
             deadline,
             exited: false,
+            live_top: None,
+            stop_grace: STOP_GRACE,
+        })
+    }
+
+    fn spawn_live_top(
+        mut command: Command,
+        dir: RunDirectory,
+        interval_ms: u64,
+        live_top: LiveTopState,
+    ) -> Result<Self> {
+        let log = File::create(dir.0.join("collector.log")).context("create PCM diagnostic log")?;
+        command
+            .current_dir(&dir.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(
+                log.try_clone().context("clone PCM log handle")?,
+            ))
+            .stderr(Stdio::from(log));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let started = Instant::now();
+        let child = command
+            .spawn()
+            .map_err(|error| spawn_error(Path::new(command.get_program()), error))?;
+        Ok(Self {
+            child,
+            dir,
+            duration_sec: 0,
+            started,
+            deadline: started + REPORT_GRACE,
+            exited: false,
+            live_top: Some(live_top),
+            stop_grace: Duration::from_millis(interval_ms.saturating_mul(2).max(2000)),
         })
     }
 
@@ -690,6 +1217,26 @@ impl OwnedRun {
     }
 
     fn terminate(&mut self) -> Result<()> {
+        if let Some(top) = self.live_top.as_mut() {
+            if let Some(mut sentinel) = top.sentinel.take() {
+                sentinel.stop();
+                if !self.exited {
+                    let graceful_deadline = Instant::now() + self.stop_grace;
+                    while Instant::now() < graceful_deadline {
+                        if self
+                            .child
+                            .try_wait()
+                            .context("wait for graceful PCM top exit")?
+                            .is_some()
+                        {
+                            self.exited = true;
+                            return Ok(());
+                        }
+                        thread::sleep(POLL_DELAY);
+                    }
+                }
+            }
+        }
         if self.exited {
             return Ok(());
         }
@@ -1374,11 +1921,15 @@ mod tests {
         assert!(backend(PathBuf::from("fixture"), 1)
             .with_live_interval_ms(11)
             .is_err());
-        assert_eq!(preferred_mux_interval(10, 1).unwrap(), Some(10));
+        assert_eq!(preferred_mux_interval(10, 1).unwrap(), Some(5));
         assert_eq!(preferred_mux_interval(16, 1).unwrap(), Some(16));
         assert_eq!(preferred_mux_interval(20, 4).unwrap(), Some(5));
+        assert_eq!(preferred_mux_interval(150, 3).unwrap(), Some(5));
+        assert_eq!(preferred_mux_interval(192, 3).unwrap(), Some(16));
+        assert_eq!(preferred_mux_interval(240, 3).unwrap(), Some(16));
+        assert_eq!(preferred_mux_interval(300, 3).unwrap(), Some(5));
         assert_eq!(preferred_mux_interval(256, 4).unwrap(), Some(16));
-        for ms in [30, 60, 120, 240] {
+        for ms in [30, 60, 120, 192, 240] {
             let mux = preferred_mux_interval(ms, 3).unwrap().unwrap();
             assert_eq!(ms % (3 * mux), 0);
         }
@@ -1497,6 +2048,7 @@ mod tests {
         let timestamps: Vec<_> = (0..=100).map(|row| row * 10).collect();
         let fixture = write_fixture(&dir.0, 1, 10, &timestamps);
         let session_path = fixture.join("session.ses");
+        let mux = preferred_mux_interval(10, 1).unwrap().unwrap();
         let session = |actual_ms| {
             serde_json::json!({
                 "profile": {
@@ -1506,7 +2058,7 @@ mod tests {
                 },
                 "predefined_values": {
                     "event_sets_per_pmu": {"core": 1, "l3": 1},
-                    "mux_intervals_per_pmu": {"core": 10, "l3": 10}
+                    "mux_intervals_per_pmu": {"core": mux, "l3": mux}
                 }
             })
             .to_string()
@@ -2019,5 +2571,207 @@ mod tests {
         assert!(!cfg.core.contains("0x430443"));
         assert!(!cfg.core_counters.contains("dc_cross_ccx"));
         assert!(cfg.core_counters.contains("locks_serial"));
+    }
+
+    #[test]
+    fn top_cli_args_use_live_core_ccx_aggregation_and_lifecycle_pid() {
+        let args = top_cli_args_with_ms(192, 3, Some(4242)).unwrap();
+        let expected: Vec<OsString> = [
+            "top",
+            "--config",
+            "core=./core.ini,l3=./l3.ini",
+            "-A",
+            "core,ccx",
+            "-I",
+            "192",
+            "-O",
+            ".",
+            "-t",
+            "16",
+            "--cli-launch-pid",
+            "4242",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+        let slow = top_cli_args_with_ms(500, 3, None).unwrap();
+        assert!(!slow.contains(&OsString::from("-t")));
+        assert!(!slow.contains(&OsString::from("--cli-launch-pid")));
+    }
+
+    #[test]
+    fn live_top_tailing_parses_incremental_rows_and_tracks_exact_elapsed_ms() {
+        let dir = RunDirectory::create().unwrap();
+        let top_dir = dir.0.join("AMDuProfPcm-Top_fixture");
+        fs::create_dir(&top_dir).unwrap();
+        let csv_path = top_dir.join("report-top.csv");
+
+        // Include core per-CCX aggregate columns (ignored) alongside per-CPU and L3 CCX columns.
+        let header = "Relative Time(ms),\
+            core ccx_7 inst,\
+            core core_0 inst,core core_0 aperf,core core_0 mperf,core core_0 branches,core core_0 branch_miss,\
+            core core_1 inst,core core_1 aperf,core core_1 mperf,core core_1 branches,core core_1 branch_miss,\
+            core core_3 inst,core core_3 aperf,core core_3 mperf,core core_3 branches,core core_3 branch_miss,\
+            l3 ccx_7 l3_access,l3 ccx_7 l3_miss,l3 ccx_7 l3_lat,l3 ccx_7 l3_mtype,\
+            l3 ccx_9 l3_access,l3 ccx_9 l3_miss,l3 ccx_9 l3_lat,l3 ccx_9 l3_mtype\n";
+        let row0 = "0,999,100.000,200.000,300.000,400.000,1.000,101.000,201.000,301.000,401.000,2.000,102.000,202.000,302.000,402.000,3.000,50.000,2.000,300.000,10.000,60.000,3.000,320.000,10.000\n";
+        let row1 = "224,999,110.000,210.000,310.000,410.000,4.000,111.000,211.000,311.000,411.000,5.000,112.000,212.000,312.000,412.000,6.000,70.000,4.000,350.000,10.000,80.000,5.000,360.000,10.000\n";
+        let row2_part1 = "450,999,120.000,220.000,320.000,420.000,7.000,";
+        let row2_part2 = "121.000,221.000,321.000,421.000,8.000,122.000,222.000,322.000,422.000,9.000,90.000,6.000,400.000,10.000,100.000,7.000,410.000,10.000\n";
+        let dup_flush = "450,999,120.000,220.000,320.000,420.000,7.000,121.000,221.000,321.000,421.000,8.000,122.000,222.000,322.000,422.000,9.000,90.000,6.000,400.000,10.000,100.000,7.000,410.000,10.000\n";
+
+        fs::write(&csv_path, format!("{header}{row0}")).unwrap();
+        assert_eq!(find_top_report_csv(&dir.0).unwrap(), Some(csv_path.clone()));
+
+        let opts = options(1);
+        let cfg = fixture_config();
+        let mut state = LiveTopState::new(None);
+        let ctx = LiveTopContext {
+            options: &opts,
+            config: &cfg,
+            interval_sec: 1,
+            clock_origin: Instant::now(),
+            epoch_ms: 10_000,
+        };
+        let mut last_end = None;
+
+        // Row 0 establishes time origin and is never emitted as a full interval.
+        let first = drain_live_top_csv(&csv_path, &mut state, &ctx, &mut last_end).unwrap();
+        assert!(first.is_empty());
+        assert_eq!(state.last_rel_ms, Some(0));
+
+        // Append row 1 + incomplete partial row 2; only row 1 should emit.
+        let mut file = fs::OpenOptions::new().append(true).open(&csv_path).unwrap();
+        std::io::Write::write_all(&mut file, format!("{row1}{row2_part1}").as_bytes()).unwrap();
+        drop(file);
+
+        let second = drain_live_top_csv(&csv_path, &mut state, &ctx, &mut last_end).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].interval_ms, Some(224));
+        let parsed_core =
+            parse_report_core_csv(second[0].raw_csv_core.as_deref().unwrap(), &opts).unwrap();
+        assert_eq!(parsed_core.total.counters.inst, 110.0 + 111.0 + 112.0);
+        let parsed_l3 = parse_report_l3_csv(
+            second[0].raw_csv_l3.as_deref().unwrap(),
+            parsed_core.total.eff_ghz,
+        )
+        .unwrap();
+        assert_eq!(parsed_l3.total.l3_access, 150.0);
+
+        // Complete row 2 and append a duplicate zero-delta flush row; only row 2 emits.
+        let mut file = fs::OpenOptions::new().append(true).open(&csv_path).unwrap();
+        std::io::Write::write_all(&mut file, format!("{row2_part2}{dup_flush}").as_bytes())
+            .unwrap();
+        drop(file);
+
+        let third = drain_live_top_csv(&csv_path, &mut state, &ctx, &mut last_end).unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].interval_ms, Some(226));
+        assert!(
+            third[0].timestamp_ms - 226 >= second[0].timestamp_ms,
+            "consecutive live samples must never overlap"
+        );
+    }
+
+    #[test]
+    fn live_top_header_rejects_missing_cpu_or_l3_coverage() {
+        let opts = options(1);
+        let cfg = fixture_config();
+        let incomplete = "Relative Time(ms),core core_0 inst,core core_0 aperf,core core_0 mperf,core core_0 branches,core core_0 branch_miss,l3 ccx_7 l3_access,l3 ccx_7 l3_miss,l3 ccx_7 l3_lat,l3 ccx_7 l3_mtype";
+        assert!(TopHeaderMapping::parse(incomplete, &opts, &cfg).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "live hardware observation; requires AMDuProfPcm and free PMCs"]
+    fn live_streaming_streams_continuously_without_multi_tick_stalls() {
+        use crate::live::{discover_topology, discover_uprof_pcm};
+        use crate::pmu::recommended_sampling_interval_ms;
+
+        let exe = discover_uprof_pcm().expect("AMDuProfPcm installed");
+        let topo = discover_topology();
+        let ccx = topo.ccx_topology.expect("CCX topology");
+
+        let cases: &[(&str, &[MetricPack])] = &[
+            ("1-mux", &[MetricPack::Branches]),
+            (
+                "3-mux",
+                &[
+                    MetricPack::DcDemand,
+                    MetricPack::DcHwpf,
+                    MetricPack::L1L2Ic,
+                    MetricPack::L2Hwpf,
+                    MetricPack::Branches,
+                    MetricPack::ItlbFull,
+                    MetricPack::DtlbFull,
+                    MetricPack::ExactRetiring,
+                ],
+            ),
+            (
+                "4-mux",
+                &[
+                    MetricPack::DcDemand,
+                    MetricPack::DcHwpf,
+                    MetricPack::L1L2Dc,
+                    MetricPack::L1L2Ic,
+                    MetricPack::L2Hwpf,
+                    MetricPack::Branches,
+                    MetricPack::ItlbFull,
+                    MetricPack::DtlbFull,
+                    MetricPack::CrossCcxLocks,
+                    MetricPack::OpCacheDecode,
+                    MetricPack::StlfSplits,
+                    MetricPack::ExactRetiring,
+                ],
+            ),
+        ];
+
+        for &(label, packs) in cases {
+            let plan = pack_core_pmcs_for_family(packs, topo.cpu_family).unwrap();
+            let interval_ms = recommended_sampling_interval_ms(plan.mux_groups);
+            let opts = CsvSampleOptions {
+                affinity_mask: None,
+                base_mhz: 3800.0,
+                interval_sec: interval_ms as f64 / 1000.0,
+                topology: ccx.clone(),
+            };
+            let mut backend =
+                UprofBackend::new(exe.clone(), &plan, opts, (interval_ms / 1000).max(1))
+                    .unwrap()
+                    .with_live_interval_ms(interval_ms)
+                    .unwrap()
+                    .with_live_streaming();
+            backend.start().unwrap();
+            let start = Instant::now();
+            let mut arrivals = Vec::new();
+            let mut dts = Vec::new();
+            while arrivals.len() < 10 && start.elapsed() < Duration::from_secs(6) {
+                if let Some(sample) = backend.poll_sample().unwrap() {
+                    arrivals.push(start.elapsed().as_millis());
+                    dts.push(sample.effective_interval_ms());
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            backend.stop().unwrap();
+            let wall_gaps: Vec<u128> = arrivals.windows(2).map(|w| w[1] - w[0]).collect();
+            let max_gap = wall_gaps.iter().copied().max().unwrap_or(0);
+            eprintln!(
+                "{label} (mux={} req={interval_ms}ms): samples={} max_gap={}ms dts={dts:?} wall_gaps={wall_gaps:?}",
+                plan.mux_groups,
+                arrivals.len(),
+                max_gap
+            );
+            assert!(
+                arrivals.len() >= 10,
+                "{label}: expected >= 10 continuous live samples, got {}",
+                arrivals.len()
+            );
+            assert!(
+                max_gap < 700,
+                "{label}: unexpected multi-tick stall gap of {max_gap} ms"
+            );
+        }
     }
 }

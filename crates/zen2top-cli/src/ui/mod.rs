@@ -90,8 +90,9 @@ use zen2top_platform::win32::threads::{
     ThreadIdentity, ThreadSampler,
 };
 
-const UI_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const WORKER_POLL_SLICE: Duration = Duration::from_millis(50);
+const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const WORKER_POLL_SLICE: Duration = Duration::from_millis(16);
+const MIN_LIVE_OS_DELTA: Duration = Duration::from_millis(20);
 const WORKER_CHANNEL_BOUND: usize = 32;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1119,7 +1120,8 @@ impl WorkerState {
         };
         let backend_result =
             UprofBackend::new(uprof_exe, &plan, options, (self.interval_ms / 1000).max(1))
-                .and_then(|backend| backend.with_live_interval_ms(self.interval_ms));
+                .and_then(|backend| backend.with_live_interval_ms(self.interval_ms))
+                .map(UprofBackend::with_live_streaming);
         match backend_result {
             Ok(backend) => {
                 let mut coordinator = PmuCoordinator::new(backend);
@@ -1373,7 +1375,7 @@ impl WorkerState {
         }
         let result = (|| -> anyhow::Result<BaselineSnapshot> {
             anyhow::ensure!(
-                !self.no_pmu && interval_ms == self.interval_ms,
+                !self.no_pmu && interval_ms > 0,
                 "PMU interval or plan changed"
             );
             let topology = self
@@ -1920,6 +1922,29 @@ fn smt_eligible(
     (!unknown && affinity.mask != 0).then_some(false)
 }
 
+/// Decides whether the telemetry worker should emit a snapshot on this poll cycle.
+/// When live hardware PMU streaming is active, emissions track real arriving PMU
+/// samples (preventing multi-tick `pmu_held` stalls where `#N` iterates while
+/// metrics stay frozen) while falling back to an OS heartbeat if no sample
+/// arrives within a bounded grace window.
+fn live_tick_due(
+    pmu_live: bool,
+    has_ready_pmu: bool,
+    elapsed: Duration,
+    target_interval: Duration,
+    sample_count: u64,
+) -> bool {
+    if pmu_live {
+        let stall_grace = target_interval
+            .saturating_mul(2)
+            .max(Duration::from_millis(750));
+        (has_ready_pmu && (sample_count == 0 || elapsed >= MIN_LIVE_OS_DELTA))
+            || elapsed >= stall_grace
+    } else {
+        elapsed >= target_interval
+    }
+}
+
 fn telemetry_worker_loop(
     cfg: WorkerConfig,
     cmd_rx: Receiver<WorkerCommand>,
@@ -1942,8 +1967,21 @@ fn telemetry_worker_loop(
         state.check_timed_baseline_timeout(Instant::now());
         // Handle pending UI commands without blocking the worker for long.
         let target_interval = Duration::from_millis(state.interval_ms);
+        let pmu_live = !state.no_pmu && state.pmc_polling && !state.pmc_locked;
+        let has_ready_pmu = !pending_pmu.is_empty() || state.recovery_sample.is_some();
         let poll_slice = if state.paused {
             WORKER_POLL_SLICE
+        } else if pmu_live {
+            if has_ready_pmu {
+                if state.sample_count == 0 {
+                    Duration::ZERO
+                } else {
+                    WORKER_POLL_SLICE
+                        .min(MIN_LIVE_OS_DELTA.saturating_sub(interval_started.elapsed()))
+                }
+            } else {
+                WORKER_POLL_SLICE
+            }
         } else {
             WORKER_POLL_SLICE.min(target_interval.saturating_sub(interval_started.elapsed()))
         };
@@ -2067,7 +2105,15 @@ fn telemetry_worker_loop(
             }
         }
 
-        if interval_started.elapsed() < target_interval {
+        let pmu_live = !state.no_pmu && state.pmc_polling && !state.pmc_locked;
+        let has_ready_pmu = !pending_pmu.is_empty() || state.recovery_sample.is_some();
+        if !live_tick_due(
+            pmu_live,
+            has_ready_pmu,
+            interval_started.elapsed(),
+            target_interval,
+            state.sample_count,
+        ) {
             continue;
         }
 
@@ -4289,5 +4335,81 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
             (stack.l2_ic_l3.cpi - (stack.l2_ic_l3.mpki / 1000.0 * 41.2)).abs() < 1e-9,
             "L2 I-Cache -> L3 CPI must strictly match lat.l3_hit"
         );
+    }
+
+    #[test]
+    fn live_pmu_pacing_tracks_arriving_samples_and_avoids_spurious_held_ticks() {
+        let target = Duration::from_millis(256);
+        // While live PMU is active, slight interval jitter (e.g. 320 ms vs 256 ms)
+        // waits for the real hardware row instead of emitting a frozen pmu_held tick.
+        assert!(!live_tick_due(
+            true,
+            false,
+            Duration::from_millis(256),
+            target,
+            4
+        ));
+        assert!(!live_tick_due(
+            true,
+            false,
+            Duration::from_millis(350),
+            target,
+            4
+        ));
+        // As soon as the PMU row arrives (with >= MIN_LIVE_OS_DELTA elapsed), emit immediately.
+        assert!(live_tick_due(
+            true,
+            true,
+            Duration::from_millis(20),
+            target,
+            4
+        ));
+        assert!(live_tick_due(true, true, Duration::ZERO, target, 0));
+        assert!(!live_tick_due(
+            true,
+            true,
+            Duration::from_millis(5),
+            target,
+            4
+        ));
+        // If PMU stalls past the grace window (max(2*target, 750ms)), OS heartbeat still fires.
+        assert!(live_tick_due(
+            true,
+            false,
+            Duration::from_millis(750),
+            target,
+            4
+        ));
+        // In OS-only / degraded mode, pacing follows the exact requested target interval.
+        assert!(!live_tick_due(
+            false,
+            false,
+            Duration::from_millis(255),
+            target,
+            4
+        ));
+        assert!(live_tick_due(
+            false,
+            false,
+            Duration::from_millis(256),
+            target,
+            4
+        ));
+    }
+
+    #[test]
+    fn baseline_window_accumulates_variable_live_top_elapsed_durations() {
+        let mut state = baseline_fixture_worker(1);
+        state.interval_ms = 240;
+        let mut s1 = baseline_fixture_sample(10_224, 1, true);
+        s1.interval_ms = Some(224);
+        let mut s2 = baseline_fixture_sample(10_558, 1, true);
+        s2.interval_ms = Some(334);
+        state.observe_baseline_sample(&s1, Some(3));
+        state.observe_baseline_sample(&s2, Some(3));
+        let snap = state.baseline_window.snapshot.as_ref().unwrap();
+        assert_eq!(snap.sample_count, 2);
+        assert!((snap.elapsed_sec - 0.558).abs() < 1e-9);
+        assert_eq!(snap.counters.inst, 600);
     }
 }
