@@ -83,7 +83,7 @@ mod tests {
         assert_eq!(
             slugs,
             vec![
-                "full",
+                "rtss",
                 "kitchen-sink",
                 "kitchen-sink-l1i",
                 "balanced",

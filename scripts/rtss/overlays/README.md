@@ -1,8 +1,10 @@
 # Example RTSS overlay layouts
 
 Load one of the `.ovl` files through OverlayEditor > Layouts > Load.
-Run `zen2top --rtss` and configure the Windows performance counter provider
-as described in [the RTSS setup guide](../README.md).
+Run `zen2top --rtss` (which defaults to the 4-mux `rtss` preset containing all
+overlay stall, decode, retiring, and L1/L2/L3 cache hit counters) and configure
+the Windows performance counter provider as described in
+[the RTSS setup guide](../README.md).
 
 - `zen2top_boxed_overlay.ovl`: compact edge panels.
 - `minimal_centered_overlay_side_by_side.ovl`: side-by-side metrics.

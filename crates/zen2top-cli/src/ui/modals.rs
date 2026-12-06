@@ -1389,7 +1389,7 @@ mod process_picker_tests {
     fn picker(entries: Vec<ProcessEntry>) -> App {
         let mut app = App::new(AppInit {
             config: Zen2Config::default(),
-            enabled_packs: PresetId::Full.packs().to_vec(),
+            enabled_packs: PresetId::Rtss.packs().to_vec(),
             no_pmu: false,
             interval_ms: 1000,
             target: TargetState::SystemWide,
@@ -2053,7 +2053,7 @@ mod help_eviction_tests {
     fn app() -> App {
         App::new(AppInit {
             config: Zen2Config::default(),
-            enabled_packs: PresetId::Full.packs().to_vec(),
+            enabled_packs: PresetId::Rtss.packs().to_vec(),
             no_pmu: false,
             interval_ms: 1000,
             target: TargetState::SystemWide,

@@ -154,7 +154,7 @@ def run_pgo_training(bin_path: Path) -> None:
             [str(bin_path), "--print-presets"],
             [str(bin_path), "--headless", "--no-pmu", "--preset", "balanced", "--duration", "1", "--json-report", str(tmp_path / "balanced.json")],
             [str(bin_path), "--headless", "--no-pmu", "--preset", "kitchen-sink", "--duration", "1", "--json-report", str(tmp_path / "ks.json")],
-            [str(bin_path), "--headless", "--no-pmu", "--preset", "full", "--duration", "1", "--json-report", str(tmp_path / "full.json")],
+            [str(bin_path), "--headless", "--no-pmu", "--preset", "rtss", "--duration", "1", "--json-report", str(tmp_path / "rtss.json")],
             [str(bin_path), "--help"],
             [str(bin_path), "--version"],
         ]

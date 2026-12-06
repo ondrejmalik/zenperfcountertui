@@ -309,6 +309,26 @@
               <counterAttribute name="displayAsReal" />
             </counterAttributes>
           </counter>
+          <counter id="62" uri="zen2top.PerfCounters.Singleton.PMU_L1D_hit_pct" symbol="ZEN2TOP_SINGLETON_PMU_L1D_hit_pct" name="PMU_L1D_hit_pct" nameID="348" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="350" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
+          <counter id="63" uri="zen2top.PerfCounters.Singleton.PMU_L1I_hit_pct" symbol="ZEN2TOP_SINGLETON_PMU_L1I_hit_pct" name="PMU_L1I_hit_pct" nameID="352" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="354" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
+          <counter id="64" uri="zen2top.PerfCounters.Singleton.PMU_L2D_hit_pct" symbol="ZEN2TOP_SINGLETON_PMU_L2D_hit_pct" name="PMU_L2D_hit_pct" nameID="356" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="358" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
+          <counter id="65" uri="zen2top.PerfCounters.Singleton.PMU_L2I_hit_pct" symbol="ZEN2TOP_SINGLETON_PMU_L2I_hit_pct" name="PMU_L2I_hit_pct" nameID="360" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="362" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
         </counterSet>
       </provider>
     </counters>

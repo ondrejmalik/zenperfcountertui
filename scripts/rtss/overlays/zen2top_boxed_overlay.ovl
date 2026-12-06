@@ -12,9 +12,9 @@ LockUserSettings=0
 EmbeddedImage=Overlay-BG.png
 PingAddr=
 [General]
-Sources=113
+Sources=123
 Tables=1
-Layers=43
+Layers=48
 [Source0]
 Name=Framerate
 Units=FPS
@@ -1043,7 +1043,7 @@ Name=Stalls | Panel
 Text=
 PositionSticky=5
 ExtentX=116
-ExtentY=104
+ExtentY=152
 ExtentOrigin=2
 MarginLeft=0
 MarginTop=0
@@ -1265,7 +1265,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=E06464
 VisibilitySource=z2 DRAM visible
 [Layer22]
@@ -1276,7 +1276,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=D9973E
 VisibilitySource=z2 L3 visible
 [Layer23]
@@ -1287,7 +1287,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=4284CC
 VisibilitySource=z2 L2D visible
 [Layer24]
@@ -1298,7 +1298,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=7E8DA0
 VisibilitySource=z2 boundary FETCH visible
 [Layer25]
@@ -1309,7 +1309,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=F5CC80
 VisibilitySource=z2 L3I visible
 [Layer26]
@@ -1320,7 +1320,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=8EC2F5
 VisibilitySource=z2 L2I visible
 [Layer27]
@@ -1331,7 +1331,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=7E8DA0
 VisibilitySource=z2 boundary TLB visible
 [Layer28]
@@ -1342,7 +1342,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=A8D65B
 VisibilitySource=z2 dTLB visible
 [Layer29]
@@ -1353,7 +1353,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=32C9B6
 VisibilitySource=z2 iTLB visible
 [Layer30]
@@ -1364,7 +1364,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=7E8DA0
 VisibilitySource=z2 boundary BR visible
 [Layer31]
@@ -1375,7 +1375,7 @@ ExtentX=104
 ExtentY=8
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=AE88DF
 VisibilitySource=z2 Br visible
 [Layer32]
@@ -1386,7 +1386,7 @@ ExtentX=104
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-26
+MarginTop=-42
 TextColor=9099A8
 VisibilitySource=z2 no stall shares
 [Layer33]
@@ -1397,7 +1397,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-58
-MarginTop=-15
+MarginTop=-31
 TextColor=A0A8B5
 Size=85
 [Layer34]
@@ -1408,7 +1408,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-15
+MarginTop=-31
 TextColor=CDD6E0
 Size=90
 [Layer35]
@@ -1419,7 +1419,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-58
-MarginTop=-5
+MarginTop=-21
 TextColor=CDD6E0
 Size=90
 [Layer36]
@@ -1430,7 +1430,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=-5
+MarginTop=-21
 TextColor=CDD6E0
 Size=90
 [Layer37]
@@ -1441,7 +1441,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-58
-MarginTop=5
+MarginTop=-11
 TextColor=CDD6E0
 Size=85
 [Layer38]
@@ -1452,7 +1452,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=5
+MarginTop=-11
 TextColor=CDD6E0
 Size=85
 [Layer39]
@@ -1463,7 +1463,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-58
-MarginTop=17
+MarginTop=1
 TextColor=CDD6E0
 Size=85
 [Layer40]
@@ -1474,7 +1474,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=17
+MarginTop=1
 TextColor=CDD6E0
 Size=90
 [Layer41]
@@ -1485,7 +1485,7 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-58
-MarginTop=29
+MarginTop=13
 TextColor=CDD6E0
 Size=90
 [Layer42]
@@ -1496,14 +1496,159 @@ ExtentX=52
 ExtentY=11
 ExtentOrigin=2
 MarginLeft=-6
-MarginTop=29
+MarginTop=13
 TextColor=A0A8B5
 Size=85
 VisibilitySource=z2 partial model
+[Layer43]
+Name=PMU | L1D hit %
+Text=<C=99D9A9>L1d<C> <IF z2 L1D hit valid>%zen2top PMU L1D hit pct%%<ELSE>--<IF>
+PositionSticky=5
+ExtentX=52
+ExtentY=11
+ExtentOrigin=2
+MarginLeft=-58
+MarginTop=27
+TextColor=CDD6E0
+Size=85
+[Layer44]
+Name=PMU | L1I hit %
+Text=<C=99D9A9>L1i<C> <IF z2 L1I hit valid>%zen2top PMU L1I hit pct%%<ELSE>--<IF>
+PositionSticky=5
+ExtentX=52
+ExtentY=11
+ExtentOrigin=2
+MarginLeft=-6
+MarginTop=27
+TextColor=CDD6E0
+Size=85
+[Layer45]
+Name=PMU | L2D hit %
+Text=<C=4284CC>L2d<C> <IF z2 L2D hit valid>%zen2top PMU L2D hit pct%%<ELSE>--<IF>
+PositionSticky=5
+ExtentX=52
+ExtentY=11
+ExtentOrigin=2
+MarginLeft=-58
+MarginTop=39
+TextColor=CDD6E0
+Size=85
+[Layer46]
+Name=PMU | L2I hit %
+Text=<C=8EC2F5>L2i<C> <IF z2 L2I hit valid>%zen2top PMU L2I hit pct%%<ELSE>--<IF>
+PositionSticky=5
+ExtentX=52
+ExtentY=11
+ExtentOrigin=2
+MarginLeft=-6
+MarginTop=39
+TextColor=CDD6E0
+Size=85
+[Layer47]
+Name=PMU | L3 hit %
+Text=<C=D9973E>L3<C> <IF z2 L3 hit valid>%zen2top PMU L3 hit pct%%<ELSE>--<IF>
+PositionSticky=5
+ExtentX=104
+ExtentY=11
+ExtentOrigin=2
+MarginLeft=-6
+MarginTop=51
+TextColor=CDD6E0
+Size=85
 
 [Source112]
 Provider=PerfCounter
 Name=zen2top PDH keepalive
 ObjectName=Memory
 CounterName=Available Bytes
+Dynamic=1
+[Source113]
+Provider=PerfCounter
+Name=zen2top PMU L1D hit pct
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+ObjectName=zen2topMetrics
+CounterName=PMU_L1D_hit_pct
+Dynamic=1
+[Source114]
+Provider=PerfCounter
+Name=zen2top PMU L1I hit pct
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+ObjectName=zen2topMetrics
+CounterName=PMU_L1I_hit_pct
+Dynamic=1
+[Source115]
+Provider=PerfCounter
+Name=zen2top PMU L2D hit pct
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+ObjectName=zen2topMetrics
+CounterName=PMU_L2D_hit_pct
+Dynamic=1
+[Source116]
+Provider=PerfCounter
+Name=zen2top PMU L2I hit pct
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+ObjectName=zen2topMetrics
+CounterName=PMU_L2I_hit_pct
+Dynamic=1
+[Source117]
+Provider=PerfCounter
+Name=zen2top PMU L3 hit pct
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+ObjectName=zen2topMetrics
+CounterName=PMU_L3_hit_pct
+Dynamic=1
+[Source118]
+Provider=PerfCounter
+Name=z2 L1D hit valid
+Units=
+Format=%.0f
+Formula=validate("zen2top PMU L1D hit pct")
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source119]
+Provider=PerfCounter
+Name=z2 L1I hit valid
+Units=
+Format=%.0f
+Formula=validate("zen2top PMU L1I hit pct")
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source120]
+Provider=PerfCounter
+Name=z2 L2D hit valid
+Units=
+Format=%.0f
+Formula=validate("zen2top PMU L2D hit pct")
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source121]
+Provider=PerfCounter
+Name=z2 L2I hit valid
+Units=
+Format=%.0f
+Formula=validate("zen2top PMU L2I hit pct")
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source122]
+Provider=PerfCounter
+Name=z2 L3 hit valid
+Units=
+Format=%.0f
+Formula=validate("zen2top PMU L3 hit pct")
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
 Dynamic=1

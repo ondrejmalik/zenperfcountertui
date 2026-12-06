@@ -374,7 +374,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     };
 
     let enabled_packs = config.resolve_default_packs(
-        cli.preset.as_deref(),
+        cli.effective_preset(),
         cli.packs.as_ref().map(|selection| selection.0.as_slice()),
     )?;
     let active_baseline = cli
@@ -2919,7 +2919,7 @@ mod tests {
     fn make_test_app() -> App {
         App::new(AppInit {
             config: Zen2Config::default(),
-            enabled_packs: PresetId::Full.packs().to_vec(),
+            enabled_packs: PresetId::Rtss.packs().to_vec(),
             no_pmu: false,
             interval_ms: 1000,
             target: TargetState::SystemWide,
@@ -2970,7 +2970,7 @@ mod tests {
         // Top chrome line 1: brand, target, pack plan, GHz, baseline, LIVE state
         assert!(lines[0].contains("zen2top"));
         assert!(lines[0].contains("SYSTEM-WIDE"));
-        assert!(lines[0].contains("Full 4-Mux (25%)"));
+        assert!(lines[0].contains("RTSS Overlay 4-Mux (25%)"));
         assert!(lines[0].contains("4.22 GHz"));
         assert!(lines[0].contains("Base: none"));
         assert!(lines[0].contains("LIVE"));

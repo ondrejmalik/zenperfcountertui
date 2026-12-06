@@ -245,7 +245,7 @@ impl MetricPack {
 /// The 7 canonical quick presets for `zen2top`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PresetId {
-    Full,
+    Rtss,
     KitchenSink,
     KitchenSinkL1,
     Balanced,
@@ -264,18 +264,18 @@ impl PresetId {
     const fn definition(self) -> PresetDef {
         use MetricPack::*;
         match self {
-            Self::Full => PresetDef {
-                slug: "full",
-                display_name: "Full",
+            Self::Rtss => PresetDef {
+                slug: "rtss",
+                display_name: "RTSS Overlay",
                 packs: &[
                     DcDemand,
-                    DcHwpf,
                     L1L2Dc,
                     L1L2Ic,
-                    L2Hwpf,
+                    L1IcHit,
                     Branches,
                     ItlbFull,
                     DtlbFull,
+                    OpCacheDecode,
                     ExactRetiring,
                 ],
             },
@@ -328,7 +328,7 @@ impl PresetId {
 
 impl PresetId {
     pub const ALL: [PresetId; 7] = [
-        Self::Full,
+        Self::Rtss,
         Self::KitchenSink,
         Self::KitchenSinkL1,
         Self::Balanced,

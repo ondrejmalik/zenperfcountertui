@@ -130,7 +130,7 @@ fn exhaustive_all_8191_subsets_satisfy_bin_packing_invariants() {
 #[test]
 fn canonical_presets_and_legacy_aliases_resolve_accurately() {
     let cases = [
-        ("full", PresetId::Full, 19u8, 4u8, false),
+        ("rtss", PresetId::Rtss, 19u8, 4u8, false),
         ("kitchen-sink", PresetId::KitchenSink, 25u8, 5u8, false),
         (
             "kitchen-sink-l1i",
@@ -328,7 +328,7 @@ fn configuration_selection_precedence_and_canonical_labels() {
     );
     assert_eq!(
         custom
-            .resolve_default_packs(Some("full"), Some(&[MetricPack::ExactRetiring]))
+            .resolve_default_packs(Some("rtss"), Some(&[MetricPack::ExactRetiring]))
             .unwrap(),
         vec![MetricPack::ExactRetiring]
     );
@@ -375,7 +375,7 @@ fn invalid_configuration_values_are_rejected_with_field_context() {
         assert!(error.to_string().contains(field), "{toml}: {error}");
     }
     let invalid = Zen2Config {
-        default_preset: "full".into(),
+        default_preset: "rtss".into(),
         ..Default::default()
     };
     assert!(invalid.validate().is_err());

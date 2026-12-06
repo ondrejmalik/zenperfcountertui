@@ -72,7 +72,7 @@ crates/
 - **Target Mode (`--target <name|pid>`):** Attach immediately if running, or display a non-blocking `"Waiting for <target>..."` banner while streaming system-wide PMU data. Auto-attach on spawn; gracefully re-enter waiting state on exit.
 - **Interactive Process Picker (`p`):** Native Win32 list with fuzzy search (`/`), sortable by CPU%, Working Set, or Name (`s`), `Enter` to attach, `d`/`Esc` to detach.
 - **Host Latency Calibration (`--calibrate`):** ~1-second single-threaded pointer-chase at 16 KiB (L1), 256 KiB (L2), 8 MiB (L3), and 128 MiB (unloaded DRAM) plus a 50/50 random-branch loop that writes verified host latencies into `config.toml` (`calibrated = true`).
-- **Full CLI Flags:** `--target <name|pid>`, `--launch <exe> [--affinity <mask>] [-- <args...>]`, `--calibrate`, `--unlock-pmc` (interactive `[y/N]` prompt before evicting PMC occupants), `--preset <slug>`, `--packs <csv>`, `--interval <1>`, `--interval-ms <125|150|192|200|240|250|256|300|400|500|750|1000>` (mutually exclusive with `--interval`), `--baseline <path.json>`, `--save-baseline <path.json>`, `--symbols <path>`, `--config <path.toml>`, `--no-pmu`, `--headless`, `--duration <sec>`, `--warmup <sec>`, `--json-report <path>`, `--include-profiler`, `--print-presets`.
+- **Full CLI Flags:** `--target <name|pid>`, `--launch <exe> [--affinity <mask>] [-- <args...>]`, `--calibrate`, `--unlock-pmc` (interactive `[y/N]` prompt before evicting PMC occupants), `--preset <slug>`, `--packs <csv>`, `--interval <1>`, `--interval-ms <125|128|144|150|160|192|200|240|250|256|300|400|500|750|1000>` (mutually exclusive with `--interval`), `--baseline <path.json>`, `--save-baseline <path.json>`, `--symbols <path>`, `--config <path.toml>`, `--no-pmu`, `--headless`, `--duration <sec>`, `--warmup <sec>`, `--json-report <path>`, `--include-profiler`, `--print-presets`.
 - **Self-Explanatory Headless Mode (`--headless`):** Designed for automated testing (`TESTING.md`) and AI-agent profiling workflows (`SKILL.md`).
   - Runs the exact same PMU, Win32, ETW, Allocator, and `DiagnosticEngine` pipeline as the TUI without touching terminal raw mode (`crossterm` is never initialized).
   - Supports `--target <name|pid>` (attach to running process), `--launch <exe> [--affinity <mask>] [-- <args...>]` (spawn child process, optionally pin it before execution using a nonzero decimal or hexadecimal Windows single-processor-group mask, wait `--warmup <sec>` default `0`, attach automatically, sample for `--duration <sec>` default `15`, terminate and reap the child if still running when duration expires or stop early if child exits), or system-wide capture if neither is provided. Affinity is restricted to launched children.
@@ -102,11 +102,12 @@ Zen 2 has 6 programmable Core PMC registers per core. Fixed MSRs (`aperf`, `mper
     - $\text{Eff GHz} = \frac{\text{aperf}}{\text{mperf}} \times \frac{\text{base\_mhz}}{1000}$
     - Per-logical-CPU active duty cycle: $\text{C0\%} = \text{clamp}\left(\frac{\Delta \text{mperf}}{\text{base\_mhz} \times 10^6 \times \Delta t} \times 100,\ 0,\ 100\right)$
     - Unified L3 Hit % and live measured L3 miss latency: $\text{Lat}_{\text{cyc}} = \frac{\text{l3\_lat} \times 16}{\text{l3\_mtype}}$ and $\text{Lat}_{\text{ns}} = \frac{\text{Lat}_{\text{cyc}}}{\text{Eff GHz}}$
-- **12 Atomic Core PMC Packs (24 slots total = 4 exact mux groups of 6):**
+- **13 Atomic Core PMC Packs (24 slots = 4 exact mux groups on Zen 2 for Kitchen Sink; +2 optional `L1IcHit` slots for 5-Mux):**
   - `DcDemand` (2): `0x430243`, `0x430843` (D-Cache L3/DRAM Demand)
   - `DcHwpf` (2): `0x43025A`, `0x43085A` (D-Cache L1 HWPF L3/DRAM)
-  - `L1L2Dc` (2): `0x43C860`, `0x430864` (L1/L2 D-Cache Hierarchy)
+  - `L1L2Dc` (3): `0x430729`, `0x43C860`, `0x430864` (L1/L2 D-Cache Hierarchy & L1D Hit)
   - `L1L2Ic` (2): `0x431060`, `0x430164` (L1/L2 I-Cache Hierarchy)
+  - `L1IcHit` (2): `0x430080`, `0x430764` (L1 I-Cache Hit Rate, optional +Mux)
   - `L2Hwpf` (2): `0x431F71`, `0x431F72` (L2 HWPF L3/DRAM)
   - `Branches` (2): `0x4300C2`, `0x4300C3` (Branches & Mispredicts)
   - `ItlbFull` (3): `0x430794`, `0x430084`, `0x430785` (L1/L2 iTLB)
@@ -117,8 +118,8 @@ Zen 2 has 6 programmable Core PMC registers per core. Fixed MSRs (`aperf`, `mper
   - `ExactRetiring` (1): `0x4300C1` (`ExRetUops`)
 - **Zero-Split Bin-Packing Invariant:** Order Core PMCs into 6-slot bins via First-Fit Decreasing so no coupled pack ever straddles a 6-register boundary. If `bins > 1` and a non-final bin ends with 5 slots (`ItlbFull` (3) + a 2-slot pack without `ExactRetiring`), automatically pad the 6th slot with `ExactRetiring` (`0x4300C1`) at zero mux cost and display `[auto-pad]`.
 - **Driver Guardrail:** Enforce `enabled_core_pmcs >= 1` (AMD uProf requires at least one programmable Core PMC alongside fixed MSRs).
-- **6 Quick Presets (with canonical CLI slugs):** `full` (Full, 3-Mux, 18/18), `kitchen-sink` (Kitchen Sink, 4-Mux, 24/24), `balanced` (Balanced Daily, 2-Mux, 12/12), `tlb-only` (TLB-Only, 0-Mux, 6/6), `mem-ccx-lab` (Mem + CCX Lab, 0-Mux, 6/6), `micro-arch` (Micro-Arch, 0-Mux, 6/6).
-  These are nominal slot counts; on CPU family 0x17, the planner excludes unsupported event `0x430443` (e.g. Kitchen Sink uses 23 of 24 slots). Capture and preset discovery use the same effective plan.
+- **7 Quick Presets (with canonical CLI slugs):** `rtss` (RTSS Overlay, 4-Mux, 19/24, default when `--rtss` is passed), `kitchen-sink` (Kitchen Sink, 4-Mux, 24/24 on Zen 2), `kitchen-sink-l1i` (Kitchen Sink + L1I, 5-Mux, 26/30 on Zen 2), `balanced` (Balanced Daily, 2-Mux, 12/12 on Zen 2), `tlb-only` (TLB-Only, 0-Mux, 6/6), `mem-ccx-lab` (Mem + CCX Lab, 0-Mux, 5/6 on Zen 2), `micro-arch` (Micro-Arch, 0-Mux, 5/6 on Zen 2).
+  On CPU family 0x17 (Zen 2), the planner excludes unsupported event `0x430443`, fitting `L1L2Dc`'s L1D access counter (`0x430729`) into Kitchen Sink (24/24) and Balanced (12/12) with zero extra mux groups. Capture and preset discovery use the same effective plan.
 
 ### 3.3 Core Metrics, Pipeline Retiring % & Two-Line Exclusive CPI Stack
 - **Throughput + Efficiency Together:** Always show live `Inst/s` and `Cyc/s` alongside `IPC` so thread-count drops cannot disguise themselves as IPC gains.

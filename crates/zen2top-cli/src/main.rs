@@ -63,7 +63,7 @@ struct Cli {
     /// Sampling interval in seconds (1); use --interval-ms for faster rates.
     #[arg(long, value_parser = parse_interval)]
     interval: Option<u64>,
-    /// Sampling interval in milliseconds (125, 150, 192, 200, 240, 250, 256, 300, 400, 500, 750, or 1000).
+    /// Sampling interval in milliseconds (125, 128, 144, 150, 160, 192, 200, 240, 250, 256, 300, 400, 500, 750, or 1000).
     /// Default: recommended interval for the selected preset. PMU multiplexing restricts available rates.
     #[arg(long, conflicts_with = "interval", value_parser = parse_interval_ms)]
     interval_ms: Option<u64>,
@@ -120,6 +120,13 @@ fn parse_interval_ms(input: &str) -> anyhow::Result<u64> {
 }
 
 impl Cli {
+    fn effective_preset(&self) -> Option<&str> {
+        self.preset.as_deref().or_else(|| {
+            (self.rtss && self.packs.is_none())
+                .then_some(zen2top_platform::core::packs::PresetId::Rtss.slug())
+        })
+    }
+
     fn capture_duration(&self) -> u64 {
         self.duration.unwrap_or(15)
     }

@@ -119,14 +119,15 @@ The browser-based [interactive prototype](prototype/zen2top_interactive_tui_prot
 
 Zen 2 has six programmable core PMC slots per hardware counter group. zen2top combines related events into atomic metric packs, keeping dependent counters together, and packs them into the available groups. When more events are requested than fit simultaneously, uProf multiplexes groups over time. Fixed performance counters and separate L3 uncore events complement the core packs.
 
-| Preset | Coverage | When to use it |
-|---|---|---|
-| `full` | Broad cache, demand/prefetch, branches, TLB and retiring | General bottleneck analysis. |
-| `kitchen-sink` | All 12 packs | Broadest diagnostic coverage, including decode, locks and store/load hazards. |
-| `balanced` | Demand memory, cache hierarchy, branches, dTLB and locks | Routine monitoring with fewer events. |
-| `tlb-only` | iTLB, dTLB and exact retiring | Address translation and page-size experiments. |
-| `mem-ccx-lab` | Demand L3/DRAM, dTLB and serialized locks | Focused memory and synchronization experiments. |
-| `micro-arch` | Op-cache/decode, store-to-load forwarding, splits and locks | Front-end and execution-side experiments. |
+| Preset | Coverage | Zen 2 Plan & Default Rate | When to use it |
+|---|---|---|---|
+| `rtss` | All stall tiers, L1D/L2D/L3 & L1I/L2I hit %, decode and exact retiring | 19/24 slots, 4-Mux, 128 ms (7.8 Hz) | Default for `--rtss`; supplies every bundled RTSS overlay metric without extra mux groups. |
+| `kitchen-sink` | 12 core packs (incl. L1D hit %, HWPF, decode, locks, STLF/splits) | 24/24 slots, 4-Mux, 128 ms (7.8 Hz) | Default for new TUI/headless configs; broadest 4-Mux diagnostic coverage. |
+| `kitchen-sink-l1i` | All 13 packs (`kitchen-sink` + `L1IcHit`) | 26/30 slots, 5-Mux, 160 ms (6.25 Hz) | Full diagnostic coverage plus direct L1 I-Cache hit rate (`all` alias). |
+| `balanced` | Demand memory, L1/L2 cache hierarchy + L1D hit %, branches, dTLB and locks | 12/12 slots, 2-Mux, 128 ms (7.8 Hz) | Routine monitoring with half the multiplexing overhead. |
+| `tlb-only` | iTLB, dTLB and exact retiring | 6/6 slots, 0-Mux, 125 ms (8.0 Hz) | Address translation and page-size experiments. |
+| `mem-ccx-lab` | Demand L3/DRAM, dTLB and serialized locks | 5/6 slots, 0-Mux, 125 ms (8.0 Hz) | Focused memory and synchronization experiments. |
+| `micro-arch` | Op-cache/decode, store-to-load forwarding, splits and locks | 5/6 slots, 0-Mux, 125 ms (8.0 Hz) | Front-end and execution-side experiments. |
 
 List the actual counter plans and group counts for the host:
 
@@ -141,7 +142,7 @@ zen2top --packs Branches,DcDemand,ExactRetiring
 zen2top --packs OpCacheDecode,StlfSplits,CrossCcxLocks
 ```
 
-The canonical packs are `DcDemand`, `DcHwpf`, `L1L2Dc`, `L1L2Ic`, `L2Hwpf`, `Branches`, `ItlbFull`, `DtlbFull`, `CrossCcxLocks`, `OpCacheDecode`, `StlfSplits` and `ExactRetiring`. The Zen 2 counter plan omits the unsupported dedicated cross-CCX fill event; topology evidence is not a substitute for a direct measurement of that event.
+The canonical packs are `DcDemand`, `DcHwpf`, `L1L2Dc`, `L1L2Ic`, `L1IcHit`, `L2Hwpf`, `Branches`, `ItlbFull`, `DtlbFull`, `CrossCcxLocks`, `OpCacheDecode`, `StlfSplits` and `ExactRetiring`. The Zen 2 counter plan omits the unsupported dedicated cross-CCX fill event; topology evidence is not a substitute for a direct measurement of that event.
 
 ### Sampling rate
 
@@ -153,7 +154,7 @@ zen2top --preset mem-ccx-lab --interval-ms 125
 zen2top --headless --no-pmu --interval-ms 125 --duration 15
 ```
 
-Kitchen Sink is the default for new configurations. Supported sampling intervals are 125, 150, 192, 200, 240, 250, 256, 300, 400, 500, 750 and 1000 ms (1-8 Hz). The default rate follows the selected preset's actual core counter group count (125 ms for 0-Mux, 150 ms for 2-Mux, 192 ms for 3-Mux Full, 256 ms for 4-Mux Kitchen Sink), and selecting a preset in the TUI resets the rate to its recommendation. The picker hides incompatible PMU rates and choices faster than the tested recommendation; OS-only mode offers all rates. Explicit CLI intervals override the recommendation, but must be available for the selected counter plan. The legacy `--interval 1` is equivalent to `--interval-ms 1000` and cannot be combined with it.
+Kitchen Sink is the default for new configurations, and `rtss` is the default preset when `--rtss` is passed without `--preset` or `--packs`. Supported sampling intervals are 125, 128, 144, 150, 160, 192, 200, 240, 250, 256, 300, 400, 500, 750 and 1000 ms (1–8 Hz). The default rate follows the selected preset's actual core counter group count (125 ms / 8.0 Hz for 0-Mux, 128 ms / 7.8 Hz for 2-Mux and 4-Mux, 144 ms / 6.9 Hz for 3-Mux, 160 ms / 6.25 Hz for 5-Mux), and selecting a preset in the TUI resets the rate to its recommendation. The picker hides incompatible PMU rates and choices faster than the tested recommendation; OS-only mode offers all rates. Explicit CLI intervals override the recommendation, but must be available for the selected counter plan. The legacy `--interval 1` is equivalent to `--interval-ms 1000` and cannot be combined with it.
 
 Requested sampling frequency is not a guaranteed delivery rate. Interactive TUI and `--rtss` modes stream live per-interval rows continuously via `AMDuProfPcm top` without per-second process restarts; bounded `--headless --duration` captures collect a single contiguous time-series run. Counter multiplexing and driver timer quantization can shift individual row durations slightly, so rates are computed from each sample's measured elapsed interval. Incompatible PMU requests fail explicitly. OS-only sampling avoids hardware multiplexing.
 

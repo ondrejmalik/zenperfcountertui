@@ -33,6 +33,50 @@ pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)
         .zip(count(CounterId::DecUops, c.dec_uops))
         .and_then(|(o, d)| checked_ratio(o * 100.0, o + d))
         .map(|v| v.clamp(0.0, 100.0));
+    let hit_pct = |miss_id, miss_val, acc_id, acc_val| {
+        count(miss_id, miss_val)
+            .zip(count(acc_id, acc_val))
+            .and_then(|(m, a)| checked_ratio(m * 100.0, a))
+            .map(|m| (100.0 - m).clamp(0.0, 100.0))
+    };
+    let appended_cache_hits = [
+        (
+            "PMU_L1D_hit_pct",
+            hit_pct(
+                CounterId::L1DcMiss,
+                c.l1_dc_miss,
+                CounterId::L1DcAccess,
+                c.l1_dc_access,
+            ),
+        ),
+        (
+            "PMU_L1I_hit_pct",
+            hit_pct(
+                CounterId::L1IcFetchMiss,
+                c.l1_ic_fetch_miss,
+                CounterId::L1IcAccess,
+                c.l1_ic_access,
+            ),
+        ),
+        (
+            "PMU_L2D_hit_pct",
+            hit_pct(
+                CounterId::L2DcMiss,
+                c.l2_dc_miss,
+                CounterId::L1DcMiss,
+                c.l1_dc_miss,
+            ),
+        ),
+        (
+            "PMU_L2I_hit_pct",
+            hit_pct(
+                CounterId::L2IcMiss,
+                c.l2_ic_miss,
+                CounterId::L1IcMiss,
+                c.l1_ic_miss,
+            ),
+        ),
+    ];
     let usr = measured("cpu_usr_pct", os.cpu_usr_pct).and_then(observed);
     let sys = measured("cpu_sys_pct", os.cpu_sys_pct).and_then(observed);
     let frame_valid = has("fps") && present.fps.is_finite() && present.fps > 0.0;
@@ -209,13 +253,26 @@ pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)
             *value = None;
         }
     }
+    let appended_cache_hits: Vec<_> = appended_cache_hits
+        .into_iter()
+        .map(|(name, value)| {
+            let value = if snapshot.pmu_unavailable_reason.is_some() {
+                None
+            } else {
+                value.and_then(observed)
+            };
+            (name, value)
+        })
+        .collect();
     let has_pmu = result
         .iter()
+        .chain(&appended_cache_hits)
         .any(|(name, value)| name.starts_with("PMU_") && value.is_some());
     result.push((
         "PMU_held",
         has_pmu.then_some(u8::from(snapshot.pmu_held) as f64),
     ));
+    result.extend(appended_cache_hits);
     result
 }
 

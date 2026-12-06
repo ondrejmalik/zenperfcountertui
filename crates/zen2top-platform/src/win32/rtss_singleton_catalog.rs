@@ -1,5 +1,5 @@
 // Stable counter IDs: append new names, never reorder or reuse IDs.
-pub const METRICS: [&str; 61] = [
+pub const METRICS: [&str; 65] = [
     "PMU_IPC",
     "PMU_CPI",
     "PMU_MInst_s",
@@ -61,4 +61,8 @@ pub const METRICS: [&str; 61] = [
     "PMU_L2_iTLB_walk_MPKI",
     "PMU_L2_iTLB_walk_modeled_CPI",
     "PMU_held",
+    "PMU_L1D_hit_pct",
+    "PMU_L1I_hit_pct",
+    "PMU_L2D_hit_pct",
+    "PMU_L2I_hit_pct",
 ];

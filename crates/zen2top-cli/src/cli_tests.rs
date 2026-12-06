@@ -126,9 +126,17 @@ fn cli_parses_calibrate_and_unlock_pmc_and_rejects_conflicts() {
 #[test]
 fn rtss_flags_select_singleton_and_allow_headless_streaming() {
     assert!(!Cli::try_parse_from(["zen2top"]).unwrap().rtss);
-    assert!(Cli::try_parse_from(["zen2top", "--rtss"]).unwrap().rtss);
+    let rtss_default = Cli::try_parse_from(["zen2top", "--rtss"]).unwrap();
+    assert!(rtss_default.rtss);
+    assert_eq!(rtss_default.effective_preset(), Some("rtss"));
+    let rtss_override =
+        Cli::try_parse_from(["zen2top", "--rtss", "--preset", "kitchen-sink"]).unwrap();
+    assert_eq!(rtss_override.effective_preset(), Some("kitchen-sink"));
+    let rtss_packs = Cli::try_parse_from(["zen2top", "--rtss", "--packs", "Branches"]).unwrap();
+    assert_eq!(rtss_packs.effective_preset(), None);
     let streaming = Cli::try_parse_from(["zen2top", "--rtss", "--headless"]).unwrap();
     assert!(streaming.rtss && streaming.headless);
+    assert_eq!(streaming.effective_preset(), Some("rtss"));
     assert_eq!(streaming.duration, None);
     let bounded =
         Cli::try_parse_from(["zen2top", "--rtss", "--headless", "--duration", "3"]).unwrap();

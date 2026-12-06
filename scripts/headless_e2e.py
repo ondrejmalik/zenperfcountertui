@@ -270,7 +270,7 @@ def main() -> int:
     presets = json.loads(out)
     slugs = [p["slug"] for p in presets]
     expected_slugs = [
-        "full",
+        "rtss",
         "kitchen-sink",
         "kitchen-sink-l1i",
         "balanced",
@@ -377,7 +377,7 @@ def main() -> int:
         config.write_text('default_preset = "tlb-only"\n', encoding="utf-8")
         for args, expected in (
             ([], "tlb-only"),
-            (["--preset", "full"], "full"),
+            (["--preset", "rtss"], "rtss"),
             (["--packs", "branches"], "custom"),
         ):
             rc, out, err = run_and_capture(headless + ["--duration", "1", "--config", str(config), *args])
