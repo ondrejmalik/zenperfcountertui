@@ -102,12 +102,11 @@ Zen 2 has 6 programmable Core PMC registers per core. Fixed MSRs (`aperf`, `mper
     - $\text{Eff GHz} = \frac{\text{aperf}}{\text{mperf}} \times \frac{\text{base\_mhz}}{1000}$
     - Per-logical-CPU active duty cycle: $\text{C0\%} = \text{clamp}\left(\frac{\Delta \text{mperf}}{\text{base\_mhz} \times 10^6 \times \Delta t} \times 100,\ 0,\ 100\right)$
     - Unified L3 Hit % and live measured L3 miss latency: $\text{Lat}_{\text{cyc}} = \frac{\text{l3\_lat} \times 16}{\text{l3\_mtype}}$ and $\text{Lat}_{\text{ns}} = \frac{\text{Lat}_{\text{cyc}}}{\text{Eff GHz}}$
-- **13 Atomic Core PMC Packs (24 slots = 4 exact mux groups on Zen 2 for Kitchen Sink; +2 optional `L1IcHit` slots for 5-Mux):**
+- **12 Atomic Core PMC Packs (24 slots = 4 exact mux groups on Zen 2 for Kitchen Sink):**
   - `DcDemand` (2): `0x430243`, `0x430843` (D-Cache L3/DRAM Demand)
   - `DcHwpf` (2): `0x43025A`, `0x43085A` (D-Cache L1 HWPF L3/DRAM)
   - `L1L2Dc` (3): `0x430729`, `0x43C860`, `0x430864` (L1/L2 D-Cache Hierarchy & L1D Hit)
   - `L1L2Ic` (2): `0x431060`, `0x430164` (L1/L2 I-Cache Hierarchy)
-  - `L1IcHit` (2): `0x430080`, `0x430764` (L1 I-Cache Hit Rate, optional +Mux)
   - `L2Hwpf` (2): `0x431F71`, `0x431F72` (L2 HWPF L3/DRAM)
   - `Branches` (2): `0x4300C2`, `0x4300C3` (Branches & Mispredicts)
   - `ItlbFull` (3): `0x430794`, `0x430084`, `0x430785` (L1/L2 iTLB)
@@ -118,7 +117,7 @@ Zen 2 has 6 programmable Core PMC registers per core. Fixed MSRs (`aperf`, `mper
   - `ExactRetiring` (1): `0x4300C1` (`ExRetUops`)
 - **Zero-Split Bin-Packing Invariant:** Order Core PMCs into 6-slot bins via First-Fit Decreasing so no coupled pack ever straddles a 6-register boundary. If `bins > 1` and a non-final bin ends with 5 slots (`ItlbFull` (3) + a 2-slot pack without `ExactRetiring`), automatically pad the 6th slot with `ExactRetiring` (`0x4300C1`) at zero mux cost and display `[auto-pad]`.
 - **Driver Guardrail:** Enforce `enabled_core_pmcs >= 1` (AMD uProf requires at least one programmable Core PMC alongside fixed MSRs).
-- **7 Quick Presets (with canonical CLI slugs):** `rtss` (RTSS Overlay, 4-Mux, 19/24, default when `--rtss` is passed), `kitchen-sink` (Kitchen Sink, 4-Mux, 24/24 on Zen 2), `kitchen-sink-l1i` (Kitchen Sink + L1I, 5-Mux, 26/30 on Zen 2), `balanced` (Balanced Daily, 2-Mux, 12/12 on Zen 2), `tlb-only` (TLB-Only, 0-Mux, 6/6), `mem-ccx-lab` (Mem + CCX Lab, 0-Mux, 5/6 on Zen 2), `micro-arch` (Micro-Arch, 0-Mux, 5/6 on Zen 2).
+- **6 Quick Presets (with canonical CLI slugs):** `rtss` (RTSS Overlay, 3-Mux, 17/18, default when `--rtss` is passed), `kitchen-sink` (Kitchen Sink, 4-Mux, 24/24 on Zen 2), `balanced` (Balanced Daily, 2-Mux, 12/12 on Zen 2), `tlb-only` (TLB-Only, 0-Mux, 6/6), `mem-ccx-lab` (Mem + CCX Lab, 0-Mux, 5/6 on Zen 2), `micro-arch` (Micro-Arch, 0-Mux, 5/6 on Zen 2).
   On CPU family 0x17 (Zen 2), the planner excludes unsupported event `0x430443`, fitting `L1L2Dc`'s L1D access counter (`0x430729`) into Kitchen Sink (24/24) and Balanced (12/12) with zero extra mux groups. Capture and preset discovery use the same effective plan.
 
 ### 3.3 Core Metrics, Pipeline Retiring % & Two-Line Exclusive CPI Stack

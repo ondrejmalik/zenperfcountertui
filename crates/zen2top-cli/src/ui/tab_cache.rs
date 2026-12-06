@@ -130,7 +130,6 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     let cum = snap.cumulative_rates.as_ref();
 
     let has_l1l2_ic = app.has_pack(MetricPack::L1L2Ic);
-    let has_l1_ic_hit = app.has_pack(MetricPack::L1IcHit);
     let has_l1l2_dc = app.has_pack(MetricPack::L1L2Dc);
     let has_dc_dem = app.has_pack(MetricPack::DcDemand);
     let has_dc_hwpf = app.has_pack(MetricPack::DcHwpf);
@@ -158,17 +157,6 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             )
         })
         .flatten();
-    let l1_ic_hit = has_l1_ic_hit
-        .then(|| {
-            hit_pct(
-                snap,
-                CounterId::L1IcFetchMiss,
-                c.l1_ic_fetch_miss,
-                CounterId::L1IcAccess,
-                c.l1_ic_access,
-            )
-        })
-        .flatten();
     let l2_ic_hit = has_l1l2_ic
         .then(|| {
             hit_pct(
@@ -186,10 +174,9 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     if has_l1l2_ic {
         let l1 = counter_mpki(snap, CounterId::L1IcMiss, c.l1_ic_miss);
         let l2 = counter_mpki(snap, CounterId::L2IcMiss, c.l2_ic_miss);
-        let note = match (l1_ic_hit, l2_ic_hit) {
-            (Some(h1), _) => format!("Hit {h1:.1}% │ L2->L3 {}", fmt_mpki(l2)),
-            (None, Some(h2)) => format!("L2 Hit {h2:.1}% │ L2->L3 {}", fmt_mpki(l2)),
-            (None, None) => format!("L2->L3: {} MPKI", fmt_mpki(l2)),
+        let note = match l2_ic_hit {
+            Some(h2) => format!("L2 Hit {h2:.1}% │ L2->L3 {}", fmt_mpki(l2)),
+            None => format!("L2->L3: {} MPKI", fmt_mpki(l2)),
         };
         rows.push(CacheRow {
             label: "L1 -> L2 I-Cache",
@@ -200,18 +187,6 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             base_total: base.as_ref().and_then(|b| b.l1_ic_miss_mpki),
             is_dram_like: false,
             note,
-        });
-    } else if has_l1_ic_hit {
-        let l1_fetch = counter_mpki(snap, CounterId::L1IcFetchMiss, c.l1_ic_fetch_miss);
-        rows.push(CacheRow {
-            label: "L1 I-Cache Fetch",
-            rate: mpki_to_rate(snap, l1_fetch),
-            demand: l1_fetch,
-            hwpf: None,
-            total: l1_fetch,
-            base_total: None,
-            is_dram_like: false,
-            note: l1_ic_hit.map_or_else(|| "N/A".into(), |h| format!("Hit {h:.1}%")),
         });
     }
     if has_l1l2_dc {
@@ -437,7 +412,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     frame.render_widget(table, take(&mut area, table_h));
 
     // L1/L2 Hit Rate summary strip (when L1/L2 cache packs are active)
-    if (has_l1l2_dc || has_l1_ic_hit || has_l1l2_ic) && area.height > 1 {
+    if (has_l1l2_dc || has_l1l2_ic) && area.height > 1 {
         let mut l1_spans: Vec<Span<'static>> = Vec::new();
         let push_sep = |spans: &mut Vec<Span<'static>>| {
             if !spans.is_empty() {
@@ -455,40 +430,18 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
                 l1_spans.push(Span::styled(format!(" (L2D {h2:.1}%)"), Theme::dim()));
             }
         }
-        if has_l1_ic_hit {
+        if has_l1l2_ic {
             push_sep(&mut l1_spans);
             let prefix = if l1_spans.is_empty() {
-                " L1I Hit Rate: "
+                " L2I Hit Rate: "
             } else {
-                "L1I Hit Rate: "
+                "L2I Hit Rate: "
             };
             l1_spans.push(Span::styled(prefix, Theme::dim()));
             l1_spans.push(Span::styled(
-                l1_ic_hit.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%")),
-                l1_ic_hit.map_or_else(Theme::dim, |v| severity_style(v, 90.0, 80.0, true)),
+                l2_ic_hit.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%")),
+                l2_ic_hit.map_or_else(Theme::dim, |v| severity_style(v, 90.0, 80.0, true)),
             ));
-            if let Some(h2) = l2_ic_hit {
-                l1_spans.push(Span::styled(format!(" (L2I {h2:.1}%)"), Theme::dim()));
-            }
-        } else if has_l1l2_ic {
-            push_sep(&mut l1_spans);
-            let prefix = if l1_spans.is_empty() {
-                " L1I Hit: "
-            } else {
-                "L1I Hit: "
-            };
-            l1_spans.push(Span::styled(prefix, Theme::dim()));
-            if let Some(h2) = l2_ic_hit {
-                l1_spans.push(Span::styled(
-                    format!("enable L1I Hit (+Mux) via 'm' (L2I {h2:.1}%)"),
-                    Theme::muted(),
-                ));
-            } else {
-                l1_spans.push(Span::styled(
-                    "enable L1I Hit (+Mux) via 'm'",
-                    Theme::muted(),
-                ));
-            }
         }
         frame.render_widget(
             Paragraph::new(Line::from(l1_spans)).style(Theme::bg()),
@@ -661,8 +614,6 @@ mod tests {
             present: [
                 CounterId::Inst,
                 CounterId::L1DcAccess,
-                CounterId::L1IcAccess,
-                CounterId::L1IcFetchMiss,
                 CounterId::L1IcMiss,
                 CounterId::L2IcMiss,
                 CounterId::L1DcMiss,
@@ -678,8 +629,6 @@ mod tests {
             .collect(),
             inst: 2_000_000.0,
             l1_dc_access: 2_000_000.0,
-            l1_ic_access: 1_000_000.0,
-            l1_ic_fetch_miss: 90_000.0,
             l1_ic_miss: 100_000.0,
             l2_ic_miss: 20_000.0,
             l1_dc_miss: 80_000.0,
@@ -728,7 +677,6 @@ mod tests {
     fn active_cache_packs_render_hierarchy_l3_summary_and_braille_graphs() {
         let app = app_with_packs(&[
             MetricPack::L1L2Ic,
-            MetricPack::L1IcHit,
             MetricPack::L1L2Dc,
             MetricPack::DcDemand,
             MetricPack::DcHwpf,
@@ -740,7 +688,7 @@ mod tests {
             "L1 -> L2 I-Cache",
             "L1 -> L2 D-Cache",
             "L1D Hit Rate: 96.0%",
-            "L1I Hit Rate: 91.0%",
+            "L2I Hit Rate: 80.0%",
             "D-Cache -> L3 Hit",
             "D-Cache -> DRAM",
             "L2 HWPF -> L3",

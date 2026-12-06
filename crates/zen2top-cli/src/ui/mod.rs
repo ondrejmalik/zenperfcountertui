@@ -50,8 +50,9 @@ use zen2top_platform::{
         },
         config::{parse_config, Zen2Config},
         csv_parser::{
-            checked_ratio, checked_raw_count, parse_report_core_csv, parse_report_l3_csv, CcxL3Row,
-            CoreCounters, CounterId, CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv,
+            checked_ratio, checked_raw_count, merge_core_samples, merge_l3_samples,
+            parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CoreCounters, CounterId,
+            CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv,
         },
         diagnostics::{
             DiagnosticCcxLatency, DiagnosticCpu, DiagnosticEngine, DiagnosticInput, TierCpiSummary,
@@ -78,7 +79,7 @@ use zen2top_platform::{
 use self::{
     app::{
         App, AppInit, LiveSnapshot, ModalKind, ProcessEntry, Tab, TargetState, WorkerCommand,
-        WorkerEvent,
+        WorkerEvent, MAX_SMOOTH_SAMPLES,
     },
     chrome::Theme,
 };
@@ -409,6 +410,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     if let Some(brand) = &topology.cpu_brand {
         app.cpu_label = brand.clone();
     }
+    app.smooth_samples = cli.smooth.clamp(1, MAX_SMOOTH_SAMPLES);
     app.set_cpu_family(topology.cpu_family);
 
     let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(WORKER_CHANNEL_BOUND);
@@ -425,6 +427,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             enabled_packs,
             no_pmu: cli.no_pmu,
             interval_ms,
+            smooth_samples: app.smooth_samples,
             baseline: active_baseline,
         },
         cmd_rx,
@@ -580,6 +583,7 @@ struct WorkerConfig {
     enabled_packs: Vec<MetricPack>,
     no_pmu: bool,
     interval_ms: u64,
+    smooth_samples: u8,
     baseline: Option<BaselineSnapshot>,
 }
 
@@ -838,8 +842,6 @@ fn raw_baseline_sample(
     copy_counter!(counters, L1DcAccess, l1_dc_access);
     copy_counter!(counters, L1DcMiss, l1_dc_miss);
     copy_counter!(counters, L2DcMiss, l2_dc_miss);
-    copy_counter!(counters, L1IcAccess, l1_ic_access);
-    copy_counter!(counters, L1IcFetchMiss, l1_ic_fetch_miss);
     copy_counter!(counters, L1IcMiss, l1_ic_miss);
     copy_counter!(counters, L2IcMiss, l2_ic_miss);
     copy_counter!(counters, L2PfL3, l2_pf_l3);
@@ -920,8 +922,6 @@ fn merge_raw_baseline(
     merge_counter!(l1_dc_access);
     merge_counter!(l1_dc_miss);
     merge_counter!(l2_dc_miss);
-    merge_counter!(l1_ic_access);
-    merge_counter!(l1_ic_fetch_miss);
     merge_counter!(l1_ic_miss);
     merge_counter!(l2_ic_miss);
     merge_counter!(l2_pf_l3);
@@ -944,6 +944,13 @@ fn merge_raw_baseline(
     merge_counter!(l3_lat);
     merge_counter!(l3_mtype);
     Ok(())
+}
+
+struct RawPmuWindow {
+    parsed_core: ParsedCoreCsv,
+    parsed_l3: Option<ParsedL3Csv>,
+    interval_sec: f64,
+    affinity_mask: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -977,6 +984,7 @@ struct WorkerState {
     enabled_packs: Vec<MetricPack>,
     no_pmu: bool,
     interval_ms: u64,
+    smooth_samples: u8,
     paused: bool,
     baseline: Option<BaselineSnapshot>,
     retained_target: Option<RetainedTarget>,
@@ -995,6 +1003,7 @@ struct WorkerState {
     #[cfg(windows)]
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
+    pmu_smooth_buf: VecDeque<RawPmuWindow>,
     cached_pmu: Option<CachedPmuObservation>,
     pmu_unavailable_reason: Option<String>,
     win32_cpu_interrupts: BTreeMap<u32, CpuInterruptAccum>,
@@ -1020,6 +1029,7 @@ impl WorkerState {
             enabled_packs: cfg.enabled_packs,
             no_pmu: cfg.no_pmu,
             interval_ms: cfg.interval_ms,
+            smooth_samples: cfg.smooth_samples.clamp(1, MAX_SMOOTH_SAMPLES),
             paused: false,
             baseline: cfg.baseline,
             retained_target: None,
@@ -1038,6 +1048,7 @@ impl WorkerState {
             #[cfg(windows)]
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
+            pmu_smooth_buf: VecDeque::with_capacity(usize::from(MAX_SMOOTH_SAMPLES)),
             cached_pmu: None,
             pmu_unavailable_reason: None,
             win32_cpu_interrupts: BTreeMap::new(),
@@ -1068,6 +1079,7 @@ impl WorkerState {
 
     fn start_pmu_if_enabled(&mut self, _event_tx: &SyncSender<WorkerEvent>) {
         self.recovery_sample = None;
+        self.pmu_smooth_buf.clear();
         self.cached_pmu = None;
         self.pmu_unavailable_reason = None;
         if self.pmc_locked {
@@ -1170,6 +1182,7 @@ impl WorkerState {
     fn record_pmc_failure(&mut self, err: anyhow::Error, context: &str) {
         self.reset_baseline_window("PMU collection stopped");
         self.recovery_sample = None;
+        self.pmu_smooth_buf.clear();
         self.cached_pmu = None;
         self.pmc_polling = false;
         self.pmu_unavailable_reason = Some(format!("{context}: {err:#}"));
@@ -1278,8 +1291,126 @@ impl WorkerState {
     fn reset_window(&mut self) {
         self.sample_count = 0;
         self.elapsed_sec = 0.0;
+        self.pmu_smooth_buf.clear();
         self.cached_pmu = None;
         self.reset_baseline_window("measurement window reset");
+    }
+
+    fn recompute_smoothed_pmu(&mut self, os_cpu_topology: &[DiagnosticCpu]) -> bool {
+        let take_n = usize::from(self.smooth_samples.clamp(1, MAX_SMOOTH_SAMPLES));
+        let len = self.pmu_smooth_buf.len();
+        if len == 0 {
+            return false;
+        }
+        let start = len.saturating_sub(take_n);
+        let core_inputs: Vec<(&ParsedCoreCsv, f64)> = self
+            .pmu_smooth_buf
+            .iter()
+            .skip(start)
+            .map(|w| (&w.parsed_core, w.interval_sec))
+            .collect();
+        let Some((parsed_core, core_interval_sec)) =
+            merge_core_samples(&core_inputs, self.config.base_mhz)
+        else {
+            return false;
+        };
+        let agg = &parsed_core.total;
+
+        // Combine only the contiguous trailing L3 observations inside the smoothing window
+        // so L3 access/miss rates divide by the matching summed L3 interval.
+        let mut l3_inputs: Vec<&ParsedL3Csv> = Vec::new();
+        let mut l3_interval_sec = 0.0_f64;
+        for w in self.pmu_smooth_buf.iter().skip(start).rev() {
+            let Some(l3) = w.parsed_l3.as_ref() else {
+                break;
+            };
+            l3_inputs.push(l3);
+            l3_interval_sec += w.interval_sec;
+        }
+        l3_inputs.reverse();
+        let parsed_l3 = if l3_inputs.is_empty() {
+            None
+        } else {
+            merge_l3_samples(&l3_inputs, agg.eff_ghz)
+        };
+        let l3_row: Option<&CcxL3Row> = parsed_l3.as_ref().map(|l3| &l3.total);
+
+        let plan = (!self.no_pmu)
+            .then(|| pack_core_pmcs_for_family(&self.enabled_packs, self.topology.cpu_family).ok())
+            .flatten();
+        let active_packs = plan.as_ref().map_or(self.enabled_packs.as_slice(), |p| {
+            p.effective_packs.as_slice()
+        });
+        let core_metrics = compute_core_metrics(
+            &agg.counters,
+            &self.config,
+            active_packs,
+            l3_row,
+            core_interval_sec,
+        );
+        let ccx_summary = parsed_l3
+            .as_ref()
+            .map(|l3| summarize_ccx(&parsed_core, l3))
+            .unwrap_or_default();
+        let smt_pairs = aggregate_smt_pairs(&parsed_core.per_cpu, &self.topology.smt_pairs);
+
+        let mut cpu_topology = Vec::with_capacity(parsed_core.per_cpu.len());
+        for row in &parsed_core.per_cpu {
+            if row.valid.c0_pct {
+                let physical_core = self
+                    .topology
+                    .cpu_to_physical_core
+                    .get(&row.cpu_id)
+                    .copied()
+                    .unwrap_or(row.cpu_id as u32 / 2);
+                let os_cpu = os_cpu_topology
+                    .iter()
+                    .find(|c| c.logical_cpu == row.cpu_id as u32);
+                cpu_topology.push(DiagnosticCpu {
+                    logical_cpu: row.cpu_id as u32,
+                    physical_core,
+                    ccx: row.ccx_id as u32,
+                    c0_pct: row.c0_pct,
+                    dpc_pct: os_cpu.and_then(|c| c.dpc_pct),
+                    irq_pct: os_cpu.and_then(|c| c.irq_pct),
+                });
+            }
+        }
+        let ccx_latency: Vec<DiagnosticCcxLatency> = ccx_summary
+            .iter()
+            .filter_map(|c| {
+                c.l3_lat_ns.map(|latency_ns| DiagnosticCcxLatency {
+                    ccx: c.ccx_id as u32,
+                    latency_ns,
+                })
+            })
+            .collect();
+
+        self.cached_pmu = Some(CachedPmuObservation {
+            eff_ghz: agg.valid.eff_ghz.then_some(agg.eff_ghz),
+            avg_c0_pct: agg.valid.c0_pct.then_some(agg.c0_pct),
+            core_counters: agg.counters.clone(),
+            core_metrics,
+            l3_hit_pct: l3_row.filter(|r| r.hit_valid).map(|r| r.l3_hit_pct),
+            l3_lat_cyc: l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
+            l3_lat_ns: l3_row.filter(|r| r.lat_ns_valid).map(|r| r.lat_ns),
+            l3_access: l3_row
+                .filter(|r| r.has_counter(CounterId::L3Access))
+                .map(|r| r.l3_access),
+            l3_miss: l3_row
+                .filter(|r| r.has_counter(CounterId::L3Miss))
+                .map(|r| r.l3_miss),
+            l3_interval_sec: if l3_interval_sec > 0.0 {
+                l3_interval_sec
+            } else {
+                core_interval_sec
+            },
+            ccx_summary,
+            smt_pairs,
+            cpu_topology,
+            ccx_latency,
+        });
+        true
     }
 
     fn reset_baseline_window(&mut self, reason: &str) {
@@ -1995,7 +2126,8 @@ fn telemetry_worker_loop(
             Ok(cmd) => {
                 let control_only = matches!(
                     &cmd,
-                    WorkerCommand::RefreshIfeo { .. }
+                    WorkerCommand::SetSmoothing(_)
+                        | WorkerCommand::RefreshIfeo { .. }
                         | WorkerCommand::WriteIfeo(_)
                         | WorkerCommand::RefreshProcesses
                         | WorkerCommand::PinBaseline { .. }
@@ -2252,6 +2384,10 @@ fn handle_worker_command(
                 state.start_pmu_if_enabled(event_tx);
             }
         }
+        WorkerCommand::SetSmoothing(samples) => {
+            state.smooth_samples = samples.clamp(1, MAX_SMOOTH_SAMPLES);
+            state.recompute_smoothed_pmu(&[]);
+        }
         WorkerCommand::ApplyPacks {
             packs,
             no_pmu,
@@ -2477,8 +2613,6 @@ fn core_counters_from_cumulative(c: &RawCumulativeCounters) -> CoreCounters {
         l1_dc_access: c.l1_dc_access as f64,
         l1_dc_miss: c.l1_dc_miss as f64,
         l2_dc_miss: c.l2_dc_miss as f64,
-        l1_ic_access: c.l1_ic_access as f64,
-        l1_ic_fetch_miss: c.l1_ic_fetch_miss as f64,
         l1_ic_miss: c.l1_ic_miss as f64,
         l2_ic_miss: c.l2_ic_miss as f64,
         l2_pf_l3: c.l2_pf_l3 as f64,
@@ -2573,84 +2707,27 @@ fn build_live_snapshot(
         };
         if let Some(core_csv) = sample.raw_csv_core.as_deref() {
             if let Ok(parsed_core) = parse_report_core_csv(core_csv, &opts) {
-                let agg = &parsed_core.total;
                 let parsed_l3 = sample
                     .raw_csv_l3
                     .as_deref()
-                    .and_then(|csv| parse_report_l3_csv(csv, agg.eff_ghz).ok());
-                let l3_row: Option<&CcxL3Row> = parsed_l3.as_ref().map(|l3| &l3.total);
-                let active_packs = plan.as_ref().map_or(state.enabled_packs.as_slice(), |p| {
-                    p.effective_packs.as_slice()
-                });
-                let core_metrics = compute_core_metrics(
-                    &agg.counters,
-                    &state.config,
-                    active_packs,
-                    l3_row,
-                    interval_sec,
-                );
-                let ccx_summary = parsed_l3
-                    .as_ref()
-                    .map(|l3| summarize_ccx(&parsed_core, l3))
-                    .unwrap_or_default();
-                let smt_pairs =
-                    aggregate_smt_pairs(&parsed_core.per_cpu, &state.topology.smt_pairs);
-
-                let mut cpu_topology = Vec::with_capacity(parsed_core.per_cpu.len());
-                for row in &parsed_core.per_cpu {
-                    if row.valid.c0_pct {
-                        let physical_core = state
-                            .topology
-                            .cpu_to_physical_core
-                            .get(&row.cpu_id)
-                            .copied()
-                            .unwrap_or(row.cpu_id as u32 / 2);
-                        let os_cpu = snap
-                            .win32_etw
-                            .cpu_topology
-                            .iter()
-                            .find(|c| c.logical_cpu == row.cpu_id as u32);
-                        cpu_topology.push(DiagnosticCpu {
-                            logical_cpu: row.cpu_id as u32,
-                            physical_core,
-                            ccx: row.ccx_id as u32,
-                            c0_pct: row.c0_pct,
-                            dpc_pct: os_cpu.and_then(|c| c.dpc_pct),
-                            irq_pct: os_cpu.and_then(|c| c.irq_pct),
-                        });
-                    }
+                    .and_then(|csv| parse_report_l3_csv(csv, parsed_core.total.eff_ghz).ok());
+                if state
+                    .pmu_smooth_buf
+                    .back()
+                    .is_some_and(|prev| prev.affinity_mask != win32.affinity_mask)
+                {
+                    state.pmu_smooth_buf.clear();
                 }
-                let ccx_latency: Vec<DiagnosticCcxLatency> = ccx_summary
-                    .iter()
-                    .filter_map(|c| {
-                        c.l3_lat_ns.map(|latency_ns| DiagnosticCcxLatency {
-                            ccx: c.ccx_id as u32,
-                            latency_ns,
-                        })
-                    })
-                    .collect();
-
-                state.cached_pmu = Some(CachedPmuObservation {
-                    eff_ghz: agg.valid.eff_ghz.then_some(agg.eff_ghz),
-                    avg_c0_pct: agg.valid.c0_pct.then_some(agg.c0_pct),
-                    core_counters: agg.counters.clone(),
-                    core_metrics,
-                    l3_hit_pct: l3_row.filter(|r| r.hit_valid).map(|r| r.l3_hit_pct),
-                    l3_lat_cyc: l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
-                    l3_lat_ns: l3_row.filter(|r| r.lat_ns_valid).map(|r| r.lat_ns),
-                    l3_access: l3_row
-                        .filter(|r| r.has_counter(CounterId::L3Access))
-                        .map(|r| r.l3_access),
-                    l3_miss: l3_row
-                        .filter(|r| r.has_counter(CounterId::L3Miss))
-                        .map(|r| r.l3_miss),
-                    l3_interval_sec: interval_sec,
-                    ccx_summary,
-                    smt_pairs,
-                    cpu_topology,
-                    ccx_latency,
+                if state.pmu_smooth_buf.len() >= usize::from(MAX_SMOOTH_SAMPLES) {
+                    state.pmu_smooth_buf.pop_front();
+                }
+                state.pmu_smooth_buf.push_back(RawPmuWindow {
+                    parsed_core,
+                    parsed_l3,
+                    interval_sec,
+                    affinity_mask: win32.affinity_mask,
                 });
-                pmu_refreshed = true;
+                pmu_refreshed = state.recompute_smoothed_pmu(&snap.win32_etw.cpu_topology);
             }
         }
     }
@@ -2970,18 +3047,19 @@ mod tests {
         // Top chrome line 1: brand, target, pack plan, GHz, baseline, LIVE state
         assert!(lines[0].contains("zen2top"));
         assert!(lines[0].contains("SYSTEM-WIDE"));
-        assert!(lines[0].contains("RTSS Overlay 4-Mux (25%)"));
+        assert!(lines[0].contains("RTSS Overlay 3-Mux (33%)"));
         assert!(lines[0].contains("4.22 GHz"));
         assert!(lines[0].contains("Base: none"));
         assert!(lines[0].contains("LIVE"));
 
-        // Top chrome line 2: 7 tabs with [1] active, Advisor(1) badge, CPU scope, interval, #samples
+        // Top chrome line 2: 7 tabs with [1] active, Advisor(1) badge, CPU scope, interval, smoothing, #samples
         assert!(lines[1].contains("[1] Overview"));
         assert!(lines[1].contains("2 Cache"));
         assert!(lines[1].contains("5 Advisor(1)"));
         assert!(lines[1].contains("7 Profiler"));
         assert!(lines[1].contains("All 12T"));
         assert!(lines[1].contains("req 1000ms (1Hz)"));
+        assert!(lines[1].contains("sm 1x"));
         assert!(lines[1].contains("#42"));
 
         // Bottom chrome (last line): <= 7 primary items + context hint
@@ -3286,7 +3364,7 @@ mod tests {
 
         let wide = render_lines(&app, 140, 24);
         assert!(wide[0].contains("workload.exe (4242)"));
-        assert!(wide[0].contains("[MUX DIFF (4-Mux vs 2-Mux)]"));
+        assert!(wide[0].contains("[MUX DIFF (3-Mux vs 2-Mux)]"));
         assert!(wide[0].contains("PAUSED"));
         assert!(wide[1].contains("Affinity 6T"));
 
@@ -3309,6 +3387,7 @@ mod tests {
                 enabled_packs: PresetId::Balanced.packs().to_vec(),
                 no_pmu: true,
                 interval_ms: 1000,
+                smooth_samples: 1,
                 baseline: None,
             },
             cmd_rx,
@@ -3334,6 +3413,7 @@ mod tests {
             enabled_packs: PresetId::Balanced.packs().to_vec(),
             no_pmu: true,
             interval_ms: 1000,
+            smooth_samples: 1,
             baseline: None,
         })
     }
@@ -4420,5 +4500,90 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
         assert_eq!(snap.sample_count, 2);
         assert!((snap.elapsed_sec - 0.558).abs() < 1e-9);
         assert_eq!(snap.counters.inst, 600);
+    }
+
+    #[test]
+    fn smoothing_keybind_cycles_1_to_5_and_loops_around_with_chrome_indicator() {
+        let mut app = make_test_app();
+        assert_eq!(app.smooth_samples, 1);
+
+        for expected in [2u8, 3, 4, 5, 1] {
+            let cmds = app.handle_key(key(KeyCode::Char('w')));
+            assert_eq!(app.smooth_samples, expected);
+            assert_eq!(cmds, vec![WorkerCommand::SetSmoothing(expected)]);
+            let lines = render_lines(&app, 128, 24);
+            assert!(
+                lines[1].contains(&format!("sm {expected}x")),
+                "expected 'sm {expected}x' in top chrome line 2: {}",
+                lines[1]
+            );
+        }
+    }
+
+    #[test]
+    fn worker_smoothing_uses_counter_weighted_window_without_double_counting_baselines() {
+        let (tx, _rx) = mpsc::sync_channel::<WorkerEvent>(8);
+        let mut state = baseline_fixture_worker(1);
+        state.interval_ms = 250;
+        state.config.base_mhz = 4000.0;
+        state.smooth_samples = 2;
+
+        // Sample 1: inst=1M, aperf=1M (IPC=1.0), dc_dem_dram=10k (10.0 MPKI)
+        let s1 = PmuSample {
+            timestamp_ms: 10_250,
+            interval_sec: 1,
+            interval_ms: Some(250),
+            raw_csv_core: Some(
+                "cpu,inst,aperf,mperf,dc_dem_dram\n0,500000,500000,500000,5000\n1,500000,500000,500000,5000\n"
+                    .into(),
+            ),
+            raw_csv_l3: Some(
+                "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,100,50,100,40\n".into(),
+            ),
+        };
+        // Sample 2: inst=9M, aperf=3M (IPC=3.0), dc_dem_dram=0 (0.0 MPKI)
+        let s2 = PmuSample {
+            timestamp_ms: 10_500,
+            interval_sec: 1,
+            interval_ms: Some(250),
+            raw_csv_core: Some(
+                "cpu,inst,aperf,mperf,dc_dem_dram\n0,4500000,1500000,1500000,0\n1,4500000,1500000,1500000,0\n"
+                    .into(),
+            ),
+            raw_csv_l3: Some(
+                "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,900,50,100,160\n".into(),
+            ),
+        };
+
+        let win32 = zen2top_platform::live::LiveWin32Result {
+            affinity_mask: Some(0b11),
+            ..Default::default()
+        };
+
+        state.observe_baseline_sample(&s1, win32.affinity_mask);
+        let snap1 = build_live_snapshot(&mut state, win32.clone(), Some(s1), false);
+        assert!((snap1.core_metrics.throughput.ipc - 1.0).abs() < 1e-9);
+        assert!((snap1.l3_hit_pct.unwrap() - 50.0).abs() < 1e-9);
+
+        state.observe_baseline_sample(&s2, win32.affinity_mask);
+        let snap2 = build_live_snapshot(&mut state, win32.clone(), Some(s2), false);
+        // 2-sample counter-weighted IPC = 10M / 4M = 2.5 (NOT unweighted mean 2.0)
+        assert!((snap2.core_metrics.throughput.ipc - 2.5).abs() < 1e-9);
+        // 2-sample counter-weighted L3 hit = 900 / 1000 = 90.0%
+        assert!((snap2.l3_hit_pct.unwrap() - 90.0).abs() < 1e-9);
+        assert!((snap2.l3_interval_sec - 0.5).abs() < 1e-9);
+        // Baseline raw cumulative counters must hold exact sum of the 2 raw samples (no double counting).
+        assert_eq!(snap2.raw_cumulative.inst, 10_000_000);
+        assert_eq!(snap2.pmu_sample_count, 2);
+
+        // Switching back to 1x immediately recomputes cached_pmu from only the newest buffered sample.
+        handle_worker_command(WorkerCommand::SetSmoothing(1), &mut state, &tx);
+        let cached = state.cached_pmu.as_ref().unwrap();
+        assert!((cached.core_metrics.throughput.ipc - 3.0).abs() < 1e-9);
+        assert!((cached.l3_hit_pct.unwrap() - (850.0 / 900.0 * 100.0)).abs() < 1e-9);
+
+        // ResetWindow clears the smoothing buffer so stale samples cannot bleed across scopes.
+        handle_worker_command(WorkerCommand::ResetWindow, &mut state, &tx);
+        assert!(state.pmu_smooth_buf.is_empty());
     }
 }

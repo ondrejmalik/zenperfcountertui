@@ -49,15 +49,7 @@ pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)
                 c.l1_dc_access,
             ),
         ),
-        (
-            "PMU_L1I_hit_pct",
-            hit_pct(
-                CounterId::L1IcFetchMiss,
-                c.l1_ic_fetch_miss,
-                CounterId::L1IcAccess,
-                c.l1_ic_access,
-            ),
-        ),
+        ("PMU_L1I_hit_pct", None),
         (
             "PMU_L2D_hit_pct",
             hit_pct(

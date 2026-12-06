@@ -67,6 +67,9 @@ struct Cli {
     /// Default: recommended interval for the selected preset. PMU multiplexing restricts available rates.
     #[arg(long, conflicts_with = "interval", value_parser = parse_interval_ms)]
     interval_ms: Option<u64>,
+    /// Counter-weighted rolling smoothing window in samples (1-5; 1 = raw single sample).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=5))]
+    smooth: u8,
     /// Compare the capture with a saved baseline.
     #[arg(long)]
     baseline: Option<PathBuf>,

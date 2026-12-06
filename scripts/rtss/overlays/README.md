@@ -1,8 +1,9 @@
 # Example RTSS overlay layouts
 
 Load one of the `.ovl` files through OverlayEditor > Layouts > Load.
-Run `zen2top --rtss` (which defaults to the 4-mux `rtss` preset containing all
-overlay stall, decode, retiring, and L1/L2/L3 cache hit counters) and configure
+Run `zen2top --rtss` (which defaults to the 3-mux `rtss` preset containing all
+overlay stall-stack, decode, and retiring counters; optionally pass `--smooth 1..5`
+for counter-weighted rolling smoothing) and configure
 the Windows performance counter provider as described in
 [the RTSS setup guide](../README.md).
 

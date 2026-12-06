@@ -508,7 +508,7 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
     };
     let mut rows = vec![
         Line::from(Span::styled(
-            " ↑↓ Select │ Space/Enter Toggle │ 1-7 Presets │ n No-PMU │ Esc Close",
+            " ↑↓ Select │ Space/Enter Toggle │ 1-6 Presets │ n No-PMU │ Esc Close",
             Theme::dim(),
         )),
         summary_line,
@@ -1209,20 +1209,20 @@ mod pack_picker_tests {
         assert_eq!(plan.mux_groups, 4);
         assert!(plan.bins.iter().all(|bin| bin.used <= 6));
         assert!(screen(&app).contains("6/6 6/6 6/6 6/6"));
-        // Selecting Kitchen Sink + L1I adds the optional 5th mux group for L1I hit rate.
-        app.selected_row = MetricPack::ALL.len() + 2;
-        assert!(screen(&app).contains("Kitchen Sink + L1I"));
+        // Selecting RTSS Overlay fits the full stall stack + decode + retiring into 3-Mux (17/18).
+        app.selected_row = MetricPack::ALL.len();
+        assert!(screen(&app).contains("RTSS Overlay"));
         assert_eq!(
             key(&mut app, KeyCode::Enter),
             vec![WorkerCommand::ApplyPacks {
-                packs: PresetId::KitchenSinkL1.packs().to_vec(),
+                packs: PresetId::Rtss.packs().to_vec(),
                 no_pmu: false,
-                interval_ms: recommended_sampling_interval_ms(5),
+                interval_ms: recommended_sampling_interval_ms(3),
             }]
         );
-        let plan_l1i = app.pack_plan.as_ref().unwrap();
-        assert_eq!(plan_l1i.core_slots, 26);
-        assert_eq!(plan_l1i.mux_groups, 5);
+        let plan_rtss = app.pack_plan.as_ref().unwrap();
+        assert_eq!(plan_rtss.core_slots, 17);
+        assert_eq!(plan_rtss.mux_groups, 3);
         key(&mut app, KeyCode::End);
         assert!(screen(&app).contains("Micro-Arch"));
         key(&mut app, KeyCode::Home);
@@ -1663,6 +1663,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " M  Cycle presets (outside Profiler)",
             " b  Baseline and sampler controls",
             " i  Sampling interval picker (125-1000ms): ↑↓ Home/End, Enter apply, Esc cancel",
+            " w  Cycle live sample smoothing (1-5 samples, counter-weighted)",
             " c  Toggle global CCX/SMT strip",
             " Space  Pause/resume where not used by current tab",
             " ↑/↓  Navigate rows",

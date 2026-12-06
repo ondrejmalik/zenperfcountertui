@@ -24,8 +24,6 @@ fn sample_counters() -> RawCumulativeCounters {
             "l1_dc_access",
             "l1_dc_miss",
             "l2_dc_miss",
-            "l1_ic_access",
-            "l1_ic_fetch_miss",
             "l1_ic_miss",
             "l2_ic_miss",
             "l2_pf_l3",
@@ -63,8 +61,6 @@ fn sample_counters() -> RawCumulativeCounters {
         l1_dc_access: 2_000_000_000,
         l1_dc_miss: 50_000_000,
         l2_dc_miss: 10_000_000,
-        l1_ic_access: 1_000_000_000,
-        l1_ic_fetch_miss: 8_000_000,
         l1_ic_miss: 8_000_000,
         l2_ic_miss: 2_000_000,
         l2_pf_l3: 4_000_000,
@@ -594,7 +590,7 @@ fn raw_baseline_validation_preserves_valid_zero_and_absent_legacy_fields() {
 fn l1_and_l2_hit_rates_derive_from_cumulative_totals_and_compare() {
     let base = BaselineSnapshot {
         name: "l1-base".into(),
-        enabled_packs: vec![MetricPack::L1L2Dc, MetricPack::L1L2Ic, MetricPack::L1IcHit],
+        enabled_packs: vec![MetricPack::L1L2Dc, MetricPack::L1L2Ic],
         elapsed_sec: 10.0,
         sample_count: 10,
         counters: sample_counters(),
@@ -602,15 +598,13 @@ fn l1_and_l2_hit_rates_derive_from_cumulative_totals_and_compare() {
     };
     let rates = base.counters.derived_rates(&base.enabled_packs);
     // sample_counters: l1_dc_access = 2B, l1_dc_miss = 50M -> 97.5% L1D hit; l2_dc_miss = 10M -> 80% L2D hit
-    // l1_ic_access = 1B, l1_ic_fetch_miss = 8M -> 99.2% L1I hit; l1_ic_miss = 8M, l2_ic_miss = 2M -> 75% L2I hit
+    // l1_ic_miss = 8M, l2_ic_miss = 2M -> 75% L2I hit
     assert!((rates.l1_dc_hit_pct.unwrap() - 97.5).abs() < 1e-9);
     assert!((rates.l2_dc_hit_pct.unwrap() - 80.0).abs() < 1e-9);
-    assert!((rates.l1_ic_hit_pct.unwrap() - 99.2).abs() < 1e-9);
     assert!((rates.l2_ic_hit_pct.unwrap() - 75.0).abs() < 1e-9);
 
     let mut cur = base.clone();
     cur.counters.l1_dc_miss = 100_000_000; // 95.0%
-    cur.counters.l1_ic_fetch_miss = 16_000_000; // 98.4%
     let diff = compare_baselines(&base, &cur);
     let l1d = diff
         .deltas
@@ -619,11 +613,4 @@ fn l1_and_l2_hit_rates_derive_from_cumulative_totals_and_compare() {
         .expect("l1_dc_hit_pct delta");
     assert!((l1d.baseline - 97.5).abs() < 1e-9);
     assert!((l1d.current - 95.0).abs() < 1e-9);
-    let l1i = diff
-        .deltas
-        .iter()
-        .find(|d| d.key == "l1_ic_hit_pct")
-        .expect("l1_ic_hit_pct delta");
-    assert!((l1i.baseline - 99.2).abs() < 1e-9);
-    assert!((l1i.current - 98.4).abs() < 1e-9);
 }

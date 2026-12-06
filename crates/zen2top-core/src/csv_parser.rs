@@ -75,8 +75,6 @@ pub enum CounterId {
     L1DcAccess,
     L1DcMiss,
     L1DtlbMissL2Hit,
-    L1IcAccess,
-    L1IcFetchMiss,
     L1IcMiss,
     L1ItlbHit,
     L1ItlbMissL2Hit,
@@ -100,7 +98,7 @@ pub enum CounterId {
 
 impl CounterId {
     // Alphabetical order preserves the previous serialized BTreeSet order.
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 33] = [
         Self::Aperf,
         Self::BranchMiss,
         Self::Branches,
@@ -115,8 +113,6 @@ impl CounterId {
         Self::L1DcAccess,
         Self::L1DcMiss,
         Self::L1DtlbMissL2Hit,
-        Self::L1IcAccess,
-        Self::L1IcFetchMiss,
         Self::L1IcMiss,
         Self::L1ItlbHit,
         Self::L1ItlbMissL2Hit,
@@ -154,8 +150,6 @@ impl CounterId {
             Self::L1DcAccess => "l1_dc_access",
             Self::L1DcMiss => "l1_dc_miss",
             Self::L1DtlbMissL2Hit => "l1_dtlb_miss_l2_hit",
-            Self::L1IcAccess => "l1_ic_access",
-            Self::L1IcFetchMiss => "l1_ic_fetch_miss",
             Self::L1IcMiss => "l1_ic_miss",
             Self::L1ItlbHit => "l1_itlb_hit",
             Self::L1ItlbMissL2Hit => "l1_itlb_miss_l2_hit",
@@ -194,8 +188,6 @@ impl CounterId {
             "l1_dc_access" => Some(Self::L1DcAccess),
             "l1_dc_miss" => Some(Self::L1DcMiss),
             "l1_dtlb_miss_l2_hit" => Some(Self::L1DtlbMissL2Hit),
-            "l1_ic_access" => Some(Self::L1IcAccess),
-            "l1_ic_fetch_miss" => Some(Self::L1IcFetchMiss),
             "l1_ic_miss" => Some(Self::L1IcMiss),
             "l1_itlb_hit" => Some(Self::L1ItlbHit),
             "l1_itlb_miss_l2_hit" => Some(Self::L1ItlbMissL2Hit),
@@ -329,10 +321,6 @@ pub struct CoreCounters {
     pub l1_dc_access: f64,
     pub l1_dc_miss: f64,
     pub l2_dc_miss: f64,
-    #[serde(default)]
-    pub l1_ic_access: f64,
-    #[serde(default)]
-    pub l1_ic_fetch_miss: f64,
     pub l1_ic_miss: f64,
     pub l2_ic_miss: f64,
     pub l2_pf_l3: f64,
@@ -381,8 +369,6 @@ impl CoreCounters {
             (CounterId::L1DcAccess, self.l1_dc_access),
             (CounterId::L1DcMiss, self.l1_dc_miss),
             (CounterId::L2DcMiss, self.l2_dc_miss),
-            (CounterId::L1IcAccess, self.l1_ic_access),
-            (CounterId::L1IcFetchMiss, self.l1_ic_fetch_miss),
             (CounterId::L1IcMiss, self.l1_ic_miss),
             (CounterId::L2IcMiss, self.l2_ic_miss),
             (CounterId::L2PfL3, self.l2_pf_l3),
@@ -423,8 +409,6 @@ impl CoreCounters {
         self.l1_dc_access += o.l1_dc_access;
         self.l1_dc_miss += o.l1_dc_miss;
         self.l2_dc_miss += o.l2_dc_miss;
-        self.l1_ic_access += o.l1_ic_access;
-        self.l1_ic_fetch_miss += o.l1_ic_fetch_miss;
         self.l1_ic_miss += o.l1_ic_miss;
         self.l2_ic_miss += o.l2_ic_miss;
         self.l2_pf_l3 += o.l2_pf_l3;
@@ -455,8 +439,6 @@ impl CoreCounters {
             "0x430729" => CounterId::L1DcAccess,
             "0x43c860" => CounterId::L1DcMiss,
             "0x430864" => CounterId::L2DcMiss,
-            "0x430080" => CounterId::L1IcAccess,
-            "0x430764" => CounterId::L1IcFetchMiss,
             "0x431060" => CounterId::L1IcMiss,
             "0x430164" => CounterId::L2IcMiss,
             "0x431f71" => CounterId::L2PfL3,
@@ -492,8 +474,6 @@ impl CoreCounters {
             CounterId::L1DcAccess => self.l1_dc_access = v,
             CounterId::L1DcMiss => self.l1_dc_miss = v,
             CounterId::L2DcMiss => self.l2_dc_miss = v,
-            CounterId::L1IcAccess => self.l1_ic_access = v,
-            CounterId::L1IcFetchMiss => self.l1_ic_fetch_miss = v,
             CounterId::L1IcMiss => self.l1_ic_miss = v,
             CounterId::L2IcMiss => self.l2_ic_miss = v,
             CounterId::L2PfL3 => self.l2_pf_l3 = v,
@@ -1137,4 +1117,183 @@ pub fn parse_report_l3_csv(csv: &str, eff_ghz: f64) -> Result<ParsedL3Csv> {
     }
     finalize_l3_row(&mut total, eff_ghz);
     Ok(ParsedL3Csv { per_ccx, total })
+}
+
+/// Aggregates a non-empty chronological slice of `(ParsedCoreCsv, interval_sec)` windows
+/// by summing raw per-CPU counters over the contiguous suffix matching the newest sample's
+/// logical CPU coverage, then re-deriving all core ratios from the summed counts.
+pub fn merge_core_samples(
+    samples: &[(&ParsedCoreCsv, f64)],
+    base_mhz: f64,
+) -> Option<(ParsedCoreCsv, f64)> {
+    let (latest, latest_sec) = *samples.last()?;
+    if !base_mhz.is_finite() || base_mhz <= 0.0 || !latest_sec.is_finite() || latest_sec <= 0.0 {
+        return None;
+    }
+    if samples.len() == 1 {
+        return Some((latest.clone(), latest_sec));
+    }
+
+    let latest_ids: BTreeSet<(usize, usize)> = latest
+        .per_cpu
+        .iter()
+        .map(|r| (r.cpu_id, r.ccx_id))
+        .collect();
+    let mut start_idx = samples.len() - 1;
+    while start_idx > 0 {
+        let (prev, prev_sec) = samples[start_idx - 1];
+        if !prev_sec.is_finite() || prev_sec <= 0.0 {
+            break;
+        }
+        let same_scope = prev.per_cpu.len() == latest_ids.len()
+            && prev
+                .per_cpu
+                .iter()
+                .all(|r| latest_ids.contains(&(r.cpu_id, r.ccx_id)));
+        if !same_scope {
+            break;
+        }
+        start_idx -= 1;
+    }
+
+    let window = &samples[start_idx..];
+    if window.len() == 1 {
+        return Some((latest.clone(), latest_sec));
+    }
+
+    let total_interval_sec: f64 = window.iter().map(|(_, sec)| *sec).sum();
+    if !total_interval_sec.is_finite() || total_interval_sec <= 0.0 {
+        return None;
+    }
+
+    let mut per_cpu = latest.per_cpu.clone();
+    for (sample, _) in &window[..window.len() - 1] {
+        for dst in &mut per_cpu {
+            if let Some(src) = sample.per_cpu.iter().find(|r| r.cpu_id == dst.cpu_id) {
+                dst.counters.add_assign(&src.counters);
+            }
+        }
+    }
+    for row in &mut per_cpu {
+        (row.ipc, row.actual_cpi, row.eff_ghz, row.c0_pct, row.valid) =
+            derive_core_metrics(&row.counters, base_mhz, total_interval_sec);
+    }
+
+    let mut by_ccx: BTreeMap<usize, Vec<&CoreCsvRow>> = BTreeMap::new();
+    for r in &per_cpu {
+        by_ccx.entry(r.ccx_id).or_default().push(r);
+    }
+    let ccx_totals = by_ccx
+        .into_iter()
+        .map(|(id, rows)| aggregate_rows(Some(id), &rows, base_mhz))
+        .collect();
+    let all_refs: Vec<&CoreCsvRow> = per_cpu.iter().collect();
+    let total = aggregate_rows(None, &all_refs, base_mhz);
+    total.counters.validate_raw_counts().ok()?;
+    Some((
+        ParsedCoreCsv {
+            per_cpu,
+            ccx_totals,
+            total,
+        },
+        total_interval_sec,
+    ))
+}
+
+/// Aggregates a non-empty chronological slice of `ParsedL3Csv` windows by summing raw
+/// per-CCX counters over the contiguous suffix matching the newest sample's CCX coverage,
+/// then re-deriving hit % and cycle/nanosecond latencies from the summed counts.
+pub fn merge_l3_samples(samples: &[&ParsedL3Csv], eff_ghz: f64) -> Option<ParsedL3Csv> {
+    let latest = *samples.last()?;
+    if samples.len() == 1 {
+        let mut single = latest.clone();
+        for row in &mut single.per_ccx {
+            finalize_l3_row(row, eff_ghz);
+        }
+        finalize_l3_row(&mut single.total, eff_ghz);
+        return Some(single);
+    }
+
+    let latest_ccxs: BTreeSet<usize> = latest.per_ccx.iter().map(|r| r.ccx_id).collect();
+    let mut start_idx = samples.len() - 1;
+    while start_idx > 0 {
+        let prev = samples[start_idx - 1];
+        let same_scope = prev.per_ccx.len() == latest_ccxs.len()
+            && prev.per_ccx.iter().all(|r| latest_ccxs.contains(&r.ccx_id));
+        if !same_scope {
+            break;
+        }
+        start_idx -= 1;
+    }
+
+    let window = &samples[start_idx..];
+    let mut per_ccx = latest.per_ccx.clone();
+    for sample in &window[..window.len() - 1] {
+        for dst in &mut per_ccx {
+            if let Some(src) = sample.per_ccx.iter().find(|r| r.ccx_id == dst.ccx_id) {
+                dst.add_assign(src);
+            }
+        }
+    }
+    let mut total = CcxL3Row::default();
+    for (idx, row) in per_ccx.iter_mut().enumerate() {
+        finalize_l3_row(row, eff_ghz);
+        if idx == 0 {
+            total.present = row.present;
+        }
+        total.add_assign(row);
+    }
+    for value in [total.l3_access, total.l3_miss, total.l3_lat, total.l3_mtype] {
+        checked_raw_count(value).ok()?;
+    }
+    finalize_l3_row(&mut total, eff_ghz);
+    Some(ParsedL3Csv { per_ccx, total })
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn merge_core_and_l3_samples_use_counter_weighted_sums_not_ratio_means() {
+        let opts = CsvSampleOptions {
+            base_mhz: 4000.0,
+            interval_sec: 0.25,
+            topology: CcxTopology::zen2_ryzen_3600x(),
+            affinity_mask: Some(0b1),
+        };
+        // Sample 1: 1M inst, 1M aperf (IPC = 1.0), 1M mperf (4.0 GHz), 10k dc_dem_dram (10.0 MPKI)
+        let csv1 = "cpu,inst,aperf,mperf,dc_dem_dram\n0,1000000,1000000,1000000,10000\n";
+        // Sample 2: 9M inst, 3M aperf (IPC = 3.0), 3M mperf (4.0 GHz), 0 dc_dem_dram (0.0 MPKI)
+        let csv2 = "cpu,inst,aperf,mperf,dc_dem_dram\n0,9000000,3000000,3000000,0\n";
+        let s1 = parse_report_core_csv(csv1, &opts).unwrap();
+        let s2 = parse_report_core_csv(csv2, &opts).unwrap();
+
+        let (merged, total_sec) = merge_core_samples(&[(&s1, 0.25), (&s2, 0.25)], 4000.0).unwrap();
+        assert!((total_sec - 0.50).abs() < 1e-12);
+        // Weighted IPC = (1M + 9M) / (1M + 3M) = 2.5 (NOT unweighted mean (1.0 + 3.0)/2 = 2.0)
+        assert!((merged.total.ipc - 2.5).abs() < 1e-9);
+        assert!((merged.total.actual_cpi - 0.4).abs() < 1e-9);
+        assert_eq!(merged.total.counters.inst, 10_000_000.0);
+        assert_eq!(merged.total.counters.dc_dem_dram, 10_000.0);
+
+        // L3 Sample 1: 100 access, 50 miss (50% hit), lat=100, mtype=40 (40 cyc)
+        // L3 Sample 2: 900 access, 50 miss (94.44% hit), lat=100, mtype=160 (10 cyc)
+        let l3_1 = parse_report_l3_csv(
+            "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,100,50,100,40\n",
+            4.0,
+        )
+        .unwrap();
+        let l3_2 = parse_report_l3_csv(
+            "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,900,50,100,160\n",
+            4.0,
+        )
+        .unwrap();
+        let l3_merged = merge_l3_samples(&[&l3_1, &l3_2], merged.total.eff_ghz).unwrap();
+        // Weighted hit = (1000 - 100) / 1000 = 90% (NOT unweighted mean 72.22%)
+        assert!((l3_merged.total.l3_hit_pct - 90.0).abs() < 1e-9);
+        // Weighted lat = (200 * 16) / 200 = 16.0 cyc -> 4.0 ns @ 4.0 GHz
+        assert!((l3_merged.total.lat_cyc - 16.0).abs() < 1e-9);
+        assert!((l3_merged.total.lat_ns - 4.0).abs() < 1e-9);
+    }
 }

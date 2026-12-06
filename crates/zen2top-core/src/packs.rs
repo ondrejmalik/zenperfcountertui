@@ -25,16 +25,14 @@ pub const FREE_BASE_L3_EVENTS: [&str; 4] = [
     "l3/l3_mtype=(0xFF0F000000401F9A)",
 ];
 
-/// The 13 atomic AMD Zen 2 Core PMC metric packs.
-/// The 12 default Kitchen Sink packs fill 24/24 slots (4 exact mux groups of 6) on Zen 2 (`0x17`);
-/// adding optional `L1IcHit` (2 slots) adds a 5th mux group.
+/// The 12 atomic AMD Zen 2 Core PMC metric packs.
+/// Together they fill 24/24 slots (4 exact mux groups of 6) on Zen 2 (`0x17`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum MetricPack {
     DcDemand,
     DcHwpf,
     L1L2Dc,
     L1L2Ic,
-    L1IcHit,
     L2Hwpf,
     Branches,
     ItlbFull,
@@ -82,15 +80,6 @@ impl MetricPack {
                 display_name: "L1/L2 I-Cache Hierarchy",
                 short_name: "L1/L2 IC",
                 events: &["core/l1_ic_miss=(0x431060)", "core/l2_ic_miss=(0x430164)"],
-            },
-            Self::L1IcHit => PackDef {
-                id: "L1IcHit",
-                display_name: "L1 I-Cache Hit Rate (+Mux)",
-                short_name: "L1I Hit",
-                events: &[
-                    "core/l1_ic_access=(0x430080)",
-                    "core/l1_ic_fetch_miss=(0x430764)",
-                ],
             },
             Self::L2Hwpf => PackDef {
                 id: "L2Hwpf",
@@ -158,13 +147,12 @@ impl MetricPack {
 }
 
 impl MetricPack {
-    /// All 13 metric packs in canonical order.
-    pub const ALL: [MetricPack; 13] = [
+    /// All 12 metric packs in canonical order.
+    pub const ALL: [MetricPack; 12] = [
         Self::DcDemand,
         Self::DcHwpf,
         Self::L1L2Dc,
         Self::L1L2Ic,
-        Self::L1IcHit,
         Self::L2Hwpf,
         Self::Branches,
         Self::ItlbFull,
@@ -227,7 +215,6 @@ impl MetricPack {
     pub fn parse_name(input: &str) -> Option<Self> {
         let normalized = normalize_token(input);
         match normalized.as_str() {
-            "l1ihit" | "l1ic" => Some(Self::L1IcHit),
             "branch" => Some(Self::Branches),
             "itlb" => Some(Self::ItlbFull),
             "dtlb" => Some(Self::DtlbFull),
@@ -242,12 +229,11 @@ impl MetricPack {
     }
 }
 
-/// The 7 canonical quick presets for `zen2top`.
+/// The 6 canonical quick presets for `zen2top`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PresetId {
     Rtss,
     KitchenSink,
-    KitchenSinkL1,
     Balanced,
     TlbOnly,
     MemCcxLab,
@@ -271,7 +257,6 @@ impl PresetId {
                     DcDemand,
                     L1L2Dc,
                     L1L2Ic,
-                    L1IcHit,
                     Branches,
                     ItlbFull,
                     DtlbFull,
@@ -282,24 +267,6 @@ impl PresetId {
             Self::KitchenSink => PresetDef {
                 slug: "kitchen-sink",
                 display_name: "Kitchen Sink",
-                packs: &[
-                    DcDemand,
-                    DcHwpf,
-                    L1L2Dc,
-                    L1L2Ic,
-                    L2Hwpf,
-                    Branches,
-                    ItlbFull,
-                    DtlbFull,
-                    CrossCcxLocks,
-                    OpCacheDecode,
-                    StlfSplits,
-                    ExactRetiring,
-                ],
-            },
-            Self::KitchenSinkL1 => PresetDef {
-                slug: "kitchen-sink-l1i",
-                display_name: "Kitchen Sink + L1I",
                 packs: &MetricPack::ALL,
             },
             Self::Balanced => PresetDef {
@@ -327,10 +294,9 @@ impl PresetId {
 }
 
 impl PresetId {
-    pub const ALL: [PresetId; 7] = [
+    pub const ALL: [PresetId; 6] = [
         Self::Rtss,
         Self::KitchenSink,
-        Self::KitchenSinkL1,
         Self::Balanced,
         Self::TlbOnly,
         Self::MemCcxLab,
@@ -360,7 +326,7 @@ impl PresetId {
 pub fn resolve_preset(name: &str) -> Option<PresetId> {
     let name = name.trim().to_ascii_lowercase();
     let canonical = match name.as_str() {
-        "all" | "all-l1" | "kitchen-sink-l1" => "kitchen-sink-l1i",
+        "all" => "kitchen-sink",
         "daily" => "balanced",
         "tlb" => "tlb-only",
         "mem-ccx" => "mem-ccx-lab",

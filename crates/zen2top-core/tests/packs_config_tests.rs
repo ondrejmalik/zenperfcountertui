@@ -15,9 +15,9 @@ fn empty_pack_selection_returns_error() {
 }
 
 #[test]
-fn exhaustive_all_8191_subsets_satisfy_bin_packing_invariants() {
+fn exhaustive_all_4095_subsets_satisfy_bin_packing_invariants() {
     let total_masks = (1u16 << MetricPack::ALL.len()) - 1;
-    assert_eq!(total_masks, 8191);
+    assert_eq!(total_masks, 4095);
     for mask in 1u16..=total_masks {
         let mut selected = Vec::new();
         for (idx, pack) in MetricPack::ALL.iter().copied().enumerate() {
@@ -130,18 +130,9 @@ fn exhaustive_all_8191_subsets_satisfy_bin_packing_invariants() {
 #[test]
 fn canonical_presets_and_legacy_aliases_resolve_accurately() {
     let cases = [
-        ("rtss", PresetId::Rtss, 19u8, 4u8, false),
+        ("rtss", PresetId::Rtss, 17u8, 3u8, false),
         ("kitchen-sink", PresetId::KitchenSink, 25u8, 5u8, false),
-        (
-            "kitchen-sink-l1i",
-            PresetId::KitchenSinkL1,
-            27u8,
-            5u8,
-            false,
-        ),
-        ("kitchen-sink-l1", PresetId::KitchenSinkL1, 27u8, 5u8, false),
-        ("all", PresetId::KitchenSinkL1, 27u8, 5u8, false),
-        ("all-l1", PresetId::KitchenSinkL1, 27u8, 5u8, false),
+        ("all", PresetId::KitchenSink, 25u8, 5u8, false),
         ("balanced", PresetId::Balanced, 14u8, 3u8, true),
         ("daily", PresetId::Balanced, 14u8, 3u8, true),
         ("tlb-only", PresetId::TlbOnly, 6u8, 1u8, false),
@@ -182,7 +173,7 @@ fn canonical_presets_and_legacy_aliases_resolve_accurately() {
 #[test]
 fn pack_hex_codes_and_base_events_match_zen2_spec() {
     let total_slots: u8 = MetricPack::ALL.iter().map(|p| p.slots()).sum();
-    assert_eq!(total_slots, 27);
+    assert_eq!(total_slots, 25);
 
     assert_eq!(
         FREE_BASE_FIXED_MSRS,
@@ -209,7 +200,6 @@ fn pack_hex_codes_and_base_events_match_zen2_spec() {
         &["0x430729", "0x43C860", "0x430864"]
     );
     assert_eq!(MetricPack::L1L2Ic.hex_codes(), &["0x431060", "0x430164"]);
-    assert_eq!(MetricPack::L1IcHit.hex_codes(), &["0x430080", "0x430764"]);
     assert_eq!(MetricPack::L2Hwpf.hex_codes(), &["0x431F71", "0x431F72"]);
     assert_eq!(MetricPack::Branches.hex_codes(), &["0x4300C2", "0x4300C3"]);
     assert_eq!(
@@ -402,23 +392,14 @@ fn zen2_family_skips_0x430443_making_cross_ccx_locks_one_slot() {
         .any(|e| e.contains("0x430443") || e.contains("dc_cross_ccx")));
 
     // On Zen 2, Kitchen Sink fits L1D hit rate (0x430729) into 24/24 slots (4-Mux),
-    // while Kitchen Sink + L1I adds a 5th mux group (26/30 slots).
+    // and RTSS fits the full stall stack + decode + retiring into 17/18 slots (3-Mux).
     let ks_zen2 =
         pack_core_pmcs_for_family(PresetId::KitchenSink.packs(), Some(AMD_FAMILY_ZEN2)).unwrap();
     assert_eq!((ks_zen2.core_slots, ks_zen2.mux_groups), (24, 4));
     assert!(ks_zen2.core_events.iter().any(|e| e.contains("0x430729")));
-    assert!(!ks_zen2.core_events.iter().any(|e| e.contains("0x430080")));
-    let ks_l1i_zen2 =
-        pack_core_pmcs_for_family(PresetId::KitchenSinkL1.packs(), Some(AMD_FAMILY_ZEN2)).unwrap();
-    assert_eq!((ks_l1i_zen2.core_slots, ks_l1i_zen2.mux_groups), (26, 5));
-    assert!(ks_l1i_zen2
-        .core_events
-        .iter()
-        .any(|e| e.contains("0x430080")));
-    assert!(ks_l1i_zen2
-        .core_events
-        .iter()
-        .any(|e| e.contains("0x430764")));
+    let rtss_zen2 =
+        pack_core_pmcs_for_family(PresetId::Rtss.packs(), Some(AMD_FAMILY_ZEN2)).unwrap();
+    assert_eq!((rtss_zen2.core_slots, rtss_zen2.mux_groups), (17, 3));
 
     // Saving 1 slot keeps a 4-pack custom selection in a single 6-slot mux group (100% duty).
     let custom = [

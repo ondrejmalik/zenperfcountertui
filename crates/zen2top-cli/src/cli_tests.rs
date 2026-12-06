@@ -167,3 +167,16 @@ fn rtss_flags_select_singleton_and_allow_headless_streaming() {
         Cli::try_parse_from(["zen2top", "--rtss", "--rtss-export-sources", "sources.ovl"]).is_err()
     );
 }
+
+#[test]
+fn cli_smooth_flag_accepts_1_through_5_and_rejects_out_of_range() {
+    assert_eq!(Cli::try_parse_from(["zen2top"]).unwrap().smooth, 1);
+    for n in 1..=5 {
+        let arg = n.to_string();
+        let cli = Cli::try_parse_from(["zen2top", "--smooth", &arg]).unwrap();
+        assert_eq!(cli.smooth, n);
+    }
+    for invalid in ["0", "6", "-1", "abc"] {
+        assert!(Cli::try_parse_from(["zen2top", "--smooth", invalid]).is_err());
+    }
+}

@@ -328,25 +328,39 @@ fn render_top_line_2(frame: &mut Frame, area: Rect, app: &App) {
         (false, _, None) => "All CPUs".to_string(),
     };
 
-    let right = if area.width >= 102 {
-        vec![Span::styled(
-            format!(
-                "{thread_count} │ {}  req {}  #{} ",
-                app.cpu_label,
-                super::app::interval_label(app.interval_ms),
-                app.snapshot.sample_count
-            ),
-            Theme::dim().bg(Theme::BG_ELEV),
-        )]
+    let smooth_style = if app.smooth_samples > 1 {
+        Theme::cyan().bg(Theme::BG_ELEV)
     } else {
-        vec![Span::styled(
-            format!(
-                "req {}  #{} ",
-                super::app::interval_label(app.interval_ms),
-                app.snapshot.sample_count
+        Theme::dim().bg(Theme::BG_ELEV)
+    };
+    let right = if area.width >= 102 {
+        vec![
+            Span::styled(
+                format!(
+                    "{thread_count} │ {}  req {}  ",
+                    app.cpu_label,
+                    super::app::interval_label(app.interval_ms),
+                ),
+                Theme::dim().bg(Theme::BG_ELEV),
             ),
-            Theme::dim().bg(Theme::BG_ELEV),
-        )]
+            Span::styled(format!("sm {}x", app.smooth_samples), smooth_style),
+            Span::styled(
+                format!("  #{} ", app.snapshot.sample_count),
+                Theme::dim().bg(Theme::BG_ELEV),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled(
+                format!("req {}  ", super::app::interval_label(app.interval_ms)),
+                Theme::dim().bg(Theme::BG_ELEV),
+            ),
+            Span::styled(format!("sm {}x", app.smooth_samples), smooth_style),
+            Span::styled(
+                format!("  #{} ", app.snapshot.sample_count),
+                Theme::dim().bg(Theme::BG_ELEV),
+            ),
+        ]
     };
 
     render_left_right_bar(frame, area, left, right, Theme::elev());

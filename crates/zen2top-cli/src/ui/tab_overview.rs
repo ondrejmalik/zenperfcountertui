@@ -617,26 +617,11 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     }
 
     let pmu = !app.no_pmu;
-    let has_any_tier = stall_rows
-        .iter()
-        .any(|r| stack_order(r).is_some() && r.cpi.is_some());
     let has_decode = pmu
         && app.has_pack(MetricPack::OpCacheDecode)
         && uarch_rows
             .iter()
             .any(|r| r.name == "Op-Cache Hit %" && r.live.is_some());
-    let cache_hits = if pmu {
-        CacheHitRates::from_app(app)
-    } else {
-        CacheHitRates::default()
-    };
-    let cache_hit_rows = if pmu && has_any_tier {
-        cache_hits.row_count(area.width)
-    } else if pmu && !has_any_tier {
-        cache_hits.l1_l2_row_count(area.width)
-    } else {
-        0
-    };
     let has_uarch_bar = pmu
         && uarch_rows
             .iter()
@@ -647,11 +632,8 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             .iter()
             .any(|r| stack_order(r).is_some() && r.cpi.is_some_and(|v| v > 0.0));
     // Reserve a second, aligned line for the group boundary ticks and shares.
-    let stack_height = 3u16
-        + u16::from(has_group_rail)
-        + u16::from(has_uarch_bar)
-        + u16::from(has_decode)
-        + cache_hit_rows;
+    let stack_height =
+        3u16 + u16::from(has_group_rail) + u16::from(has_uarch_bar) + u16::from(has_decode);
     let footer_height = u16::from(area.height >= 8) * 2;
     let table_min = if area.height >= 16 { 5u16 } else { 0u16 };
     let desired_graph_h = ((usize::from(area.height) * 30) / 100).clamp(5, 10) as u16;
@@ -684,7 +666,6 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         &uarch_rows,
         StackTracks {
             decode: has_decode,
-            cache_hits,
             group_rail: has_group_rail,
         },
     );
@@ -944,220 +925,49 @@ fn dominant_pressure(
     })
 }
 
-#[derive(Clone, Copy, Default)]
-struct CacheHitRates {
-    l1d: Option<f64>,
-    l2d: Option<f64>,
-    l3: Option<f64>,
-    l1i: Option<f64>,
-    l2i: Option<f64>,
-}
-
-impl CacheHitRates {
-    fn from_app(app: &App) -> Self {
-        let c = &app.snapshot.core_counters;
-        let ratio_hit = |miss_id, miss_val, acc_id, acc_val| {
-            counter_obs(c, miss_id, miss_val)
-                .zip(counter_obs(c, acc_id, acc_val))
-                .and_then(|(m, a)| checked_ratio(m * 100.0, a))
-                .map(|m| (100.0 - m).clamp(0.0, 100.0))
-        };
-        let has_dc = app.has_pack(MetricPack::L1L2Dc);
-        let has_ic = app.has_pack(MetricPack::L1L2Ic);
-        let has_l1i = app.has_pack(MetricPack::L1IcHit);
-        Self {
-            l1d: has_dc
-                .then(|| {
-                    ratio_hit(
-                        CounterId::L1DcMiss,
-                        c.l1_dc_miss,
-                        CounterId::L1DcAccess,
-                        c.l1_dc_access,
-                    )
-                })
-                .flatten(),
-            l2d: has_dc
-                .then(|| {
-                    ratio_hit(
-                        CounterId::L2DcMiss,
-                        c.l2_dc_miss,
-                        CounterId::L1DcMiss,
-                        c.l1_dc_miss,
-                    )
-                })
-                .flatten(),
-            l3: observed(app.snapshot.l3_hit_pct).map(|v| v.clamp(0.0, 100.0)),
-            l1i: has_l1i
-                .then(|| {
-                    ratio_hit(
-                        CounterId::L1IcFetchMiss,
-                        c.l1_ic_fetch_miss,
-                        CounterId::L1IcAccess,
-                        c.l1_ic_access,
-                    )
-                })
-                .flatten(),
-            l2i: has_ic
-                .then(|| {
-                    ratio_hit(
-                        CounterId::L2IcMiss,
-                        c.l2_ic_miss,
-                        CounterId::L1IcMiss,
-                        c.l1_ic_miss,
-                    )
-                })
-                .flatten(),
-        }
-    }
-
-    fn pair_rows(a: Option<f64>, b: Option<f64>, width: u16) -> u16 {
-        match (a.is_some(), b.is_some()) {
-            (true, true) => {
-                if width >= 96 {
-                    1
-                } else {
-                    2
-                }
-            }
-            (true, false) | (false, true) => 1,
-            (false, false) => 0,
-        }
-    }
-
-    fn l1_l2_row_count(self, width: u16) -> u16 {
-        Self::pair_rows(self.l1d, self.l1i, width) + Self::pair_rows(self.l2d, self.l2i, width)
-    }
-
-    fn row_count(self, width: u16) -> u16 {
-        self.l1_l2_row_count(width) + u16::from(self.l3.is_some())
-    }
-}
-
-fn cache_hit_bar_spans(
-    label: &str,
-    short: &str,
-    bar_w: usize,
-    hit_pct: f64,
-    miss_warn_pct: f64,
-    show_summary: bool,
-) -> Vec<Span<'static>> {
-    let hit = hit_pct.clamp(0.0, 100.0);
-    let miss = (100.0 - hit).clamp(0.0, 100.0);
-    let hit_w = ((hit / 100.0) * bar_w as f64).round() as usize;
-    let miss_w = bar_w.saturating_sub(hit_w);
-    let miss_color = if miss >= miss_warn_pct {
-        Theme::RED
-    } else {
-        Theme::YELLOW
-    };
-    let hit_lbl = if hit_w >= short.len() + 10 {
-        format!("{short} Hit {hit:.1}%")
-    } else if hit_w >= short.len() + 6 {
-        format!("{short} {hit:.0}%")
-    } else if hit_w >= 5 {
-        format!("{hit:.0}%")
-    } else {
-        String::new()
-    };
-    let miss_lbl = if miss_w >= 12 {
-        format!("Miss {miss:.1}%")
-    } else if miss_w >= 5 {
-        format!("{miss:.0}%")
-    } else {
-        String::new()
-    };
-    let mut spans = vec![
-        Span::styled(format!(" {label:<7} {hit:>5.1}% "), Theme::dim()),
-        bar_segment(hit_w, &hit_lbl, Theme::GREEN, Theme::BG),
-        bar_segment(miss_w, &miss_lbl, miss_color, Theme::BG),
-    ];
-    if show_summary {
-        spans.push(Span::styled(
-            format!("  Hit {hit:.1}% │ Miss {miss:.1}%"),
-            Theme::dim(),
-        ));
-    }
-    spans
-}
-
-fn l3_hit_bar_line(bar_w: usize, hit_pct: Option<f64>, show_fallback_hint: bool) -> Line<'static> {
+fn l3_hit_bar_line(bar_w: usize, hit_pct: Option<f64>) -> Line<'static> {
     if let Some(hit) = hit_pct {
-        return Line::from(cache_hit_bar_spans("L3 Hit", "L3", bar_w, hit, 20.0, true));
+        let hit = hit.clamp(0.0, 100.0);
+        let miss = (100.0 - hit).clamp(0.0, 100.0);
+        let hit_w = ((hit / 100.0) * bar_w as f64).round() as usize;
+        let miss_w = bar_w.saturating_sub(hit_w);
+        let miss_color = if miss >= 20.0 {
+            Theme::RED
+        } else {
+            Theme::YELLOW
+        };
+        let hit_lbl = if hit_w >= 14 {
+            format!("L3 Hit {hit:.1}%")
+        } else if hit_w >= 8 {
+            format!("L3 {hit:.0}%")
+        } else if hit_w >= 5 {
+            format!("{hit:.0}%")
+        } else {
+            String::new()
+        };
+        let miss_lbl = if miss_w >= 12 {
+            format!("Miss {miss:.1}%")
+        } else if miss_w >= 5 {
+            format!("{miss:.0}%")
+        } else {
+            String::new()
+        };
+        return Line::from(vec![
+            Span::styled(format!(" L3 Hit  {hit:>5.1}% "), Theme::dim()),
+            bar_segment(hit_w, &hit_lbl, Theme::GREEN, Theme::BG),
+            bar_segment(miss_w, &miss_lbl, miss_color, Theme::BG),
+            Span::styled(format!("  Hit {hit:.1}% │ Miss {miss:.1}%"), Theme::dim()),
+        ]);
     }
-    let mut l3_spans = vec![Span::styled(" L3 Hit     N/A ", Theme::dim())];
-    if show_fallback_hint {
-        l3_spans.push(Span::styled(
-            " Press 'm' to enable CPI stall packs",
-            Theme::dim(),
-        ));
-    }
-    Line::from(l3_spans)
-}
-
-fn render_cache_hit_pair(
-    frame: &mut Frame,
-    area: &mut Rect,
-    total_w: usize,
-    bar_w: usize,
-    left: (&str, &str, Option<f64>, f64),
-    right: (&str, &str, Option<f64>, f64),
-) {
-    if area.height == 0 {
-        return;
-    }
-    match (left.2, right.2) {
-        (Some(lv), Some(rv)) if total_w >= 96 => {
-            let prefix_w = 16usize;
-            let sep_w = 3usize;
-            let half_total = total_w.saturating_sub(sep_w) / 2;
-            let half_bar = half_total.saturating_sub(prefix_w).max(6);
-            let mut spans = cache_hit_bar_spans(left.0, left.1, half_bar, lv, left.3, false);
-            spans.push(Span::styled(" │ ", Theme::muted()));
-            spans.extend(cache_hit_bar_spans(
-                right.0, right.1, half_bar, rv, right.3, false,
-            ));
-            text_line(frame, take(area, 1), Line::from(spans));
-        }
-        (Some(lv), Some(rv)) => {
-            text_line(
-                frame,
-                take(area, 1),
-                Line::from(cache_hit_bar_spans(left.0, left.1, bar_w, lv, left.3, true)),
-            );
-            if area.height > 0 {
-                text_line(
-                    frame,
-                    take(area, 1),
-                    Line::from(cache_hit_bar_spans(
-                        right.0, right.1, bar_w, rv, right.3, true,
-                    )),
-                );
-            }
-        }
-        (Some(lv), None) => {
-            text_line(
-                frame,
-                take(area, 1),
-                Line::from(cache_hit_bar_spans(left.0, left.1, bar_w, lv, left.3, true)),
-            );
-        }
-        (None, Some(rv)) => {
-            text_line(
-                frame,
-                take(area, 1),
-                Line::from(cache_hit_bar_spans(
-                    right.0, right.1, bar_w, rv, right.3, true,
-                )),
-            );
-        }
-        (None, None) => {}
-    }
+    Line::from(vec![
+        Span::styled(" L3 Hit     N/A ", Theme::dim()),
+        Span::styled(" Press 'm' to enable CPI stall packs", Theme::dim()),
+    ])
 }
 
 #[derive(Clone, Copy)]
 struct StackTracks {
     decode: bool,
-    cache_hits: CacheHitRates,
     group_rail: bool,
 }
 
@@ -1434,7 +1244,7 @@ fn render_cpi_stack(
         text_line(
             frame,
             take(&mut area, 1),
-            l3_hit_bar_line(bar_w, observed(app.snapshot.l3_hit_pct), true),
+            l3_hit_bar_line(bar_w, observed(app.snapshot.l3_hit_pct)),
         );
     } else {
         let modeled_val_str = modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}"));
@@ -1616,33 +1426,6 @@ fn render_cpi_stack(
                 text_line(frame, take(&mut area, 1), Line::from(spans));
             }
         }
-    }
-
-    // Dedicated Cache Hit/Miss tracks in the stall stack:
-    // D-Cache L1D / L2D / L3 (all 3 levels) paired with I-Cache L1I / L2I (the 2 possible levels).
-    let ch = tracks.cache_hits;
-    render_cache_hit_pair(
-        frame,
-        &mut area,
-        total_w,
-        bar_w,
-        ("L1D Hit", "L1D", ch.l1d, 10.0),
-        ("L1I Hit", "L1I", ch.l1i, 10.0),
-    );
-    render_cache_hit_pair(
-        frame,
-        &mut area,
-        total_w,
-        bar_w,
-        ("L2D Hit", "L2D", ch.l2d, 40.0),
-        ("L2I Hit", "L2I", ch.l2i, 40.0),
-    );
-    if has_any_tier && ch.l3.is_some() && area.height > 0 {
-        text_line(
-            frame,
-            take(&mut area, 1),
-            l3_hit_bar_line(bar_w, ch.l3, false),
-        );
     }
 }
 
@@ -2610,7 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn stall_stack_renders_all_dcache_and_icache_hit_bars_around_l3() {
+    fn stall_stack_stays_pure_when_stall_packs_active_and_falls_back_to_l3_without_stalls() {
         let mut app = app();
         app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
         app.set_cpu_family(Some(0x17));
@@ -2623,8 +2406,6 @@ mod tests {
             CounterId::L1DcAccess,
             CounterId::L1DcMiss,
             CounterId::L2DcMiss,
-            CounterId::L1IcAccess,
-            CounterId::L1IcFetchMiss,
             CounterId::L1IcMiss,
             CounterId::L2IcMiss,
         ]
@@ -2632,50 +2413,29 @@ mod tests {
         .collect();
         app.snapshot.core_counters.inst = 1_000_000.0;
         app.snapshot.core_counters.l1_dc_access = 200_000.0;
-        app.snapshot.core_counters.l1_dc_miss = 5_000.0; // L1D 97.5%
-        app.snapshot.core_counters.l2_dc_miss = 1_000.0; // L2D 80.0%
-        app.snapshot.core_counters.l1_ic_access = 100_000.0;
-        app.snapshot.core_counters.l1_ic_fetch_miss = 8_000.0; // L1I 92.0%
+        app.snapshot.core_counters.l1_dc_miss = 5_000.0;
+        app.snapshot.core_counters.l2_dc_miss = 1_000.0;
         app.snapshot.core_counters.l1_ic_miss = 8_000.0;
-        app.snapshot.core_counters.l2_ic_miss = 2_000.0; // L2I 75.0%
+        app.snapshot.core_counters.l2_ic_miss = 2_000.0;
 
         let ks_text = rows(&render_buf(&app, 140, 36)).join("\n");
         assert!(
             ks_text.contains("Modeled"),
             "Kitchen Sink must render Modeled stack: {ks_text}"
         );
-        for expected in [
-            "L1D Hit  97.5%",
-            "L2D Hit  80.0%",
-            "L2I Hit  75.0%",
-            "L3 Hit   86.4%",
-            "Miss 13.6%",
-        ] {
+        for forbidden in ["L1D Hit", "L1I Hit", "L2D Hit", "L2I Hit", "L3 Hit   86.4%"] {
             assert!(
-                ks_text.contains(expected),
-                "Kitchen Sink stall stack missing {expected}: {ks_text}"
+                !ks_text.contains(forbidden),
+                "Overview stall stack must not duplicate cache hit rates ({forbidden}): {ks_text}"
             );
         }
-        assert!(
-            !ks_text.contains("L1I Hit"),
-            "Kitchen Sink (4-Mux) must omit optional L1I Hit bar: {ks_text}"
-        );
 
-        // RTSS preset (4-Mux) includes all 3 D-Cache hit rates + both L1I/L2I I-Cache hit rates.
-        app.enabled_packs = PresetId::Rtss.packs().to_vec();
-        app.set_cpu_family(Some(0x17));
-        let rtss_text = rows(&render_buf(&app, 140, 36)).join("\n");
-        for expected in [
-            "L1D Hit  97.5%",
-            "L1I Hit  92.0%",
-            "L2D Hit  80.0%",
-            "L2I Hit  75.0%",
-            "L3 Hit   86.4%",
-        ] {
-            assert!(
-                rtss_text.contains(expected),
-                "RTSS stall stack missing {expected}: {rtss_text}"
-            );
-        }
+        // Without stall tiers, Free-Base fallback renders the L3 Hit bar.
+        app.snapshot.core_metrics.cpi_stack.dram = TierStall::default();
+        let fallback_text = rows(&render_buf(&app, 140, 36)).join("\n");
+        assert!(
+            fallback_text.contains("L3 Hit   86.4%") && fallback_text.contains("Miss 13.6%"),
+            "Free-Base fallback should render L3 Hit/Miss bar when no stall tiers exist: {fallback_text}"
+        );
     }
 }

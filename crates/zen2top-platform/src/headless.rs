@@ -1138,8 +1138,6 @@ fn collect_pmu<B: PmuBackend>(
         l1_dc_access: counter_total(&present, "l1_dc_access", totals.l1_dc_access)?,
         l1_dc_miss: counter_total(&present, "l1_dc_miss", totals.l1_dc_miss)?,
         l2_dc_miss: counter_total(&present, "l2_dc_miss", totals.l2_dc_miss)?,
-        l1_ic_access: counter_total(&present, "l1_ic_access", totals.l1_ic_access)?,
-        l1_ic_fetch_miss: counter_total(&present, "l1_ic_fetch_miss", totals.l1_ic_fetch_miss)?,
         l1_ic_miss: counter_total(&present, "l1_ic_miss", totals.l1_ic_miss)?,
         l2_ic_miss: counter_total(&present, "l2_ic_miss", totals.l2_ic_miss)?,
         l2_pf_l3: counter_total(&present, "l2_pf_l3", totals.l2_pf_l3)?,

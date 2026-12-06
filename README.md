@@ -106,6 +106,7 @@ On Overview, select a stall or microarchitecture metric with Up/Down (or `k`/`j`
 | `p` / `d` | Pick a process / detach to system-wide mode. |
 | `m` / `M` | Open metric pack and preset picker / cycle presets. |
 | `i` | Select a sampling interval. |
+| `w` | Cycle counter-weighted live sample smoothing (1–5 samples). |
 | `b` | Baselines and capture settings (pin, timed capture, load or clear). |
 | `c` | Toggle the CCX/SMT strip. |
 | `K` | Run host latency calibration. |
@@ -121,9 +122,8 @@ Zen 2 has six programmable core PMC slots per hardware counter group. zen2top co
 
 | Preset | Coverage | Zen 2 Plan & Default Rate | When to use it |
 |---|---|---|---|
-| `rtss` | All stall tiers, L1D/L2D/L3 & L1I/L2I hit %, decode and exact retiring | 19/24 slots, 4-Mux, 128 ms (7.8 Hz) | Default for `--rtss`; supplies every bundled RTSS overlay metric without extra mux groups. |
-| `kitchen-sink` | 12 core packs (incl. L1D hit %, HWPF, decode, locks, STLF/splits) | 24/24 slots, 4-Mux, 128 ms (7.8 Hz) | Default for new TUI/headless configs; broadest 4-Mux diagnostic coverage. |
-| `kitchen-sink-l1i` | All 13 packs (`kitchen-sink` + `L1IcHit`) | 26/30 slots, 5-Mux, 160 ms (6.25 Hz) | Full diagnostic coverage plus direct L1 I-Cache hit rate (`all` alias). |
+| `rtss` | All stall tiers, L1D/L2D/L2I hierarchy, decode and exact retiring | 17/18 slots, 3-Mux, 144 ms (6.9 Hz) | Default for `--rtss`; supplies every bundled stall-stack overlay metric in 3 mux groups. |
+| `kitchen-sink` | All 12 core packs (incl. L1D hit %, HWPF, decode, locks, STLF/splits) | 24/24 slots, 4-Mux, 128 ms (7.8 Hz) | Default for new TUI/headless configs; full 4-Mux diagnostic coverage (`all` alias). |
 | `balanced` | Demand memory, L1/L2 cache hierarchy + L1D hit %, branches, dTLB and locks | 12/12 slots, 2-Mux, 128 ms (7.8 Hz) | Routine monitoring with half the multiplexing overhead. |
 | `tlb-only` | iTLB, dTLB and exact retiring | 6/6 slots, 0-Mux, 125 ms (8.0 Hz) | Address translation and page-size experiments. |
 | `mem-ccx-lab` | Demand L3/DRAM, dTLB and serialized locks | 5/6 slots, 0-Mux, 125 ms (8.0 Hz) | Focused memory and synchronization experiments. |
@@ -142,7 +142,7 @@ zen2top --packs Branches,DcDemand,ExactRetiring
 zen2top --packs OpCacheDecode,StlfSplits,CrossCcxLocks
 ```
 
-The canonical packs are `DcDemand`, `DcHwpf`, `L1L2Dc`, `L1L2Ic`, `L1IcHit`, `L2Hwpf`, `Branches`, `ItlbFull`, `DtlbFull`, `CrossCcxLocks`, `OpCacheDecode`, `StlfSplits` and `ExactRetiring`. The Zen 2 counter plan omits the unsupported dedicated cross-CCX fill event; topology evidence is not a substitute for a direct measurement of that event.
+The canonical packs are `DcDemand`, `DcHwpf`, `L1L2Dc`, `L1L2Ic`, `L2Hwpf`, `Branches`, `ItlbFull`, `DtlbFull`, `CrossCcxLocks`, `OpCacheDecode`, `StlfSplits` and `ExactRetiring`. The Zen 2 counter plan omits the unsupported dedicated cross-CCX fill event; topology evidence is not a substitute for a direct measurement of that event.
 
 ### Sampling rate
 
@@ -191,7 +191,7 @@ Headless mode runs a bounded capture without opening the TUI. It supports system
 
 ```powershell
 # System-wide capture to stdout (JSON)
-zen2top --headless --preset full --duration 15
+zen2top --headless --preset kitchen-sink --duration 15
 
 # Capture an existing process to a file
 zen2top --headless --target my_app.exe --preset kitchen-sink --duration 30 --json-report report.json
@@ -239,6 +239,7 @@ Baselines store raw cumulative counters and capture metadata. Comparable metrics
 | `--duration <SEC>` | Headless capture length (default 15); optional time limit for RTSS headless streaming (otherwise runs until Ctrl+C). |
 | `--preset <SLUG>`, `--packs <CSV>` | Select hardware counter coverage. |
 | `--interval-ms <MS>`, `--interval <SEC>` | Request a sampling interval. |
+| `--smooth <1..5>` | Counter-weighted rolling smoothing window in samples (default 1; also cycleable via `w` in the TUI). |
 | `--no-pmu` | Collect OS telemetry without hardware PMCs. |
 | `--rtss` | Publish fixed named Windows performance counters for RTSS, supporting late startup and restart (one-time registration required). |
 | `--rtss-export-sources <FILE>` | Export a source-only `.ovl` file with the names, units, and formulas for merging into an existing RTSS layout. |

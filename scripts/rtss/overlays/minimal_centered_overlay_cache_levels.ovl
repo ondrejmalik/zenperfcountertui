@@ -12,9 +12,9 @@ LockUserSettings=0
 EmbeddedImage=Overlay-BG.png
 PingAddr=
 [General]
-Sources=123
+Sources=113
 Tables=1
-Layers=52
+Layers=47
 [Source0]
 Name=Framerate
 Units=FPS
@@ -1033,7 +1033,7 @@ Name=
 Text=
 PositionSticky=1
 ExtentX=232
-ExtentY=148
+ExtentY=126
 ExtentOrigin=0
 BgndColor=80000000
 [Layer1]
@@ -1151,7 +1151,7 @@ ExtentX=-1
 ExtentY=-1
 ExtentOrigin=1
 TextColor=FF00
-MarginTop=126
+MarginTop=104
 [Layer13]
 Name=PMU | IPC
 Text=<C=8EC2F5>IPC<C> <IF z2 IPC valid>%z2 IPC%<ELSE>--<IF>
@@ -1493,149 +1493,10 @@ ExtentOrigin=1
 TextColor=99D9A9
 MarginTop=95
 VisibilitySource=z2 decode valid
-[Layer47]
-Name=PMU | L1D hit %
-Text=<C=99D9A9>L1d<C> <IF z2 L1D hit valid>%zen2top PMU L1D hit pct%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=74
-ExtentY=11
-ExtentOrigin=1
-TextColor=CDD6E0
-MarginTop=103
-MarginLeft=-74
-[Layer48]
-Name=PMU | L2D hit %
-Text=<C=4284CC>L2d<C> <IF z2 L2D hit valid>%zen2top PMU L2D hit pct%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=74
-ExtentY=11
-ExtentOrigin=1
-TextColor=CDD6E0
-MarginTop=103
-[Layer49]
-Name=PMU | L3 hit %
-Text=<C=D9973E>L3<C> <IF z2 L3 hit valid>%zen2top PMU L3 hit pct%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=74
-ExtentY=11
-ExtentOrigin=1
-TextColor=CDD6E0
-MarginTop=103
-MarginLeft=74
-[Layer50]
-Name=PMU | L1I hit %
-Text=<C=99D9A9>L1i<C> <IF z2 L1I hit valid>%zen2top PMU L1I hit pct%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=112
-ExtentY=11
-ExtentOrigin=1
-TextColor=CDD6E0
-MarginTop=114
-MarginLeft=-56
-[Layer51]
-Name=PMU | L2I hit %
-Text=<C=8EC2F5>L2i<C> <IF z2 L2I hit valid>%zen2top PMU L2I hit pct%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=112
-ExtentY=11
-ExtentOrigin=1
-TextColor=CDD6E0
-MarginTop=114
-MarginLeft=56
 
 [Source112]
 Provider=PerfCounter
 Name=zen2top PDH keepalive
 ObjectName=Memory
 CounterName=Available Bytes
-Dynamic=1
-[Source113]
-Provider=PerfCounter
-Name=zen2top PMU L1D hit pct
-Units=%
-Format=%.0f
-Formula=x / (1000 * (x < 1099511627776.0))
-ObjectName=zen2topMetrics
-CounterName=PMU_L1D_hit_pct
-Dynamic=1
-[Source114]
-Provider=PerfCounter
-Name=zen2top PMU L1I hit pct
-Units=%
-Format=%.0f
-Formula=x / (1000 * (x < 1099511627776.0))
-ObjectName=zen2topMetrics
-CounterName=PMU_L1I_hit_pct
-Dynamic=1
-[Source115]
-Provider=PerfCounter
-Name=zen2top PMU L2D hit pct
-Units=%
-Format=%.0f
-Formula=x / (1000 * (x < 1099511627776.0))
-ObjectName=zen2topMetrics
-CounterName=PMU_L2D_hit_pct
-Dynamic=1
-[Source116]
-Provider=PerfCounter
-Name=zen2top PMU L2I hit pct
-Units=%
-Format=%.0f
-Formula=x / (1000 * (x < 1099511627776.0))
-ObjectName=zen2topMetrics
-CounterName=PMU_L2I_hit_pct
-Dynamic=1
-[Source117]
-Provider=PerfCounter
-Name=zen2top PMU L3 hit pct
-Units=%
-Format=%.0f
-Formula=x / (1000 * (x < 1099511627776.0))
-ObjectName=zen2topMetrics
-CounterName=PMU_L3_hit_pct
-Dynamic=1
-[Source118]
-Provider=PerfCounter
-Name=z2 L1D hit valid
-Units=
-Format=%.0f
-Formula=validate("zen2top PMU L1D hit pct")
-ObjectName=zen2topMetrics
-CounterName=PMU_CPI
-Dynamic=1
-[Source119]
-Provider=PerfCounter
-Name=z2 L1I hit valid
-Units=
-Format=%.0f
-Formula=validate("zen2top PMU L1I hit pct")
-ObjectName=zen2topMetrics
-CounterName=PMU_CPI
-Dynamic=1
-[Source120]
-Provider=PerfCounter
-Name=z2 L2D hit valid
-Units=
-Format=%.0f
-Formula=validate("zen2top PMU L2D hit pct")
-ObjectName=zen2topMetrics
-CounterName=PMU_CPI
-Dynamic=1
-[Source121]
-Provider=PerfCounter
-Name=z2 L2I hit valid
-Units=
-Format=%.0f
-Formula=validate("zen2top PMU L2I hit pct")
-ObjectName=zen2topMetrics
-CounterName=PMU_CPI
-Dynamic=1
-[Source122]
-Provider=PerfCounter
-Name=z2 L3 hit valid
-Units=
-Format=%.0f
-Formula=validate("zen2top PMU L3 hit pct")
-ObjectName=zen2topMetrics
-CounterName=PMU_CPI
 Dynamic=1

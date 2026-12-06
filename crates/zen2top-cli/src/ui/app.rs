@@ -28,6 +28,9 @@ use super::{
 /// Default history capacity for Braille trend plots (matches HTML prototype `HISTORY_LEN = 220`).
 pub const HISTORY_CAPACITY: usize = 220;
 
+/// Maximum number of raw PMU samples combined in the live counter-weighted smoothing window.
+pub const MAX_SMOOTH_SAMPLES: u8 = 5;
+
 /// Requested or measured interval, expressed as duration and frequency.
 pub fn interval_label(ms: u64) -> String {
     let hz = format!("{:.2}", 1000.0 / ms as f64);
@@ -223,6 +226,7 @@ pub struct LiveSnapshot {
 pub enum WorkerCommand {
     SetPaused(bool),
     SetInterval(u64), // milliseconds
+    SetSmoothing(u8), // 1..=MAX_SMOOTH_SAMPLES
     ApplyPacks {
         packs: Vec<MetricPack>,
         no_pmu: bool,
@@ -341,6 +345,7 @@ pub struct App {
     pub should_quit: bool,
     pub no_pmu: bool,
     pub interval_ms: u64,
+    pub smooth_samples: u8,
     pub config: Zen2Config,
     pub enabled_packs: Vec<MetricPack>,
     pub pack_plan: Option<PackPlan>,
@@ -407,6 +412,7 @@ impl App {
             should_quit: false,
             no_pmu: init.no_pmu,
             interval_ms: init.interval_ms,
+            smooth_samples: 1,
             config: init.config,
             enabled_packs: init.enabled_packs,
             pack_plan,
@@ -541,6 +547,18 @@ impl App {
             no_pmu: false,
             interval_ms: self.interval_ms,
         }
+    }
+
+    /// Cycles the counter-weighted live smoothing window (`1 -> 2 -> 3 -> 4 -> 5 -> 1`).
+    pub fn cycle_smooth_samples(&mut self) -> WorkerCommand {
+        self.smooth_samples = (self.smooth_samples % MAX_SMOOTH_SAMPLES) + 1;
+        let msg = if self.smooth_samples == 1 {
+            "Smoothing: 1 sample (raw)".to_string()
+        } else {
+            format!("Smoothing: {} samples", self.smooth_samples)
+        };
+        self.set_status(msg);
+        WorkerCommand::SetSmoothing(self.smooth_samples)
     }
 
     pub fn recommended_interval_ms(&self) -> u64 {
@@ -974,6 +992,10 @@ impl App {
             }
             KeyCode::Char('i') => {
                 self.open_interval_picker();
+                return cmds;
+            }
+            KeyCode::Char('w') => {
+                cmds.push(self.cycle_smooth_samples());
                 return cmds;
             }
             KeyCode::Char('c') => {
