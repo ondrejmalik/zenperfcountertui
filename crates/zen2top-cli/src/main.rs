@@ -24,14 +24,14 @@ struct Cli {
     /// List the canonical PMU presets as JSON.
     #[arg(long)]
     print_presets: bool,
-    /// Write a machine-readable capture report.
+    /// Write a capture report, or publish continuously without the TUI with --rtss.
     #[arg(long)]
     headless: bool,
     /// Disable hardware PMU collection.
     #[arg(long)]
     no_pmu: bool,
-    /// Publish live metrics to RTSS OverlayEditor through Windows Performance Counters.
-    #[arg(long, conflicts_with_all = ["headless", "calibrate", "unlock_pmc", "print_presets"])]
+    /// Publish live metrics to RTSS using fixed named Windows performance counters.
+    #[arg(long, conflicts_with_all = ["calibrate", "unlock_pmc", "print_presets", "launch", "json_report", "save_baseline", "include_profiler", "symbols"])]
     rtss: bool,
     /// Write a source-only RTSS OverlayEditor layout to a new .ovl file.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["rtss", "headless", "calibrate", "unlock_pmc", "print_presets"])]
@@ -79,9 +79,9 @@ struct Cli {
     /// Read configuration from a TOML file.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Capture duration in seconds.
-    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
-    duration: u64,
+    /// Capture duration in seconds (default 15; RTSS headless runs until stopped if omitted).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    duration: Option<u64>,
     /// Seconds to wait for a launched child before capture.
     #[arg(long, requires = "launch")]
     warmup: Option<u64>,
@@ -120,6 +120,10 @@ fn parse_interval_ms(input: &str) -> anyhow::Result<u64> {
 }
 
 impl Cli {
+    fn capture_duration(&self) -> u64 {
+        self.duration.unwrap_or(15)
+    }
+
     fn sampling_interval_ms(
         &self,
         packs: &[MetricPack],
@@ -181,7 +185,8 @@ fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                 .create_new(true)
                 .open(path)
                 .with_context(|| format!("create new RTSS source layout {}", path.display()))?;
-            file.write_all(ui::rtss_metrics::source_layout().as_bytes())
+            let layout = ui::rtss_metrics::source_layout();
+            file.write_all(layout.as_bytes())
                 .with_context(|| format!("write RTSS source layout {}", path.display()))?;
             println!("RTSS sources written to {}", path.display());
             return Ok(HeadlessExitCode::Ok);
@@ -208,7 +213,7 @@ fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         run_unlock_pmc_live(&mut io::stdin().lock(), &mut io::stdout().lock())?;
         return Ok(HeadlessExitCode::Ok);
     }
-    if cli.headless {
+    if cli.headless && !cli.rtss {
         return headless::run(cli);
     }
     ui::run(cli)

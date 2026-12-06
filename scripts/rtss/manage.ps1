@@ -10,11 +10,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$providerGuid = '{D36E1447-DA8D-48F2-94B9-B5E837CF0C81}'
+$providerGuid = '{68D42D12-06D9-4B3A-8AD7-A250B219F7D3}'
 $providerKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib\_V2Providers\$providerGuid"
-$manifest = Join-Path $PSScriptRoot 'zen2top.man'
-$buildDir = Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'target\rtss'
-$dllName = 'zen2top-perflib.dll'
+$manifest = Join-Path $PSScriptRoot 'zen2top-singleton.man'
+$buildDir = Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'target\rtss-singleton'
+$dllName = 'zen2top-singleton.dll'
 
 function Invoke-Checked([string] $Executable, [string[]] $Arguments) {
     & $Executable @Arguments
@@ -87,11 +87,11 @@ if (Test-Path -LiteralPath $providerKey) {
 Build-Resources
 # Keep resources in a durable location with Program Files permissions. PerfLib
 # clients still need these files after the source worktree is moved or removed.
-$installDir = Join-Path $env:ProgramFiles 'zen2top\rtss'
+$installDir = Join-Path $env:ProgramFiles 'zen2top\rtss-singleton'
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 Copy-Item -LiteralPath (Join-Path $buildDir $dllName) -Destination $installDir -Force
 Copy-Item -LiteralPath $manifest -Destination $installDir -Force
-$installedManifest = Join-Path $installDir 'zen2top.man'
+$installedManifest = Join-Path $installDir (Split-Path -Leaf $manifest)
 Invoke-Checked (Join-Path $env:SystemRoot 'System32\lodctr.exe') @("/m:$installedManifest")
 if (-not (Test-Path -LiteralPath $providerKey)) { throw 'zen2top counter provider registration was not found after lodctr.' }
 $registeredIdentity = (Get-ItemProperty -LiteralPath $providerKey -Name ApplicationIdentity).ApplicationIdentity

@@ -32,6 +32,7 @@ use zen2top_platform::{
 use super::Cli;
 
 pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
+    let duration = cli.capture_duration();
     let report_path = cli
         .json_report
         .as_deref()
@@ -91,7 +92,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         preset: cli.preset.unwrap_or_default(),
         packs: cli.packs.map(|selection| selection.0),
         interval_ms: Some(interval_ms),
-        duration_sec: cli.duration,
+        duration_sec: duration,
         no_pmu: cli.no_pmu,
         include_profiler: cli.include_profiler,
         baseline: cli
@@ -209,7 +210,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         let outcome = run_live_no_pmu_loop_ms(
             &mut win32_sampler,
             retained_target.as_ref(),
-            cli.duration,
+            duration,
             interval_ms,
         )?;
         let win32_result = win32_sampler.finalize();
@@ -236,7 +237,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             Some(&mut win32_sampler),
             retained_target.as_ref(),
             None,
-            cli.duration,
+            duration,
             interval_ms,
             PollPolicy::default(),
         )?;

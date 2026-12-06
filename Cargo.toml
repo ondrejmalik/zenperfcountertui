@@ -27,6 +27,14 @@ toml = "0.8"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# Keep panic = "unwind": ui and pmu rely on std::panic::catch_unwind
+# to cleanly restore terminal mode and PMU hardware state on panic.
+
 [profile.fast]
 inherits = "release"
 lto = false
