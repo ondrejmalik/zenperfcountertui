@@ -42,7 +42,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use zen2top_platform::{
-    allocator::{AllocatorInspector, Layer1AllocatorInspector},
+    allocator::{AllocatorInspector, AllocatorReport, Layer1AllocatorInspector},
     core::{
         baseline::{
             compare_baselines, deserialize_baseline_json, serialize_baseline_json,
@@ -94,6 +94,9 @@ use zen2top_platform::win32::threads::{
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WORKER_POLL_SLICE: Duration = Duration::from_millis(16);
 const MIN_LIVE_OS_DELTA: Duration = Duration::from_millis(20);
+const TUI_VA_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const TUI_THREAD_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const WORKER_CHANNEL_BOUND: usize = 32;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -343,6 +346,11 @@ fn run_rtss_stream(
 
 /// Runs the shared live telemetry worker with a TUI or a headless RTSS consumer.
 pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
+    // Lower priority so live TUI/RTSS polling does not preempt normal-priority targets
+    // and trigger CR3 TLB flushes on Zen 2 (which lacks PCID).
+    #[cfg(windows)]
+    let _ = zen2top_platform::win32::threads::lower_current_process_priority();
+
     #[cfg(windows)]
     let stop = if cli.headless {
         Some(
@@ -426,6 +434,8 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             topology,
             enabled_packs,
             no_pmu: cli.no_pmu,
+            rtss: cli.rtss,
+            headless_rtss: cli.rtss && cli.headless,
             interval_ms,
             smooth_samples: app.smooth_samples,
             baseline: active_baseline,
@@ -582,6 +592,8 @@ struct WorkerConfig {
     topology: DiscoveredTopology,
     enabled_packs: Vec<MetricPack>,
     no_pmu: bool,
+    rtss: bool,
+    headless_rtss: bool,
     interval_ms: u64,
     smooth_samples: u8,
     baseline: Option<BaselineSnapshot>,
@@ -953,6 +965,13 @@ struct RawPmuWindow {
     affinity_mask: Option<u64>,
 }
 
+struct ParsedPmuSample {
+    parsed_core: ParsedCoreCsv,
+    parsed_l3: Option<ParsedL3Csv>,
+    interval_sec: f64,
+    opts: CsvSampleOptions,
+}
+
 #[derive(Clone, Default)]
 struct CachedPmuObservation {
     eff_ghz: Option<f64>,
@@ -983,6 +1002,8 @@ struct WorkerState {
     topology: DiscoveredTopology,
     enabled_packs: Vec<MetricPack>,
     no_pmu: bool,
+    rtss: bool,
+    headless_rtss: bool,
     interval_ms: u64,
     smooth_samples: u8,
     paused: bool,
@@ -991,6 +1012,7 @@ struct WorkerState {
     target_name: Option<String>,
     waiting_target: Option<String>,
     target_generation: u64,
+    cached_allocator_report: Option<(u64, AllocatorReport)>,
     critical_events: VecDeque<WorkerEvent>,
     #[cfg(windows)]
     process_sampler: zen2top_platform::win32::process::ProcessSampler,
@@ -1000,6 +1022,8 @@ struct WorkerState {
     thread_sampler: ThreadSampler,
     #[cfg(windows)]
     thread_sample_at: Option<Instant>,
+    #[cfg(windows)]
+    cached_thread_view: tab_threads::ThreadView,
     #[cfg(windows)]
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
@@ -1028,6 +1052,8 @@ impl WorkerState {
             topology: cfg.topology,
             enabled_packs: cfg.enabled_packs,
             no_pmu: cfg.no_pmu,
+            rtss: cfg.rtss,
+            headless_rtss: cfg.headless_rtss,
             interval_ms: cfg.interval_ms,
             smooth_samples: cfg.smooth_samples.clamp(1, MAX_SMOOTH_SAMPLES),
             paused: false,
@@ -1036,6 +1062,7 @@ impl WorkerState {
             target_name: None,
             waiting_target: None,
             target_generation: 0,
+            cached_allocator_report: None,
             critical_events: VecDeque::new(),
             #[cfg(windows)]
             process_sampler: Default::default(),
@@ -1045,6 +1072,8 @@ impl WorkerState {
             thread_sampler: ThreadSampler::default(),
             #[cfg(windows)]
             thread_sample_at: None,
+            #[cfg(windows)]
+            cached_thread_view: tab_threads::ThreadView::default(),
             #[cfg(windows)]
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
@@ -1497,9 +1526,52 @@ impl WorkerState {
         }
     }
 
-    fn observe_baseline_sample(&mut self, sample: &PmuSample, affinity: Option<u64>) {
+    fn parse_pmu_sample(
+        &self,
+        sample: &PmuSample,
+        affinity: Option<u64>,
+    ) -> anyhow::Result<ParsedPmuSample> {
         let interval_ms = sample.effective_interval_ms();
         let interval_sec = sample.effective_interval_sec();
+        anyhow::ensure!(interval_ms > 0, "PMU interval is zero");
+        let topology = self
+            .topology
+            .ccx_topology
+            .clone()
+            .context("missing CPU topology")?;
+        let opts = CsvSampleOptions {
+            affinity_mask: affinity,
+            base_mhz: self.config.base_mhz,
+            interval_sec,
+            topology,
+        };
+        let parsed_core = parse_report_core_csv(
+            sample.raw_csv_core.as_deref().context("missing core CSV")?,
+            &opts,
+        )?;
+        let parsed_l3 = sample
+            .raw_csv_l3
+            .as_deref()
+            .and_then(|csv| parse_report_l3_csv(csv, parsed_core.total.eff_ghz).ok());
+        Ok(ParsedPmuSample {
+            parsed_core,
+            parsed_l3,
+            interval_sec,
+            opts,
+        })
+    }
+
+    fn observe_baseline_sample(&mut self, sample: &PmuSample, affinity: Option<u64>) {
+        let parsed = self.parse_pmu_sample(sample, affinity);
+        self.observe_baseline_parsed(sample, &parsed);
+    }
+
+    fn observe_baseline_parsed(
+        &mut self,
+        sample: &PmuSample,
+        parsed: &anyhow::Result<ParsedPmuSample>,
+    ) {
+        let interval_ms = sample.effective_interval_ms();
         let Some(start_ms) = sample.timestamp_ms.checked_sub(interval_ms) else {
             self.reset_baseline_window("invalid PMU timestamp");
             return;
@@ -1515,33 +1587,19 @@ impl WorkerState {
                 !self.no_pmu && interval_ms > 0,
                 "PMU interval or plan changed"
             );
-            let topology = self
-                .topology
-                .ccx_topology
-                .clone()
-                .context("missing CPU topology")?;
-            let plan = pack_core_pmcs_for_family(&self.enabled_packs, self.topology.cpu_family)?;
-            let options = CsvSampleOptions {
-                affinity_mask: affinity,
-                base_mhz: self.config.base_mhz,
-                interval_sec,
-                topology,
+            let parsed = match parsed {
+                Ok(parsed) => parsed,
+                Err(error) => anyhow::bail!("{error:#}"),
             };
-            let core = parse_report_core_csv(
-                sample.raw_csv_core.as_deref().context("missing core CSV")?,
-                &options,
-            )?;
-            let l3 = sample
-                .raw_csv_l3
-                .as_deref()
-                .and_then(|csv| parse_report_l3_csv(csv, core.total.eff_ghz).ok());
-            let counters = raw_baseline_sample(&core, l3.as_ref(), &options)?;
+            let plan = pack_core_pmcs_for_family(&self.enabled_packs, self.topology.cpu_family)?;
+            let counters =
+                raw_baseline_sample(&parsed.parsed_core, parsed.parsed_l3.as_ref(), &parsed.opts)?;
             let snapshot = BaselineSnapshot {
                 name: "live".into(),
-                elapsed_sec: interval_sec,
+                elapsed_sec: parsed.interval_sec,
                 sample_count: 1,
                 target_name: self.target_name.clone(),
-                affinity_mask: affinity,
+                affinity_mask: parsed.opts.affinity_mask,
                 enabled_packs: plan.effective_packs,
                 core_pmc_slots: plan.core_slots,
                 mux_groups: plan.mux_groups,
@@ -1608,6 +1666,28 @@ impl WorkerState {
     fn reset_thread_sampling(&mut self) {
         self.thread_sampler = ThreadSampler::default();
         self.thread_sample_at = None;
+        self.cached_thread_view = tab_threads::ThreadView::default();
+    }
+
+    #[cfg(windows)]
+    fn sample_threads_throttled(&mut self) -> tab_threads::ThreadView {
+        if self.headless_rtss {
+            return tab_threads::ThreadView::default();
+        }
+        if self.retained_target.is_none() {
+            self.reset_thread_sampling();
+            return tab_threads::ThreadView::default();
+        }
+        if self.cached_thread_view.generation == self.target_generation
+            && self
+                .thread_sample_at
+                .is_some_and(|at| at.elapsed() < TUI_THREAD_REFRESH_INTERVAL)
+        {
+            return self.cached_thread_view.clone();
+        }
+        let view = self.sample_threads();
+        self.cached_thread_view = view.clone();
+        view
     }
 
     #[cfg(windows)]
@@ -1894,6 +1974,7 @@ impl WorkerState {
 
     fn publish_target_change(&mut self, target: TargetState) {
         self.reset_baseline_window("target changed");
+        self.cached_allocator_report = None;
         self.baseline_ifeo_summary = if target.is_attached() {
             "IFEO unavailable".into()
         } else {
@@ -2057,6 +2138,28 @@ fn smt_eligible(
         }
     }
     (!unknown && affinity.mask != 0).then_some(false)
+}
+
+/// Decides whether the telemetry worker should capture/refresh the target's VA map.
+/// Always captures once on attach so huge-page metrics are populated, suppresses
+/// periodic 2s `QueryWorkingSetEx` scans during `--rtss` sessions to avoid kernel
+/// working-set lock contention, and throttles interactive TUI refreshes to 15s.
+fn should_refresh_va_map(
+    rtss: bool,
+    last_refresh: Option<Instant>,
+    target_interval: Duration,
+    now: Instant,
+) -> bool {
+    match last_refresh {
+        None => true,
+        Some(_) if rtss => false,
+        Some(last) => {
+            now.saturating_duration_since(last)
+                >= target_interval
+                    .saturating_mul(4)
+                    .max(TUI_VA_REFRESH_INTERVAL)
+        }
+    }
 }
 
 /// Decides whether the telemetry worker should emit a snapshot on this poll cycle.
@@ -2282,12 +2385,7 @@ fn telemetry_worker_loop(
 
         let sampled_os = sampler.sample_interval(state.retained_target.as_ref(), elapsed);
         if let Some(target) = state.retained_target.as_ref() {
-            if last_va_refresh.is_none_or(|last| {
-                last.elapsed()
-                    >= target_interval
-                        .saturating_mul(4)
-                        .max(Duration::from_secs(2))
-            }) {
+            if should_refresh_va_map(state.rtss, last_va_refresh, target_interval, Instant::now()) {
                 sampler.refresh_va_map(target);
                 last_va_refresh = Some(Instant::now());
             }
@@ -2308,10 +2406,12 @@ fn telemetry_worker_loop(
             }
         }
         if let Some(sample) = pending_pmu.pop_front() {
-            state.observe_baseline_sample(&sample, win32_result.affinity_mask);
+            let parsed = state.parse_pmu_sample(&sample, win32_result.affinity_mask);
+            state.observe_baseline_parsed(&sample, &parsed);
             state.sample_count += 1;
             state.elapsed_sec += elapsed.as_secs_f64();
-            let snapshot = build_live_snapshot(&mut state, win32_result, Some(sample), false);
+            let snapshot =
+                build_live_snapshot_with_parsed(&mut state, win32_result, parsed.ok(), false);
             if !state.flush_critical_events(&event_tx) {
                 break;
             }
@@ -2322,7 +2422,8 @@ fn telemetry_worker_loop(
             state.sample_count += 1;
             state.elapsed_sec += elapsed.as_secs_f64();
             let pmu_held = !state.no_pmu && (state.cached_pmu.is_some() || state.pmc_polling);
-            let snapshot = build_live_snapshot(&mut state, win32_result, None, pmu_held);
+            let snapshot =
+                build_live_snapshot_with_parsed(&mut state, win32_result, None, pmu_held);
             // A snapshot must never overtake a pending attachment change or
             // registry result, even if the UI freed a slot during sampling.
             if !state.flush_critical_events(&event_tx) {
@@ -2333,8 +2434,8 @@ fn telemetry_worker_loop(
             }
         } else {
             #[cfg(windows)]
-            if state.retained_target.is_some() {
-                let view = state.sample_threads();
+            if !state.headless_rtss && state.retained_target.is_some() {
+                let view = state.sample_threads_throttled();
                 if !state.flush_critical_events(&event_tx) {
                     break;
                 }
@@ -2640,10 +2741,21 @@ fn core_counters_from_cumulative(c: &RawCumulativeCounters) -> CoreCounters {
     out
 }
 
+#[cfg(test)]
 fn build_live_snapshot(
     state: &mut WorkerState,
     win32: zen2top_platform::live::LiveWin32Result,
     pmu: Option<PmuSample>,
+    pmu_held: bool,
+) -> LiveSnapshot {
+    let parsed = pmu.and_then(|sample| state.parse_pmu_sample(&sample, win32.affinity_mask).ok());
+    build_live_snapshot_with_parsed(state, win32, parsed, pmu_held)
+}
+
+fn build_live_snapshot_with_parsed(
+    state: &mut WorkerState,
+    win32: zen2top_platform::live::LiveWin32Result,
+    parsed_pmu: Option<ParsedPmuSample>,
     pmu_held: bool,
 ) -> LiveSnapshot {
     let plan: Option<PackPlan> = (!state.no_pmu)
@@ -2659,7 +2771,7 @@ fn build_live_snapshot(
         win32_etw: win32.win32_etw,
         observed_affinity_mask: win32.affinity_mask,
         #[cfg(windows)]
-        thread_view: state.sample_threads(),
+        thread_view: state.sample_threads_throttled(),
         ..LiveSnapshot::default()
     };
 
@@ -2683,53 +2795,51 @@ fn build_live_snapshot(
         }
     }
 
-    if let Some(obs) = win32.allocator_obs.as_ref() {
-        #[cfg(windows)]
-        let report = state
-            .retained_target
-            .as_ref()
-            .and_then(RetainedTarget::build_allocator_inspector)
-            .and_then(|insp| insp.inspect(obs).ok())
-            .or_else(|| Layer1AllocatorInspector.inspect(obs).ok());
-        #[cfg(not(windows))]
-        let report = Layer1AllocatorInspector.inspect(obs).ok();
-        snap.allocator_report = report;
+    if !state.headless_rtss {
+        if let Some(obs) = win32.allocator_obs.as_ref() {
+            let cached = state
+                .cached_allocator_report
+                .as_ref()
+                .filter(|(gen, _)| *gen == state.target_generation)
+                .map(|(_, report)| report.clone());
+            let report = cached.or_else(|| {
+                #[cfg(windows)]
+                let fresh = state
+                    .retained_target
+                    .as_ref()
+                    .and_then(RetainedTarget::build_allocator_inspector)
+                    .and_then(|insp| insp.inspect(obs).ok())
+                    .or_else(|| Layer1AllocatorInspector.inspect(obs).ok());
+                #[cfg(not(windows))]
+                let fresh = Layer1AllocatorInspector.inspect(obs).ok();
+                if let Some(ref rep) = fresh {
+                    state.cached_allocator_report = Some((state.target_generation, rep.clone()));
+                }
+                fresh
+            });
+            snap.allocator_report = report;
+        }
     }
 
     let mut pmu_refreshed = false;
-    if let (Some(sample), Some(topo)) = (pmu, state.topology.ccx_topology.as_ref()) {
-        let interval_sec = sample.effective_interval_sec();
-        let opts = CsvSampleOptions {
-            affinity_mask: win32.affinity_mask,
-            base_mhz: state.config.base_mhz,
-            interval_sec,
-            topology: topo.clone(),
-        };
-        if let Some(core_csv) = sample.raw_csv_core.as_deref() {
-            if let Ok(parsed_core) = parse_report_core_csv(core_csv, &opts) {
-                let parsed_l3 = sample
-                    .raw_csv_l3
-                    .as_deref()
-                    .and_then(|csv| parse_report_l3_csv(csv, parsed_core.total.eff_ghz).ok());
-                if state
-                    .pmu_smooth_buf
-                    .back()
-                    .is_some_and(|prev| prev.affinity_mask != win32.affinity_mask)
-                {
-                    state.pmu_smooth_buf.clear();
-                }
-                if state.pmu_smooth_buf.len() >= usize::from(MAX_SMOOTH_SAMPLES) {
-                    state.pmu_smooth_buf.pop_front();
-                }
-                state.pmu_smooth_buf.push_back(RawPmuWindow {
-                    parsed_core,
-                    parsed_l3,
-                    interval_sec,
-                    affinity_mask: win32.affinity_mask,
-                });
-                pmu_refreshed = state.recompute_smoothed_pmu(&snap.win32_etw.cpu_topology);
-            }
+    if let Some(parsed) = parsed_pmu {
+        if state
+            .pmu_smooth_buf
+            .back()
+            .is_some_and(|prev| prev.affinity_mask != win32.affinity_mask)
+        {
+            state.pmu_smooth_buf.clear();
         }
+        if state.pmu_smooth_buf.len() >= usize::from(MAX_SMOOTH_SAMPLES) {
+            state.pmu_smooth_buf.pop_front();
+        }
+        state.pmu_smooth_buf.push_back(RawPmuWindow {
+            parsed_core: parsed.parsed_core,
+            parsed_l3: parsed.parsed_l3,
+            interval_sec: parsed.interval_sec,
+            affinity_mask: win32.affinity_mask,
+        });
+        pmu_refreshed = state.recompute_smoothed_pmu(&snap.win32_etw.cpu_topology);
     }
 
     if !state.no_pmu {
@@ -3386,6 +3496,8 @@ mod tests {
                 topology: DiscoveredTopology::default(),
                 enabled_packs: PresetId::Balanced.packs().to_vec(),
                 no_pmu: true,
+                rtss: false,
+                headless_rtss: false,
                 interval_ms: 1000,
                 smooth_samples: 1,
                 baseline: None,
@@ -3412,6 +3524,8 @@ mod tests {
             topology: DiscoveredTopology::default(),
             enabled_packs: PresetId::Balanced.packs().to_vec(),
             no_pmu: true,
+            rtss: false,
+            headless_rtss: false,
             interval_ms: 1000,
             smooth_samples: 1,
             baseline: None,
@@ -4585,5 +4699,120 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
         // ResetWindow clears the smoothing buffer so stale samples cannot bleed across scopes.
         handle_worker_command(WorkerCommand::ResetWindow, &mut state, &tx);
         assert!(state.pmu_smooth_buf.is_empty());
+    }
+
+    #[test]
+    fn va_map_refresh_runs_once_in_rtss_and_throttles_in_tui() {
+        let t0 = Instant::now();
+        let interval = Duration::from_millis(144);
+        // Initial attach always captures one VA snapshot in both modes.
+        assert!(should_refresh_va_map(true, None, interval, t0));
+        assert!(should_refresh_va_map(false, None, interval, t0));
+        // RTSS mode suppresses periodic re-scans after the initial snapshot.
+        assert!(!should_refresh_va_map(
+            true,
+            Some(t0),
+            interval,
+            t0 + Duration::from_secs(60)
+        ));
+        // Interactive TUI suppresses 2s hammering and refreshes at 15s+.
+        assert!(!should_refresh_va_map(
+            false,
+            Some(t0),
+            interval,
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(!should_refresh_va_map(
+            false,
+            Some(t0),
+            interval,
+            t0 + Duration::from_secs(14)
+        ));
+        assert!(should_refresh_va_map(
+            false,
+            Some(t0),
+            interval,
+            t0 + TUI_VA_REFRESH_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn allocator_report_cached_per_target_generation_and_skipped_in_headless_rtss() {
+        use zen2top_platform::allocator::AllocatorObservation;
+
+        let mut state = make_test_worker();
+        let win32_obs = |ws_mib: f64| zen2top_platform::live::LiveWin32Result {
+            allocator_obs: Some(AllocatorObservation {
+                ws_mib,
+                peak_ws_mib: ws_mib,
+                avail_phys_pct: 50.0,
+                total_ram_gib: 32.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // First tick populates and caches the allocator report for target_generation 0.
+        let first = build_live_snapshot(&mut state, win32_obs(512.0), None, false);
+        assert!(first.allocator_report.is_some());
+        assert!(state
+            .cached_allocator_report
+            .as_ref()
+            .is_some_and(|(gen, _)| *gen == state.target_generation));
+
+        // Second tick reuses the cached report without re-inspecting.
+        let second = build_live_snapshot(&mut state, win32_obs(2048.0), None, false);
+        assert_eq!(second.allocator_report, first.allocator_report);
+
+        // Changing target clears the cache and advances generation.
+        state.publish_target_change(TargetState::SystemWide);
+        assert!(state.cached_allocator_report.is_none());
+
+        // Headless RTSS skips allocator inspection completely.
+        state.rtss = true;
+        state.headless_rtss = true;
+        let headless = build_live_snapshot(&mut state, win32_obs(512.0), None, false);
+        assert!(headless.allocator_report.is_none());
+        assert!(state.cached_allocator_report.is_none());
+    }
+
+    #[test]
+    fn single_parse_pmu_sample_feeds_baseline_and_snapshot_identically() {
+        let mut state = make_test_worker();
+        state.no_pmu = false;
+        state.baseline_not_before_ms = 0;
+        state.topology.ccx_topology = Some(
+            zen2top_platform::core::csv_parser::CcxTopology::from_cpu_ccx_pairs(&[(0, 0), (1, 0)]),
+        );
+        state.enabled_packs = vec![MetricPack::DcDemand];
+        state.interval_ms = 250;
+        state.config.base_mhz = 4000.0;
+
+        let sample = PmuSample {
+            timestamp_ms: 10_250,
+            interval_sec: 1,
+            interval_ms: Some(250),
+            raw_csv_core: Some(
+                "cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram\n0,500000,250000,250000,1000,500\n1,500000,250000,250000,1000,500\n"
+                    .into(),
+            ),
+            raw_csv_l3: Some(
+                "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,100,20,100,40\n".into(),
+            ),
+        };
+        let win32 = zen2top_platform::live::LiveWin32Result {
+            affinity_mask: Some(0b11),
+            ..Default::default()
+        };
+
+        let parsed = state.parse_pmu_sample(&sample, win32.affinity_mask);
+        assert!(parsed.is_ok());
+        state.observe_baseline_parsed(&sample, &parsed);
+        let snap = build_live_snapshot_with_parsed(&mut state, win32, parsed.ok(), false);
+
+        assert_eq!(snap.pmu_sample_count, 1);
+        assert_eq!(snap.raw_cumulative.inst, 1_000_000);
+        assert!((snap.core_metrics.throughput.ipc - 2.0).abs() < 1e-9);
+        assert!((snap.l3_hit_pct.unwrap() - 80.0).abs() < 1e-9);
     }
 }

@@ -370,6 +370,16 @@ impl LiveWin32Sampler {
 
     #[cfg(windows)]
     fn record_target_memory(&mut self, target: &RetainedTarget) {
+        let os_info = crate::win32::threads::process_os_info(target.pid).ok();
+        self.record_target_memory_with_os_info(target, os_info);
+    }
+
+    #[cfg(windows)]
+    fn record_target_memory_with_os_info(
+        &mut self,
+        target: &RetainedTarget,
+        os_info: Option<crate::win32::threads::ProcessOsInfo>,
+    ) {
         if let Some(mem) = native::query_target_memory_detail(&target.inner) {
             let now = Instant::now();
             self.ws_mib = Some(mem.ws_mib);
@@ -395,7 +405,7 @@ impl LiveWin32Sampler {
                 }
             }
         }
-        if let Ok(os_info) = crate::win32::threads::process_os_info(target.pid) {
+        if let Some(os_info) = os_info {
             let total_ws_mib = self
                 .ws_mib
                 .unwrap_or(os_info.working_set_bytes as f64 / MIB);
@@ -493,7 +503,10 @@ impl LiveWin32Sampler {
         if let Some(target) = target {
             if target.is_alive().unwrap_or(false) {
                 self.sample_target_static_metadata(target);
-                self.record_target_memory(target);
+                let (os_info, thread_stats) = self
+                    .native
+                    .sample_target_process_and_threads(target.pid, elapsed);
+                self.record_target_memory_with_os_info(target, os_info);
                 if let Some(io_delta) = self.native.sample_target_io(&target.inner) {
                     self.io_read_bytes += io_delta.read_bytes;
                     self.io_read_ops += io_delta.read_ops;
@@ -502,7 +515,7 @@ impl LiveWin32Sampler {
                     self.io_elapsed_sec += io_delta.elapsed_sec;
                     self.io_intervals += 1;
                 }
-                if let Some(thread_stats) = self.native.sample_target_threads(target.pid, elapsed) {
+                if let Some(thread_stats) = thread_stats {
                     if let Some((ctx_delta, secs)) = thread_stats.ctx_switches {
                         self.ctx_sw_total = self.ctx_sw_total.saturating_add(ctx_delta);
                         self.ctx_elapsed_sec += secs;
@@ -2133,7 +2146,7 @@ mod native {
                     if let Ok(io_counters) = read_process_io(target.inner.best_handle()) {
                         self.prev_io = Some((io_counters, Instant::now()));
                     }
-                    let _ = self.thread_sampler.sample(target.pid);
+                    let _ = self.thread_sampler.sample_process_and_summary(target.pid);
                     let _ = self.sample_present_etw(Some(target.pid));
                 }
             }
@@ -2158,14 +2171,19 @@ mod native {
             })
         }
 
-        pub(super) fn sample_target_threads(
+        pub(super) fn sample_target_process_and_threads(
             &mut self,
             pid: u32,
             elapsed: Duration,
-        ) -> Option<ThreadIntervalStats> {
-            let samples = self.thread_sampler.sample(pid).ok()?;
+        ) -> (
+            Option<crate::win32::threads::ProcessOsInfo>,
+            Option<ThreadIntervalStats>,
+        ) {
+            let Ok((os_info, samples)) = self.thread_sampler.sample_process_and_summary(pid) else {
+                return (None, None);
+            };
             if samples.is_empty() {
-                return None;
+                return (os_info, None);
             }
             let mut ctx_total = 0u64;
             let mut any_ctx_delta = false;
@@ -2190,12 +2208,15 @@ mod native {
 
             let secs = elapsed.as_secs_f64();
             let ctx_switches = (any_ctx_delta && secs > 0.0).then_some((ctx_total, secs));
-            Some(ThreadIntervalStats {
-                ctx_switches,
-                observed_threads: samples.len() as u64,
-                sync_waiting_threads: sync_waiting,
-                wait_reasons,
-            })
+            (
+                os_info,
+                Some(ThreadIntervalStats {
+                    ctx_switches,
+                    observed_threads: samples.len() as u64,
+                    sync_waiting_threads: sync_waiting,
+                    wait_reasons,
+                }),
+            )
         }
     }
 
