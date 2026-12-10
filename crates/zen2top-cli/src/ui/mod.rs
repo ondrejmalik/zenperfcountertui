@@ -341,13 +341,13 @@ fn run_rtss_stream(
     Ok(())
 }
 
-/// Runs the shared live telemetry worker with a TUI or a headless RTSS consumer.
+/// Runs the shared live telemetry worker with a TUI or a headless RTSS/TrafficMonitor consumer.
 pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     #[cfg(windows)]
     let stop = if cli.headless {
         Some(
             zen2top_platform::win32::console_stop::ConsoleStop::new()
-                .context("install RTSS console interrupt handler")?,
+                .context("install headless console interrupt handler")?,
         )
     } else {
         None
@@ -361,8 +361,22 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     } else {
         None
     };
+    #[cfg(windows)]
+    let mut traffic_monitor = if cli.traffic_monitor {
+        Some(
+            zen2top_platform::win32::traffic_monitor::Publisher::new(0)
+                .context("initialize TrafficMonitor publisher")?,
+        )
+    } else {
+        None
+    };
     #[cfg(not(windows))]
     anyhow::ensure!(!cli.rtss, "RTSS data publishing requires Windows");
+    #[cfg(not(windows))]
+    anyhow::ensure!(
+        !cli.traffic_monitor,
+        "TrafficMonitor data publishing requires Windows"
+    );
     let config = if let Some(path) = cli.config.as_deref() {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         parse_config(&text).with_context(|| format!("parse {}", path.display()))?
@@ -434,19 +448,43 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         event_tx,
     );
 
+    #[cfg(windows)]
+    if let Some(publisher) = traffic_monitor.as_mut() {
+        publisher.publish(
+            &rtss_metrics::values(&app::LiveSnapshot::default()),
+            interval_ms as u32,
+        )?;
+    }
+
     let loop_result = (|| -> anyhow::Result<()> {
         #[cfg(windows)]
         if let Some(stop) = &stop {
-            let publisher = rtss
-                .as_mut()
-                .context("headless RTSS publisher not initialized")?;
-            eprintln!("zen2top: streaming RTSS metrics without TUI; Ctrl+C to stop.");
+            anyhow::ensure!(
+                rtss.is_some() || traffic_monitor.is_some(),
+                "headless live publisher not initialized"
+            );
+            let target_label = match (rtss.is_some(), traffic_monitor.is_some()) {
+                (true, true) => "RTSS and TrafficMonitor",
+                (true, false) => "RTSS",
+                (false, true) => "TrafficMonitor",
+                (false, false) => unreachable!(),
+            };
+            eprintln!("zen2top: streaming {target_label} metrics without TUI; Ctrl+C to stop.");
+            let stream_interval_ms = app.interval_ms as u32;
             return run_rtss_stream(
                 &mut app,
                 &event_rx,
                 cli.duration.map(Duration::from_secs),
                 || stop.requested(),
-                |values| publisher.publish(values),
+                |values| {
+                    if let Some(publisher) = rtss.as_mut() {
+                        publisher.publish(values)?;
+                    }
+                    if let Some(publisher) = traffic_monitor.as_mut() {
+                        publisher.publish(values, stream_interval_ms)?;
+                    }
+                    Ok(())
+                },
             );
         }
         let mut guard = TerminalGuard::enter()?;
@@ -458,6 +496,8 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             let mut dirty = false;
             #[cfg(windows)]
             let mut rtss_changed = false;
+            #[cfg(windows)]
+            let publishing = rtss.is_some() || traffic_monitor.is_some();
 
             // At high sample rates, process a bounded batch before polling input.
             // Every received sample can still update history, without redrawing
@@ -467,7 +507,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                     break;
                 };
                 #[cfg(windows)]
-                if rtss.is_some()
+                if publishing
                     && app.accepts_live_snapshot()
                     && matches!(&ev, WorkerEvent::Snapshot(_))
                 {
@@ -481,9 +521,16 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             }
 
             #[cfg(windows)]
-            if let Some(publisher) = rtss.as_mut() {
+            if publishing {
+                let publish_interval_ms = app.interval_ms as u32;
                 update_rtss(&app, rtss_changed, &mut rtss_last_sample, |values| {
-                    publisher.publish(values)
+                    if let Some(publisher) = rtss.as_mut() {
+                        publisher.publish(values)?;
+                    }
+                    if let Some(publisher) = traffic_monitor.as_mut() {
+                        publisher.publish(values, publish_interval_ms)?;
+                    }
+                    Ok(())
                 })?;
             }
 
@@ -569,6 +616,8 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
 
     #[cfg(windows)]
     drop(rtss);
+    #[cfg(windows)]
+    drop(traffic_monitor);
     let _ = cmd_tx.send(WorkerCommand::Shutdown);
     let worker_result = worker_handle.join();
 

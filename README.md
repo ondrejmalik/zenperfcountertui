@@ -122,7 +122,7 @@ Zen 2 has six programmable core PMC slots per hardware counter group. zen2top co
 
 | Preset | Coverage | Zen 2 Plan & Default Rate | When to use it |
 |---|---|---|---|
-| `rtss` | All stall tiers, L1D/L2D/L2I hierarchy, decode and exact retiring | 17/18 slots, 3-Mux, 144 ms (6.9 Hz) | Default for `--rtss`; supplies every bundled stall-stack overlay metric in 3 mux groups. |
+| `rtss` | All stall tiers, L1D/L2D/L2I hierarchy, decode and exact retiring | 17/18 slots, 3-Mux, 144 ms (6.9 Hz) | Default for `--rtss` and `--traffic-monitor`; supplies every bundled stall-stack overlay metric in 3 mux groups. |
 | `kitchen-sink` | All 12 core packs (incl. L1D hit %, HWPF, decode, locks, STLF/splits) | 24/24 slots, 4-Mux, 128 ms (7.8 Hz) | Default for new TUI/headless configs; full 4-Mux diagnostic coverage (`all` alias). |
 | `balanced` | Demand memory, L1/L2 cache hierarchy + L1D hit %, branches, dTLB and locks | 12/12 slots, 2-Mux, 128 ms (7.8 Hz) | Routine monitoring with half the multiplexing overhead. |
 | `tlb-only` | iTLB, dTLB and exact retiring | 6/6 slots, 0-Mux, 125 ms (8.0 Hz) | Address translation and page-size experiments. |
@@ -232,7 +232,7 @@ Baselines store raw cumulative counters and capture metadata. Comparable metrics
 | Flag | Description |
 |---|---|
 | `--target <NAME_OR_PID>` | Attach to a process. |
-| `--headless` | Capture and emit JSON without interactive UI; with `--rtss`, stream live metrics without the TUI. |
+| `--headless` | Capture and emit JSON without interactive UI; with `--rtss` or `--traffic-monitor`, stream live metrics without the TUI. |
 | `--launch <EXE>` | Start a child for headless capture; child arguments follow `--`. |
 | `--affinity <MASK>` | Pin a launched child before execution. |
 | `--warmup <SEC>` | Wait before sampling a launched child. |
@@ -242,6 +242,7 @@ Baselines store raw cumulative counters and capture metadata. Comparable metrics
 | `--smooth <1..5>` | Counter-weighted rolling smoothing window in samples (default 1; also cycleable via `w` in the TUI). |
 | `--no-pmu` | Collect OS telemetry without hardware PMCs. |
 | `--rtss` | Publish fixed named Windows performance counters for RTSS, supporting late startup and restart (one-time registration required). |
+| `--traffic-monitor` | Publish live PMU and host metrics over shared memory for the [TrafficMonitor taskbar plugin](scripts/traffic_monitor/README.md) (combinable with `--rtss`). |
 | `--rtss-export-sources <FILE>` | Export a source-only `.ovl` file with the names, units, and formulas for merging into an existing RTSS layout. |
 | `--baseline <PATH>`, `--save-baseline <PATH>` | Load or save a baseline. |
 | `--json-report <PATH>` | Write headless JSON to a file (omit or use `-` for stdout). |

@@ -14,4 +14,5 @@ mod rtss_singleton_catalog;
 pub mod sys_perf;
 pub mod threads;
 pub mod topology;
+pub mod traffic_monitor;
 pub mod va_map;

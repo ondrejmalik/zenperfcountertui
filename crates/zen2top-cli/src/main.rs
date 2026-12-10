@@ -24,7 +24,7 @@ struct Cli {
     /// List the canonical PMU presets as JSON.
     #[arg(long)]
     print_presets: bool,
-    /// Write a capture report, or publish continuously without the TUI with --rtss.
+    /// Write a capture report, or publish continuously without the TUI with --rtss or --traffic-monitor.
     #[arg(long)]
     headless: bool,
     /// Disable hardware PMU collection.
@@ -33,8 +33,11 @@ struct Cli {
     /// Publish live metrics to RTSS using fixed named Windows performance counters.
     #[arg(long, conflicts_with_all = ["calibrate", "unlock_pmc", "print_presets", "launch", "json_report", "save_baseline", "include_profiler", "symbols"])]
     rtss: bool,
+    /// Publish live metrics to TrafficMonitor via shared memory.
+    #[arg(long, conflicts_with_all = ["calibrate", "unlock_pmc", "print_presets", "launch", "json_report", "save_baseline", "include_profiler", "symbols"])]
+    traffic_monitor: bool,
     /// Write a source-only RTSS OverlayEditor layout to a new .ovl file.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["rtss", "headless", "calibrate", "unlock_pmc", "print_presets"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["rtss", "traffic_monitor", "headless", "calibrate", "unlock_pmc", "print_presets"])]
     rtss_export_sources: Option<PathBuf>,
     /// Attach to a running process by executable name or PID.
     #[arg(long, conflicts_with = "launch")]
@@ -82,7 +85,7 @@ struct Cli {
     /// Read configuration from a TOML file.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Capture duration in seconds (default 15; RTSS headless runs until stopped if omitted).
+    /// Capture duration in seconds (default 15; RTSS/TrafficMonitor headless runs until stopped if omitted).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     duration: Option<u64>,
     /// Seconds to wait for a launched child before capture.
@@ -125,7 +128,7 @@ fn parse_interval_ms(input: &str) -> anyhow::Result<u64> {
 impl Cli {
     fn effective_preset(&self) -> Option<&str> {
         self.preset.as_deref().or_else(|| {
-            (self.rtss && self.packs.is_none())
+            ((self.rtss || self.traffic_monitor) && self.packs.is_none())
                 .then_some(zen2top_platform::core::packs::PresetId::Rtss.slug())
         })
     }
@@ -223,7 +226,7 @@ fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         run_unlock_pmc_live(&mut io::stdin().lock(), &mut io::stdout().lock())?;
         return Ok(HeadlessExitCode::Ok);
     }
-    if cli.headless && !cli.rtss {
+    if cli.headless && !cli.rtss && !cli.traffic_monitor {
         return headless::run(cli);
     }
     ui::run(cli)
