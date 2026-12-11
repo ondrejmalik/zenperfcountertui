@@ -4636,11 +4636,11 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
     }
 
     #[test]
-    fn smoothing_keybind_cycles_1_to_5_and_loops_around_with_chrome_indicator() {
+    fn smoothing_keybind_cycles_steps_and_loops_around_with_chrome_indicator() {
         let mut app = make_test_app();
         assert_eq!(app.smooth_samples, 1);
 
-        for expected in [2u8, 3, 4, 5, 1] {
+        for expected in [2u8, 5, 10, 15, 20, 1] {
             let cmds = app.handle_key(key(KeyCode::Char('w')));
             assert_eq!(app.smooth_samples, expected);
             assert_eq!(cmds, vec![WorkerCommand::SetSmoothing(expected)]);
@@ -4651,6 +4651,12 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
                 lines[1]
             );
         }
+
+        // Starting from a custom CLI value advances to the next configured step.
+        app.smooth_samples = 7;
+        let cmds = app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.smooth_samples, 10);
+        assert_eq!(cmds, vec![WorkerCommand::SetSmoothing(10)]);
     }
 
     #[test]

@@ -30,8 +30,11 @@ use super::{
 /// Default history capacity for Braille trend plots (matches HTML prototype `HISTORY_LEN = 220`).
 pub const HISTORY_CAPACITY: usize = 220;
 
+/// Stepping presets cycled by the `w` shortcut (`1 -> 2 -> 5 -> 10 -> 15 -> 20 -> 1`).
+pub const SMOOTH_STEPS: [u8; 6] = [1, 2, 5, 10, 15, 20];
+
 /// Maximum number of raw PMU samples combined in the live counter-weighted smoothing window.
-pub const MAX_SMOOTH_SAMPLES: u8 = 5;
+pub const MAX_SMOOTH_SAMPLES: u8 = 20;
 
 /// Requested or measured interval, expressed as duration and frequency.
 pub fn interval_label(ms: u64) -> String {
@@ -622,9 +625,13 @@ impl App {
         }
     }
 
-    /// Cycles the counter-weighted live smoothing window (`1 -> 2 -> 3 -> 4 -> 5 -> 1`).
+    /// Cycles the counter-weighted live smoothing window (`1 -> 2 -> 5 -> 10 -> 15 -> 20 -> 1`).
     pub fn cycle_smooth_samples(&mut self) -> WorkerCommand {
-        self.smooth_samples = (self.smooth_samples % MAX_SMOOTH_SAMPLES) + 1;
+        self.smooth_samples = SMOOTH_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > self.smooth_samples)
+            .unwrap_or(SMOOTH_STEPS[0]);
         let msg = if self.smooth_samples == 1 {
             "Smoothing: 1 sample (raw)".to_string()
         } else {

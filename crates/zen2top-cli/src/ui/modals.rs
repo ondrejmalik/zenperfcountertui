@@ -1663,7 +1663,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " M  Cycle presets (outside Profiler)",
             " b  Baseline and sampler controls",
             " i  Sampling interval picker (125-1000ms): ↑↓ Home/End, Enter apply, Esc cancel",
-            " w  Cycle live sample smoothing (1-5 samples, counter-weighted)",
+            " w  Cycle live sample smoothing (1/2/5/10/15/20 samples, counter-weighted)",
             " c  Toggle CCX/SMT strip (click CCX/P#/C##; [/] Core; {/} or ←/→ CPU; C CCX; 0 All)",
             " Space  Pause/resume where not used by current tab",
             " ↑/↓  Navigate rows",
