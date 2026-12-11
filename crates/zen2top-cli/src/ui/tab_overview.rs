@@ -1441,10 +1441,8 @@ fn render_cpi_stack(
             let p = pct_of(f_l3p.unwrap_or(0.0));
             let full = format!("L3+ {p}%");
             let short = format!("{p}%");
-            let lbl = if w_f_deep >= full.len() + 2 {
+            let lbl = if w_f_deep >= full.len() {
                 full.as_str()
-            } else if w_f_deep >= 3 {
-                "L3+"
             } else if w_f_deep >= short.len() {
                 short.as_str()
             } else {
@@ -1461,7 +1459,8 @@ fn render_cpi_stack(
             );
         }
 
-        // Left-anchored FETCH inner L2 spill: step-down hatched in 2-row mode, ▄ half-block in 1-row.
+        // Left-anchored FETCH inner L2 spill: step-down hatched in 2-row mode, ▄ half-block in 1-row,
+        // prioritizing inline percentages whenever the segment fits them.
         for x in w_f_deep..w_fetch {
             if tracks.two_row_bar {
                 bot_cells[x] = BarCell::new('▒', STALL_L2I, STALL_L2I_HATCH_BG, false);
@@ -1469,12 +1468,29 @@ fn render_cpi_stack(
                 top_cells[x] = BarCell::new('▄', STALL_L2I, STALL_TRACK_BG, false);
             }
         }
-        if tracks.two_row_bar && w_f_l2 >= 4 {
+        if w_f_l2 > 0 {
+            let p = pct_of(f_l2.unwrap_or(0.0));
+            let full = format!("L2 {p}%");
+            let short = format!("{p}%");
+            let lbl = if w_f_l2 >= full.len() {
+                full.as_str()
+            } else if w_f_l2 >= short.len() {
+                short.as_str()
+            } else if tracks.two_row_bar && w_f_l2 >= 2 {
+                "L2"
+            } else {
+                ""
+            };
+            let target_row = if tracks.two_row_bar {
+                &mut bot_cells
+            } else {
+                &mut top_cells
+            };
             paint_centered_label(
-                &mut bot_cells,
+                target_row,
                 w_f_deep,
                 w_f_l2,
-                "L2",
+                lbl,
                 Theme::BG,
                 STALL_L2I,
                 true,
@@ -1491,10 +1507,11 @@ fn render_cpi_stack(
         if w_d_dr > 0 {
             let p = pct_of(d_dr.unwrap_or(0.0));
             let full = format!("DR {p}%");
-            let lbl = if w_d_dr >= full.len() + 2 {
+            let short = format!("{p}%");
+            let lbl = if w_d_dr >= full.len() {
                 full.as_str()
-            } else if w_d_dr >= 2 {
-                "DR"
+            } else if w_d_dr >= short.len() {
+                short.as_str()
             } else {
                 ""
             };
@@ -1518,10 +1535,11 @@ fn render_cpi_stack(
         if w_d_l3 > 0 {
             let p = pct_of(d_l3.unwrap_or(0.0));
             let full = format!("L3 {p}%");
-            let lbl = if w_d_l3 >= full.len() + 2 {
+            let short = format!("{p}%");
+            let lbl = if w_d_l3 >= full.len() {
                 full.as_str()
-            } else if w_d_l3 >= 2 {
-                "L3"
+            } else if w_d_l3 >= short.len() {
+                short.as_str()
             } else {
                 ""
             };
@@ -1544,12 +1562,29 @@ fn render_cpi_stack(
                 top_cells[x] = BarCell::new('▄', STALL_L2D, STALL_TRACK_BG, false);
             }
         }
-        if tracks.two_row_bar && w_d_l2 >= 4 {
+        if w_d_l2 > 0 {
+            let p = pct_of(d_l2.unwrap_or(0.0));
+            let full = format!("L2 {p}%");
+            let short = format!("{p}%");
+            let lbl = if w_d_l2 >= full.len() {
+                full.as_str()
+            } else if w_d_l2 >= short.len() {
+                short.as_str()
+            } else if tracks.two_row_bar && w_d_l2 >= 2 {
+                "L2"
+            } else {
+                ""
+            };
+            let target_row = if tracks.two_row_bar {
+                &mut bot_cells
+            } else {
+                &mut top_cells
+            };
             paint_centered_label(
-                &mut bot_cells,
+                target_row,
                 d_l2_start,
                 w_d_l2,
-                "L2",
+                lbl,
                 Theme::BG,
                 STALL_L2D,
                 true,
@@ -1638,6 +1673,47 @@ fn render_cpi_stack(
             ctrl_cells[itlb_end..dtlb_end].fill(BarCell::new('▀', STALL_DTLB, Theme::BG, false));
             let br_start = bar_w.saturating_sub(w_br);
             ctrl_cells[br_start..bar_w].fill(BarCell::new('▀', STALL_BR, Theme::BG, false));
+            let paint_ctrl =
+                |cells: &mut [BarCell], start: usize, len: usize, tag: &str, v: f64, col: Color| {
+                    if len == 0 {
+                        return;
+                    }
+                    let p = pct_of(v);
+                    let full = format!("{tag} {p}%");
+                    let short = format!("{p}%");
+                    let lbl = if len >= full.len() {
+                        full.as_str()
+                    } else if len >= short.len() {
+                        short.as_str()
+                    } else {
+                        ""
+                    };
+                    paint_centered_label(cells, start, len, lbl, Theme::BG, col, true);
+                };
+            paint_ctrl(
+                &mut ctrl_cells,
+                0,
+                itlb_end,
+                "iTLB",
+                t_itlb.unwrap_or(0.0),
+                STALL_ITLB,
+            );
+            paint_ctrl(
+                &mut ctrl_cells,
+                itlb_end,
+                dtlb_end - itlb_end,
+                "dTLB",
+                t_dtlb.unwrap_or(0.0),
+                STALL_DTLB,
+            );
+            paint_ctrl(
+                &mut ctrl_cells,
+                br_start,
+                bar_w - br_start,
+                "BR",
+                branch_cpi,
+                STALL_BR,
+            );
             let mut ctrl_line = vec![
                 Span::styled(" TLB →   ", Style::default().fg(STALL_DTLB)),
                 Span::styled(format!("{tlb_cpi:>5.2}c "), Theme::dim()),
@@ -2558,18 +2634,47 @@ mod tests {
         assert!((0..buf.area.width)
             .any(|x| buf[(x, top_y)].symbol() == "┃" && buf[(x, top_y)].fg == STALL_GHOST_DATA));
 
-        // Fused control rail directly below has iTLB + dTLB on left, BR on right.
+        // Fused control rail directly below has iTLB + dTLB on left, BR on right (with inline % when wide).
         let mut ctrl_colors = Vec::new();
         for x in 0..buf.area.width {
-            let fg = buf[(x, ctrl_y)].fg;
-            if buf[(x, ctrl_y)].symbol() == "▀"
-                && [STALL_ITLB, STALL_DTLB, STALL_BR].contains(&fg)
-                && ctrl_colors.last() != Some(&fg)
-            {
-                ctrl_colors.push(fg);
+            let cell = &buf[(x, ctrl_y)];
+            let c = if cell.symbol() == "▀" {
+                cell.fg
+            } else {
+                cell.bg
+            };
+            if [STALL_ITLB, STALL_DTLB, STALL_BR].contains(&c) && ctrl_colors.last() != Some(&c) {
+                ctrl_colors.push(c);
             }
         }
         assert_eq!(ctrl_colors, vec![STALL_ITLB, STALL_DTLB, STALL_BR]);
+
+        // Inline percentages appear directly inside the bar segments (L3+, L2, L3, DR, BR).
+        assert!(
+            text[top_y as usize].contains("L3+ 21%"),
+            "{}",
+            text[top_y as usize]
+        );
+        assert!(
+            text[bot_y as usize].contains("L2 11%"),
+            "{}",
+            text[bot_y as usize]
+        );
+        assert!(
+            text[top_y as usize].contains("L3 16%"),
+            "{}",
+            text[top_y as usize]
+        );
+        assert!(
+            text[top_y as usize].contains("DR 18%"),
+            "{}",
+            text[top_y as usize]
+        );
+        assert!(
+            text[ctrl_y as usize].contains("BR 11%"),
+            "{}",
+            text[ctrl_y as usize]
+        );
 
         let joined = text.join("\n");
         assert!(joined.contains("Bound: DATA 43%"), "{joined}");

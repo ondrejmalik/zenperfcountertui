@@ -158,9 +158,9 @@ private:
 // Unified Opposing Bookends palette matching TUI Overview and zen2top_boxed_overlay.ovl.
 constexpr COLORREF kColorFetchL3p = RGB(0xF0, 0xC4, 0x6C);
 constexpr COLORREF kColorFetchL2 = RGB(0x5E, 0xC4, 0xF2);
-constexpr COLORREF kColorFetchL2Bg = RGB(0x14, 0x34, 0x48);
+constexpr COLORREF kColorFetchL2Stripe = RGB(0x1E, 0x5E, 0x80);
 constexpr COLORREF kColorDataL2 = RGB(0xF3, 0xA8, 0x6B);
-constexpr COLORREF kColorDataL2Bg = RGB(0x46, 0x2B, 0x16);
+constexpr COLORREF kColorDataL2Stripe = RGB(0x88, 0x4E, 0x20);
 constexpr COLORREF kColorDataL3 = RGB(0xE0, 0x8C, 0x2E);
 constexpr COLORREF kColorDataDr = RGB(0xE0, 0x57, 0x57);
 constexpr COLORREF kColorItlb = RGB(0x4F, 0xD1, 0xC5);
@@ -263,20 +263,32 @@ public:
             }
         };
 
-        auto fill_hatched = [dc](int l, int t, int r, int b, COLORREF fg, COLORREF bg) {
+        // 4px-period 45-degree diagonal hatch (75% bright L2 fill + 25% darker stripe)
+        // so the half-height L2 spill remains bright and clearly hatched at taskbar scale.
+        auto fill_hatched = [dc](int l, int t, int r, int b, COLORREF fill_color, COLORREF stripe_color) {
             if (r <= l || b <= t) {
                 return;
             }
+            static constexpr uint16_t kDiagBits[8] = {
+                0x7700, 0xEE00, 0xDD00, 0xBB00,
+                0x7700, 0xEE00, 0xDD00, 0xBB00,
+            };
             RECT rc{l, t, r, b};
-            const int old_mode = SetBkMode(dc, OPAQUE);
-            const COLORREF old_bg = SetBkColor(dc, bg);
-            HBRUSH brush = CreateHatchBrush(HS_BDIAGONAL, fg);
+            HBITMAP bmp = CreateBitmap(8, 8, 1, 1, kDiagBits);
+            HBRUSH brush = (bmp != nullptr) ? CreatePatternBrush(bmp) : CreateSolidBrush(fill_color);
             if (brush != nullptr) {
+                const int old_mode = SetBkMode(dc, OPAQUE);
+                const COLORREF old_fg = SetTextColor(dc, stripe_color);
+                const COLORREF old_bg = SetBkColor(dc, fill_color);
                 FillRect(dc, &rc, brush);
+                SetBkColor(dc, old_bg);
+                SetTextColor(dc, old_fg);
+                SetBkMode(dc, old_mode);
                 DeleteObject(brush);
             }
-            SetBkColor(dc, old_bg);
-            SetBkMode(dc, old_mode);
+            if (bmp != nullptr) {
+                DeleteObject(bmp);
+            }
         };
 
         fill_solid(bar_left, bar_top, bar_right, bar_bottom, border_color);
@@ -346,11 +358,12 @@ public:
         const int w_d_l3 = std::min(to_px(d_l3_), w_data - w_d_dr);
         const int w_d_l2 = w_data - w_d_dr - w_d_l3;
 
-        const int half_t = main_t + main_h / 2;
+        const int spill_h = std::clamp((main_h * 58) / 100, 4, main_h);
+        const int half_t = main_b - spill_h;
 
         // Left-anchored FETCH: Gold L3+ full height on outer left wall, Cyan L2 half-height hatched inner.
         fill_solid(inner_l, main_t, inner_l + w_f_l3p, main_b, kColorFetchL3p);
-        fill_hatched(inner_l + w_f_l3p, half_t, inner_l + w_f_l3p + w_f_l2, main_b, kColorFetchL2, kColorFetchL2Bg);
+        fill_hatched(inner_l + w_f_l3p, half_t, inner_l + w_f_l3p + w_f_l2, main_b, kColorFetchL2, kColorFetchL2Stripe);
 
         // Right-anchored DATA: Rose DR outer right wall, Orange L3 mid-right, Peach L2 half-height hatched inner.
         const int dr_l = inner_r - w_d_dr;
@@ -358,7 +371,7 @@ public:
         const int dl2_l = l3_l - w_d_l2;
         fill_solid(dr_l, main_t, inner_r, main_b, kColorDataDr);
         fill_solid(l3_l, main_t, dr_l, main_b, kColorDataL3);
-        fill_hatched(dl2_l, half_t, l3_l, main_b, kColorDataL2, kColorDataL2Bg);
+        fill_hatched(dl2_l, half_t, l3_l, main_b, kColorDataL2, kColorDataL2Stripe);
 
         // 5-second rolling-average Ghost Ticks (1px vertical cyan/rose markers).
         if (has_ghost_f_) {
