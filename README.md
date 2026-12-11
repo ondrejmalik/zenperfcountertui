@@ -57,6 +57,15 @@ cargo build --release --locked -p zen2top-cli
 
 See [GitHub Releases](https://github.com/ondrejmalik/zenperfcountertui/releases) for published Windows x64 binaries, when available.
 
+To build the PGO release and retain the merged profile for inspection:
+
+```powershell
+rustup component add llvm-tools
+python scripts/build_pgo_release.py --output dist/zen2top.exe --profile-output target/zen2top.profdata
+```
+
+Training replays a 12-logical-CPU Zen 2 stream through the live PMU math, Advisor, terminal renderer, and overlay metric mapping. Overview and Cache get most redraws. Shorter native Win32 captures exercise system-wide monitoring and process attachment. Training uses scratch configuration, avoids desktop interaction, and requires neither AMD uProf hardware access nor installed RTSS counters. The mix is a starting point for profiling real deployments. Use `--no-pgo` to build a comparison binary with the same LTO and linker settings.
+
 If uProf is installed in a nonstandard location, set the path explicitly for your terminal session:
 
 ```powershell

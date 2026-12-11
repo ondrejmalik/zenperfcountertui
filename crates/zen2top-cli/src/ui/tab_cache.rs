@@ -242,15 +242,10 @@ fn single_bar_spans(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn split_bar_spans(
-    first_val: Option<f64>,
-    second_val: Option<f64>,
     width: usize,
-    first_ch: char,
-    first_style: Style,
-    second_ch: char,
-    second_style: Style,
+    (first_val, first_ch, first_style): (Option<f64>, char, Style),
+    (second_val, second_ch, second_style): (Option<f64>, char, Style),
 ) -> Vec<Span<'static>> {
     if width == 0 {
         return Vec::new();
@@ -1265,13 +1260,17 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         CARD_BG,
     ));
     let l3_bar = split_bar_spans(
-        d.l3_hit_pct,
-        d.l3_miss_pct,
         bar_w,
-        '█',
-        Style::default().fg(FETCH_AMBER).bg(TRACK_BG),
-        '█',
-        Style::default().fg(DATA_ROSE).bg(TRACK_BG),
+        (
+            d.l3_hit_pct,
+            '█',
+            Style::default().fg(FETCH_AMBER).bg(TRACK_BG),
+        ),
+        (
+            d.l3_miss_pct,
+            '█',
+            Style::default().fg(DATA_ROSE).bg(TRACK_BG),
+        ),
     );
     lines.push(padded_bar_line(w, l3_bar, CARD_BG));
     let miss_lbl = vec![Span::styled(
@@ -1317,13 +1316,17 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             CARD_BG,
         ));
         let dc_l3_bar = split_bar_spans(
-            d.dc_l3_dem,
-            d.dc_l3_pf.filter(|_| d.has_dc_hwpf),
             bar_w,
-            '█',
-            Style::default().fg(DATA_ORANGE).bg(TRACK_BG),
-            '▒',
-            Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG),
+            (
+                d.dc_l3_dem,
+                '█',
+                Style::default().fg(DATA_ORANGE).bg(TRACK_BG),
+            ),
+            (
+                d.dc_l3_pf.filter(|_| d.has_dc_hwpf),
+                '▒',
+                Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG),
+            ),
         );
         lines.push(padded_bar_line(w, dc_l3_bar, CARD_BG));
 
@@ -1632,13 +1635,17 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             DRAM_BG,
         ));
         let dc_dram_bar = split_bar_spans(
-            d.dc_dram_dem,
-            d.dc_dram_pf.filter(|_| d.has_dc_hwpf),
             bar_w,
-            '█',
-            Style::default().fg(DATA_ROSE).bg(TRACK_BG),
-            '▒',
-            Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG),
+            (
+                d.dc_dram_dem,
+                '█',
+                Style::default().fg(DATA_ROSE).bg(TRACK_BG),
+            ),
+            (
+                d.dc_dram_pf.filter(|_| d.has_dc_hwpf),
+                '▒',
+                Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG),
+            ),
         );
         lines.push(padded_bar_line(w, dc_dram_bar, DRAM_BG));
 

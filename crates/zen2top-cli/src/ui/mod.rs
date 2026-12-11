@@ -4,6 +4,8 @@ pub mod app;
 pub mod braille;
 pub mod chrome;
 pub mod modals;
+#[cfg(all(windows, zen2top_pgo_training))]
+pub(crate) mod pgo_training;
 #[cfg(windows)]
 pub(super) mod rtss_metrics;
 pub mod tab_advisor;
