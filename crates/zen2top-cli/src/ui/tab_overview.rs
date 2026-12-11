@@ -1792,7 +1792,7 @@ fn render_cpi_stack(
                 let hit = hit.clamp(0.0, 100.0);
                 let miss = (100.0 - hit).clamp(0.0, 100.0);
                 if avail >= 14 {
-                    let l3_w = avail.min(34);
+                    let l3_w = avail;
                     let hit_w = ((hit / 100.0) * l3_w as f64).round() as usize;
                     let miss_w = l3_w.saturating_sub(hit_w);
                     let miss_color = if miss >= 20.0 {
