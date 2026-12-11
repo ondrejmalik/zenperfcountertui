@@ -746,7 +746,7 @@ fn stall_stack_tracker_steps_up_immediately_and_holds_three_seconds_before_step_
     let mut tracker = StallStackTracker::new();
     let low = synthetic_stack(0.10, 0.15, 0.08, 0.05, 0.02); // demand = 0.40
     let mid = synthetic_stack(0.30, 0.45, 0.12, 0.10, 0.13); // demand = 1.10
-    let high = synthetic_stack(0.30, 0.50, 0.20, 0.40, 0.80); // demand = 2.20
+    let high = synthetic_stack(0.30, 0.60, 0.20, 0.50, 1.00); // demand = 2.60
 
     // Low demand starts in 1.0c fast gear on both 2-gear and 3-gear profiles.
     let d0 = tracker.update(&low, 0.5);
@@ -756,28 +756,30 @@ fn stall_stack_tracker_steps_up_immediately_and_holds_three_seconds_before_step_
     approx(d0.fetch_ghost_cpi.unwrap(), 0.25);
     approx(d0.data_ghost_cpi.unwrap(), 0.15);
 
-    // Demand 1.10 steps up immediately: 4.0c for 2-gear, 2.0c for 3-gear.
+    // Demand 1.10 steps up immediately to 2.5c on both 2-gear and 3-gear profiles.
     let d1 = tracker.update(&mid, 0.5);
-    assert_eq!(d1.gear_ceiling_2, 4.0);
-    assert_eq!(d1.gear_ceiling_tui, 2.0);
+    assert_eq!(d1.gear_ceiling_2, 2.5);
+    assert_eq!(d1.gear_ceiling_tui, 2.5);
     assert!(!d1.clipped_2 && !d1.clipped_tui);
 
-    // Demand 2.20 steps 3-gear up immediately to 4.0c.
+    // Demand 2.60 clips 2-gear at 2.5c and steps 3-gear up immediately to 4.0c.
     let d2 = tracker.update(&high, 0.5);
-    assert_eq!(d2.gear_ceiling_2, 4.0);
+    assert_eq!(d2.gear_ceiling_2, 2.5);
+    assert!(d2.clipped_2);
     assert_eq!(d2.gear_ceiling_tui, 4.0);
+    assert!(!d2.clipped_tui);
 
     // Dropping below 0.70c/0.65c for 2.5s must NOT step down yet.
     for _ in 0..5 {
         let d = tracker.update(&low, 0.5);
-        assert_eq!(d.gear_ceiling_2, 4.0);
+        assert_eq!(d.gear_ceiling_2, 2.5);
         assert_eq!(d.gear_ceiling_tui, 4.0);
     }
     // Brief bounce resets the 3s hold timer.
     let _ = tracker.update(&mid, 0.5);
     for _ in 0..5 {
         let d = tracker.update(&low, 0.5);
-        assert_eq!(d.gear_ceiling_2, 4.0);
+        assert_eq!(d.gear_ceiling_2, 2.5);
     }
     // One more 0.5s reaches 3.0s continuous low demand -> steps down to 1.0c.
     let settled = tracker.update(&low, 0.5);
@@ -792,9 +794,16 @@ fn stall_stack_tracker_steps_up_immediately_and_holds_three_seconds_before_step_
     assert!(clipped.clipped_tui && clipped.clipped_2);
     approx(clipped.effective_span_tui(), 1.10);
 
+    // Lock2_5c propagates cleanly to both TUI and 2-gear surfaces.
+    tracker.set_lock(StallGearLock::Lock2_5c);
+    let locked_mid = tracker.snapshot(&mid);
+    assert_eq!(locked_mid.gear_ceiling_tui, 2.5);
+    assert_eq!(locked_mid.gear_ceiling_2, 2.5);
+    assert!(!locked_mid.clipped_tui && !locked_mid.clipped_2);
+
     // Reset clears ghosts while preserving manual lock.
     tracker.reset();
-    assert_eq!(tracker.lock(), StallGearLock::Lock1c);
+    assert_eq!(tracker.lock(), StallGearLock::Lock2_5c);
     assert!(tracker
         .snapshot(&zen2top_core::metrics::CpiStack::default())
         .fetch_ghost_cpi

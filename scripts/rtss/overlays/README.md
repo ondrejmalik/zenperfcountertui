@@ -7,9 +7,9 @@ for counter-weighted rolling smoothing) and configure
 the Windows performance counter provider as described in
 [the RTSS setup guide](../README.md).
 
-- `zen2top_boxed_overlay.ovl`: compact edge panels featuring the Opposing Bookends stall stack (`FETCH` left, `DATA` right, two-gear `1.0c`/`4.0c` scale with 5s ghost ticks, fused `TLB`/`BR` rail, and unified `L3+/L2 | L2/L3/DR` tabular readout).
-- `minimal_centered_overlay_side_by_side.ovl`: top-centered side-by-side hardware + Opposing Bookends stall stack.
-- `minimal_centered_overlay_cache_levels.ovl`: top-centered stacked hardware + Opposing Bookends stall stack + decode/frametime.
+- `zen2top_boxed_overlay.ovl`: compact edge panels (`116x152` hardware left, `148x122` stalls right) featuring the Opposing Bookends stall stack (`FETCH` left, `DATA` right, two-gear `1.0c`/`2.5c` scale with 5s ghost ticks, fused `TLB`/`BR` rail, and 2x2 recessed `%`-only group cards).
+- `minimal_centered_overlay_side_by_side.ovl`: compact top-centered (`402x108`) side-by-side hardware + Opposing Bookends stall stack with 2x2 recessed `%`-only group cards.
+- `minimal_centered_overlay_cache_levels.ovl`: sleek top-centered (`232x198`) stacked hardware + Opposing Bookends stall stack + 2x2 recessed `%`-only group cards + decode/frametime.
 
 These user-supplied layouts have been migrated to the
 `zen2topMetrics` singleton provider. Their visual layers, source names,

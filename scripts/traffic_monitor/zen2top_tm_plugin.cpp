@@ -158,9 +158,9 @@ private:
 // Unified Opposing Bookends palette matching TUI Overview and zen2top_boxed_overlay.ovl.
 constexpr COLORREF kColorFetchL3p = RGB(0xF0, 0xC4, 0x6C);
 constexpr COLORREF kColorFetchL2 = RGB(0x5E, 0xC4, 0xF2);
-constexpr COLORREF kColorFetchL2Stripe = RGB(0x1E, 0x5E, 0x80);
+constexpr COLORREF kColorFetchL2Stripe = RGB(0x16, 0x4E, 0x6E);
 constexpr COLORREF kColorDataL2 = RGB(0xF3, 0xA8, 0x6B);
-constexpr COLORREF kColorDataL2Stripe = RGB(0x88, 0x4E, 0x20);
+constexpr COLORREF kColorDataL2Stripe = RGB(0x82, 0x42, 0x18);
 constexpr COLORREF kColorDataL3 = RGB(0xE0, 0x8C, 0x2E);
 constexpr COLORREF kColorDataDr = RGB(0xE0, 0x57, 0x57);
 constexpr COLORREF kColorItlb = RGB(0x4F, 0xD1, 0xC5);
@@ -176,7 +176,7 @@ public:
             has_data_ = false;
             partial_ = false;
             f_l3p_ = f_l2_ = d_l2_ = d_l3_ = d_dr_ = itlb_ = dtlb_ = br_ = 0.0;
-            gear_ceiling_ = 1.0;
+            gear_ceiling_ = 2.5;
             clipped_ = false;
             has_ghost_f_ = has_ghost_d_ = false;
             ghost_f_ = ghost_d_ = 0.0;
@@ -201,7 +201,7 @@ public:
         if (IsValidMetric(data->stall_gear_ceiling) && data->stall_gear_ceiling > 0.0) {
             gear_ceiling_ = data->stall_gear_ceiling;
         } else {
-            gear_ceiling_ = (demand <= 0.92) ? 1.0 : 4.0;
+            gear_ceiling_ = (demand <= 0.92) ? 1.0 : 2.5;
         }
         clipped_ = has_data_ && (demand > gear_ceiling_);
         has_ghost_f_ = IsValidMetric(data->fetch_ghost_cpi) && data->fetch_ghost_cpi > 0.005;
@@ -234,7 +234,7 @@ public:
             return;
         }
 
-        // Gear-encoded 1px outer frame (Emerald = 1.0c fast, Slate = 4.0c heavy, Rose = clipped).
+        // Gear-encoded 1px outer frame (Emerald = 1.0c fast, Slate = 2.5c default, Rose = clipped).
         COLORREF border_color = dark_mode ? RGB(74, 82, 96) : RGB(126, 134, 148);
         if (has_data_) {
             if (clipped_) {
@@ -263,31 +263,19 @@ public:
             }
         };
 
-        // 4px-period 45-degree diagonal hatch (75% bright L2 fill + 25% darker stripe)
-        // so the half-height L2 spill remains bright and clearly hatched at taskbar scale.
-        auto fill_hatched = [dc](int l, int t, int r, int b, COLORREF fill_color, COLORREF stripe_color) {
+        // 4px-period 45-degree diagonal hatch (75% bright L2 fill + 25% dark contrast stripe)
+        // drawn directly with SetPixelV so it stays bright and crisp at 5-6px taskbar height.
+        auto fill_hatched = [dc, &fill_solid](int l, int t, int r, int b, COLORREF fill_color, COLORREF stripe_color) {
             if (r <= l || b <= t) {
                 return;
             }
-            static constexpr uint16_t kDiagBits[8] = {
-                0x7700, 0xEE00, 0xDD00, 0xBB00,
-                0x7700, 0xEE00, 0xDD00, 0xBB00,
-            };
-            RECT rc{l, t, r, b};
-            HBITMAP bmp = CreateBitmap(8, 8, 1, 1, kDiagBits);
-            HBRUSH brush = (bmp != nullptr) ? CreatePatternBrush(bmp) : CreateSolidBrush(fill_color);
-            if (brush != nullptr) {
-                const int old_mode = SetBkMode(dc, OPAQUE);
-                const COLORREF old_fg = SetTextColor(dc, stripe_color);
-                const COLORREF old_bg = SetBkColor(dc, fill_color);
-                FillRect(dc, &rc, brush);
-                SetBkColor(dc, old_bg);
-                SetTextColor(dc, old_fg);
-                SetBkMode(dc, old_mode);
-                DeleteObject(brush);
-            }
-            if (bmp != nullptr) {
-                DeleteObject(bmp);
+            fill_solid(l, t, r, b, fill_color);
+            for (int py = t; py < b; ++py) {
+                for (int px = l; px < r; ++px) {
+                    if (((px - l) + (py - t)) % 4 == 0) {
+                        SetPixelV(dc, px, py, stripe_color);
+                    }
+                }
             }
         };
 
@@ -334,9 +322,9 @@ public:
             return std::clamp(static_cast<int>(std::llround((cpi / span) * inner_w)), 0, inner_w);
         };
 
-        // Quarter-scale ruler ticks inside the main track (25%, 50%, 75% of active gear ceiling).
-        for (int q = 1; q <= 3; ++q) {
-            const double tick_v = gear_ceiling_ * (static_cast<double>(q) * 0.25);
+        // Scale-matched ruler ticks inside the main track (0.25c in 1.0c, 0.5c in 2.5c, 1.0c in 4.0c).
+        const double step = (gear_ceiling_ <= 1.0) ? 0.25 : ((gear_ceiling_ <= 2.5) ? 0.5 : 1.0);
+        for (double tick_v = step; tick_v < gear_ceiling_ - 0.001; tick_v += step) {
             const int tx = inner_l + to_px(tick_v);
             if (tx > inner_l && tx < inner_r - 1) {
                 fill_solid(tx, main_t, tx + 1, main_b, tick_color);
@@ -414,7 +402,7 @@ private:
     double itlb_{0.0};
     double dtlb_{0.0};
     double br_{0.0};
-    double gear_ceiling_{1.0};
+    double gear_ceiling_{2.5};
     bool clipped_{false};
     bool has_ghost_f_{false};
     bool has_ghost_d_{false};
@@ -615,7 +603,7 @@ private:
             const double demand = std::max(fetch + data, tlb + br);
             const double gear = (IsValidMetric(d.stall_gear_ceiling) && d.stall_gear_ceiling > 0.0)
                 ? d.stall_gear_ceiling
-                : ((demand <= 0.92) ? 1.0 : 4.0);
+                : ((demand <= 0.92) ? 1.0 : 2.5);
             wchar_t line[256]{};
             std::swprintf(
                 line,

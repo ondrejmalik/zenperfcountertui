@@ -345,17 +345,17 @@ pub enum StallGearLock {
     #[default]
     Auto,
     Lock1c,
-    Lock2c,
+    Lock2_5c,
     Lock4c,
 }
 
 impl StallGearLock {
-    /// Cycles through Auto -> 1.0c -> 2.0c -> 4.0c -> Auto for TUI Overview (`g`).
+    /// Cycles through Auto -> 1.0c -> 2.5c -> 4.0c -> Auto for TUI Overview (`g`).
     pub const fn cycle_tui(self) -> Self {
         match self {
             Self::Auto => Self::Lock1c,
-            Self::Lock1c => Self::Lock2c,
-            Self::Lock2c => Self::Lock4c,
+            Self::Lock1c => Self::Lock2_5c,
+            Self::Lock2_5c => Self::Lock4c,
             Self::Lock4c => Self::Auto,
         }
     }
@@ -364,7 +364,7 @@ impl StallGearLock {
         match self {
             Self::Auto => None,
             Self::Lock1c => Some(1.0),
-            Self::Lock2c => Some(2.0),
+            Self::Lock2_5c => Some(2.5),
             Self::Lock4c => Some(4.0),
         }
     }
@@ -373,7 +373,7 @@ impl StallGearLock {
         match self {
             Self::Auto => "Auto",
             Self::Lock1c => "Locked 1.0c",
-            Self::Lock2c => "Locked 2.0c",
+            Self::Lock2_5c => "Locked 2.5c",
             Self::Lock4c => "Locked 4.0c",
         }
     }
@@ -382,9 +382,9 @@ impl StallGearLock {
 /// Live derived state for Opposing Bookends rendering across TUI, RTSS, and TrafficMonitor.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StallStackDynamics {
-    /// Active 2-gear ceiling (`1.0` or `4.0`) for RTSS and TrafficMonitor.
+    /// Active 2-gear ceiling (`1.0` or `2.5`, or locked value) for RTSS and TrafficMonitor.
     pub gear_ceiling_2: f64,
-    /// Active 3-gear ceiling (`1.0`, `2.0`, or `4.0`) for TUI Overview (or locked value).
+    /// Active 3-gear ceiling (`1.0`, `2.5`, or `4.0`) for TUI Overview (or locked value).
     pub gear_ceiling_tui: f64,
     /// `max(fetch_cpi + data_cpi, tlb_cpi + br_cpi)` driving gear selection.
     pub demand_cpi: f64,
@@ -400,8 +400,8 @@ pub struct StallStackDynamics {
 impl Default for StallStackDynamics {
     fn default() -> Self {
         Self {
-            gear_ceiling_2: 1.0,
-            gear_ceiling_tui: 1.0,
+            gear_ceiling_2: 2.5,
+            gear_ceiling_tui: 2.5,
             demand_cpi: 0.0,
             clipped_2: false,
             clipped_tui: false,
@@ -526,8 +526,9 @@ impl StallStackTracker {
         let (_, _, demand_cpi) = Self::stack_groups(stack);
         let gear_ceiling_2 = match self.lock {
             StallGearLock::Lock1c => 1.0,
+            StallGearLock::Lock2_5c => 2.5,
             StallGearLock::Lock4c => 4.0,
-            StallGearLock::Auto | StallGearLock::Lock2c => self.gear_2,
+            StallGearLock::Auto => self.gear_2,
         };
         let gear_ceiling_tui = self.lock.ceiling().unwrap_or(self.gear_3);
         StallStackDynamics {
@@ -554,10 +555,10 @@ impl StallStackTracker {
         };
         let (fetch, data, demand) = Self::stack_groups(stack);
 
-        // 2-Gear auto hysteresis (spec §5): 1.0c <-> 4.0c.
+        // 2-Gear auto hysteresis (RTSS / TrafficMonitor): 1.0c (fast) <-> 2.5c (default).
         if self.gear_2 <= 1.0 {
             if demand > 0.92 {
-                self.gear_2 = 4.0;
+                self.gear_2 = 2.5;
                 self.below_2_sec = 0.0;
             }
         } else if demand < 0.70 {
@@ -570,16 +571,16 @@ impl StallStackTracker {
             self.below_2_sec = 0.0;
         }
 
-        // 3-Gear auto hysteresis (TUI): 1.0c <-> 2.0c <-> 4.0c.
-        if demand > 1.80 {
+        // 3-Gear auto hysteresis (TUI): 1.0c <-> 2.5c <-> 4.0c.
+        if demand > 2.35 {
             self.gear_3 = 4.0;
             self.below_3_sec = 0.0;
         } else if self.gear_3 <= 1.0 {
             if demand > 0.85 {
-                self.gear_3 = 2.0;
+                self.gear_3 = 2.5;
                 self.below_3_sec = 0.0;
             }
-        } else if self.gear_3 <= 2.0 {
+        } else if self.gear_3 <= 2.5 {
             if demand < 0.65 {
                 self.below_3_sec += dt;
                 if self.below_3_sec >= STALL_GEAR_STEP_DOWN_HOLD_SEC {
@@ -589,10 +590,10 @@ impl StallStackTracker {
             } else {
                 self.below_3_sec = 0.0;
             }
-        } else if demand < 1.45 {
+        } else if demand < 1.95 {
             self.below_3_sec += dt;
             if self.below_3_sec >= STALL_GEAR_STEP_DOWN_HOLD_SEC {
-                self.gear_3 = if demand < 0.65 { 1.0 } else { 2.0 };
+                self.gear_3 = if demand < 0.65 { 1.0 } else { 2.5 };
                 self.below_3_sec = 0.0;
             }
         } else {

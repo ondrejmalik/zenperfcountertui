@@ -985,16 +985,16 @@ fn paint_centered_label(
     }
 }
 
-fn l2_hit_pct(
+fn cache_hit_pct(
     c: &CoreCounters,
-    l1_id: CounterId,
-    l1: f64,
-    l2_id: CounterId,
-    l2: f64,
+    access_id: CounterId,
+    access: f64,
+    miss_id: CounterId,
+    miss: f64,
 ) -> Option<f64> {
-    let l1_miss = counter_obs(c, l1_id, l1)?;
-    let l2_miss = counter_obs(c, l2_id, l2)?;
-    let miss_pct = checked_ratio(l2_miss * 100.0, l1_miss)?;
+    let total = counter_obs(c, access_id, access)?;
+    let misses = counter_obs(c, miss_id, miss)?;
+    let miss_pct = checked_ratio(misses * 100.0, total)?;
     Some((100.0 - miss_pct).clamp(0.0, 100.0))
 }
 
@@ -1005,8 +1005,8 @@ fn resolve_tui_gear(app: &App, demand: f64) -> (f64, bool) {
         app.snapshot.stall_dynamics.gear_ceiling_tui
     } else if demand <= 0.85 {
         1.0
-    } else if demand <= 1.80 {
-        2.0
+    } else if demand <= 2.35 {
+        2.5
     } else {
         4.0
     };
@@ -1019,7 +1019,7 @@ fn gear_color(ceiling: f64, clipped: bool) -> Color {
         GEAR_CLIP
     } else if ceiling <= 1.0 {
         GEAR_FAST
-    } else if ceiling <= 2.0 {
+    } else if ceiling <= 2.5 {
         GEAR_MID
     } else {
         GEAR_HEAVY
@@ -1392,10 +1392,10 @@ fn render_cpi_stack(
         let mut top_cells = vec![BarCell::new(' ', STALL_TICK, STALL_TRACK_BG, false); bar_w];
         let mut bot_cells = vec![BarCell::new(' ', STALL_TICK, STALL_TRACK_BG, false); bar_w];
 
-        // Subtle quarter-scale absolute-CPI ruler notches in empty dark headroom.
+        // Subtle absolute-CPI ruler notches in empty dark headroom (0.25c / 0.5c / 1.0c).
         let step = if gear_ceiling <= 1.0 {
             0.25
-        } else if gear_ceiling <= 2.0 {
+        } else if gear_ceiling <= 2.5 {
             0.5
         } else {
             1.0
@@ -1726,113 +1726,82 @@ fn render_cpi_stack(
             text_line(frame, take(&mut area, 1), Line::from(ctrl_line));
         }
 
-        // Telemetry Summary Strip: FETCH breakdown + L2i Hit % | L2d Hit % + DATA breakdown | TLB/BR
+        // Clean Cache-Hit Strip beneath the bar (percentages live inside the bar itself):
+        // Left: L2i Hit % (Fetch) | Center: L3 Hit % (Shared LLC) | Right: L2d Hit % + L1d Hit % (Data)
         if tracks.summary_strip && area.height > 0 {
             let c = &app.snapshot.core_counters;
-            let l2i_hit = l2_hit_pct(
+            let l2i_hit = cache_hit_pct(
                 c,
                 CounterId::L1IcMiss,
                 c.l1_ic_miss,
                 CounterId::L2IcMiss,
                 c.l2_ic_miss,
             );
-            let l2d_hit = l2_hit_pct(
+            let l3_hit = observed(app.snapshot.l3_hit_pct);
+            let l2d_hit = cache_hit_pct(
                 c,
                 CounterId::L1DcMiss,
                 c.l1_dc_miss,
                 CounterId::L2DcMiss,
                 c.l2_dc_miss,
             );
+            let l1d_hit = cache_hit_pct(
+                c,
+                CounterId::L1DcAccess,
+                c.l1_dc_access,
+                CounterId::L1DcMiss,
+                c.l1_dc_miss,
+            );
 
-            let build_fetch_spans = |include_hit: bool, include_cpi: bool| -> Vec<Span<'static>> {
-                let mut s = vec![Span::styled(
-                    format!("FETCH {}%", pct_of(fetch_cpi)),
-                    Style::default()
-                        .fg(STALL_L2I_MISS)
-                        .add_modifier(Modifier::BOLD),
-                )];
-                if include_cpi {
-                    s.push(Span::styled(format!(" ({fetch_cpi:.2}c)"), Theme::dim()));
+            let hit_val_style = |v: f64, warn_below: f64| -> Style {
+                if v < warn_below {
+                    Style::default().fg(Theme::YELLOW)
+                } else {
+                    Style::default().fg(GEAR_FAST)
                 }
-                if f_l3p.is_some() || f_l2.is_some() {
-                    s.push(Span::styled(" · ", Theme::muted()));
-                    if let Some(v) = f_l3p {
-                        s.push(Span::styled("L3+ ", Style::default().fg(STALL_L2I_MISS)));
-                        s.push(Span::styled(format!("{}%", pct_of(v)), Theme::fg_style()));
-                    }
-                    if let Some(v) = f_l2 {
-                        if f_l3p.is_some() {
-                            s.push(Span::raw(" "));
-                        }
-                        s.push(Span::styled("L2 ", Style::default().fg(STALL_L2I)));
-                        s.push(Span::styled(format!("{}%", pct_of(v)), Theme::fg_style()));
-                    }
-                }
-                if include_hit {
-                    if let Some(hit) = l2i_hit {
-                        s.push(Span::styled(" │ ", Theme::muted()));
-                        s.push(Span::styled(
-                            format!("L2i Hit {hit:.0}%"),
-                            Style::default().fg(GEAR_FAST),
-                        ));
-                    }
-                }
-                s
             };
 
-            let build_data_spans = |include_hit: bool, include_cpi: bool| -> Vec<Span<'static>> {
+            let left_spans: Vec<Span<'static>> = match l2i_hit {
+                Some(hit) => vec![
+                    Span::styled("L2i Hit ", Theme::dim()),
+                    Span::styled(format!("{hit:.0}%"), hit_val_style(hit, 70.0)),
+                ],
+                None => Vec::new(),
+            };
+            let center_spans: Vec<Span<'static>> = match l3_hit {
+                Some(hit) => vec![
+                    Span::styled("L3 Hit ", Theme::dim()),
+                    Span::styled(format!("{hit:.1}%"), hit_val_style(hit, 80.0)),
+                ],
+                None => Vec::new(),
+            };
+            let build_right = |include_l1d: bool| -> Vec<Span<'static>> {
                 let mut s = Vec::new();
-                if include_hit {
-                    if let Some(hit) = l2d_hit {
-                        s.push(Span::styled(
-                            format!("L2d Hit {hit:.0}%"),
-                            Style::default().fg(GEAR_FAST),
-                        ));
-                        s.push(Span::styled(" │ ", Theme::muted()));
-                    }
+                if let Some(hit) = l2d_hit {
+                    s.push(Span::styled("L2d Hit ", Theme::dim()));
+                    s.push(Span::styled(format!("{hit:.0}%"), hit_val_style(hit, 65.0)));
                 }
-                let mut wrote_sub = false;
-                for (val, lbl, col) in [
-                    (d_l2, "L2 ", STALL_L2D),
-                    (d_l3, "L3 ", STALL_LLC),
-                    (d_dr, "DR ", STALL_DRAM),
-                ] {
-                    if let Some(v) = val {
-                        if wrote_sub {
-                            s.push(Span::raw(" "));
+                if include_l1d {
+                    if let Some(hit) = l1d_hit {
+                        if !s.is_empty() {
+                            s.push(Span::raw("   "));
                         }
-                        s.push(Span::styled(lbl, Style::default().fg(col)));
-                        s.push(Span::styled(format!("{}%", pct_of(v)), Theme::fg_style()));
-                        wrote_sub = true;
+                        s.push(Span::styled("L1d Hit ", Theme::dim()));
+                        s.push(Span::styled(format!("{hit:.1}%"), hit_val_style(hit, 90.0)));
                     }
                 }
-                if wrote_sub {
-                    s.push(Span::styled(" · ", Theme::muted()));
-                }
-                if include_cpi {
-                    s.push(Span::styled(format!("({data_cpi:.2}c) "), Theme::dim()));
-                }
-                s.push(Span::styled(
-                    format!("DATA {}%", pct_of(data_cpi)),
-                    Style::default().fg(STALL_DRAM).add_modifier(Modifier::BOLD),
-                ));
                 s
             };
 
-            let (fetch_spans, data_spans) =
-                [(true, true), (true, false), (false, true), (false, false)]
-                    .into_iter()
-                    .find_map(|(hit, cpi)| {
-                        let f = build_fetch_spans(hit, cpi);
-                        let d = build_data_spans(hit, cpi);
-                        (spans_width(&f) + spans_width(&d) + 2 <= bar_w).then_some((f, d))
-                    })
-                    .unwrap_or_else(|| {
-                        (
-                            build_fetch_spans(false, false),
-                            build_data_spans(false, false),
-                        )
-                    });
+            let mut right_spans = build_right(true);
+            let mut mid_spans = center_spans;
+            let lw = spans_width(&left_spans);
+            if lw + spans_width(&mid_spans) + spans_width(&right_spans) + 4 > bar_w {
+                right_spans = build_right(false);
+            }
+            if lw + spans_width(&mid_spans) + spans_width(&right_spans) + 2 > bar_w {
+                mid_spans.clear();
+            }
 
             let scale_lbl = format!(" 0 → {gear_ceiling:.1}c");
             let scale_pad = prefix_w.saturating_sub(scale_lbl.chars().count());
@@ -1840,23 +1809,50 @@ fn render_cpi_stack(
                 Span::styled(scale_lbl, Theme::muted()),
                 Span::raw(" ".repeat(scale_pad)),
             ];
-            let fw = spans_width(&fetch_spans);
-            let dw = spans_width(&data_spans);
-            strip.extend(fetch_spans);
-            if fw + dw < bar_w {
-                strip.push(Span::raw(" ".repeat(bar_w - fw - dw)));
-                strip.extend(data_spans);
-            } else if fw + 1 < bar_w {
-                strip.push(Span::raw(" "));
-                strip.extend(data_spans);
+
+            let mw = spans_width(&mid_spans);
+            let rw = spans_width(&right_spans);
+            let mut cursor = 0usize;
+            if lw > 0 && lw <= bar_w {
+                strip.extend(left_spans);
+                cursor = lw;
             }
+            if mw > 0 && cursor + mw + rw <= bar_w {
+                let ideal_start = bar_w.saturating_sub(mw) / 2;
+                let min_start = if cursor > 0 { cursor + 2 } else { 0 };
+                let max_start = bar_w.saturating_sub(rw + if rw > 0 { 2 } else { 0 } + mw);
+                let target = if min_start <= max_start {
+                    ideal_start.clamp(min_start, max_start)
+                } else {
+                    cursor + usize::from(cursor > 0)
+                };
+                if target > cursor {
+                    strip.push(Span::raw(" ".repeat(target - cursor)));
+                    cursor = target;
+                }
+                strip.extend(mid_spans);
+                cursor += mw;
+            }
+            if rw > 0 && cursor + rw <= bar_w {
+                let pad = bar_w.saturating_sub(cursor + rw);
+                if pad > 0 {
+                    strip.push(Span::raw(" ".repeat(pad)));
+                    cursor += pad;
+                }
+                strip.extend(right_spans);
+                cursor += rw;
+            }
+            if cursor < bar_w {
+                strip.push(Span::raw(" ".repeat(bar_w - cursor)));
+            }
+
             strip.push(Span::raw("  "));
             strip.push(Span::styled("TLB ", Style::default().fg(STALL_DTLB)));
             strip.push(Span::styled(
                 format!("{}%", pct_of(tlb_cpi)),
                 Theme::fg_style(),
             ));
-            strip.push(Span::styled(" · ", Theme::muted()));
+            strip.push(Span::raw("  "));
             strip.push(Span::styled("BR ", Style::default().fg(STALL_BR)));
             strip.push(Span::styled(
                 format!("{}%", pct_of(branch_cpi)),
@@ -2649,7 +2645,9 @@ mod tests {
         }
         assert_eq!(ctrl_colors, vec![STALL_ITLB, STALL_DTLB, STALL_BR]);
 
-        // Inline percentages appear directly inside the bar segments (L3+, L2, L3, DR, BR).
+        // Inline percentages appear directly inside the bar segments (L3+, L2, L3, DR, BR),
+        // and are NOT duplicated on the cache-hit summary strip directly below.
+        let strip_y = (ctrl_y + 1) as usize;
         assert!(
             text[top_y as usize].contains("L3+ 21%"),
             "{}",
@@ -2674,6 +2672,11 @@ mod tests {
             text[ctrl_y as usize].contains("BR 11%"),
             "{}",
             text[ctrl_y as usize]
+        );
+        assert!(
+            !text[strip_y].contains("L3+ 21%") && !text[strip_y].contains("FETCH "),
+            "Summary strip must not repeat inline bar percentages: {}",
+            text[strip_y]
         );
 
         let joined = text.join("\n");
@@ -2713,7 +2716,7 @@ mod tests {
         app.snapshot.core_metrics.cpi_stack.actual_cpi_valid = false;
         let text = rows(&render_buf(&app, 128, 30)).join("\n");
         assert!(text.contains("Actual N/A (Exc N/A)"), "{text}");
-        assert!(text.contains("[2.0c]"), "{text}");
+        assert!(text.contains("[2.5c]"), "{text}");
 
         // Pressing 'g' locks to 1.0c -> 1.5c demand clips cleanly with [1.0c!] badge.
         let mut cmds = Vec::new();
@@ -2988,13 +2991,16 @@ mod tests {
             "Kitchen Sink must render opposing FETCH/DATA stall stack: {ks_text}"
         );
         assert!(
-            ks_text.contains("L2i Hit 75%") && ks_text.contains("L2d Hit 80%"),
-            "Overview telemetry strip should show monotonic L2i/L2d containment rates: {ks_text}"
+            ks_text.contains("L2i Hit 75%")
+                && ks_text.contains("L3 Hit 86.4%")
+                && ks_text.contains("L2d Hit 80%")
+                && ks_text.contains("L1d Hit 97.5%"),
+            "Overview cache-hit strip should show L2i, L3, L2d, and L1d hit rates: {ks_text}"
         );
-        for forbidden in ["L1D Hit", "L1I Hit", "L3 Hit   86.4%"] {
+        for forbidden in ["L1i Hit", "L1I Hit", "L3 Hit   86.4%"] {
             assert!(
                 !ks_text.contains(forbidden),
-                "Overview stall stack must not duplicate L1/L3 hit bars ({forbidden}): {ks_text}"
+                "Overview stall stack must not invent L1i hit or duplicate Free-Base L3 bar ({forbidden}): {ks_text}"
             );
         }
 
