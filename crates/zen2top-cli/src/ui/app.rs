@@ -460,6 +460,7 @@ pub struct App {
     pub help_tab: u8,
     pub help_scroll: usize,
     pub mem_show_va_map: bool,
+    pub cache_show_cpi: bool,
     pub thread_sort: ThreadSort,
     pub last_click: Option<(Instant, u16, u16)>,
 }
@@ -528,6 +529,7 @@ impl App {
             help_tab: 1,
             help_scroll: 0,
             mem_show_va_map: false,
+            cache_show_cpi: false,
             thread_sort: ThreadSort::default(),
             last_click: None,
         }
@@ -1472,29 +1474,30 @@ impl App {
                 for segment in hint.split(" │ ") {
                     let seg_len = segment.chars().count();
                     if offset >= pos && offset <= pos + seg_len {
-                        let key_code = if segment.contains("Toggle VA/JIT") {
-                            Some(KeyCode::Char('v'))
-                        } else if segment.contains("Pause") {
-                            Some(KeyCode::Char(' '))
-                        } else if segment.contains("Detach") {
-                            Some(KeyCode::Char('d'))
-                        } else if segment.contains("Fast Preset") {
-                            Some(KeyCode::Char('M'))
-                        } else if segment.contains("Toggle DLL") {
-                            Some(KeyCode::Enter)
-                        } else if segment.contains("Master IFEO") {
-                            Some(KeyCode::Char('U'))
-                        } else if segment.contains("Sort") {
-                            Some(KeyCode::Char('s'))
-                        } else if segment.contains("Jump") {
-                            Some(KeyCode::Enter)
-                        } else if segment.contains("Affinity") {
-                            Some(KeyCode::Char('a'))
-                        } else if segment.contains("Revert") {
-                            Some(KeyCode::Char('R'))
-                        } else {
-                            None
-                        };
+                        let key_code =
+                            if segment.contains("Toggle VA/JIT") || segment.contains("+CPI") {
+                                Some(KeyCode::Char('v'))
+                            } else if segment.contains("Pause") {
+                                Some(KeyCode::Char(' '))
+                            } else if segment.contains("Detach") {
+                                Some(KeyCode::Char('d'))
+                            } else if segment.contains("Fast Preset") {
+                                Some(KeyCode::Char('M'))
+                            } else if segment.contains("Toggle DLL") {
+                                Some(KeyCode::Enter)
+                            } else if segment.contains("Master IFEO") {
+                                Some(KeyCode::Char('U'))
+                            } else if segment.contains("Sort") {
+                                Some(KeyCode::Char('s'))
+                            } else if segment.contains("Jump") {
+                                Some(KeyCode::Enter)
+                            } else if segment.contains("Affinity") {
+                                Some(KeyCode::Char('a'))
+                            } else if segment.contains("Revert") {
+                                Some(KeyCode::Char('R'))
+                            } else {
+                                None
+                            };
                         if let Some(code) = key_code {
                             return self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
                         }

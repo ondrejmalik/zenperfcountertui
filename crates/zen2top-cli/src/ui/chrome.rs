@@ -156,7 +156,7 @@ pub fn bottom_hint(app: &App) -> &'static str {
         }
         Tab::Memory | Tab::Threads | Tab::Profiler => "/ Filter │ s Sort │ Enter Attach",
         Tab::Overview => "↑/↓ Select │ Enter Detail │ Esc Back │ Space Pause",
-        Tab::Cache => "M Fast Preset │ Space Pause │ d Detach",
+        Tab::Cache => "v +CPI │ M Fast Preset │ Space Pause │ d Detach",
     }
 }
 
