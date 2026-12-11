@@ -201,7 +201,7 @@ fn check_singleton_registration() -> Result<()> {
     let mut buf = [0u64; 4 + 6 * SINGLETON_COUNT];
     let size = std::mem::size_of_val(&buf) as u32;
     // SAFETY: The buffer is aligned and writable for exactly size bytes.
-    status(unsafe {
+    let code = unsafe {
         PerfQueryCounterSetRegistrationInfo(
             ptr::null(),
             &SINGLETON_COUNTERSET,
@@ -211,8 +211,14 @@ fn check_singleton_registration() -> Result<()> {
             size,
             &mut actual,
         )
-    })
-    .context("query singleton counter schema")?;
+    };
+    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+    if code == ERROR_NOT_ENOUGH_MEMORY {
+        anyhow::bail!(
+            "singleton RTSS counter schema mismatch (registered {actual} bytes, this zen2top binary expects {size} bytes for {SINGLETON_COUNT} counters); rebuild/update zen2top or reinstall scripts/rtss/manage.ps1"
+        );
+    }
+    status(code).context("query singleton counter schema")?;
     anyhow::ensure!(
         actual == size && buf[3] == SINGLETON_COUNT as u64,
         "incompatible singleton counter schema; reinstall provider"
