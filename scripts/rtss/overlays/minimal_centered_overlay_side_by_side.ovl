@@ -14,7 +14,7 @@ PingAddr=
 [General]
 Sources=132
 Tables=1
-Layers=73
+Layers=66
 [Source0]
 Name=Framerate
 Units=FPS
@@ -1416,28 +1416,17 @@ MarginLeft=-97
 MarginTop=69
 TextColor=FF00
 [Layer21]
-Name=PMU | Stall title
-Text=STALLS<IF z2 partial model>*<IF>
+Name=PMU | Stall header
+Text=<A=18>STALLS<IF z2 partial model>*<IF><A><A=-10><IF z2 gear fast><C=6EE7B7>1.0c<C><IF><IF z2 gear heavy><C=94A3B8>%z2 gear ceiling%c<C><IF><IF z2 gear clipped><C=FDA4AF>%z2 gear ceiling%c!<C><IF><A>
 PositionSticky=1
-ExtentX=116
+ExtentX=176
 ExtentY=12
-ExtentOrigin=3
-MarginLeft=90
+ExtentOrigin=4
+MarginLeft=120
 MarginTop=3
 TextColor=8E99AA
-Size=95
+Size=96
 [Layer22]
-Name=PMU | Gear scale
-Text=<IF z2 gear fast><C=6EE7B7>1.0c<C><IF><IF z2 gear heavy><C=94A3B8>%z2 gear ceiling%c<C><IF><IF z2 gear clipped><C=FDA4AF>%z2 gear ceiling%c!<C><IF>
-PositionSticky=1
-ExtentX=60
-ExtentY=12
-ExtentOrigin=5
-MarginLeft=178
-MarginTop=3
-TextColor=94A3B8
-Size=102
-[Layer23]
 Name=PMU | Bar border idle
 Text=<G=z2 full,178,13,0,0,100,8>
 PositionSticky=1
@@ -1448,7 +1437,7 @@ MarginLeft=120
 MarginTop=16
 TextColor=384252
 VisibilitySource=z2 no stall shares
-[Layer24]
+[Layer23]
 Name=PMU | Bar border fast
 Text=<G=z2 full,178,13,0,0,100,8>
 PositionSticky=1
@@ -1459,7 +1448,7 @@ MarginLeft=120
 MarginTop=16
 TextColor=2EA87E
 VisibilitySource=z2 gear fast
-[Layer25]
+[Layer24]
 Name=PMU | Bar border heavy
 Text=<G=z2 full,178,13,0,0,100,8>
 PositionSticky=1
@@ -1470,7 +1459,7 @@ MarginLeft=120
 MarginTop=16
 TextColor=3E4859
 VisibilitySource=z2 gear heavy
-[Layer26]
+[Layer25]
 Name=PMU | Bar border clipped
 Text=<G=z2 full,178,13,0,0,100,8>
 PositionSticky=1
@@ -1481,7 +1470,7 @@ MarginLeft=120
 MarginTop=16
 TextColor=E84A5F
 VisibilitySource=z2 gear clipped
-[Layer27]
+[Layer26]
 Name=PMU | Bar track
 Text=<G=z2 full,176,11,0,0,100,8>
 PositionSticky=1
@@ -1491,7 +1480,7 @@ ExtentOrigin=1
 MarginLeft=120
 MarginTop=17
 TextColor=070A0F
-[Layer28]
+[Layer27]
 Name=PMU | Tick 25
 Text=<G=z2 tick 25,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1502,7 +1491,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=222B38
 VisibilitySource=z2 gear fast
-[Layer29]
+[Layer28]
 Name=PMU | Tick 50
 Text=<G=z2 tick 50,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1513,7 +1502,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=323E50
 VisibilitySource=z2 gear fast
-[Layer30]
+[Layer29]
 Name=PMU | Tick 75
 Text=<G=z2 tick 75,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1524,7 +1513,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=222B38
 VisibilitySource=z2 gear fast
-[Layer31]
+[Layer30]
 Name=PMU | Tick 20
 Text=<G=z2 tick 20,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1535,7 +1524,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=222B38
 VisibilitySource=z2 gear heavy
-[Layer32]
+[Layer31]
 Name=PMU | Tick 40
 Text=<G=z2 tick 40,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1546,7 +1535,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=2B3647
 VisibilitySource=z2 gear heavy
-[Layer33]
+[Layer32]
 Name=PMU | Tick 60
 Text=<G=z2 tick 60,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1557,7 +1546,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=2B3647
 VisibilitySource=z2 gear heavy
-[Layer34]
+[Layer33]
 Name=PMU | Tick 80
 Text=<G=z2 tick 80,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1568,7 +1557,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=222B38
 VisibilitySource=z2 gear heavy
-[Layer35]
+[Layer34]
 Name=PMU | FETCH L2 spill
 Text=<G=z2 bar f total,176,6,0,0,100,8>
 PositionSticky=1
@@ -1579,7 +1568,7 @@ MarginLeft=120
 MarginTop=22
 TextColor=5EC4F2
 VisibilitySource=z2 bar f l2 vis
-[Layer36]
+[Layer35]
 Name=PMU | FETCH L3+
 Text=<G=z2 bar f l3p,176,11,0,0,100,8>
 PositionSticky=1
@@ -1590,7 +1579,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=F0C46C
 VisibilitySource=z2 bar f l3p vis
-[Layer37]
+[Layer36]
 Name=PMU | DATA L2 spill
 Text=<G=z2 bar d total,176,6,0,0,100,48>
 PositionSticky=1
@@ -1601,7 +1590,7 @@ MarginLeft=120
 MarginTop=22
 TextColor=7EE8B8
 VisibilitySource=z2 bar d l2 vis
-[Layer38]
+[Layer37]
 Name=PMU | DATA L3
 Text=<G=z2 bar d deep,176,11,0,0,100,48>
 PositionSticky=1
@@ -1612,7 +1601,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=E08C2E
 VisibilitySource=z2 bar d l3 vis
-[Layer39]
+[Layer38]
 Name=PMU | DATA DR
 Text=<G=z2 bar d dr,176,11,0,0,100,48>
 PositionSticky=1
@@ -1623,7 +1612,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=E05757
 VisibilitySource=z2 bar d dr vis
-[Layer40]
+[Layer39]
 Name=PMU | Ghost FETCH
 Text=<G=z2 ghost f range,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1634,7 +1623,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=A5F3FC
 VisibilitySource=z2 ghost f vis
-[Layer41]
+[Layer40]
 Name=PMU | Ghost DATA
 Text=<G=z2 ghost d range,176,11,0,0,1000,2000>
 PositionSticky=1
@@ -1645,7 +1634,7 @@ MarginLeft=120
 MarginTop=17
 TextColor=FECDD3
 VisibilitySource=z2 ghost d vis
-[Layer42]
+[Layer41]
 Name=PMU | No stall data
 Text=<IF z2 modeled valid>0%<IF><IF !z2 modeled valid>--<IF>
 PositionSticky=1
@@ -1657,7 +1646,7 @@ MarginTop=17
 TextColor=6E7889
 Size=86
 VisibilitySource=z2 no stall shares
-[Layer43]
+[Layer42]
 Name=PMU | Ctrl border
 Text=<G=z2 full,178,5,0,0,100,8>
 PositionSticky=1
@@ -1667,7 +1656,7 @@ ExtentOrigin=1
 MarginLeft=120
 MarginTop=30
 TextColor=2B3340
-[Layer44]
+[Layer43]
 Name=PMU | Ctrl track
 Text=<G=z2 full,176,3,0,0,100,8>
 PositionSticky=1
@@ -1677,7 +1666,7 @@ ExtentOrigin=1
 MarginLeft=120
 MarginTop=31
 TextColor=070A0F
-[Layer45]
+[Layer44]
 Name=PMU | Ctrl dTLB
 Text=<G=z2 bar tlb total,176,3,0,0,100,8>
 PositionSticky=1
@@ -1688,7 +1677,7 @@ MarginLeft=120
 MarginTop=31
 TextColor=9AE66E
 VisibilitySource=z2 bar tlb d vis
-[Layer46]
+[Layer45]
 Name=PMU | Ctrl iTLB
 Text=<G=z2 bar tlb i,176,3,0,0,100,8>
 PositionSticky=1
@@ -1699,7 +1688,7 @@ MarginLeft=120
 MarginTop=31
 TextColor=4FD1C5
 VisibilitySource=z2 bar tlb i vis
-[Layer47]
+[Layer46]
 Name=PMU | Ctrl BR
 Text=<G=z2 bar br,176,3,0,0,100,48>
 PositionSticky=1
@@ -1710,7 +1699,7 @@ MarginLeft=120
 MarginTop=31
 TextColor=B388FF
 VisibilitySource=z2 bar br vis
-[Layer48]
+[Layer47]
 Name=PMU | Card FETCH bg
 Text=<G=z2 full,86,48,0,0,100,8>
 PositionSticky=1
@@ -1720,7 +1709,7 @@ ExtentOrigin=1
 MarginLeft=75
 MarginTop=39
 TextColor=171D28
-[Layer49]
+[Layer48]
 Name=PMU | Card FETCH accent
 Text=<G=z2 full,86,2,0,0,100,8>
 PositionSticky=1
@@ -1730,7 +1719,7 @@ ExtentOrigin=1
 MarginLeft=75
 MarginTop=39
 TextColor=F0C46C
-[Layer50]
+[Layer49]
 Name=PMU | FETCH hdr
 Text=<C=F0C46C>FETCH<C> <IF z2 fetch valid>%z2 fetch share%%<ELSE>--<IF>
 PositionSticky=1
@@ -1741,51 +1730,29 @@ MarginLeft=75
 MarginTop=43
 TextColor=FFFFFF
 Size=108
+[Layer50]
+Name=PMU | FETCH L3+ row
+Text=<C=F0C46C><A=6>L3+<A><C><A=-7><IF z2 L3I share valid>%z2 L3I share%%<ELSE>--<IF><A>
+PositionSticky=1
+ExtentX=86
+ExtentY=10
+ExtentOrigin=4
+MarginLeft=75
+MarginTop=57
+TextColor=D6DEE8
+Size=92
 [Layer51]
-Name=PMU | FETCH L3+ lbl
-Text=L3+
+Name=PMU | FETCH L2 row
+Text=<C=5EC4F2><A=6>L2<A><C><A=-7><IF z2 L2I share valid>%z2 L2I share%%<ELSE>--<IF><A>
 PositionSticky=1
-ExtentX=38
+ExtentX=86
 ExtentY=10
-ExtentOrigin=3
-MarginLeft=56
-MarginTop=57
-TextColor=F0C46C
-Size=90
+ExtentOrigin=4
+MarginLeft=75
+MarginTop=68
+TextColor=D6DEE8
+Size=92
 [Layer52]
-Name=PMU | FETCH L3+ %
-Text=<IF z2 L3I share valid>%z2 L3I share%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=5
-MarginLeft=94
-MarginTop=57
-TextColor=D6DEE8
-Size=96
-[Layer53]
-Name=PMU | FETCH L2 lbl
-Text=L2
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=3
-MarginLeft=56
-MarginTop=68
-TextColor=5EC4F2
-Size=90
-[Layer54]
-Name=PMU | FETCH L2 %
-Text=<IF z2 L2I share valid>%z2 L2I share%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=5
-MarginLeft=94
-MarginTop=68
-TextColor=D6DEE8
-Size=96
-[Layer55]
 Name=PMU | Card DATA bg
 Text=<G=z2 full,86,48,0,0,100,8>
 PositionSticky=1
@@ -1795,7 +1762,7 @@ ExtentOrigin=1
 MarginLeft=165
 MarginTop=39
 TextColor=171D28
-[Layer56]
+[Layer53]
 Name=PMU | Card DATA accent
 Text=<G=z2 full,86,2,0,0,100,8>
 PositionSticky=1
@@ -1805,7 +1772,7 @@ ExtentOrigin=1
 MarginLeft=165
 MarginTop=39
 TextColor=E05757
-[Layer57]
+[Layer54]
 Name=PMU | DATA hdr
 Text=<C=E05757>DATA<C> <IF z2 data valid>%z2 data share%%<ELSE>--<IF>
 PositionSticky=1
@@ -1816,73 +1783,40 @@ MarginLeft=165
 MarginTop=43
 TextColor=FFFFFF
 Size=108
+[Layer55]
+Name=PMU | DATA DR row
+Text=<C=E05757><A=6>DR<A><C><A=-7><IF z2 DRAM share valid>%z2 DRAM share%%<ELSE>--<IF><A>
+PositionSticky=1
+ExtentX=86
+ExtentY=10
+ExtentOrigin=4
+MarginLeft=165
+MarginTop=56
+TextColor=D6DEE8
+Size=92
+[Layer56]
+Name=PMU | DATA L3 row
+Text=<C=E08C2E><A=6>L3<A><C><A=-7><IF z2 L3 share valid>%z2 L3 share%%<ELSE>--<IF><A>
+PositionSticky=1
+ExtentX=86
+ExtentY=10
+ExtentOrigin=4
+MarginLeft=165
+MarginTop=66
+TextColor=D6DEE8
+Size=92
+[Layer57]
+Name=PMU | DATA L2 row
+Text=<C=7EE8B8><A=6>L2<A><C><A=-7><IF z2 L2D share valid>%z2 L2D share%%<ELSE>--<IF><A>
+PositionSticky=1
+ExtentX=86
+ExtentY=10
+ExtentOrigin=4
+MarginLeft=165
+MarginTop=76
+TextColor=D6DEE8
+Size=92
 [Layer58]
-Name=PMU | DATA DR lbl
-Text=DR
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=3
-MarginLeft=146
-MarginTop=56
-TextColor=E05757
-Size=90
-[Layer59]
-Name=PMU | DATA DR %
-Text=<IF z2 DRAM share valid>%z2 DRAM share%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=5
-MarginLeft=184
-MarginTop=56
-TextColor=D6DEE8
-Size=96
-[Layer60]
-Name=PMU | DATA L3 lbl
-Text=L3
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=3
-MarginLeft=146
-MarginTop=66
-TextColor=E08C2E
-Size=90
-[Layer61]
-Name=PMU | DATA L3 %
-Text=<IF z2 L3 share valid>%z2 L3 share%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=5
-MarginLeft=184
-MarginTop=66
-TextColor=D6DEE8
-Size=96
-[Layer62]
-Name=PMU | DATA L2 lbl
-Text=L2
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=3
-MarginLeft=146
-MarginTop=76
-TextColor=7EE8B8
-Size=90
-[Layer63]
-Name=PMU | DATA L2 %
-Text=<IF z2 L2D share valid>%z2 L2D share%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=5
-MarginLeft=184
-MarginTop=76
-TextColor=D6DEE8
-Size=96
-[Layer64]
 Name=PMU | Card TLB bg
 Text=<G=z2 full,86,29,0,0,100,8>
 PositionSticky=1
@@ -1892,7 +1826,7 @@ ExtentOrigin=1
 MarginLeft=75
 MarginTop=91
 TextColor=171D28
-[Layer65]
+[Layer59]
 Name=PMU | Card TLB accent
 Text=<G=z2 full,86,2,0,0,100,8>
 PositionSticky=1
@@ -1902,7 +1836,7 @@ ExtentOrigin=1
 MarginLeft=75
 MarginTop=91
 TextColor=9AE66E
-[Layer66]
+[Layer60]
 Name=PMU | TLB hdr
 Text=<C=9AE66E>TLB<C> <IF z2 tlb valid>%z2 tlb share%%<ELSE>--<IF>
 PositionSticky=1
@@ -1913,29 +1847,18 @@ MarginLeft=75
 MarginTop=94
 TextColor=FFFFFF
 Size=108
-[Layer67]
-Name=PMU | TLB i %
-Text=<C=4FD1C5>i<C> <IF z2 iTLB share valid>%z2 iTLB share%%<ELSE>--<IF>
+[Layer61]
+Name=PMU | TLB row
+Text=<C=4FD1C5>i<C> <A=4><IF z2 iTLB share valid>%z2 iTLB share%%<ELSE>--<IF><A> <C=9AE66E>d<C> <A=-4><IF z2 dTLB share valid>%z2 dTLB share%%<ELSE>--<IF><A>
 PositionSticky=1
-ExtentX=38
+ExtentX=86
 ExtentY=10
-ExtentOrigin=3
-MarginLeft=56
+ExtentOrigin=4
+MarginLeft=75
 MarginTop=108
 TextColor=D6DEE8
 Size=92
-[Layer68]
-Name=PMU | TLB d %
-Text=<C=9AE66E>d<C> <IF z2 dTLB share valid>%z2 dTLB share%%<ELSE>--<IF>
-PositionSticky=1
-ExtentX=38
-ExtentY=10
-ExtentOrigin=5
-MarginLeft=94
-MarginTop=108
-TextColor=D6DEE8
-Size=92
-[Layer69]
+[Layer62]
 Name=PMU | Card BR bg
 Text=<G=z2 full,86,29,0,0,100,8>
 PositionSticky=1
@@ -1945,7 +1868,7 @@ ExtentOrigin=1
 MarginLeft=165
 MarginTop=91
 TextColor=171D28
-[Layer70]
+[Layer63]
 Name=PMU | Card BR accent
 Text=<G=z2 full,86,2,0,0,100,8>
 PositionSticky=1
@@ -1955,7 +1878,7 @@ ExtentOrigin=1
 MarginLeft=165
 MarginTop=91
 TextColor=B388FF
-[Layer71]
+[Layer64]
 Name=PMU | BR hdr
 Text=<C=B388FF>BR<C> <IF z2 Br share valid>%z2 Br share%%<ELSE>--<IF>
 PositionSticky=1
@@ -1966,7 +1889,7 @@ MarginLeft=165
 MarginTop=94
 TextColor=FFFFFF
 Size=108
-[Layer72]
+[Layer65]
 Name=PMU | Partial
 Text=*Partial
 PositionSticky=1
