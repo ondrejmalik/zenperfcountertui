@@ -7,7 +7,7 @@ for counter-weighted rolling smoothing) and configure
 the Windows performance counter provider as described in
 [the RTSS setup guide](../README.md).
 
-- `zen2top_boxed_overlay.ovl`: compact edge panels.
+- `zen2top_boxed_overlay.ovl`: compact edge panels featuring the Opposing Bookends stall stack (`FETCH` left, `DATA` right, two-gear `1.0c`/`4.0c` scale with 5s ghost ticks, fused `TLB`/`BR` rail, and unified `L3+/L2 | L2/L3/DR` tabular readout).
 - `minimal_centered_overlay_side_by_side.ovl`: side-by-side metrics.
 - `minimal_centered_overlay_cache_levels.ovl`: cache-level breakdown.
 

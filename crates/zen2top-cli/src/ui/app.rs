@@ -11,7 +11,9 @@ use zen2top_platform::{
         config::Zen2Config,
         csv_parser::CoreCounters,
         diagnostics::{DiagnosticReport, Severity},
-        metrics::{CcxSummary, CoreMetrics, MetricHistory, SmtPair},
+        metrics::{
+            CcxSummary, CoreMetrics, MetricHistory, SmtPair, StallGearLock, StallStackDynamics,
+        },
         packs::{pack_core_pmcs_for_family, MetricPack, PackPlan, PresetId},
     },
     headless::Win32EtwSummary,
@@ -199,6 +201,7 @@ pub struct LiveSnapshot {
     pub avg_c0_pct: Option<f64>,
     pub core_counters: CoreCounters,
     pub core_metrics: CoreMetrics,
+    pub stall_dynamics: StallStackDynamics,
     pub l3_hit_pct: Option<f64>,
     pub l3_lat_cyc: Option<f64>,
     pub l3_lat_ns: Option<f64>,
@@ -227,6 +230,7 @@ pub enum WorkerCommand {
     SetPaused(bool),
     SetInterval(u64), // milliseconds
     SetSmoothing(u8), // 1..=MAX_SMOOTH_SAMPLES
+    SetStallGearLock(StallGearLock),
     ApplyPacks {
         packs: Vec<MetricPack>,
         no_pmu: bool,
@@ -379,6 +383,7 @@ pub struct App {
     /// Keep the overview selection attached to a metric even when CPI sorting changes.
     pub overview_selected: Option<&'static str>,
     pub overview_detail: Option<&'static str>,
+    pub stall_gear_lock: StallGearLock,
     pub processes: Vec<ProcessEntry>,
     pub processes_ready: bool,
     pub process_sort: ProcessSort,
@@ -445,6 +450,7 @@ impl App {
             history: MetricHistory::new(HISTORY_CAPACITY),
             overview_selected: None,
             overview_detail: None,
+            stall_gear_lock: StallGearLock::Auto,
             processes: Vec::new(),
             processes_ready: false,
             process_sort: ProcessSort::default(),

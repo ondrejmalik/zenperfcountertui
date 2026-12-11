@@ -13,7 +13,7 @@ pub const MAPPING_NAME: &str = "Local\\zen2top-traffic-monitor-v1";
 const MUTEX_NAME: &str = "Local\\zen2top-traffic-monitor-mutex-v1";
 
 pub const SHM_MAGIC: u32 = 0x5A32_544D; // "Z2TM"
-pub const SHM_VERSION: u32 = 1;
+pub const SHM_VERSION: u32 = 2;
 
 pub const FLAG_ACTIVE: u32 = 1 << 0;
 pub const FLAG_PMU_HELD: u32 = 1 << 1;
@@ -71,6 +71,9 @@ pub struct SharedTelemetry {
     pub host_cpu_busy_pct: f64,
     pub host_gpu_3d_pct: f64,
     pub observed_fps: f64,
+    pub stall_gear_ceiling: f64,
+    pub fetch_ghost_cpi: f64,
+    pub data_ghost_cpi: f64,
 }
 
 impl SharedTelemetry {
@@ -107,6 +110,9 @@ impl SharedTelemetry {
             host_cpu_busy_pct: f64::NAN,
             host_gpu_3d_pct: f64::NAN,
             observed_fps: f64::NAN,
+            stall_gear_ceiling: f64::NAN,
+            fetch_ghost_cpi: f64::NAN,
+            data_ghost_cpi: f64::NAN,
         }
     }
 
@@ -149,6 +155,9 @@ impl SharedTelemetry {
                 "Host_CPU_busy_pct" => out.host_cpu_busy_pct = value.unwrap_or(f64::NAN),
                 "Host_GPU_3D_pct" => out.host_gpu_3d_pct = value.unwrap_or(f64::NAN),
                 "Observed_FPS" => out.observed_fps = value.unwrap_or(f64::NAN),
+                "PMU_stall_gear_ceiling_CPI" => out.stall_gear_ceiling = value.unwrap_or(f64::NAN),
+                "PMU_fetch_ghost_CPI" => out.fetch_ghost_cpi = value.unwrap_or(f64::NAN),
+                "PMU_data_ghost_CPI" => out.data_ghost_cpi = value.unwrap_or(f64::NAN),
                 "PMU_held" => pmu_held = value.is_some_and(|v| v >= 0.5),
                 _ => {}
             }
@@ -421,12 +430,18 @@ mod tests {
 
     #[test]
     fn shared_telemetry_layout_matches_cpp_abi() {
-        assert_eq!(std::mem::size_of::<SharedTelemetry>(), 224);
+        assert_eq!(std::mem::size_of::<SharedTelemetry>(), 248);
         assert_eq!(std::mem::offset_of!(SharedTelemetry, seq), 8);
         assert_eq!(std::mem::offset_of!(SharedTelemetry, heartbeat_ms), 24);
         assert_eq!(std::mem::offset_of!(SharedTelemetry, ipc), 32);
         assert_eq!(std::mem::offset_of!(SharedTelemetry, cpi_br), 136);
         assert_eq!(std::mem::offset_of!(SharedTelemetry, observed_fps), 216);
+        assert_eq!(
+            std::mem::offset_of!(SharedTelemetry, stall_gear_ceiling),
+            224
+        );
+        assert_eq!(std::mem::offset_of!(SharedTelemetry, fetch_ghost_cpi), 232);
+        assert_eq!(std::mem::offset_of!(SharedTelemetry, data_ghost_cpi), 240);
     }
 
     #[test]

@@ -21,7 +21,7 @@ namespace {
 
 constexpr wchar_t kMappingName[] = L"Local\\zen2top-traffic-monitor-v1";
 constexpr uint32_t kShmMagic = 0x5A32544Du; // "Z2TM"
-constexpr uint32_t kShmVersion = 1u;
+constexpr uint32_t kShmVersion = 2u;
 
 constexpr uint32_t kFlagActive = 1u << 0;
 constexpr uint32_t kFlagPmuHeld = 1u << 1;
@@ -59,14 +59,20 @@ struct SharedTelemetry {
     double host_cpu_busy_pct;
     double host_gpu_3d_pct;
     double observed_fps;
+    double stall_gear_ceiling;
+    double fetch_ghost_cpi;
+    double data_ghost_cpi;
 };
 
-static_assert(sizeof(SharedTelemetry) == 224, "SharedTelemetry size must match Rust ABI");
+static_assert(sizeof(SharedTelemetry) == 248, "SharedTelemetry size must match Rust ABI");
 static_assert(offsetof(SharedTelemetry, seq) == 8, "seq offset must match Rust ABI");
 static_assert(offsetof(SharedTelemetry, heartbeat_ms) == 24, "heartbeat_ms offset must match Rust ABI");
 static_assert(offsetof(SharedTelemetry, ipc) == 32, "ipc offset must match Rust ABI");
 static_assert(offsetof(SharedTelemetry, cpi_br) == 136, "cpi_br offset must match Rust ABI");
 static_assert(offsetof(SharedTelemetry, observed_fps) == 216, "observed_fps offset must match Rust ABI");
+static_assert(offsetof(SharedTelemetry, stall_gear_ceiling) == 224, "stall_gear_ceiling offset must match Rust ABI");
+static_assert(offsetof(SharedTelemetry, fetch_ghost_cpi) == 232, "fetch_ghost_cpi offset must match Rust ABI");
+static_assert(offsetof(SharedTelemetry, data_ghost_cpi) == 240, "data_ghost_cpi offset must match Rust ABI");
 
 inline bool IsValidMetric(double v) {
     return std::isfinite(v) && v >= 0.0;
@@ -149,21 +155,19 @@ private:
     const SharedTelemetry* view_{nullptr};
 };
 
-struct StallTier {
-    double value;
-    COLORREF color;
-    int group; // 0=BR, 1=TLB, 2=FETCH, 3=DATA
-};
-
-// Matches zen2top_boxed_overlay.ovl stall stack colors exactly.
-constexpr COLORREF kColorBr = RGB(0xAE, 0x88, 0xDF);
-constexpr COLORREF kColorItlb = RGB(0x32, 0xC9, 0xB6);
-constexpr COLORREF kColorDtlb = RGB(0xA8, 0xD6, 0x5B);
-constexpr COLORREF kColorL2i = RGB(0x8E, 0xC2, 0xF5);
-constexpr COLORREF kColorL2im = RGB(0xF5, 0xCC, 0x80);
-constexpr COLORREF kColorL2d = RGB(0x42, 0x84, 0xCC);
-constexpr COLORREF kColorL3d = RGB(0xD9, 0x97, 0x3E);
-constexpr COLORREF kColorDram = RGB(0xE0, 0x64, 0x64);
+// Unified Opposing Bookends palette matching TUI Overview and zen2top_boxed_overlay.ovl.
+constexpr COLORREF kColorFetchL3p = RGB(0xF0, 0xC4, 0x6C);
+constexpr COLORREF kColorFetchL2 = RGB(0x5E, 0xC4, 0xF2);
+constexpr COLORREF kColorFetchL2Bg = RGB(0x14, 0x34, 0x48);
+constexpr COLORREF kColorDataL2 = RGB(0xF3, 0xA8, 0x6B);
+constexpr COLORREF kColorDataL2Bg = RGB(0x46, 0x2B, 0x16);
+constexpr COLORREF kColorDataL3 = RGB(0xE0, 0x8C, 0x2E);
+constexpr COLORREF kColorDataDr = RGB(0xE0, 0x57, 0x57);
+constexpr COLORREF kColorItlb = RGB(0x4F, 0xD1, 0xC5);
+constexpr COLORREF kColorDtlb = RGB(0x9A, 0xE6, 0x6E);
+constexpr COLORREF kColorBr = RGB(0xB3, 0x88, 0xFF);
+constexpr COLORREF kColorGhostFetch = RGB(0xA5, 0xF3, 0xFC);
+constexpr COLORREF kColorGhostData = RGB(0xFE, 0xCD, 0xD3);
 
 class StallStackItem final : public IPluginItem {
 public:
@@ -171,24 +175,39 @@ public:
         if (data == nullptr) {
             has_data_ = false;
             partial_ = false;
-            tiers_ = {};
+            f_l3p_ = f_l2_ = d_l2_ = d_l3_ = d_dr_ = itlb_ = dtlb_ = br_ = 0.0;
+            gear_ceiling_ = 1.0;
+            clipped_ = false;
+            has_ghost_f_ = has_ghost_d_ = false;
+            ghost_f_ = ghost_d_ = 0.0;
             return;
         }
-        tiers_[0] = {IsValidMetric(data->cpi_br) ? data->cpi_br : 0.0, kColorBr, 0};
-        tiers_[1] = {IsValidMetric(data->cpi_itlb) ? data->cpi_itlb : 0.0, kColorItlb, 1};
-        tiers_[2] = {IsValidMetric(data->cpi_dtlb) ? data->cpi_dtlb : 0.0, kColorDtlb, 1};
-        tiers_[3] = {IsValidMetric(data->cpi_l2i) ? data->cpi_l2i : 0.0, kColorL2i, 2};
-        tiers_[4] = {IsValidMetric(data->cpi_l2im) ? data->cpi_l2im : 0.0, kColorL2im, 2};
-        tiers_[5] = {IsValidMetric(data->cpi_l2d) ? data->cpi_l2d : 0.0, kColorL2d, 3};
-        tiers_[6] = {IsValidMetric(data->cpi_l3d) ? data->cpi_l3d : 0.0, kColorL3d, 3};
-        tiers_[7] = {IsValidMetric(data->cpi_dram) ? data->cpi_dram : 0.0, kColorDram, 3};
+        f_l3p_ = IsValidMetric(data->cpi_l2im) ? data->cpi_l2im : 0.0;
+        f_l2_ = IsValidMetric(data->cpi_l2i) ? data->cpi_l2i : 0.0;
+        d_l2_ = IsValidMetric(data->cpi_l2d) ? data->cpi_l2d : 0.0;
+        d_l3_ = IsValidMetric(data->cpi_l3d) ? data->cpi_l3d : 0.0;
+        d_dr_ = IsValidMetric(data->cpi_dram) ? data->cpi_dram : 0.0;
+        itlb_ = IsValidMetric(data->cpi_itlb) ? data->cpi_itlb : 0.0;
+        dtlb_ = IsValidMetric(data->cpi_dtlb) ? data->cpi_dtlb : 0.0;
+        br_ = IsValidMetric(data->cpi_br) ? data->cpi_br : 0.0;
 
-        double sum = 0.0;
-        for (const auto& t : tiers_) {
-            sum += t.value;
-        }
-        has_data_ = (sum > 1e-9);
+        const double total = f_l3p_ + f_l2_ + d_l2_ + d_l3_ + d_dr_ + itlb_ + dtlb_ + br_;
+        has_data_ = (total > 1e-9);
         partial_ = (data->flags & kFlagPartialModel) != 0u;
+
+        const double fetch_cpi = f_l3p_ + f_l2_;
+        const double data_cpi = d_l2_ + d_l3_ + d_dr_;
+        const double demand = std::max(fetch_cpi + data_cpi, itlb_ + dtlb_ + br_);
+        if (IsValidMetric(data->stall_gear_ceiling) && data->stall_gear_ceiling > 0.0) {
+            gear_ceiling_ = data->stall_gear_ceiling;
+        } else {
+            gear_ceiling_ = (demand <= 0.92) ? 1.0 : 4.0;
+        }
+        clipped_ = has_data_ && (demand > gear_ceiling_);
+        has_ghost_f_ = IsValidMetric(data->fetch_ghost_cpi) && data->fetch_ghost_cpi > 0.005;
+        ghost_f_ = has_ghost_f_ ? data->fetch_ghost_cpi : 0.0;
+        has_ghost_d_ = IsValidMetric(data->data_ghost_cpi) && data->data_ghost_cpi > 0.005;
+        ghost_d_ = has_ghost_d_ ? data->data_ghost_cpi : 0.0;
     }
 
     const wchar_t* GetItemName() const override { return L"zen2top Stall Stack"; }
@@ -201,24 +220,35 @@ public:
 
     void DrawItem(void* hDC, int x, int y, int w, int h, bool dark_mode) override {
         HDC dc = static_cast<HDC>(hDC);
-        if (dc == nullptr || w <= 6 || h <= 4) {
+        if (dc == nullptr || w <= 6 || h <= 6) {
             return;
         }
 
         const int pad_x = 2;
-        const int bar_h = std::clamp((h * 58) / 100, 8, std::max(8, h - 4));
+        const int bar_h = std::clamp((h * 72) / 100, 12, std::max(12, h - 2));
         const int bar_top = y + (h - bar_h) / 2;
         const int bar_left = x + pad_x;
         const int bar_right = x + w - pad_x;
         const int bar_bottom = bar_top + bar_h;
-        if (bar_right - bar_left < 6) {
+        if (bar_right - bar_left < 8) {
             return;
         }
 
-        // Non-black RGB values preserve visibility under color-key transparency.
-        const COLORREF border_color = dark_mode ? RGB(92, 98, 114) : RGB(132, 138, 152);
-        const COLORREF track_color = dark_mode ? RGB(28, 30, 38) : RGB(218, 222, 232);
-        const COLORREF sep_color = dark_mode ? RGB(18, 20, 26) : RGB(184, 190, 202);
+        // Gear-encoded 1px outer frame (Emerald = 1.0c fast, Slate = 4.0c heavy, Rose = clipped).
+        COLORREF border_color = dark_mode ? RGB(74, 82, 96) : RGB(126, 134, 148);
+        if (has_data_) {
+            if (clipped_) {
+                border_color = RGB(0xE8, 0x4A, 0x5F);
+            } else if (gear_ceiling_ <= 1.0) {
+                border_color = RGB(0x2E, 0xA8, 0x7E);
+            } else {
+                border_color = dark_mode ? RGB(92, 98, 114) : RGB(132, 138, 152);
+            }
+        }
+        // Non-black RGB values preserve visibility under Windows taskbar color-key transparency.
+        const COLORREF track_color = dark_mode ? RGB(20, 24, 32) : RGB(220, 224, 234);
+        const COLORREF divider_color = dark_mode ? RGB(42, 48, 60) : RGB(178, 184, 198);
+        const COLORREF tick_color = dark_mode ? RGB(36, 44, 58) : RGB(196, 202, 214);
         const COLORREF idle_color = dark_mode ? RGB(74, 80, 94) : RGB(166, 172, 184);
 
         auto fill_solid = [dc](int l, int t, int r, int b, COLORREF color) {
@@ -233,63 +263,150 @@ public:
             }
         };
 
-        // Frame + inner track
+        auto fill_hatched = [dc](int l, int t, int r, int b, COLORREF fg, COLORREF bg) {
+            if (r <= l || b <= t) {
+                return;
+            }
+            RECT rc{l, t, r, b};
+            const int old_mode = SetBkMode(dc, OPAQUE);
+            const COLORREF old_bg = SetBkColor(dc, bg);
+            HBRUSH brush = CreateHatchBrush(HS_BDIAGONAL, fg);
+            if (brush != nullptr) {
+                FillRect(dc, &rc, brush);
+                DeleteObject(brush);
+            }
+            SetBkColor(dc, old_bg);
+            SetBkMode(dc, old_mode);
+        };
+
         fill_solid(bar_left, bar_top, bar_right, bar_bottom, border_color);
         const int inner_l = bar_left + 1;
         const int inner_t = bar_top + 1;
         const int inner_r = bar_right - 1;
         const int inner_b = bar_bottom - 1;
         const int inner_w = inner_r - inner_l;
-        fill_solid(inner_l, inner_t, inner_r, inner_b, track_color);
-
-        if (!has_data_ || inner_w <= 2) {
-            const int mid_y = inner_t + (inner_b - inner_t) / 2;
-            const int dash_pad = std::max(4, inner_w / 6);
-            fill_solid(inner_l + dash_pad, mid_y, inner_r - dash_pad, std::min(inner_b, mid_y + 2), idle_color);
+        const int inner_h = inner_b - inner_t;
+        if (inner_w <= 4 || inner_h <= 4) {
             return;
         }
 
-        double total = 0.0;
-        for (const auto& tier : tiers_) {
-            total += tier.value;
-        }
-        if (total <= 1e-9) {
+        // Split into top Main Opposing Bar (~72%) + 1px hairline + bottom Fused Control Rail (2..3px).
+        const int ctrl_h = (inner_h >= 9) ? 3 : 2;
+        const int main_t = inner_t;
+        const int main_b = inner_b - ctrl_h - 1;
+        const int main_h = main_b - main_t;
+        const int ctrl_t = main_b + 1;
+        const int ctrl_b = inner_b;
+
+        fill_solid(inner_l, main_t, inner_r, main_b, track_color);
+        fill_solid(inner_l, main_b, inner_r, ctrl_t, divider_color);
+        fill_solid(inner_l, ctrl_t, inner_r, ctrl_b, track_color);
+
+        if (!has_data_ || main_h <= 2) {
+            const int mid_y = main_t + main_h / 2;
+            const int dash_pad = std::max(6, inner_w / 6);
+            fill_solid(inner_l + dash_pad, mid_y, inner_r - dash_pad, std::min(main_b, mid_y + 2), idle_color);
             return;
         }
 
-        double accum = 0.0;
-        int prev_x = inner_l;
-        int last_group = -1;
-        for (size_t i = 0; i < tiers_.size(); ++i) {
-            const auto& tier = tiers_[i];
-            if (tier.value <= 0.0) {
-                continue;
+        const double fetch_cpi = f_l3p_ + f_l2_;
+        const double data_cpi = d_l2_ + d_l3_ + d_dr_;
+        const double tlb_cpi = itlb_ + dtlb_;
+        const double demand = std::max(fetch_cpi + data_cpi, tlb_cpi + br_);
+        const double span = std::max({gear_ceiling_, demand, 0.01});
+
+        auto to_px = [inner_w, span](double cpi) -> int {
+            if (cpi <= 0.0) {
+                return 0;
             }
-            accum += tier.value;
-            int next_x = inner_l + static_cast<int>(std::llround((accum / total) * inner_w));
-            next_x = std::clamp(next_x, prev_x, inner_r);
-            if (next_x == prev_x && prev_x < inner_r) {
-                next_x = prev_x + 1;
+            return std::clamp(static_cast<int>(std::llround((cpi / span) * inner_w)), 0, inner_w);
+        };
+
+        // Quarter-scale ruler ticks inside the main track (25%, 50%, 75% of active gear ceiling).
+        for (int q = 1; q <= 3; ++q) {
+            const double tick_v = gear_ceiling_ * (static_cast<double>(q) * 0.25);
+            const int tx = inner_l + to_px(tick_v);
+            if (tx > inner_l && tx < inner_r - 1) {
+                fill_solid(tx, main_t, tx + 1, main_b, tick_color);
             }
-            if (last_group != -1 && tier.group != last_group && prev_x > inner_l && prev_x < inner_r) {
-                fill_solid(prev_x, inner_t, prev_x + 1, inner_b, sep_color);
-                fill_solid(prev_x + 1, inner_t, next_x, inner_b, tier.color);
-            } else {
-                fill_solid(prev_x, inner_t, next_x, inner_b, tier.color);
-            }
-            prev_x = next_x;
-            last_group = tier.group;
         }
 
-        if (partial_ && inner_w >= 4 && (inner_b - inner_t) >= 4) {
-            fill_solid(inner_r - 2, inner_t, inner_r, inner_t + 2, RGB(255, 224, 130));
+        // Opposing main bar widths guaranteed not to overlap.
+        int w_fetch = to_px(fetch_cpi);
+        int w_data = to_px(data_cpi);
+        if (w_fetch + w_data > inner_w) {
+            const double sum = std::max(fetch_cpi + data_cpi, 1e-9);
+            w_fetch = std::clamp(static_cast<int>(std::llround((fetch_cpi / sum) * inner_w)), 0, inner_w);
+            w_data = inner_w - w_fetch;
+        }
+        const int w_f_l3p = std::min(to_px(f_l3p_), w_fetch);
+        const int w_f_l2 = w_fetch - w_f_l3p;
+
+        const int w_d_dr = std::min(to_px(d_dr_), w_data);
+        const int w_d_l3 = std::min(to_px(d_l3_), w_data - w_d_dr);
+        const int w_d_l2 = w_data - w_d_dr - w_d_l3;
+
+        const int half_t = main_t + main_h / 2;
+
+        // Left-anchored FETCH: Gold L3+ full height on outer left wall, Cyan L2 half-height hatched inner.
+        fill_solid(inner_l, main_t, inner_l + w_f_l3p, main_b, kColorFetchL3p);
+        fill_hatched(inner_l + w_f_l3p, half_t, inner_l + w_f_l3p + w_f_l2, main_b, kColorFetchL2, kColorFetchL2Bg);
+
+        // Right-anchored DATA: Rose DR outer right wall, Orange L3 mid-right, Peach L2 half-height hatched inner.
+        const int dr_l = inner_r - w_d_dr;
+        const int l3_l = dr_l - w_d_l3;
+        const int dl2_l = l3_l - w_d_l2;
+        fill_solid(dr_l, main_t, inner_r, main_b, kColorDataDr);
+        fill_solid(l3_l, main_t, dr_l, main_b, kColorDataL3);
+        fill_hatched(dl2_l, half_t, l3_l, main_b, kColorDataL2, kColorDataL2Bg);
+
+        // 5-second rolling-average Ghost Ticks (1px vertical cyan/rose markers).
+        if (has_ghost_f_) {
+            const int gx = std::clamp(inner_l + to_px(ghost_f_), inner_l, inner_r - 1);
+            fill_solid(gx, main_t, gx + 1, main_b, kColorGhostFetch);
+        }
+        if (has_ghost_d_) {
+            const int gx = std::clamp(inner_r - 1 - to_px(ghost_d_), inner_l, inner_r - 1);
+            fill_solid(gx, main_t, gx + 1, main_b, kColorGhostData);
+        }
+
+        // Bottom Fused Control Rail: TLB (iTLB + dTLB) left -> | <- BR right on the same CPI span.
+        int w_itlb = to_px(itlb_);
+        int w_dtlb = to_px(dtlb_);
+        int w_br = to_px(br_);
+        if (w_itlb + w_dtlb + w_br > inner_w) {
+            const double sum = std::max(tlb_cpi + br_, 1e-9);
+            const int w_tlb = std::clamp(static_cast<int>(std::llround((tlb_cpi / sum) * inner_w)), 0, inner_w);
+            w_itlb = std::min(w_itlb, w_tlb);
+            w_dtlb = w_tlb - w_itlb;
+            w_br = inner_w - w_tlb;
+        }
+        fill_solid(inner_l, ctrl_t, inner_l + w_itlb, ctrl_b, kColorItlb);
+        fill_solid(inner_l + w_itlb, ctrl_t, inner_l + w_itlb + w_dtlb, ctrl_b, kColorDtlb);
+        fill_solid(inner_r - w_br, ctrl_t, inner_r, ctrl_b, kColorBr);
+
+        if (partial_ && inner_w >= 6 && main_h >= 4) {
+            fill_solid(inner_r - 2, main_t, inner_r, main_t + 2, RGB(255, 224, 130));
         }
     }
 
 private:
     bool has_data_{false};
     bool partial_{false};
-    std::array<StallTier, 8> tiers_{};
+    double f_l3p_{0.0};
+    double f_l2_{0.0};
+    double d_l2_{0.0};
+    double d_l3_{0.0};
+    double d_dr_{0.0};
+    double itlb_{0.0};
+    double dtlb_{0.0};
+    double br_{0.0};
+    double gear_ceiling_{1.0};
+    bool clipped_{false};
+    bool has_ghost_f_{false};
+    bool has_ghost_d_{false};
+    double ghost_f_{0.0};
+    double ghost_d_{0.0};
 };
 
 class TextMetricItem final : public IPluginItem {
@@ -364,6 +481,7 @@ public:
           item_opcache_(L"zen2top OpCache Hit %", L"zen2top_opcache", L"OpC ", L"100%"),
           item_l1d_hit_(L"zen2top L1D Hit %", L"zen2top_l1d_hit", L"L1D ", L"100.0%"),
           item_l2d_hit_(L"zen2top L2D Hit %", L"zen2top_l2d_hit", L"L2D ", L"100.0%"),
+          item_l2i_hit_(L"zen2top L2I Hit %", L"zen2top_l2i_hit", L"L2I ", L"100.0%"),
           item_retiring_(L"zen2top Retiring %", L"zen2top_retiring", L"Ret ", L"100%"),
           item_dram_mpki_(L"zen2top DRAM MPKI", L"zen2top_dram_mpki", L"DRAM ", L"00.0"),
           item_l3_lat_(L"zen2top L3 Latency (ns)", L"zen2top_l3_lat", L"L3ns ", L"00.0"),
@@ -377,6 +495,7 @@ public:
               &item_opcache_,
               &item_l1d_hit_,
               &item_l2d_hit_,
+              &item_l2i_hit_,
               &item_retiring_,
               &item_dram_mpki_,
               &item_l3_lat_,
@@ -401,6 +520,7 @@ public:
             item_opcache_.SetUnavailable();
             item_l1d_hit_.SetUnavailable();
             item_l2d_hit_.SetUnavailable();
+            item_l2i_hit_.SetUnavailable();
             item_retiring_.SetUnavailable();
             item_dram_mpki_.SetUnavailable();
             item_l3_lat_.SetUnavailable();
@@ -417,6 +537,7 @@ public:
         item_opcache_.SetValue(FormatFixed(data.opcache_hit_pct, L"%.0f%%"));
         item_l1d_hit_.SetValue(FormatFixed(data.l1d_hit_pct, L"%.1f%%"));
         item_l2d_hit_.SetValue(FormatFixed(data.l2d_hit_pct, L"%.1f%%"));
+        item_l2i_hit_.SetValue(FormatFixed(data.l2i_hit_pct, L"%.1f%%"));
         item_retiring_.SetValue(FormatFixed(data.retiring_pct, L"%.0f%%"));
         item_dram_mpki_.SetValue(FormatFixed(data.dram_mpki, L"%.1f"));
         item_l3_lat_.SetValue(FormatFixed(data.l3_lat_ns, L"%.1f"));
@@ -475,18 +596,41 @@ private:
         const double dram = IsValidMetric(d.cpi_dram) ? d.cpi_dram : 0.0;
         const double total = br + itlb + dtlb + l2i + l2im + l2d + l3d + dram;
         if (total > 1e-9) {
-            wchar_t line[160]{};
+            const double fetch = l2i + l2im;
+            const double data = l2d + l3d + dram;
+            const double tlb = itlb + dtlb;
+            const double demand = std::max(fetch + data, tlb + br);
+            const double gear = (IsValidMetric(d.stall_gear_ceiling) && d.stall_gear_ceiling > 0.0)
+                ? d.stall_gear_ceiling
+                : ((demand <= 0.92) ? 1.0 : 4.0);
+            wchar_t line[256]{};
             std::swprintf(
                 line,
                 sizeof(line) / sizeof(line[0]),
-                L"\r\nStalls: BR %.0f%% | TLB %.0f%% | FETCH %.0f%% | DATA %.0f%% (L2d %.0f%% L3d %.0f%% DRAM %.0f%%)",
-                (br / total) * 100.0,
-                ((itlb + dtlb) / total) * 100.0,
-                ((l2i + l2im) / total) * 100.0,
-                ((l2d + l3d + dram) / total) * 100.0,
+                L"\r\nStalls: %.2fc [%.1fc%ls]"
+                L"\r\nFETCH %.2fc (%.0f%%): L3+ %.0f%%  L2 %.0f%%  (L2i Hit %ls)"
+                L"\r\nDATA  %.2fc (%.0f%%): L2 %.0f%%  L3 %.0f%%  DR %.0f%%  (L2d Hit %ls)"
+                L"\r\nTLB   %.2fc (%.0f%%): i %.0f%%  d %.0f%%  |  BR %.2fc (%.0f%%)",
+                total,
+                gear,
+                (demand > gear) ? L"!" : L"",
+                fetch,
+                (fetch / total) * 100.0,
+                (l2im / total) * 100.0,
+                (l2i / total) * 100.0,
+                FormatFixed(d.l2i_hit_pct, L"%.0f%%").c_str(),
+                data,
+                (data / total) * 100.0,
                 (l2d / total) * 100.0,
                 (l3d / total) * 100.0,
-                (dram / total) * 100.0);
+                (dram / total) * 100.0,
+                FormatFixed(d.l2d_hit_pct, L"%.0f%%").c_str(),
+                tlb,
+                (tlb / total) * 100.0,
+                (itlb / total) * 100.0,
+                (dtlb / total) * 100.0,
+                br,
+                (br / total) * 100.0);
             tip += line;
         }
         tooltip_ = std::move(tip);
@@ -500,12 +644,13 @@ private:
     TextMetricItem item_opcache_;
     TextMetricItem item_l1d_hit_;
     TextMetricItem item_l2d_hit_;
+    TextMetricItem item_l2i_hit_;
     TextMetricItem item_retiring_;
     TextMetricItem item_dram_mpki_;
     TextMetricItem item_l3_lat_;
     TextMetricItem item_eff_ghz_;
     TextMetricItem item_bound_;
-    std::array<IPluginItem*, 12> items_;
+    std::array<IPluginItem*, 13> items_;
     std::wstring tooltip_{L"zen2top: inactive (run zen2top --traffic-monitor)"};
 };
 

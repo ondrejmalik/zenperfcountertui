@@ -707,3 +707,126 @@ fn bounded_count_ratios_match_checked_reference() {
         }
     }
 }
+
+fn synthetic_stack(
+    fetch_l2: f64,
+    fetch_l3: f64,
+    data_l2: f64,
+    data_l3: f64,
+    dram: f64,
+) -> zen2top_core::metrics::CpiStack {
+    use zen2top_core::metrics::{CpiStack, TierStall};
+    let tier = |cpi: f64| TierStall {
+        mpki: cpi * 10.0,
+        latency_cyc: 12.0,
+        cpi,
+        valid: true,
+    };
+    let fetch_cpi = fetch_l2 + fetch_l3;
+    let mlp_cpi = data_l2 + data_l3 + dram;
+    CpiStack {
+        actual_cpi: 0.8,
+        actual_cpi_valid: true,
+        l2_ic: tier(fetch_l2),
+        l2_ic_l3: tier(fetch_l3),
+        l2_dc: tier(data_l2),
+        l3_hit: tier(data_l3),
+        dram: tier(dram),
+        fetch_cpi,
+        mlp_cpi,
+        modeled_cpi: fetch_cpi + mlp_cpi,
+        ..CpiStack::default()
+    }
+}
+
+#[test]
+fn stall_stack_tracker_steps_up_immediately_and_holds_three_seconds_before_step_down() {
+    use zen2top_core::metrics::{StallGearLock, StallStackTracker};
+
+    let mut tracker = StallStackTracker::new();
+    let low = synthetic_stack(0.10, 0.15, 0.08, 0.05, 0.02); // demand = 0.40
+    let mid = synthetic_stack(0.30, 0.45, 0.12, 0.10, 0.13); // demand = 1.10
+    let high = synthetic_stack(0.30, 0.50, 0.20, 0.40, 0.80); // demand = 2.20
+
+    // Low demand starts in 1.0c fast gear on both 2-gear and 3-gear profiles.
+    let d0 = tracker.update(&low, 0.5);
+    assert!(d0.valid);
+    assert_eq!(d0.gear_ceiling_2, 1.0);
+    assert_eq!(d0.gear_ceiling_tui, 1.0);
+    approx(d0.fetch_ghost_cpi.unwrap(), 0.25);
+    approx(d0.data_ghost_cpi.unwrap(), 0.15);
+
+    // Demand 1.10 steps up immediately: 4.0c for 2-gear, 2.0c for 3-gear.
+    let d1 = tracker.update(&mid, 0.5);
+    assert_eq!(d1.gear_ceiling_2, 4.0);
+    assert_eq!(d1.gear_ceiling_tui, 2.0);
+    assert!(!d1.clipped_2 && !d1.clipped_tui);
+
+    // Demand 2.20 steps 3-gear up immediately to 4.0c.
+    let d2 = tracker.update(&high, 0.5);
+    assert_eq!(d2.gear_ceiling_2, 4.0);
+    assert_eq!(d2.gear_ceiling_tui, 4.0);
+
+    // Dropping below 0.70c/0.65c for 2.5s must NOT step down yet.
+    for _ in 0..5 {
+        let d = tracker.update(&low, 0.5);
+        assert_eq!(d.gear_ceiling_2, 4.0);
+        assert_eq!(d.gear_ceiling_tui, 4.0);
+    }
+    // Brief bounce resets the 3s hold timer.
+    let _ = tracker.update(&mid, 0.5);
+    for _ in 0..5 {
+        let d = tracker.update(&low, 0.5);
+        assert_eq!(d.gear_ceiling_2, 4.0);
+    }
+    // One more 0.5s reaches 3.0s continuous low demand -> steps down to 1.0c.
+    let settled = tracker.update(&low, 0.5);
+    assert_eq!(settled.gear_ceiling_2, 1.0);
+    assert_eq!(settled.gear_ceiling_tui, 1.0);
+
+    // Manual lock overrides auto ceiling and flags clipping when demand > ceiling.
+    tracker.set_lock(StallGearLock::Lock1c);
+    let clipped = tracker.snapshot(&mid);
+    assert_eq!(clipped.gear_ceiling_tui, 1.0);
+    assert_eq!(clipped.gear_ceiling_2, 1.0);
+    assert!(clipped.clipped_tui && clipped.clipped_2);
+    approx(clipped.effective_span_tui(), 1.10);
+
+    // Reset clears ghosts while preserving manual lock.
+    tracker.reset();
+    assert_eq!(tracker.lock(), StallGearLock::Lock1c);
+    assert!(tracker
+        .snapshot(&zen2top_core::metrics::CpiStack::default())
+        .fetch_ghost_cpi
+        .is_none());
+}
+
+#[test]
+fn stall_stack_ghost_ema_converges_consistently_across_sampling_rates() {
+    use zen2top_core::metrics::StallStackTracker;
+
+    let start = synthetic_stack(0.20, 0.60, 0.10, 0.10, 0.10); // fetch = 0.80, data = 0.30
+    let target = synthetic_stack(0.10, 0.10, 0.20, 0.30, 0.50); // fetch = 0.20, data = 1.00
+
+    let mut fast = StallStackTracker::new();
+    let mut slow = StallStackTracker::new();
+    fast.update(&start, 0.125);
+    slow.update(&start, 1.0);
+
+    // Advance both for exactly 5.0 seconds (one time constant tau -> ~63.2% of step).
+    let mut df = fast.snapshot(&start);
+    for _ in 0..40 {
+        df = fast.update(&target, 0.125);
+    }
+    let mut ds = slow.snapshot(&start);
+    for _ in 0..5 {
+        ds = slow.update(&target, 1.0);
+    }
+
+    let expected_fetch = 0.80 + (1.0 - (-1.0_f64).exp()) * (0.20 - 0.80);
+    let expected_data = 0.30 + (1.0 - (-1.0_f64).exp()) * (1.00 - 0.30);
+    assert!((df.fetch_ghost_cpi.unwrap() - expected_fetch).abs() < 1e-3);
+    assert!((ds.fetch_ghost_cpi.unwrap() - expected_fetch).abs() < 1e-3);
+    assert!((df.data_ghost_cpi.unwrap() - expected_data).abs() < 1e-3);
+    assert!((ds.data_ghost_cpi.unwrap() - expected_data).abs() < 1e-3);
+}

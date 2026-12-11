@@ -59,7 +59,7 @@ use zen2top_platform::{
         },
         metrics::{
             aggregate_smt_pairs, compute_core_metrics, summarize_ccx, CcxSummary, CoreMetrics,
-            SmtPair,
+            SmtPair, StallStackDynamics, StallStackTracker,
         },
         packs::{pack_core_pmcs_for_family, MetricPack, PackPlan},
         HeadlessExitCode,
@@ -1008,6 +1008,7 @@ struct CachedPmuObservation {
     avg_c0_pct: Option<f64>,
     core_counters: CoreCounters,
     core_metrics: CoreMetrics,
+    stall_dynamics: StallStackDynamics,
     l3_hit_pct: Option<f64>,
     l3_lat_cyc: Option<f64>,
     l3_lat_ns: Option<f64>,
@@ -1053,6 +1054,7 @@ struct WorkerState {
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
     pmu_smooth_buf: VecDeque<RawPmuWindow>,
+    stall_tracker: StallStackTracker,
     cached_pmu: Option<CachedPmuObservation>,
     pmu_unavailable_reason: Option<String>,
     win32_cpu_interrupts: BTreeMap<u32, CpuInterruptAccum>,
@@ -1098,6 +1100,7 @@ impl WorkerState {
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
             pmu_smooth_buf: VecDeque::with_capacity(usize::from(MAX_SMOOTH_SAMPLES)),
+            stall_tracker: StallStackTracker::new(),
             cached_pmu: None,
             pmu_unavailable_reason: None,
             win32_cpu_interrupts: BTreeMap::new(),
@@ -1129,6 +1132,7 @@ impl WorkerState {
     fn start_pmu_if_enabled(&mut self, _event_tx: &SyncSender<WorkerEvent>) {
         self.recovery_sample = None;
         self.pmu_smooth_buf.clear();
+        self.stall_tracker.reset();
         self.cached_pmu = None;
         self.pmu_unavailable_reason = None;
         if self.pmc_locked {
@@ -1341,11 +1345,16 @@ impl WorkerState {
         self.sample_count = 0;
         self.elapsed_sec = 0.0;
         self.pmu_smooth_buf.clear();
+        self.stall_tracker.reset();
         self.cached_pmu = None;
         self.reset_baseline_window("measurement window reset");
     }
 
-    fn recompute_smoothed_pmu(&mut self, os_cpu_topology: &[DiagnosticCpu]) -> bool {
+    fn recompute_smoothed_pmu(
+        &mut self,
+        os_cpu_topology: &[DiagnosticCpu],
+        advance_tracker: bool,
+    ) -> bool {
         let take_n = usize::from(self.smooth_samples.clamp(1, MAX_SMOOTH_SAMPLES));
         let len = self.pmu_smooth_buf.len();
         if len == 0 {
@@ -1435,11 +1444,23 @@ impl WorkerState {
             })
             .collect();
 
+        let latest_dt = self
+            .pmu_smooth_buf
+            .back()
+            .map_or(core_interval_sec, |w| w.interval_sec);
+        let stall_dynamics = if advance_tracker {
+            self.stall_tracker
+                .update(&core_metrics.cpi_stack, latest_dt)
+        } else {
+            self.stall_tracker.snapshot(&core_metrics.cpi_stack)
+        };
+
         self.cached_pmu = Some(CachedPmuObservation {
             eff_ghz: agg.valid.eff_ghz.then_some(agg.eff_ghz),
             avg_c0_pct: agg.valid.c0_pct.then_some(agg.c0_pct),
             core_counters: agg.counters.clone(),
             core_metrics,
+            stall_dynamics,
             l3_hit_pct: l3_row.filter(|r| r.hit_valid).map(|r| r.l3_hit_pct),
             l3_lat_cyc: l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
             l3_lat_ns: l3_row.filter(|r| r.lat_ns_valid).map(|r| r.lat_ns),
@@ -2176,6 +2197,7 @@ fn telemetry_worker_loop(
                 let control_only = matches!(
                     &cmd,
                     WorkerCommand::SetSmoothing(_)
+                        | WorkerCommand::SetStallGearLock(_)
                         | WorkerCommand::RefreshIfeo { .. }
                         | WorkerCommand::WriteIfeo(_)
                         | WorkerCommand::RefreshProcesses
@@ -2435,7 +2457,14 @@ fn handle_worker_command(
         }
         WorkerCommand::SetSmoothing(samples) => {
             state.smooth_samples = samples.clamp(1, MAX_SMOOTH_SAMPLES);
-            state.recompute_smoothed_pmu(&[]);
+            state.recompute_smoothed_pmu(&[], false);
+        }
+        WorkerCommand::SetStallGearLock(lock) => {
+            state.stall_tracker.set_lock(lock);
+            if let Some(cached) = &mut state.cached_pmu {
+                cached.stall_dynamics =
+                    state.stall_tracker.snapshot(&cached.core_metrics.cpi_stack);
+            }
         }
         WorkerCommand::ApplyPacks {
             packs,
@@ -2528,6 +2557,8 @@ fn handle_worker_command(
                                 l3_row.as_ref(),
                                 cached.l3_interval_sec,
                             );
+                            cached.stall_dynamics =
+                                state.stall_tracker.snapshot(&cached.core_metrics.cpi_stack);
                         }
                         state.critical_events.push_back(WorkerEvent::Calibrated {
                             config: Box::new(updated),
@@ -2776,7 +2807,7 @@ fn build_live_snapshot(
                     interval_sec,
                     affinity_mask: win32.affinity_mask,
                 });
-                pmu_refreshed = state.recompute_smoothed_pmu(&snap.win32_etw.cpu_topology);
+                pmu_refreshed = state.recompute_smoothed_pmu(&snap.win32_etw.cpu_topology, true);
             }
         }
     }
@@ -2788,6 +2819,7 @@ fn build_live_snapshot(
             snap.pmu_held |= !pmu_refreshed;
             snap.core_counters = cached.core_counters.clone();
             snap.core_metrics = cached.core_metrics;
+            snap.stall_dynamics = cached.stall_dynamics;
             snap.eff_ghz = cached.eff_ghz;
             if cached.avg_c0_pct.is_some() {
                 snap.avg_c0_pct = cached.avg_c0_pct;

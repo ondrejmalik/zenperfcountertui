@@ -68,6 +68,29 @@ pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)
                 c.l1_ic_miss,
             ),
         ),
+        (
+            "PMU_stall_gear_ceiling_CPI",
+            snapshot
+                .stall_dynamics
+                .valid
+                .then_some(snapshot.stall_dynamics.gear_ceiling_2),
+        ),
+        (
+            "PMU_fetch_ghost_CPI",
+            snapshot
+                .stall_dynamics
+                .valid
+                .then_some(snapshot.stall_dynamics.fetch_ghost_cpi)
+                .flatten(),
+        ),
+        (
+            "PMU_data_ghost_CPI",
+            snapshot
+                .stall_dynamics
+                .valid
+                .then_some(snapshot.stall_dynamics.data_ghost_cpi)
+                .flatten(),
+        ),
     ];
     let usr = measured("cpu_usr_pct", os.cpu_usr_pct).and_then(observed);
     let sys = measured("cpu_sys_pct", os.cpu_sys_pct).and_then(observed);

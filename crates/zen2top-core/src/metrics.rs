@@ -334,6 +334,290 @@ fn compute_selected_cpi_stack(
     }
 }
 
+/// Time constant (seconds) for the opposing stall stack's 5-second rolling-average ghost ticks.
+pub const STALL_GHOST_TAU_SEC: f64 = 5.0;
+/// Continuous low-demand hold (seconds) required before stepping down to a tighter CPI gear.
+pub const STALL_GEAR_STEP_DOWN_HOLD_SEC: f64 = 3.0;
+
+/// User-controlled scale lock for the linear absolute-CPI stall stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StallGearLock {
+    #[default]
+    Auto,
+    Lock1c,
+    Lock2c,
+    Lock4c,
+}
+
+impl StallGearLock {
+    /// Cycles through Auto -> 1.0c -> 2.0c -> 4.0c -> Auto for TUI Overview (`g`).
+    pub const fn cycle_tui(self) -> Self {
+        match self {
+            Self::Auto => Self::Lock1c,
+            Self::Lock1c => Self::Lock2c,
+            Self::Lock2c => Self::Lock4c,
+            Self::Lock4c => Self::Auto,
+        }
+    }
+
+    pub const fn ceiling(self) -> Option<f64> {
+        match self {
+            Self::Auto => None,
+            Self::Lock1c => Some(1.0),
+            Self::Lock2c => Some(2.0),
+            Self::Lock4c => Some(4.0),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Lock1c => "Locked 1.0c",
+            Self::Lock2c => "Locked 2.0c",
+            Self::Lock4c => "Locked 4.0c",
+        }
+    }
+}
+
+/// Live derived state for Opposing Bookends rendering across TUI, RTSS, and TrafficMonitor.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StallStackDynamics {
+    /// Active 2-gear ceiling (`1.0` or `4.0`) for RTSS and TrafficMonitor.
+    pub gear_ceiling_2: f64,
+    /// Active 3-gear ceiling (`1.0`, `2.0`, or `4.0`) for TUI Overview (or locked value).
+    pub gear_ceiling_tui: f64,
+    /// `max(fetch_cpi + data_cpi, tlb_cpi + br_cpi)` driving gear selection.
+    pub demand_cpi: f64,
+    pub clipped_2: bool,
+    pub clipped_tui: bool,
+    /// 5-second time-weighted EMA of `fetch_cpi` (`l2_ic + l2_ic_l3`).
+    pub fetch_ghost_cpi: Option<f64>,
+    /// 5-second time-weighted EMA of `data_cpi` (`l2_dc + l3_hit + dram`).
+    pub data_ghost_cpi: Option<f64>,
+    pub valid: bool,
+}
+
+impl Default for StallStackDynamics {
+    fn default() -> Self {
+        Self {
+            gear_ceiling_2: 1.0,
+            gear_ceiling_tui: 1.0,
+            demand_cpi: 0.0,
+            clipped_2: false,
+            clipped_tui: false,
+            fetch_ghost_cpi: None,
+            data_ghost_cpi: None,
+            valid: false,
+        }
+    }
+}
+
+impl StallStackDynamics {
+    /// Effective full-scale span for 2-gear surfaces; expands proportionally if clipped so
+    /// opposing FETCH and DATA stacks never overlap.
+    pub fn effective_span_2(&self) -> f64 {
+        self.gear_ceiling_2.max(self.demand_cpi).max(0.01)
+    }
+
+    /// Effective full-scale span for TUI Overview; expands proportionally if clipped so
+    /// opposing FETCH and DATA stacks never overlap.
+    pub fn effective_span_tui(&self) -> f64 {
+        self.gear_ceiling_tui.max(self.demand_cpi).max(0.01)
+    }
+}
+
+/// Stateful hysteresis gear selector and 5-second EMA ghost-tick tracker for the stall stack.
+#[derive(Debug, Clone)]
+pub struct StallStackTracker {
+    gear_2: f64,
+    below_2_sec: f64,
+    gear_3: f64,
+    below_3_sec: f64,
+    lock: StallGearLock,
+    fetch_ghost: Option<f64>,
+    data_ghost: Option<f64>,
+}
+
+impl Default for StallStackTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StallStackTracker {
+    pub fn new() -> Self {
+        Self {
+            gear_2: 1.0,
+            below_2_sec: 0.0,
+            gear_3: 1.0,
+            below_3_sec: 0.0,
+            lock: StallGearLock::Auto,
+            fetch_ghost: None,
+            data_ghost: None,
+        }
+    }
+
+    pub fn set_lock(&mut self, lock: StallGearLock) {
+        self.lock = lock;
+    }
+
+    pub fn lock(&self) -> StallGearLock {
+        self.lock
+    }
+
+    /// Resets auto-gear timers and 5-second ghost EMAs while preserving any manual lock.
+    pub fn reset(&mut self) {
+        self.gear_2 = 1.0;
+        self.below_2_sec = 0.0;
+        self.gear_3 = 1.0;
+        self.below_3_sec = 0.0;
+        self.fetch_ghost = None;
+        self.data_ghost = None;
+    }
+
+    fn stack_groups(stack: &CpiStack) -> (Option<f64>, Option<f64>, f64) {
+        let fetch = (stack.l2_ic.valid || stack.l2_ic_l3.valid).then(|| {
+            (if stack.l2_ic.valid {
+                stack.l2_ic.cpi.max(0.0)
+            } else {
+                0.0
+            }) + (if stack.l2_ic_l3.valid {
+                stack.l2_ic_l3.cpi.max(0.0)
+            } else {
+                0.0
+            })
+        });
+        let data = (stack.l2_dc.valid || stack.l3_hit.valid || stack.dram.valid).then(|| {
+            (if stack.l2_dc.valid {
+                stack.l2_dc.cpi.max(0.0)
+            } else {
+                0.0
+            }) + (if stack.l3_hit.valid {
+                stack.l3_hit.cpi.max(0.0)
+            } else {
+                0.0
+            }) + (if stack.dram.valid {
+                stack.dram.cpi.max(0.0)
+            } else {
+                0.0
+            })
+        });
+        let tlb = (if stack.l2_itlb.valid {
+            stack.l2_itlb.cpi.max(0.0)
+        } else {
+            0.0
+        }) + (if stack.l2_dtlb.valid {
+            stack.l2_dtlb.cpi.max(0.0)
+        } else {
+            0.0
+        });
+        let br = if stack.branch.valid {
+            stack.branch.cpi.max(0.0)
+        } else {
+            0.0
+        };
+        let demand = (fetch.unwrap_or(0.0) + data.unwrap_or(0.0)).max(tlb + br);
+        (fetch, data, if demand.is_finite() { demand } else { 0.0 })
+    }
+
+    /// Evaluates current gear/ghost dynamics without advancing timers or EMAs.
+    pub fn snapshot(&self, stack: &CpiStack) -> StallStackDynamics {
+        let valid = stack.has_any_valid_tier();
+        let (_, _, demand_cpi) = Self::stack_groups(stack);
+        let gear_ceiling_2 = match self.lock {
+            StallGearLock::Lock1c => 1.0,
+            StallGearLock::Lock4c => 4.0,
+            StallGearLock::Auto | StallGearLock::Lock2c => self.gear_2,
+        };
+        let gear_ceiling_tui = self.lock.ceiling().unwrap_or(self.gear_3);
+        StallStackDynamics {
+            gear_ceiling_2,
+            gear_ceiling_tui,
+            demand_cpi: if valid { demand_cpi } else { 0.0 },
+            clipped_2: valid && demand_cpi > gear_ceiling_2,
+            clipped_tui: valid && demand_cpi > gear_ceiling_tui,
+            fetch_ghost_cpi: valid.then_some(self.fetch_ghost).flatten(),
+            data_ghost_cpi: valid.then_some(self.data_ghost).flatten(),
+            valid,
+        }
+    }
+
+    /// Advances hysteresis gear timers and 5-second ghost EMAs on a fresh PMU sample.
+    pub fn update(&mut self, stack: &CpiStack, dt_sec: f64) -> StallStackDynamics {
+        if !stack.has_any_valid_tier() {
+            return self.snapshot(stack);
+        }
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.clamp(0.05, 2.0)
+        } else {
+            0.5
+        };
+        let (fetch, data, demand) = Self::stack_groups(stack);
+
+        // 2-Gear auto hysteresis (spec §5): 1.0c <-> 4.0c.
+        if self.gear_2 <= 1.0 {
+            if demand > 0.92 {
+                self.gear_2 = 4.0;
+                self.below_2_sec = 0.0;
+            }
+        } else if demand < 0.70 {
+            self.below_2_sec += dt;
+            if self.below_2_sec >= STALL_GEAR_STEP_DOWN_HOLD_SEC {
+                self.gear_2 = 1.0;
+                self.below_2_sec = 0.0;
+            }
+        } else {
+            self.below_2_sec = 0.0;
+        }
+
+        // 3-Gear auto hysteresis (TUI): 1.0c <-> 2.0c <-> 4.0c.
+        if demand > 1.80 {
+            self.gear_3 = 4.0;
+            self.below_3_sec = 0.0;
+        } else if self.gear_3 <= 1.0 {
+            if demand > 0.85 {
+                self.gear_3 = 2.0;
+                self.below_3_sec = 0.0;
+            }
+        } else if self.gear_3 <= 2.0 {
+            if demand < 0.65 {
+                self.below_3_sec += dt;
+                if self.below_3_sec >= STALL_GEAR_STEP_DOWN_HOLD_SEC {
+                    self.gear_3 = 1.0;
+                    self.below_3_sec = 0.0;
+                }
+            } else {
+                self.below_3_sec = 0.0;
+            }
+        } else if demand < 1.45 {
+            self.below_3_sec += dt;
+            if self.below_3_sec >= STALL_GEAR_STEP_DOWN_HOLD_SEC {
+                self.gear_3 = if demand < 0.65 { 1.0 } else { 2.0 };
+                self.below_3_sec = 0.0;
+            }
+        } else {
+            self.below_3_sec = 0.0;
+        }
+
+        // 5-second time-weighted EMA ghost ticks (seeded on first valid observation).
+        let alpha = 1.0 - (-dt / STALL_GHOST_TAU_SEC).exp();
+        if let Some(f) = fetch {
+            self.fetch_ghost = Some(match self.fetch_ghost {
+                Some(prev) => prev + alpha * (f - prev),
+                None => f,
+            });
+        }
+        if let Some(d) = data {
+            self.data_ghost = Some(match self.data_ghost {
+                Some(prev) => prev + alpha * (d - prev),
+                None => d,
+            });
+        }
+
+        self.snapshot(stack)
+    }
+}
+
 /// All per-sample core metrics for one aggregate window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct CoreMetrics {

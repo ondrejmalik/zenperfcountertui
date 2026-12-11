@@ -44,14 +44,15 @@ includes all stall-stack, cache-hit, decode, and retiring counters) unless
 
 By default, `Install` enables:
 
-- `zen2top_stalls` — custom-drawn color-coded Stall Stack bar matching the RTSS overlay colors (`BR` | `iTLB` `dTLB` | `L2iH` `L2iM` | `L2dH` `L3d` `DRAM`).
+- `zen2top_stalls` — custom-drawn Opposing Bookends Stall Stack mini-bar (`FETCH` left: `L3+` gold + hatched half-height `L2` cyan; `DATA` right: `DR` rose + `L3` orange + hatched half-height `L2` peach; 5s ghost ticks; gear-tinted `1.0c`/`4.0c` frame; fused `TLB`/`BR` rail underneath).
 - `zen2top_ipc` — live instructions per cycle (`IPC`).
 - `zen2top_l3_hit` — live L3 cache hit rate (`L3`).
 
-Hovering over TrafficMonitor's taskbar window shows a full breakdown tooltip.
-Additional metrics (`CPI`, `OpC`, `L1D`, `L2D`, `Ret`, `DRAM`, `L3ns`, `GHz`,
-`Bnd`) can be toggled from TrafficMonitor's right-click **Display Settings**
-menu.
+Hovering over TrafficMonitor's taskbar window shows a full breakdown tooltip
+with active gear ceiling, group CPI + shares, and L2i/L2d hit rates.
+Additional metrics (`CPI`, `OpC`, `L1D`, `L2D`, `L2I`, `Ret`, `DRAM`, `L3ns`,
+`GHz`, `Bnd`) can be toggled from TrafficMonitor's right-click **Display
+Settings** menu.
 
 ## Preventing RTSS from hooking TrafficMonitor
 
