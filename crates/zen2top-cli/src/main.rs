@@ -233,6 +233,17 @@ fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(windows, zen2top_pgo_training))]
+    if let Ok(scenario) = std::env::var("ZEN2TOP_PGO_SCENARIO") {
+        return match ui::pgo_training::run(&scenario) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("zen2top PGO training: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let code = match Cli::try_parse() {
         Ok(cli) => run(cli).unwrap_or_else(|err| {
             eprintln!("zen2top: {err:#}");
