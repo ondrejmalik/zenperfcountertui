@@ -108,12 +108,12 @@ const STALL_ITLB: Color = Color::Rgb(79, 209, 197);
 const STALL_DTLB: Color = Color::Rgb(154, 230, 110);
 const STALL_L2I: Color = Color::Rgb(94, 196, 242);
 const STALL_L2I_MISS: Color = Color::Rgb(240, 196, 108);
-const STALL_L2D: Color = Color::Rgb(243, 168, 107);
+const STALL_L2D: Color = Color::Rgb(126, 232, 184);
 const STALL_LLC: Color = Color::Rgb(224, 140, 46);
 const STALL_DRAM: Color = Color::Rgb(224, 87, 87);
 const STALL_TRACK_BG: Color = Color::Rgb(11, 13, 17);
 const STALL_L2I_HATCH_BG: Color = Color::Rgb(18, 42, 56);
-const STALL_L2D_HATCH_BG: Color = Color::Rgb(54, 34, 20);
+const STALL_L2D_HATCH_BG: Color = Color::Rgb(20, 52, 40);
 const STALL_GHOST_FETCH: Color = Color::Rgb(165, 243, 252);
 const STALL_GHOST_DATA: Color = Color::Rgb(254, 205, 211);
 const STALL_TICK: Color = Color::Rgb(58, 66, 82);
@@ -1768,13 +1768,6 @@ fn render_cpi_stack(
                 ],
                 None => Vec::new(),
             };
-            let center_spans: Vec<Span<'static>> = match l3_hit {
-                Some(hit) => vec![
-                    Span::styled("L3 Hit ", Theme::dim()),
-                    Span::styled(format!("{hit:.1}%"), hit_val_style(hit, 80.0)),
-                ],
-                None => Vec::new(),
-            };
             let build_right = |include_l1d: bool| -> Vec<Span<'static>> {
                 let mut s = Vec::new();
                 if let Some(hit) = l2d_hit {
@@ -1792,13 +1785,61 @@ fn render_cpi_stack(
                 }
                 s
             };
+            let build_l3_bar = |avail: usize| -> Vec<Span<'static>> {
+                let Some(hit) = l3_hit else {
+                    return Vec::new();
+                };
+                let hit = hit.clamp(0.0, 100.0);
+                let miss = (100.0 - hit).clamp(0.0, 100.0);
+                if avail >= 14 {
+                    let l3_w = avail.min(34);
+                    let hit_w = ((hit / 100.0) * l3_w as f64).round() as usize;
+                    let miss_w = l3_w.saturating_sub(hit_w);
+                    let miss_color = if miss >= 20.0 {
+                        Theme::RED
+                    } else {
+                        Theme::YELLOW
+                    };
+                    let hit_lbl = if hit_w >= 14 {
+                        format!("L3 Hit {hit:.1}%")
+                    } else if hit_w >= 9 {
+                        format!("L3 {hit:.1}%")
+                    } else if hit_w >= 6 {
+                        format!("L3 {hit:.0}%")
+                    } else if hit_w >= 4 {
+                        format!("{hit:.0}%")
+                    } else {
+                        String::new()
+                    };
+                    let miss_lbl = if miss_w >= 11 {
+                        format!("Miss {miss:.1}%")
+                    } else if miss_w >= 4 {
+                        format!("{miss:.0}%")
+                    } else {
+                        String::new()
+                    };
+                    vec![
+                        bar_segment(hit_w, &hit_lbl, Theme::GREEN, Theme::BG),
+                        bar_segment(miss_w, &miss_lbl, miss_color, Theme::BG),
+                    ]
+                } else {
+                    vec![
+                        Span::styled("L3 Hit ", Theme::dim()),
+                        Span::styled(format!("{hit:.1}%"), hit_val_style(hit, 80.0)),
+                    ]
+                }
+            };
 
-            let mut right_spans = build_right(true);
-            let mut mid_spans = center_spans;
             let lw = spans_width(&left_spans);
-            if lw + spans_width(&mid_spans) + spans_width(&right_spans) + 4 > bar_w {
+            let mut right_spans = build_right(true);
+            let side_pad = usize::from(lw > 0) * 2 + usize::from(!right_spans.is_empty()) * 2;
+            let mut avail_mid = bar_w.saturating_sub(lw + spans_width(&right_spans) + side_pad);
+            if l3_hit.is_some() && avail_mid < 14 {
                 right_spans = build_right(false);
+                let side_pad2 = usize::from(lw > 0) * 2 + usize::from(!right_spans.is_empty()) * 2;
+                avail_mid = bar_w.saturating_sub(lw + spans_width(&right_spans) + side_pad2);
             }
+            let mut mid_spans = build_l3_bar(avail_mid);
             if lw + spans_width(&mid_spans) + spans_width(&right_spans) + 2 > bar_w {
                 mid_spans.clear();
             }
@@ -2985,7 +3026,9 @@ mod tests {
         app.snapshot.core_counters.l1_ic_miss = 8_000.0;
         app.snapshot.core_counters.l2_ic_miss = 2_000.0;
 
-        let ks_text = rows(&render_buf(&app, 140, 36)).join("\n");
+        let ks_buf = render_buf(&app, 140, 36);
+        let ks_rows = rows(&ks_buf);
+        let ks_text = ks_rows.join("\n");
         assert!(
             ks_text.contains("FETCH →") && ks_text.contains("← DATA"),
             "Kitchen Sink must render opposing FETCH/DATA stall stack: {ks_text}"
@@ -2995,7 +3038,17 @@ mod tests {
                 && ks_text.contains("L3 Hit 86.4%")
                 && ks_text.contains("L2d Hit 80%")
                 && ks_text.contains("L1d Hit 97.5%"),
-            "Overview cache-hit strip should show L2i, L3, L2d, and L1d hit rates: {ks_text}"
+            "Overview cache-hit strip should show L2i, L3 bar, L2d, and L1d hit rates: {ks_text}"
+        );
+        // Verify the center L3 Hit renders as a proportional green/yellow Hit/Miss bar, not plain text.
+        let strip_y = ks_rows
+            .iter()
+            .position(|row| row.contains("L2i Hit 75%"))
+            .unwrap() as u16;
+        assert!(
+            (0..ks_buf.area.width).any(|x| ks_buf[(x, strip_y)].bg == Theme::GREEN)
+                && (0..ks_buf.area.width).any(|x| ks_buf[(x, strip_y)].bg == Theme::YELLOW),
+            "Center L3 Hit on cache-hit strip must render as a green/yellow proportional bar"
         );
         for forbidden in ["L1i Hit", "L1I Hit", "L3 Hit   86.4%"] {
             assert!(

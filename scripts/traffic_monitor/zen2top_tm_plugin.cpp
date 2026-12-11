@@ -159,8 +159,8 @@ private:
 constexpr COLORREF kColorFetchL3p = RGB(0xF0, 0xC4, 0x6C);
 constexpr COLORREF kColorFetchL2 = RGB(0x5E, 0xC4, 0xF2);
 constexpr COLORREF kColorFetchL2Stripe = RGB(0x16, 0x4E, 0x6E);
-constexpr COLORREF kColorDataL2 = RGB(0xF3, 0xA8, 0x6B);
-constexpr COLORREF kColorDataL2Stripe = RGB(0x82, 0x42, 0x18);
+constexpr COLORREF kColorDataL2 = RGB(0x7E, 0xE8, 0xB8);
+constexpr COLORREF kColorDataL2Stripe = RGB(0x1E, 0x6B, 0x4B);
 constexpr COLORREF kColorDataL3 = RGB(0xE0, 0x8C, 0x2E);
 constexpr COLORREF kColorDataDr = RGB(0xE0, 0x57, 0x57);
 constexpr COLORREF kColorItlb = RGB(0x4F, 0xD1, 0xC5);

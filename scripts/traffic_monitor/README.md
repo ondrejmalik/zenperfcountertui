@@ -44,7 +44,7 @@ includes all stall-stack, cache-hit, decode, and retiring counters) unless
 
 By default, `Install` enables:
 
-- `zen2top_stalls` — custom-drawn Opposing Bookends Stall Stack mini-bar (`FETCH` left: `L3+` gold + crisp diagonal-hatched half-height `L2` cyan; `DATA` right: `DR` rose + `L3` orange + diagonal-hatched half-height `L2` peach; 5s ghost ticks; gear-tinted `1.0c`/`2.5c` frame; fused `TLB`/`BR` rail underneath).
+- `zen2top_stalls` — custom-drawn Opposing Bookends Stall Stack mini-bar (`FETCH` left: `L3+` gold + crisp diagonal-hatched half-height `L2` cyan; `DATA` right: `DR` rose + `L3` orange + diagonal-hatched half-height `L2` mint; 5s ghost ticks; gear-tinted `1.0c`/`2.5c` frame; fused `TLB`/`BR` rail underneath).
 - `zen2top_ipc` — live instructions per cycle (`IPC`).
 - `zen2top_l3_hit` — live L3 cache hit rate (`L3`).
 

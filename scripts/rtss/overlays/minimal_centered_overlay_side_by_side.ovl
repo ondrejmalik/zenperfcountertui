@@ -1600,7 +1600,7 @@ ExtentY=6
 ExtentOrigin=1
 MarginLeft=120
 MarginTop=21
-TextColor=F3A86B
+TextColor=7EE8B8
 VisibilitySource=z2 bar d l2 vis
 [Layer38]
 Name=PMU | DATA L3
@@ -1898,7 +1898,7 @@ ExtentY=10
 ExtentOrigin=1
 MarginLeft=141
 MarginTop=69
-TextColor=F3A86B
+TextColor=7EE8B8
 Size=76
 [Layer65]
 Name=PMU | DATA L2 %
