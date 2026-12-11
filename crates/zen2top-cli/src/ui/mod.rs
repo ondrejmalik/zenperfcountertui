@@ -50,9 +50,10 @@ use zen2top_platform::{
         },
         config::{parse_config, Zen2Config},
         csv_parser::{
-            checked_ratio, checked_raw_count, merge_core_samples, merge_l3_samples,
-            parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CoreCounters, CounterId,
-            CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv,
+            aggregate_filtered_core_rows, checked_ratio, checked_raw_count, filter_parsed_core,
+            filter_parsed_l3_ccx, merge_core_samples, merge_l3_samples, parse_report_core_csv,
+            parse_report_l3_csv, CcxL3Row, CoreCounters, CounterId, CsvSampleOptions,
+            ParsedCoreCsv, ParsedL3Csv,
         },
         diagnostics::{
             DiagnosticCcxLatency, DiagnosticCpu, DiagnosticEngine, DiagnosticInput, TierCpiSummary,
@@ -78,8 +79,8 @@ use zen2top_platform::{
 
 use self::{
     app::{
-        App, AppInit, LiveSnapshot, ModalKind, ProcessEntry, Tab, TargetState, WorkerCommand,
-        WorkerEvent, MAX_SMOOTH_SAMPLES,
+        App, AppInit, CoreScopeFilter, LiveSnapshot, ModalKind, ProcessEntry, Tab, TargetState,
+        WorkerCommand, WorkerEvent, MAX_SMOOTH_SAMPLES,
     },
     chrome::Theme,
 };
@@ -1054,6 +1055,7 @@ struct WorkerState {
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
     pmu_smooth_buf: VecDeque<RawPmuWindow>,
+    core_scope: CoreScopeFilter,
     stall_tracker: StallStackTracker,
     cached_pmu: Option<CachedPmuObservation>,
     pmu_unavailable_reason: Option<String>,
@@ -1100,6 +1102,7 @@ impl WorkerState {
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
             pmu_smooth_buf: VecDeque::with_capacity(usize::from(MAX_SMOOTH_SAMPLES)),
+            core_scope: CoreScopeFilter::All,
             stall_tracker: StallStackTracker::new(),
             cached_pmu: None,
             pmu_unavailable_reason: None,
@@ -1372,7 +1375,6 @@ impl WorkerState {
         else {
             return false;
         };
-        let agg = &parsed_core.total;
 
         // Combine only the contiguous trailing L3 observations inside the smoothing window
         // so L3 access/miss rates divide by the matching summed L3 interval.
@@ -1386,12 +1388,42 @@ impl WorkerState {
             l3_interval_sec += w.interval_sec;
         }
         l3_inputs.reverse();
-        let parsed_l3 = if l3_inputs.is_empty() {
+        let parsed_l3_full = if l3_inputs.is_empty() {
             None
         } else {
-            merge_l3_samples(&l3_inputs, agg.eff_ghz)
+            merge_l3_samples(&l3_inputs, parsed_core.total.eff_ghz)
         };
-        let l3_row: Option<&CcxL3Row> = parsed_l3.as_ref().map(|l3| &l3.total);
+
+        // CCX / SMT strip and per-CPU topology always reflect the full machine view so
+        // users can compare cores side by side and switch the active filter at any time.
+        let ccx_summary = parsed_l3_full
+            .as_ref()
+            .map(|l3| summarize_ccx(&parsed_core, l3))
+            .unwrap_or_default();
+        let smt_pairs = aggregate_smt_pairs(&parsed_core.per_cpu, &self.topology.smt_pairs);
+
+        // Apply optional Core/CPU/CCX scope filter to the primary aggregated telemetry.
+        let agg = if self.core_scope.is_filtered() {
+            aggregate_filtered_core_rows(&parsed_core, self.config.base_mhz, |r| {
+                self.core_scope.matches_cpu(r.cpu_id, r.ccx_id)
+            })
+            .unwrap_or_else(|| parsed_core.total.clone())
+        } else {
+            parsed_core.total.clone()
+        };
+        let scoped_l3: Option<CcxL3Row> = if self.core_scope.is_filtered() {
+            agg.ccx_id
+                .and_then(|ccx_id| {
+                    parsed_l3_full
+                        .as_ref()
+                        .and_then(|l3| filter_parsed_l3_ccx(l3, ccx_id, agg.eff_ghz))
+                        .map(|filtered| filtered.total)
+                })
+                .or_else(|| parsed_l3_full.as_ref().map(|l3| l3.total.clone()))
+        } else {
+            parsed_l3_full.as_ref().map(|l3| l3.total.clone())
+        };
+        let l3_row: Option<&CcxL3Row> = scoped_l3.as_ref();
 
         let plan = (!self.no_pmu)
             .then(|| pack_core_pmcs_for_family(&self.enabled_packs, self.topology.cpu_family).ok())
@@ -1406,11 +1438,6 @@ impl WorkerState {
             l3_row,
             core_interval_sec,
         );
-        let ccx_summary = parsed_l3
-            .as_ref()
-            .map(|l3| summarize_ccx(&parsed_core, l3))
-            .unwrap_or_default();
-        let smt_pairs = aggregate_smt_pairs(&parsed_core.per_cpu, &self.topology.smt_pairs);
 
         let mut cpu_topology = Vec::with_capacity(parsed_core.per_cpu.len());
         for row in &parsed_core.per_cpu {
@@ -1597,14 +1624,30 @@ impl WorkerState {
                 interval_sec,
                 topology,
             };
-            let core = parse_report_core_csv(
+            let parsed_core = parse_report_core_csv(
                 sample.raw_csv_core.as_deref().context("missing core CSV")?,
                 &options,
             )?;
-            let l3 = sample
+            let core = if self.core_scope.is_filtered() {
+                filter_parsed_core(&parsed_core, self.config.base_mhz, |r| {
+                    self.core_scope.matches_cpu(r.cpu_id, r.ccx_id)
+                })
+                .unwrap_or(parsed_core)
+            } else {
+                parsed_core
+            };
+            let parsed_l3 = sample
                 .raw_csv_l3
                 .as_deref()
                 .and_then(|csv| parse_report_l3_csv(csv, core.total.eff_ghz).ok());
+            let l3 = if self.core_scope.is_filtered() && core.ccx_totals.len() == 1 {
+                let ccx_id = core.ccx_totals[0].ccx_id.unwrap_or(0);
+                parsed_l3.and_then(|raw| {
+                    filter_parsed_l3_ccx(&raw, ccx_id, core.total.eff_ghz).or(Some(raw))
+                })
+            } else {
+                parsed_l3
+            };
             let counters = raw_baseline_sample(&core, l3.as_ref(), &options)?;
             let snapshot = BaselineSnapshot {
                 name: "live".into(),
@@ -2198,6 +2241,7 @@ fn telemetry_worker_loop(
                     &cmd,
                     WorkerCommand::SetSmoothing(_)
                         | WorkerCommand::SetStallGearLock(_)
+                        | WorkerCommand::SetCoreScope(_)
                         | WorkerCommand::RefreshIfeo { .. }
                         | WorkerCommand::WriteIfeo(_)
                         | WorkerCommand::RefreshProcesses
@@ -2464,6 +2508,14 @@ fn handle_worker_command(
             if let Some(cached) = &mut state.cached_pmu {
                 cached.stall_dynamics =
                     state.stall_tracker.snapshot(&cached.core_metrics.cpi_stack);
+            }
+        }
+        WorkerCommand::SetCoreScope(scope) => {
+            if scope != state.core_scope {
+                state.core_scope = scope;
+                state.stall_tracker.reset();
+                state.reset_baseline_window("core scope filter changed");
+                state.recompute_smoothed_pmu(&[], false);
             }
         }
         WorkerCommand::ApplyPacks {
@@ -4666,5 +4718,205 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
         // ResetWindow clears the smoothing buffer so stale samples cannot bleed across scopes.
         handle_worker_command(WorkerCommand::ResetWindow, &mut state, &tx);
         assert!(state.pmu_smooth_buf.is_empty());
+    }
+
+    #[test]
+    fn worker_core_scope_filters_metrics_and_l3_ccx_while_preserving_ccx_strip() {
+        let (tx, _rx) = mpsc::sync_channel::<WorkerEvent>(8);
+        let mut state = baseline_fixture_worker(1);
+        state.config.base_mhz = 4000.0;
+        state.topology.ccx_topology = Some(
+            zen2top_platform::core::csv_parser::CcxTopology::from_cpu_ccx_pairs(&[
+                (0, 0),
+                (1, 0),
+                (2, 1),
+                (3, 1),
+            ]),
+        );
+        state.topology.smt_pairs = vec![(0, 1), (2, 3)];
+
+        // CPU 0: IPC 2.0 (2M/1M), DRAM 10k (5 MPKI)  | CCX0 L3 hit = 90%
+        // CPU 1: IPC 1.0 (1M/1M), DRAM 0   (0 MPKI)  | CCX0 L3 hit = 90%
+        // CPU 2: IPC 0.5 (500k/1M), DRAM 20k (40 MPKI)| CCX1 L3 hit = 50%
+        // CPU 3: IPC 1.5 (1.5M/1M), DRAM 0 (0 MPKI)  | CCX1 L3 hit = 50%
+        let sample = PmuSample {
+            timestamp_ms: 20_000,
+            interval_sec: 1,
+            interval_ms: Some(1000),
+            raw_csv_core: Some(
+                "cpu,inst,aperf,mperf,dc_dem_dram\n\
+                 0,2000000,1000000,1000000,10000\n\
+                 1,1000000,1000000,1000000,0\n\
+                 2,500000,1000000,1000000,20000\n\
+                 3,1500000,1000000,1000000,0\n"
+                    .into(),
+            ),
+            raw_csv_l3: Some(
+                "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n\
+                 0,1000,100,100,100\n\
+                 1,1000,500,100,100\n"
+                    .into(),
+            ),
+        };
+        let win32 = zen2top_platform::live::LiveWin32Result::default();
+        let all_snap = build_live_snapshot(&mut state, win32, Some(sample), false);
+        // Combined 4-CPU IPC = 5M / 4M = 1.25; combined L3 hit = 1400 / 2000 = 70%.
+        assert!((all_snap.core_metrics.throughput.ipc - 1.25).abs() < 1e-9);
+        assert!((all_snap.l3_hit_pct.unwrap() - 70.0).abs() < 1e-9);
+        assert_eq!(all_snap.smt_pairs.len(), 2);
+        assert_eq!(all_snap.ccx_summary.len(), 2);
+
+        // Lock to Logical CPU 2 (on CCX1): IPC = 0.5, L3 hit = CCX1 50%, strip keeps all cores!
+        handle_worker_command(
+            WorkerCommand::SetCoreScope(CoreScopeFilter::LogicalCpu(2)),
+            &mut state,
+            &tx,
+        );
+        let c2 = state.cached_pmu.as_ref().unwrap();
+        assert!((c2.core_metrics.throughput.ipc - 0.5).abs() < 1e-9);
+        assert!((c2.l3_hit_pct.unwrap() - 50.0).abs() < 1e-9);
+        assert_eq!(c2.smt_pairs.len(), 2);
+        assert_eq!(c2.ccx_summary.len(), 2);
+
+        // Lock to Physical Core P0 (CPU 0 + CPU 1 on CCX0): IPC = 3M/2M = 1.5, L3 hit = CCX0 90%.
+        handle_worker_command(
+            WorkerCommand::SetCoreScope(CoreScopeFilter::PhysicalCore {
+                core_index: 0,
+                cpu_a: 0,
+                cpu_b: 1,
+            }),
+            &mut state,
+            &tx,
+        );
+        let p0 = state.cached_pmu.as_ref().unwrap();
+        assert!((p0.core_metrics.throughput.ipc - 1.5).abs() < 1e-9);
+        assert!((p0.l3_hit_pct.unwrap() - 90.0).abs() < 1e-9);
+
+        // Clear back to All restores 4-CPU IPC = 1.25 and combined L3 hit = 70%.
+        handle_worker_command(
+            WorkerCommand::SetCoreScope(CoreScopeFilter::All),
+            &mut state,
+            &tx,
+        );
+        let back = state.cached_pmu.as_ref().unwrap();
+        assert!((back.core_metrics.throughput.ipc - 1.25).abs() < 1e-9);
+        assert!((back.l3_hit_pct.unwrap() - 70.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ccx_strip_mouse_clicks_and_keyboard_shortcuts_control_core_scope() {
+        use zen2top_platform::core::metrics::SmtPairState;
+
+        let mut app = make_test_app();
+        app.no_pmu = false;
+        app.snapshot.ccx_summary = vec![
+            CcxSummary {
+                ccx_id: 0,
+                cpu_count: 2,
+                ipc: Some(1.30),
+                ..CcxSummary::default()
+            },
+            CcxSummary {
+                ccx_id: 1,
+                cpu_count: 2,
+                ipc: Some(0.90),
+                ..CcxSummary::default()
+            },
+        ];
+        app.snapshot.smt_pairs = vec![
+            SmtPair {
+                core_index: 0,
+                cpu_a: 0,
+                cpu_b: 1,
+                ipc_a: Some(1.40),
+                ipc_b: Some(0.80),
+                c0_a: Some(88.0),
+                c0_b: Some(25.0),
+                state: SmtPairState::BothActive,
+            },
+            SmtPair {
+                core_index: 1,
+                cpu_a: 2,
+                cpu_b: 3,
+                ipc_a: Some(0.95),
+                ipc_b: Some(0.0),
+                c0_a: Some(60.0),
+                c0_b: Some(1.0),
+                state: SmtPairState::SingleThread,
+            },
+        ];
+
+        // Open CCX strip with 'c' and verify explicit C00..C03 labels appear matching Threads tab.
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.ccx_open);
+        let area = ratatui::layout::Rect::new(0, 0, 140, 28);
+        let lines = render_lines(&app, area.width, area.height);
+        let joined = lines.join("\n");
+        for token in ["C00", "C01", "C02", "C03", "P0", "P1"] {
+            assert!(
+                joined.contains(token),
+                "missing {token} in CCX strip:\n{joined}"
+            );
+        }
+
+        // Click directly on "C02" in the CCX1 row -> locks LogicalCpu(2) and shows [C02] in top bar.
+        let ccx1_row_y = lines.iter().position(|l| l.contains("C02")).unwrap() as u16;
+        let c02_col = lines[usize::from(ccx1_row_y)]
+            .find("C02")
+            .map(|b| lines[usize::from(ccx1_row_y)][..b].chars().count())
+            .unwrap() as u16;
+        let click = |col: u16, row: u16| crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        let cmds = app.handle_mouse(click(c02_col, ccx1_row_y), area);
+        assert_eq!(
+            cmds,
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::LogicalCpu(2))]
+        );
+        assert_eq!(app.core_scope, CoreScopeFilter::LogicalCpu(2));
+        let locked_lines = render_lines(&app, area.width, area.height);
+        assert!(locked_lines[0].contains("[C02]"), "{}", locked_lines[0]);
+        assert!(locked_lines[2].contains("[ALL]"), "{}", locked_lines[2]);
+
+        // Clicking [ALL] in the strip header resets back to All CPUs.
+        let all_col = locked_lines[2]
+            .find("[ALL]")
+            .map(|b| locked_lines[2][..b].chars().count() + 1)
+            .unwrap() as u16;
+        let cmds = app.handle_mouse(click(all_col, 2), area);
+        assert_eq!(
+            cmds,
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::All)]
+        );
+        assert_eq!(app.core_scope, CoreScopeFilter::All);
+
+        // Keyboard shortcuts: ']' cycles P0 -> P1, '}' cycles C00, 'C' cycles CCX0, '0' clears.
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char(']'))),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::PhysicalCore {
+                core_index: 0,
+                cpu_a: 0,
+                cpu_b: 1,
+            })]
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('}'))),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::LogicalCpu(0))]
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Right)),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::LogicalCpu(1))]
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('C'))),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::Ccx(0))]
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('0'))),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::All)]
+        );
     }
 }

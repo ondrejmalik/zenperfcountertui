@@ -8,7 +8,7 @@ use ratatui::{layout::Rect, Frame};
 mod native {
     use super::*;
     use crate::ui::{
-        app::{ModalKind, TargetState, ThreadSort},
+        app::{CoreScopeFilter, ModalKind, TargetState, ThreadSort},
         braille::{render_braille_plot, BraillePlot},
         chrome::{render_h_rule, Theme},
     };
@@ -203,6 +203,21 @@ mod native {
                 } else {
                     app.status_message =
                         Some("Select a currently observed target thread first.".into());
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('l') => {
+                if let Some(row) = selected_thread(app) {
+                    if let Some(cpu) = row.current_cpu {
+                        let cmd = app.toggle_core_scope(CoreScopeFilter::LogicalCpu(cpu as usize));
+                        cmds.push(cmd);
+                    } else {
+                        app.set_status(format!(
+                            "TID {} has no observed CPU yet.",
+                            row.identity.tid
+                        ));
+                    }
+                } else {
+                    app.set_status("Select a currently observed target thread first.");
                 }
             }
             KeyCode::Char('R') => {

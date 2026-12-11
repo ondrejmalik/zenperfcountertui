@@ -1024,6 +1024,72 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
     })
 }
 
+/// Re-aggregates a subset of logical CPU rows from a parsed core sample (e.g. a single
+/// logical CPU, one physical core's SMT pair, or one CCX) into a fresh `CoreCsvAggregate`.
+/// Sets `ccx_id` when all matched rows belong to the same CCX so callers can scope L3 metrics.
+pub fn aggregate_filtered_core_rows(
+    parsed: &ParsedCoreCsv,
+    base_mhz: f64,
+    mut predicate: impl FnMut(&CoreCsvRow) -> bool,
+) -> Option<CoreCsvAggregate> {
+    let rows: Vec<&CoreCsvRow> = parsed.per_cpu.iter().filter(|r| predicate(r)).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let ccx_id = rows
+        .first()
+        .map(|r| r.ccx_id)
+        .filter(|&first| rows.iter().all(|r| r.ccx_id == first));
+    Some(aggregate_rows(ccx_id, &rows, base_mhz))
+}
+
+/// Returns a filtered clone of `ParsedCoreCsv` containing only rows matching `predicate`,
+/// with `ccx_totals` and `total` recomputed for baseline and cumulative attribution.
+pub fn filter_parsed_core(
+    parsed: &ParsedCoreCsv,
+    base_mhz: f64,
+    mut predicate: impl FnMut(&CoreCsvRow) -> bool,
+) -> Option<ParsedCoreCsv> {
+    let per_cpu: Vec<CoreCsvRow> = parsed
+        .per_cpu
+        .iter()
+        .filter(|r| predicate(r))
+        .cloned()
+        .collect();
+    if per_cpu.is_empty() {
+        return None;
+    }
+    let mut by_ccx: BTreeMap<usize, Vec<&CoreCsvRow>> = BTreeMap::new();
+    for r in &per_cpu {
+        by_ccx.entry(r.ccx_id).or_default().push(r);
+    }
+    let ccx_totals = by_ccx
+        .into_iter()
+        .map(|(id, rows)| aggregate_rows(Some(id), &rows, base_mhz))
+        .collect();
+    let all_refs: Vec<&CoreCsvRow> = per_cpu.iter().collect();
+    let total = aggregate_rows(None, &all_refs, base_mhz);
+    Some(ParsedCoreCsv {
+        per_cpu,
+        ccx_totals,
+        total,
+    })
+}
+
+/// Returns a filtered clone of `ParsedL3Csv` scoped to a single CCX when `ccx_id` is present.
+pub fn filter_parsed_l3_ccx(
+    parsed: &ParsedL3Csv,
+    ccx_id: usize,
+    eff_ghz: f64,
+) -> Option<ParsedL3Csv> {
+    let mut row = parsed.per_ccx.iter().find(|r| r.ccx_id == ccx_id)?.clone();
+    finalize_l3_row(&mut row, eff_ghz);
+    Some(ParsedL3Csv {
+        per_ccx: vec![row.clone()],
+        total: row,
+    })
+}
+
 fn finalize_l3_row(row: &mut CcxL3Row, eff_ghz: f64) {
     let hit = (row.has_counter(CounterId::L3Access)
         && row.has_counter(CounterId::L3Miss)
