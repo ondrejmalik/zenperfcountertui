@@ -656,7 +656,11 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     } else {
         2u16 // Header + Free-Base L3 Hit fallback bar
     };
-    let stack_height = base_stack_h + u16::from(has_uarch_bar) + u16::from(has_decode);
+    let has_lower_divider = pmu && (has_uarch_bar || has_decode) && area.height >= 20;
+    let stack_height = base_stack_h
+        + u16::from(has_lower_divider)
+        + u16::from(has_uarch_bar)
+        + u16::from(has_decode);
     let footer_height = u16::from(area.height >= 8) * 2;
     let table_min = if area.height >= 16 { 5u16 } else { 0u16 };
     let desired_graph_h = ((usize::from(area.height) * 30) / 100).clamp(5, 10) as u16;
@@ -691,6 +695,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             decode: has_decode,
             two_row_bar,
             summary_strip: has_summary_strip,
+            lower_divider: has_lower_divider,
         },
     );
 
@@ -1095,6 +1100,7 @@ struct StackTracks {
     decode: bool,
     two_row_bar: bool,
     summary_strip: bool,
+    lower_divider: bool,
 }
 
 fn render_cpi_stack(
@@ -1909,6 +1915,9 @@ fn render_cpi_stack(
         .iter()
         .filter(|r| r.bound_cpi.is_some_and(|v| v > 0.0005))
         .collect();
+    if tracks.lower_divider && (!active_bounds.is_empty() || tracks.decode) && area.height > 1 {
+        render_h_rule(frame, take(&mut area, 1));
+    }
     if !active_bounds.is_empty() && area.height > 0 {
         let mut spans = vec![Span::styled(" uArch     (est) ", Theme::dim())];
         let mut used = 0usize;
