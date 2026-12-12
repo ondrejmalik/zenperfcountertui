@@ -61,6 +61,7 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
         topology,
         enabled_packs,
         no_pmu: false,
+        headless_rtss: scenario == "overlay",
         interval_ms,
         smooth_samples,
         baseline: None,

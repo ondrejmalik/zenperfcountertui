@@ -347,29 +347,43 @@ impl LiveWin32Sampler {
         }
     }
 
-    /// Refreshes the target's virtual address map while preserving any previous
-    /// complete snapshot if the new scan fails or is incomplete.
-    pub fn refresh_va_map(&mut self, target: &RetainedTarget) {
+    /// Refresh the VA map and replace old evidence even if the new scan fails.
+    /// Returns whether the current snapshot has complete page coverage.
+    pub fn refresh_va_map(&mut self, target: &RetainedTarget) -> bool {
         self.had_target = true;
         #[cfg(windows)]
         {
-            if target.is_alive().unwrap_or(false) {
-                if let Some(fresh) = native::capture_va_snapshot(&target.inner) {
-                    if fresh.complete || self.va_snapshot.is_none() {
-                        self.va_snapshot = Some(fresh);
-                    }
-                }
-                self.record_target_memory(target);
-            }
+            self.va_snapshot = if target.is_alive().unwrap_or(false) {
+                native::capture_va_snapshot(&target.inner)
+            } else {
+                None
+            };
         }
         #[cfg(not(windows))]
         {
             let _ = target;
+            self.va_snapshot = None;
         }
+        self.va_snapshot.as_ref().is_some_and(|va| va.complete)
+    }
+
+    /// Stop publishing historical VA data once its refresh budget has expired.
+    pub fn clear_va_snapshot(&mut self) {
+        self.va_snapshot = None;
     }
 
     #[cfg(windows)]
     fn record_target_memory(&mut self, target: &RetainedTarget) {
+        let os_info = self.native.thread_sampler.process_os_info(target.pid).ok();
+        self.record_target_memory_with_os_info(target, os_info);
+    }
+
+    #[cfg(windows)]
+    fn record_target_memory_with_os_info(
+        &mut self,
+        target: &RetainedTarget,
+        os_info: Option<crate::win32::threads::ProcessOsInfo>,
+    ) {
         if let Some(mem) = native::query_target_memory_detail(&target.inner) {
             let now = Instant::now();
             self.ws_mib = Some(mem.ws_mib);
@@ -395,7 +409,7 @@ impl LiveWin32Sampler {
                 }
             }
         }
-        if let Ok(os_info) = self.native.thread_sampler.process_os_info(target.pid) {
+        if let Some(os_info) = os_info {
             let total_ws_mib = self
                 .ws_mib
                 .unwrap_or(os_info.working_set_bytes as f64 / MIB);
@@ -493,7 +507,10 @@ impl LiveWin32Sampler {
         if let Some(target) = target {
             if target.is_alive().unwrap_or(false) {
                 self.sample_target_static_metadata(target);
-                self.record_target_memory(target);
+                let (os_info, thread_stats) = self
+                    .native
+                    .sample_target_process_and_threads(target.pid, elapsed);
+                self.record_target_memory_with_os_info(target, os_info);
                 if let Some(io_delta) = self.native.sample_target_io(&target.inner) {
                     self.io_read_bytes += io_delta.read_bytes;
                     self.io_read_ops += io_delta.read_ops;
@@ -502,7 +519,7 @@ impl LiveWin32Sampler {
                     self.io_elapsed_sec += io_delta.elapsed_sec;
                     self.io_intervals += 1;
                 }
-                if let Some(thread_stats) = self.native.sample_target_threads(target.pid, elapsed) {
+                if let Some(thread_stats) = thread_stats {
                     if let Some((ctx_delta, secs)) = thread_stats.ctx_switches {
                         self.ctx_sw_total = self.ctx_sw_total.saturating_add(ctx_delta);
                         self.ctx_elapsed_sec += secs;
@@ -754,8 +771,11 @@ impl LiveWin32Sampler {
         win32.available_metrics.dedup();
 
         let allocator_obs = if self.had_target {
-            let (private_rw_reserved_mib, private_rw_huge_2mib_mib) =
-                self.va_snapshot.as_ref().map_or((0.0, 0.0), |va| {
+            let (private_rw_reserved_mib, private_rw_huge_2mib_mib) = self
+                .va_snapshot
+                .as_ref()
+                .filter(|va| va.complete)
+                .map_or((0.0, 0.0), |va| {
                     (va.private_rw_reserved_mib, va.private_rw_huge_2mib_mib)
                 });
             let avail_phys_pct = if self.free_ram_count > 0 {
@@ -1710,8 +1730,8 @@ mod native {
         process::{open_process, ProcessAccess, ProcessOpen},
         sys_perf::SystemPerfSampler,
         threads::{
-            process_affinity, process_ecoqos, process_priority, EcoQos, ThreadSample,
-            ThreadSampler, ThreadState, WaitReason,
+            process_affinity, process_ecoqos, process_priority, EcoQos, ThreadSampler, ThreadState,
+            ThreadSummarySample, WaitReason,
         },
         topology::{query_topology, CpuTopology},
         va_map::{scan_va_map, VaScanStop},
@@ -2109,7 +2129,7 @@ mod native {
         pub gpu: GpuSampler,
         pub page_reads: Option<SystemPageReads>,
         pub(super) thread_sampler: ThreadSampler,
-        thread_samples: Vec<ThreadSample>,
+        thread_samples: Vec<ThreadSummarySample>,
         prev_io: Option<(IoCounters, Instant)>,
         present_etw: Option<Option<crate::win32::present_etw::PresentEtwMonitor>>,
     }
@@ -2151,7 +2171,7 @@ mod native {
                     }
                     let _ = self
                         .thread_sampler
-                        .sample_into(target.pid, &mut self.thread_samples);
+                        .sample_process_and_summary_into(target.pid, &mut self.thread_samples);
                     let _ = self.sample_present_etw(Some(target.pid));
                 }
             }
@@ -2176,17 +2196,23 @@ mod native {
             })
         }
 
-        pub(super) fn sample_target_threads(
+        pub(super) fn sample_target_process_and_threads(
             &mut self,
             pid: u32,
             elapsed: Duration,
-        ) -> Option<ThreadIntervalStats> {
-            self.thread_sampler
-                .sample_into(pid, &mut self.thread_samples)
-                .ok()?;
+        ) -> (
+            Option<crate::win32::threads::ProcessOsInfo>,
+            Option<ThreadIntervalStats>,
+        ) {
+            let Ok(os_info) = self
+                .thread_sampler
+                .sample_process_and_summary_into(pid, &mut self.thread_samples)
+            else {
+                return (None, None);
+            };
             let samples = &self.thread_samples;
             if samples.is_empty() {
-                return None;
+                return (os_info, None);
             }
             let mut ctx_total = 0u64;
             let mut any_ctx_delta = false;
@@ -2211,12 +2237,15 @@ mod native {
 
             let secs = elapsed.as_secs_f64();
             let ctx_switches = (any_ctx_delta && secs > 0.0).then_some((ctx_total, secs));
-            Some(ThreadIntervalStats {
-                ctx_switches,
-                observed_threads: samples.len() as u64,
-                sync_waiting_threads: sync_waiting,
-                wait_reasons,
-            })
+            (
+                os_info,
+                Some(ThreadIntervalStats {
+                    ctx_switches,
+                    observed_threads: samples.len() as u64,
+                    sync_waiting_threads: sync_waiting,
+                    wait_reasons,
+                }),
+            )
         }
     }
 

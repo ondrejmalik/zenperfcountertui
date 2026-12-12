@@ -26,6 +26,7 @@ const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 const PROCESS_SET_INFORMATION: u32 = 0x0200;
 const PROCESS_POWER_THROTTLING: u32 = 4;
 const EXECUTION_SPEED: u32 = 1;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -168,6 +169,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn OpenThread(access: u32, inherit: i32, tid: u32) -> RawHandle;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+    fn GetCurrentProcess() -> RawHandle;
     fn GetProcessIdOfThread(thread: RawHandle) -> u32;
     fn GetThreadDescription(thread: RawHandle, description: *mut *mut u16) -> i32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
@@ -353,6 +355,37 @@ pub struct ProcessOsInfo {
     pub elapsed_sec: f64,
 }
 
+/// Lightweight per-thread scheduler state derived directly from
+/// `SystemProcessInformation` without opening individual thread handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadSummarySample {
+    pub identity: ThreadIdentity,
+    pub state: ThreadState,
+    pub wait_reason: Option<WaitReason>,
+    pub context_switch_delta: Option<u32>,
+}
+
+fn process_os_info_from_header(process: &SystemProcess) -> ProcessOsInfo {
+    let now_100ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos() as u64 / 100 + 116_444_736_000_000_000);
+    let elapsed_sec = now_100ns
+        .and_then(|now| {
+            u64::try_from(process.create_time)
+                .ok()
+                .and_then(|c| now.checked_sub(c))
+        })
+        .map_or(0.0, |ticks| ticks as f64 / 10_000_000.0);
+    ProcessOsInfo {
+        working_set_bytes: process.working_set_size as u64,
+        private_working_set_bytes: u64::try_from(process.working_set_private_size).unwrap_or(0),
+        user_sec: u64::try_from(process.user_time).unwrap_or(0) as f64 / 10_000_000.0,
+        sys_sec: u64::try_from(process.kernel_time).unwrap_or(0) as f64 / 10_000_000.0,
+        elapsed_sec,
+    }
+}
+
 /// Queries private working set and cumulative user/kernel/elapsed seconds for `pid`.
 pub fn process_os_info(pid: u32) -> io::Result<ProcessOsInfo> {
     process_os_info_from_bytes(ProcessSnapshotBuffer::default().query()?, pid)
@@ -362,25 +395,7 @@ fn process_os_info_from_bytes(mut bytes: &[u8], pid: u32) -> io::Result<ProcessO
     loop {
         let process = read_process(bytes)?;
         if process.unique_process_id == pid as usize {
-            let now_100ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_nanos() as u64 / 100 + 116_444_736_000_000_000);
-            let elapsed_sec = now_100ns
-                .and_then(|now| {
-                    u64::try_from(process.create_time)
-                        .ok()
-                        .and_then(|c| now.checked_sub(c))
-                })
-                .map_or(0.0, |ticks| ticks as f64 / 10_000_000.0);
-            return Ok(ProcessOsInfo {
-                working_set_bytes: process.working_set_size as u64,
-                private_working_set_bytes: u64::try_from(process.working_set_private_size)
-                    .unwrap_or(0),
-                user_sec: u64::try_from(process.user_time).unwrap_or(0) as f64 / 10_000_000.0,
-                sys_sec: u64::try_from(process.kernel_time).unwrap_or(0) as f64 / 10_000_000.0,
-                elapsed_sec,
-            });
+            return Ok(process_os_info_from_header(&process));
         }
         if process.next_entry_offset == 0 {
             return Err(io::Error::new(io::ErrorKind::NotFound, "process not found"));
@@ -416,9 +431,52 @@ pub struct ThreadSampler {
 }
 
 impl ThreadSampler {
-    /// Reuse the same native snapshot storage for process-level telemetry.
+    /// Reuse native snapshot storage for process-level telemetry.
     pub fn process_os_info(&mut self, pid: u32) -> io::Result<ProcessOsInfo> {
         process_os_info_from_bytes(self.snapshot.query()?, pid)
+    }
+
+    /// Collect process counters and lightweight scheduler state using one native
+    /// process snapshot. Reuse snapshot, thread, sample and counter storage.
+    pub fn sample_process_and_summary_into(
+        &mut self,
+        pid: u32,
+        samples: &mut Vec<ThreadSummarySample>,
+    ) -> io::Result<Option<ProcessOsInfo>> {
+        let os_info = parse_target_threads(self.snapshot.query()?, pid, &mut self.threads)?;
+        self.next.clear();
+        self.next.reserve(self.threads.len());
+        samples.clear();
+        samples.reserve(self.threads.len());
+        for &thread in &self.threads {
+            let identity = ThreadIdentity {
+                pid,
+                tid: u32::try_from(thread.unique_thread).map_err(|_| invalid_snapshot())?,
+                creation_time_100ns: u64::try_from(thread.create_time)
+                    .map_err(|_| invalid_snapshot())?,
+            };
+            let times = ThreadTimes {
+                kernel_100ns: u64::try_from(thread.kernel_time).map_err(|_| invalid_snapshot())?,
+                user_100ns: u64::try_from(thread.user_time).map_err(|_| invalid_snapshot())?,
+            };
+            let counters = Counters {
+                times,
+                switches: thread.context_switches,
+            };
+            let previous = self.previous.get(&identity);
+            let state = ThreadState::from(thread.thread_state);
+            samples.push(ThreadSummarySample {
+                identity,
+                state,
+                wait_reason: matches!(state, ThreadState::Waiting | ThreadState::GateWait)
+                    .then_some(WaitReason(thread.wait_reason)),
+                context_switch_delta: previous
+                    .map(|old| counters.switches.wrapping_sub(old.switches)),
+            });
+            self.next.insert(identity, counters);
+        }
+        std::mem::swap(&mut self.previous, &mut self.next);
+        Ok(os_info)
     }
 
     pub fn sample(&mut self, pid: u32) -> io::Result<Vec<ThreadSample>> {
@@ -564,7 +622,7 @@ fn parse_target_threads(
     mut bytes: &[u8],
     pid: u32,
     threads: &mut Vec<SystemThread>,
-) -> io::Result<()> {
+) -> io::Result<Option<ProcessOsInfo>> {
     threads.clear();
     loop {
         let process = read_process(bytes)?;
@@ -593,10 +651,10 @@ fn parse_target_threads(
                 }
                 threads.push(thread);
             }
-            return Ok(());
+            return Ok(Some(process_os_info_from_header(&process)));
         }
         if process.next_entry_offset == 0 {
-            return Ok(());
+            return Ok(None);
         }
         bytes = &bytes[end..];
     }
@@ -981,6 +1039,17 @@ pub fn process_priority(process: &SafeHandle) -> Result<u32, SchedulerError> {
 pub fn set_process_priority(process: &SafeHandle, priority: u32) -> Result<(), SchedulerError> {
     // SAFETY: The handle is live and priority is a scalar validated by Windows.
     if unsafe { SetPriorityClass(process.as_raw_handle(), priority) } == 0 {
+        return Err(last_error(Operation::Query));
+    }
+    Ok(())
+}
+
+/// Lowers the current process to `BELOW_NORMAL_PRIORITY_CLASS` so live
+/// telemetry polling does not preempt `NORMAL_PRIORITY_CLASS` targets.
+pub fn lower_current_process_priority() -> Result<(), SchedulerError> {
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle and
+    // BELOW_NORMAL_PRIORITY_CLASS is a documented Win32 priority class.
+    if unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) } == 0 {
         return Err(last_error(Operation::Query));
     }
     Ok(())
@@ -1460,5 +1529,39 @@ mod tests {
             )),
             Err(error) => panic!("unexpected own-child EcoQoS query error: {error}"),
         }
+    }
+
+    #[test]
+    fn single_syscall_process_and_thread_summary_tracks_current_process() {
+        let pid = std::process::id();
+        let mut sampler = ThreadSampler::default();
+        let mut samples = Vec::new();
+        let os_first = sampler
+            .sample_process_and_summary_into(pid, &mut samples)
+            .unwrap();
+        let threads_first = &samples;
+        let os_first = os_first.expect("current process info present");
+        assert!(os_first.working_set_bytes > 0);
+        assert!(!threads_first.is_empty());
+        assert!(threads_first
+            .iter()
+            .all(|t| t.context_switch_delta.is_none()));
+
+        let capacity = samples.capacity();
+        let os_second = sampler
+            .sample_process_and_summary_into(pid, &mut samples)
+            .unwrap();
+        let threads_second = &samples;
+        assert!(os_second.is_some());
+        assert!(threads_second
+            .iter()
+            .any(|t| t.context_switch_delta.is_some()));
+
+        let missing_os = sampler
+            .sample_process_and_summary_into(u32::MAX, &mut samples)
+            .unwrap();
+        assert!(missing_os.is_none());
+        assert!(samples.is_empty());
+        assert!(samples.capacity() >= capacity);
     }
 }

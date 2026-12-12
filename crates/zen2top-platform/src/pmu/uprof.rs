@@ -29,6 +29,12 @@ const REPORT_GRACE: Duration = Duration::from_secs(10);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const TOP_ROTATE_BYTES: u64 = 32 * 1024 * 1024;
 const TOP_LINE_LIMIT: usize = 512 * 1024;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+#[cfg(windows)]
+const PCM_CHILD_CREATION_FLAGS: u32 = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 /// A busy diagnostic, with the original live discovery evidence retained.
@@ -801,7 +807,7 @@ impl SentinelProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            .creation_flags(PCM_CHILD_CREATION_FLAGS);
         let mut child = command
             .spawn()
             .with_context(|| format!("spawn PCM lifecycle sentinel {}", sort_exe.display()))?;
@@ -1004,6 +1010,7 @@ impl TopHeaderMapping {
 struct LiveTopState {
     sentinel: Option<SentinelProcess>,
     report_path: Option<PathBuf>,
+    report_file: Option<File>,
     file_offset: u64,
     line_buf: Vec<u8>,
     header: Option<TopHeaderMapping>,
@@ -1016,6 +1023,7 @@ impl LiveTopState {
         Self {
             sentinel,
             report_path: None,
+            report_file: None,
             file_offset: 0,
             line_buf: Vec::new(),
             header: None,
@@ -1057,11 +1065,14 @@ fn drain_live_top_csv(
     ctx: &LiveTopContext<'_>,
     last_emitted_end_ms: &mut Option<u64>,
 ) -> Result<Vec<PmuSample>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
-    };
+    if top.report_file.is_none() {
+        match File::open(path) {
+            Ok(file) => top.report_file = Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+        }
+    }
+    let file = top.report_file.as_mut().expect("report file opened");
     file.seek(SeekFrom::Start(top.file_offset))?;
     let old_len = top.line_buf.len();
     let read = match file.take(REPORT_LIMIT).read_to_end(&mut top.line_buf) {
@@ -1178,7 +1189,7 @@ impl OwnedRun {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            command.creation_flags(PCM_CHILD_CREATION_FLAGS);
         }
         let started = Instant::now();
         let deadline = started + Duration::from_secs(duration_sec) + REPORT_GRACE;
@@ -1214,7 +1225,7 @@ impl OwnedRun {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            command.creation_flags(PCM_CHILD_CREATION_FLAGS);
         }
         let started = Instant::now();
         let child = command
@@ -1246,6 +1257,8 @@ impl OwnedRun {
 
     fn terminate(&mut self) -> Result<()> {
         if let Some(top) = self.live_top.as_mut() {
+            // Release any retained report handle before directory cleanup on Windows.
+            top.report_file.take();
             if let Some(mut sentinel) = top.sentinel.take() {
                 sentinel.stop();
                 if !self.exited {
@@ -2801,5 +2814,60 @@ mod tests {
                 "{label}: unexpected multi-tick stall gap of {max_gap} ms"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pcm_child_flags_include_below_normal_priority() {
+        assert_eq!(
+            PCM_CHILD_CREATION_FLAGS,
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        );
+    }
+
+    #[test]
+    fn live_top_reuses_open_report_handle_and_allows_cleanup() {
+        use std::io::Write as _;
+
+        let mut dir = RunDirectory::create().unwrap();
+        let path = dir.0.join("report-top.csv");
+        let plan = pack_core_pmcs(&[MetricPack::Branches]).unwrap();
+        let config = configs(&plan).unwrap();
+        let opts = CsvSampleOptions {
+            affinity_mask: None,
+            base_mhz: 3800.0,
+            interval_sec: 1.0,
+            topology: CcxTopology::from_cpu_ccx_pairs(&[(0, 0)]),
+        };
+        let header = "Relative Time(ms),core core_0 inst,core core_0 aperf,core core_0 mperf,core core_0 branches,core core_0 branch_miss,l3 ccx_0 l3_access,l3 ccx_0 l3_miss,l3 ccx_0 l3_lat,l3 ccx_0 l3_mtype\n";
+        let row0 = "0,1000,1000,1000,100,5,10,1,40,1\n";
+        let row1 = "1000,2000,2000,2000,200,10,20,2,80,2\n";
+        fs::write(&path, format!("{header}{row0}")).unwrap();
+
+        let mut top = LiveTopState::new(None);
+        let ctx = LiveTopContext {
+            options: &opts,
+            config: &config,
+            interval_sec: 1,
+            clock_origin: Instant::now(),
+            epoch_ms: 1_000_000,
+        };
+        let mut last_end = None;
+        let first = drain_live_top_csv(&path, &mut top, &ctx, &mut last_end).unwrap();
+        assert!(first.is_empty());
+        assert!(top.report_file.is_some());
+
+        let mut appender = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        appender.write_all(row1.as_bytes()).unwrap();
+        appender.flush().unwrap();
+        drop(appender);
+
+        let second = drain_live_top_csv(&path, &mut top, &ctx, &mut last_end).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].effective_interval_ms(), 1000);
+
+        // Dropping the retained handle lets RunDirectory remove the directory on Windows.
+        top.report_file.take();
+        dir.remove().unwrap();
     }
 }
