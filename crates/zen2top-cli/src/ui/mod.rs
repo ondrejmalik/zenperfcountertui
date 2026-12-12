@@ -918,6 +918,18 @@ fn raw_baseline_sample(
     copy_counter!(counters, Mperf, mperf);
     copy_counter!(counters, Cycles, cycles);
     copy_counter!(counters, RetUops, ret_uops);
+    copy_counter!(counters, FeQueueEmpty, fe_queue_empty);
+    copy_counter!(counters, BeStallAe, be_stall_ae);
+    copy_counter!(counters, BeStallAf, be_stall_af);
+    copy_counter!(counters, BeRetire, be_retire);
+    copy_counter!(counters, BeAlu, be_alu);
+    copy_counter!(counters, BeIntMisc, be_int_misc);
+    copy_counter!(counters, BeLoadQueue, be_load_queue);
+    copy_counter!(counters, BeStoreQueue, be_store_queue);
+    copy_counter!(counters, BeFpSched, be_fp_sched);
+    copy_counter!(counters, BePrf, be_prf);
+    copy_counter!(counters, L2DcHit, l2_dc_hit);
+    copy_counter!(counters, L2IcHit, l2_ic_hit);
     copy_counter!(counters, DcDemL3, dc_dem_l3);
     copy_counter!(counters, DcDemDram, dc_dem_dram);
     copy_counter!(counters, DcHwpfL3, dc_hwpf_l3);
@@ -1000,6 +1012,18 @@ fn merge_raw_baseline(
     merge_counter!(mperf);
     merge_counter!(cycles);
     merge_counter!(ret_uops);
+    merge_counter!(fe_queue_empty);
+    merge_counter!(be_stall_ae);
+    merge_counter!(be_stall_af);
+    merge_counter!(be_retire);
+    merge_counter!(be_alu);
+    merge_counter!(be_int_misc);
+    merge_counter!(be_load_queue);
+    merge_counter!(be_store_queue);
+    merge_counter!(be_fp_sched);
+    merge_counter!(be_prf);
+    merge_counter!(l2_dc_hit);
+    merge_counter!(l2_ic_hit);
     merge_counter!(dc_dem_l3);
     merge_counter!(dc_dem_dram);
     merge_counter!(dc_hwpf_l3);
@@ -2964,6 +2988,18 @@ fn core_counters_from_cumulative(c: &RawCumulativeCounters) -> CoreCounters {
         mperf: c.mperf as f64,
         cycles: c.cycles as f64,
         ret_uops: c.ret_uops as f64,
+        fe_queue_empty: c.fe_queue_empty as f64,
+        be_stall_ae: c.be_stall_ae as f64,
+        be_stall_af: c.be_stall_af as f64,
+        be_retire: c.be_retire as f64,
+        be_alu: c.be_alu as f64,
+        be_int_misc: c.be_int_misc as f64,
+        be_load_queue: c.be_load_queue as f64,
+        be_store_queue: c.be_store_queue as f64,
+        be_fp_sched: c.be_fp_sched as f64,
+        be_prf: c.be_prf as f64,
+        l2_dc_hit: c.l2_dc_hit as f64,
+        l2_ic_hit: c.l2_ic_hit as f64,
         dc_dem_l3: c.dc_dem_l3 as f64,
         dc_dem_dram: c.dc_dem_dram as f64,
         dc_hwpf_l3: c.dc_hwpf_l3 as f64,
@@ -3482,7 +3518,9 @@ mod tests {
         // Top chrome line 1: brand, target, pack plan, GHz, baseline, LIVE state
         assert!(lines[0].contains("zen2top"));
         assert!(lines[0].contains("SYSTEM-WIDE"));
-        assert!(lines[0].contains("RTSS Overlay 3-Mux (33%)"));
+        let groups = app.pack_plan.as_ref().unwrap().mux_groups;
+        let duty = (100.0 / f64::from(groups)).round() as u32;
+        assert!(lines[0].contains(&format!("RTSS Overlay {groups}-Mux ({duty}%)")));
         assert!(lines[0].contains("4.22 GHz"));
         assert!(lines[0].contains("Base: none"));
         assert!(lines[0].contains("LIVE"));
@@ -3799,7 +3837,8 @@ mod tests {
 
         let wide = render_lines(&app, 140, 24);
         assert!(wide[0].contains("workload.exe (4242)"));
-        assert!(wide[0].contains("[MUX DIFF (3-Mux vs 2-Mux)]"));
+        let groups = app.pack_plan.as_ref().unwrap().mux_groups;
+        assert!(wide[0].contains(&format!("[MUX DIFF ({groups}-Mux vs 2-Mux)]")));
         assert!(wide[0].contains("PAUSED"));
         assert!(wide[1].contains("Affinity 6T"));
 

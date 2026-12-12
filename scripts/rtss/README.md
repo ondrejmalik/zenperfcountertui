@@ -32,7 +32,7 @@ Uninstall uses only this provider's GUID and leaves the resource files in
 place. Neither action modifies RTSS profiles or layouts.
 
 The registration stays installed even when zen2top is not running. Check it
-with `typeperf -q zen2topMetrics`, which should list all 68 named counters.
+with `typeperf -q zen2topMetrics`, which should list all 81 named counters.
 No zen2top service or startup task is needed.
 
 ## Run zen2top
@@ -128,6 +128,17 @@ is reserved for unavailable readings; valid raw values are below 2^39. The
 correction formula maps the marker to RTSS unavailable. Raw lifetime
 statistics can include the marker; use corrected graph/sliding-window
 statistics.
+
+The pipeline counters describe sampled dispatch evidence rather than native
+Top-Down slots. FE and BE are percentages of cycles; BE is a lower/upper
+bound for the monitored token-stall events only, and both bounds require
+both source counters. SPEC is a separate percentage of ops. They do not
+form an additive 100% stack. The six measured resource-pressure counters
+are independent percentages of cycles (overlap is possible), not queue
+occupancy. The ROB counter remains unavailable without a validated event.
+DRAM demand and HWPF shares use demand, DC HWPF and L2 HWPF DRAM events;
+both shares are unavailable if any of the three counters is missing or
+the total is zero.
 
 The ignored Windows integration test
 `cargo test -p zen2top-platform rtss_singleton_late_start_restart -- --ignored`

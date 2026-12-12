@@ -94,12 +94,33 @@ pub enum CounterId {
     OcUops,
     RetUops,
     StlfInterlock,
+    FeQueueEmpty,
+    BeStallAe,
+    BeStallAf,
+    BeRetire,
+    BeAlu,
+    BeLoadQueue,
+    BeStoreQueue,
+    BeFpSched,
+    BePrf,
+    L2DcHit,
+    L2IcHit,
+    BeIntMisc,
 }
 
 impl CounterId {
     // Alphabetical order preserves the previous serialized BTreeSet order.
-    const ALL: [Self; 33] = [
+    const ALL: [Self; 45] = [
         Self::Aperf,
+        Self::BeAlu,
+        Self::BeFpSched,
+        Self::BeIntMisc,
+        Self::BeLoadQueue,
+        Self::BePrf,
+        Self::BeRetire,
+        Self::BeStallAe,
+        Self::BeStallAf,
+        Self::BeStoreQueue,
         Self::BranchMiss,
         Self::Branches,
         Self::Cycles,
@@ -109,6 +130,7 @@ impl CounterId {
         Self::DcHwpfDram,
         Self::DcHwpfL3,
         Self::DecUops,
+        Self::FeQueueEmpty,
         Self::Inst,
         Self::L1DcAccess,
         Self::L1DcMiss,
@@ -116,8 +138,10 @@ impl CounterId {
         Self::L1IcMiss,
         Self::L1ItlbHit,
         Self::L1ItlbMissL2Hit,
+        Self::L2DcHit,
         Self::L2DcMiss,
         Self::L2DtlbMiss,
+        Self::L2IcHit,
         Self::L2IcMiss,
         Self::L2ItlbMiss,
         Self::L2PfDram,
@@ -169,6 +193,18 @@ impl CounterId {
             Self::OcUops => "oc_uops",
             Self::RetUops => "ret_uops",
             Self::StlfInterlock => "stlf_interlock",
+            Self::FeQueueEmpty => "fe_queue_empty",
+            Self::BeStallAe => "be_stall_ae",
+            Self::BeStallAf => "be_stall_af",
+            Self::BeRetire => "be_retire",
+            Self::BeAlu => "be_alu",
+            Self::BeLoadQueue => "be_load_queue",
+            Self::BeStoreQueue => "be_store_queue",
+            Self::BeFpSched => "be_fp_sched",
+            Self::BePrf => "be_prf",
+            Self::L2DcHit => "l2_dc_hit",
+            Self::L2IcHit => "l2_ic_hit",
+            Self::BeIntMisc => "be_int_misc",
         }
     }
 
@@ -207,6 +243,18 @@ impl CounterId {
             "oc_uops" => Some(Self::OcUops),
             "ret_uops" => Some(Self::RetUops),
             "stlf_interlock" => Some(Self::StlfInterlock),
+            "fe_queue_empty" => Some(Self::FeQueueEmpty),
+            "be_stall_ae" => Some(Self::BeStallAe),
+            "be_stall_af" => Some(Self::BeStallAf),
+            "be_retire" => Some(Self::BeRetire),
+            "be_alu" => Some(Self::BeAlu),
+            "be_load_queue" => Some(Self::BeLoadQueue),
+            "be_store_queue" => Some(Self::BeStoreQueue),
+            "be_fp_sched" => Some(Self::BeFpSched),
+            "be_prf" => Some(Self::BePrf),
+            "l2_dc_hit" => Some(Self::L2DcHit),
+            "l2_ic_hit" => Some(Self::L2IcHit),
+            "be_int_misc" => Some(Self::BeIntMisc),
             _ => None,
         }
     }
@@ -342,6 +390,30 @@ pub struct CoreCounters {
     pub oc_uops: f64,
     pub stlf_interlock: f64,
     pub misal_access: f64,
+    #[serde(default)]
+    pub fe_queue_empty: f64,
+    #[serde(default)]
+    pub be_stall_ae: f64,
+    #[serde(default)]
+    pub be_stall_af: f64,
+    #[serde(default)]
+    pub be_retire: f64,
+    #[serde(default)]
+    pub be_alu: f64,
+    #[serde(default)]
+    pub be_load_queue: f64,
+    #[serde(default)]
+    pub be_store_queue: f64,
+    #[serde(default)]
+    pub be_fp_sched: f64,
+    #[serde(default)]
+    pub be_prf: f64,
+    #[serde(default)]
+    pub l2_dc_hit: f64,
+    #[serde(default)]
+    pub l2_ic_hit: f64,
+    #[serde(default)]
+    pub be_int_misc: f64,
 }
 
 impl CoreCounters {
@@ -390,6 +462,18 @@ impl CoreCounters {
             (CounterId::OcUops, self.oc_uops),
             (CounterId::StlfInterlock, self.stlf_interlock),
             (CounterId::MisalAccess, self.misal_access),
+            (CounterId::FeQueueEmpty, self.fe_queue_empty),
+            (CounterId::BeStallAe, self.be_stall_ae),
+            (CounterId::BeStallAf, self.be_stall_af),
+            (CounterId::BeRetire, self.be_retire),
+            (CounterId::BeAlu, self.be_alu),
+            (CounterId::BeLoadQueue, self.be_load_queue),
+            (CounterId::BeStoreQueue, self.be_store_queue),
+            (CounterId::BeFpSched, self.be_fp_sched),
+            (CounterId::BePrf, self.be_prf),
+            (CounterId::L2DcHit, self.l2_dc_hit),
+            (CounterId::L2IcHit, self.l2_ic_hit),
+            (CounterId::BeIntMisc, self.be_int_misc),
         ] {
             if self.has_counter(id) {
                 checked_raw_count(value).map_err(|err| anyhow::anyhow!("{}: {err}", id.name()))?;
@@ -430,6 +514,18 @@ impl CoreCounters {
         self.oc_uops += o.oc_uops;
         self.stlf_interlock += o.stlf_interlock;
         self.misal_access += o.misal_access;
+        self.fe_queue_empty += o.fe_queue_empty;
+        self.be_stall_ae += o.be_stall_ae;
+        self.be_stall_af += o.be_stall_af;
+        self.be_retire += o.be_retire;
+        self.be_alu += o.be_alu;
+        self.be_load_queue += o.be_load_queue;
+        self.be_store_queue += o.be_store_queue;
+        self.be_fp_sched += o.be_fp_sched;
+        self.be_prf += o.be_prf;
+        self.l2_dc_hit += o.l2_dc_hit;
+        self.l2_ic_hit += o.l2_ic_hit;
+        self.be_int_misc += o.be_int_misc;
     }
 
     fn canonical_key(key: &str) -> Option<CounterId> {
@@ -460,6 +556,17 @@ impl CoreCounters {
             "0x4302aa" => CounterId::OcUops,
             "0x430224" => CounterId::StlfInterlock,
             "0x430047" => CounterId::MisalAccess,
+            "0x4300a9" => CounterId::FeQueueEmpty,
+            "0x0143ffae" => CounterId::BeStallAe,
+            "0x014308af" => CounterId::BeStallAf,
+            "0x4308ae" => CounterId::BeIntMisc,
+            "0x4308af" => CounterId::BeAlu,
+            "0x4302ae" => CounterId::BeLoadQueue,
+            "0x4304ae" => CounterId::BeStoreQueue,
+            "0x4340ae" => CounterId::BeFpSched,
+            "0x014321ae" => CounterId::BePrf,
+            "0x430143" => CounterId::L2DcHit,
+            "0x430664" => CounterId::L2IcHit,
             _ => return CounterId::from_name(key).filter(|id| !id.is_l3()),
         })
     }
@@ -495,6 +602,18 @@ impl CoreCounters {
             CounterId::OcUops => self.oc_uops = v,
             CounterId::StlfInterlock => self.stlf_interlock = v,
             CounterId::MisalAccess => self.misal_access = v,
+            CounterId::FeQueueEmpty => self.fe_queue_empty = v,
+            CounterId::BeStallAe => self.be_stall_ae = v,
+            CounterId::BeStallAf => self.be_stall_af = v,
+            CounterId::BeRetire => self.be_retire = v,
+            CounterId::BeAlu => self.be_alu = v,
+            CounterId::BeLoadQueue => self.be_load_queue = v,
+            CounterId::BeStoreQueue => self.be_store_queue = v,
+            CounterId::BeFpSched => self.be_fp_sched = v,
+            CounterId::BePrf => self.be_prf = v,
+            CounterId::L2DcHit => self.l2_dc_hit = v,
+            CounterId::L2IcHit => self.l2_ic_hit = v,
+            CounterId::BeIntMisc => self.be_int_misc = v,
             _ => unreachable!("validated core counter key"),
         }
     }
@@ -1002,6 +1121,35 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
         {
             row.counters.present.remove_counter(CounterId::Branches);
             row.counters.present.remove_counter(CounterId::BranchMiss);
+        }
+        // A cycle counter cannot exceed its cycle denominator if the
+        // counter scope and mux scaling are comparable. Do not let another
+        // CPU's smaller fraction conceal this contradiction in aggregation.
+        let c = &mut row.counters;
+        let cycles = if c.has_counter(CounterId::Aperf) {
+            Some(c.aperf)
+        } else if c.has_counter(CounterId::Cycles) {
+            Some(c.cycles)
+        } else {
+            None
+        };
+        if let Some(cycles) = cycles {
+            for (id, count) in [
+                (CounterId::FeQueueEmpty, c.fe_queue_empty),
+                (CounterId::BeStallAe, c.be_stall_ae),
+                (CounterId::BeStallAf, c.be_stall_af),
+                (CounterId::BeRetire, c.be_retire),
+                (CounterId::BeAlu, c.be_alu),
+                (CounterId::BeLoadQueue, c.be_load_queue),
+                (CounterId::BeStoreQueue, c.be_store_queue),
+                (CounterId::BeFpSched, c.be_fp_sched),
+                (CounterId::BePrf, c.be_prf),
+                (CounterId::BeIntMisc, c.be_int_misc),
+            ] {
+                if count > cycles {
+                    c.present.remove_counter(id);
+                }
+            }
         }
         (row.ipc, row.actual_cpi, row.eff_ghz, row.c0_pct, row.valid) =
             derive_core_metrics(&row.counters, opts.base_mhz, opts.interval_sec);

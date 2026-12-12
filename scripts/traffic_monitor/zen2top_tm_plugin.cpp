@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <string>
 
 #pragma warning(push)
@@ -20,8 +21,10 @@
 namespace {
 
 constexpr wchar_t kMappingName[] = L"Local\\zen2top-traffic-monitor-v1";
+constexpr wchar_t kPipelineMappingName[] = L"Local\\zen2top-traffic-monitor-v1-pipeline";
 constexpr uint32_t kShmMagic = 0x5A32544Du; // "Z2TM"
 constexpr uint32_t kShmVersion = 2u;
+constexpr uint32_t kPipelineShmVersion = 3u;
 
 constexpr uint32_t kFlagActive = 1u << 0;
 constexpr uint32_t kFlagPmuHeld = 1u << 1;
@@ -74,15 +77,45 @@ static_assert(offsetof(SharedTelemetry, stall_gear_ceiling) == 224, "stall_gear_
 static_assert(offsetof(SharedTelemetry, fetch_ghost_cpi) == 232, "fetch_ghost_cpi offset must match Rust ABI");
 static_assert(offsetof(SharedTelemetry, data_ghost_cpi) == 240, "data_ghost_cpi offset must match Rust ABI");
 
+// Independent extension keeps the existing v2 mapping readable by old DLLs.
+struct PipelineTelemetry {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t seq;
+    uint32_t flags;
+    uint32_t pid;
+    uint32_t interval_ms;
+    uint64_t heartbeat_ms;
+    double frontend_pct;
+    double backend_lower_pct;
+    double backend_upper_pct;
+    double speculation_pct;
+};
+
+static_assert(sizeof(PipelineTelemetry) == 64, "PipelineTelemetry size must match Rust ABI");
+static_assert(offsetof(PipelineTelemetry, seq) == 8, "pipeline seq offset must match Rust ABI");
+static_assert(offsetof(PipelineTelemetry, heartbeat_ms) == 24, "pipeline heartbeat offset must match Rust ABI");
+static_assert(offsetof(PipelineTelemetry, frontend_pct) == 32, "frontend offset must match Rust ABI");
+static_assert(offsetof(PipelineTelemetry, backend_lower_pct) == 40, "backend lower offset must match Rust ABI");
+static_assert(offsetof(PipelineTelemetry, backend_upper_pct) == 48, "backend upper offset must match Rust ABI");
+static_assert(offsetof(PipelineTelemetry, speculation_pct) == 56, "speculation offset must match Rust ABI");
+
 inline bool IsValidMetric(double v) {
     return std::isfinite(v) && v >= 0.0;
 }
 
+inline bool IsValidPct(double v) {
+    return IsValidMetric(v) && v <= 100.0;
+}
+
+template<typename Payload>
 class SharedMemoryReader {
 public:
+    SharedMemoryReader(const wchar_t* name, uint32_t version)
+        : name_(name), version_(version) {}
     ~SharedMemoryReader() { Close(); }
 
-    bool Read(SharedTelemetry& out) {
+    bool Read(Payload& out) {
         if (!EnsureOpen()) {
             return false;
         }
@@ -92,14 +125,14 @@ public:
             if ((s1 & 1u) != 0u) {
                 continue;
             }
-            SharedTelemetry copy{};
+            Payload copy{};
             std::memcpy(&copy, view_, sizeof(copy));
             MemoryBarrier();
             const uint32_t s2 = *reinterpret_cast<const volatile uint32_t*>(&view_->seq);
             if (s1 != s2) {
                 continue;
             }
-            if (copy.magic != kShmMagic || copy.version != kShmVersion) {
+            if (copy.magic != kShmMagic || copy.version != version_) {
                 Close();
                 return false;
             }
@@ -137,12 +170,12 @@ private:
         if (view_ != nullptr) {
             return true;
         }
-        mapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, kMappingName);
+        mapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, name_);
         if (mapping_ == nullptr) {
             return false;
         }
-        view_ = static_cast<const SharedTelemetry*>(
-            MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, sizeof(SharedTelemetry)));
+        view_ = static_cast<const Payload*>(
+            MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, sizeof(Payload)));
         if (view_ == nullptr) {
             CloseHandle(mapping_);
             mapping_ = nullptr;
@@ -152,7 +185,9 @@ private:
     }
 
     HANDLE mapping_{nullptr};
-    const SharedTelemetry* view_{nullptr};
+    const Payload* view_{nullptr};
+    const wchar_t* name_;
+    uint32_t version_;
 };
 
 // Unified Opposing Bookends palette matching TUI Overview and zen2top_boxed_overlay.ovl.
@@ -410,6 +445,104 @@ private:
     double ghost_d_{0.0};
 };
 
+class PipelineStallsItem final : public IPluginItem {
+public:
+    void Update(const PipelineTelemetry* data) {
+        const double missing = std::numeric_limits<double>::quiet_NaN();
+        frontend_ = lower_ = upper_ = speculation_ = missing;
+        if (data != nullptr && (data->flags & kFlagPmuHeld) == 0u) {
+            frontend_ = data->frontend_pct;
+            lower_ = data->backend_lower_pct;
+            if (IsValidPct(lower_) && IsValidPct(data->backend_upper_pct)
+                && data->backend_upper_pct >= lower_) {
+                upper_ = data->backend_upper_pct;
+            }
+            speculation_ = data->speculation_pct;
+        }
+    }
+
+    const wchar_t* GetItemName() const override { return L"zen2top Pipeline Stalls (FE / partial BE proxy)"; }
+    const wchar_t* GetItemId() const override { return L"zen2top_pipeline_stalls"; }
+    const wchar_t* GetItemLableText() const override { return L""; }
+    const wchar_t* GetItemValueText() const override { return L""; }
+    const wchar_t* GetItemValueSampleText() const override { return L""; }
+    bool IsCustomDraw() const override { return true; }
+    int GetItemWidth() const override { return 104; }
+
+    void DrawItem(void* hDC, int x, int y, int w, int h, bool dark_mode) override {
+        HDC dc = static_cast<HDC>(hDC);
+        if (dc == nullptr || w < 12 || h < 9) {
+            return;
+        }
+        const int bar_h = std::min(h - 2, std::max(9, h * 72 / 100));
+        const int left = x + 2;
+        const int right = x + w - 2;
+        const int top = y + (h - bar_h) / 2;
+        const int bottom = top + bar_h;
+        const COLORREF border = dark_mode ? RGB(92, 98, 114) : RGB(132, 138, 152);
+        const COLORREF track = dark_mode ? RGB(29, 34, 43) : RGB(222, 226, 232);
+        const COLORREF unavailable = dark_mode ? RGB(112, 120, 136) : RGB(128, 136, 152);
+        const COLORREF frontend_color = kColorFetchL2;
+        const COLORREF backend_color = kColorDataL3;
+        const COLORREF speculation_color = kColorBr;
+        auto fill = [dc](int l, int t, int r, int b, COLORREF color) {
+            if (r <= l || b <= t) {
+                return;
+            }
+            RECT rc{l, t, r, b};
+            HBRUSH brush = CreateSolidBrush(color);
+            if (brush != nullptr) {
+                FillRect(dc, &rc, brush);
+                DeleteObject(brush);
+            }
+        };
+        fill(left, top, right, bottom, border);
+        const int l = left + 1;
+        const int r = right - 1;
+        const int width = r - l;
+        const int inner_top = top + 1;
+        const int inner_bottom = bottom - 1;
+        // FE and observed BE resource stalls each have an independent 0..100% rail.
+        // The shaded extension bounds only the observed AE/AF union, not complete BE.
+        const int spec_h = std::max(1, (inner_bottom - inner_top) / 5);
+        const int spec_top = inner_bottom - spec_h;
+        const int fe_bottom = inner_top + (spec_top - inner_top - 2) / 2;
+        const int be_top = fe_bottom + 1;
+        const int be_bottom = spec_top - 1;
+        auto pixels = [width](double pct) {
+            return std::clamp(static_cast<int>(std::llround(pct * width / 100.0)), 0, width);
+        };
+        auto rail = [&](int t, int b, double pct, double upper, COLORREF color) {
+            fill(l, t, r, b, track);
+            if (!IsValidPct(pct)) {
+                // Dashed neutral rail distinguishes missing/stale from measured zero.
+                for (int px = l + 1; px < r; px += 5) {
+                    fill(px, t, std::min(px + 2, r), b, unavailable);
+                }
+                return;
+            }
+            const int solid = pixels(pct);
+            if (IsValidPct(upper) && upper >= pct) {
+                const int limit = pixels(upper);
+                for (int px = l + solid; px < l + limit; px += 2) {
+                    fill(px, t, px + 1, b, color);
+                }
+            }
+            fill(l, t, l + solid, b, color);
+        };
+        const double missing = std::numeric_limits<double>::quiet_NaN();
+        rail(inner_top, fe_bottom, frontend_, missing, frontend_color);
+        rail(be_top, be_bottom, lower_, upper_, backend_color);
+        rail(spec_top, inner_bottom, speculation_, missing, speculation_color);
+    }
+
+private:
+    double frontend_{std::numeric_limits<double>::quiet_NaN()};
+    double lower_{std::numeric_limits<double>::quiet_NaN()};
+    double upper_{std::numeric_limits<double>::quiet_NaN()};
+    double speculation_{std::numeric_limits<double>::quiet_NaN()};
+};
+
 class TextMetricItem final : public IPluginItem {
 public:
     TextMetricItem(const wchar_t* name, const wchar_t* id, const wchar_t* label, const wchar_t* sample)
@@ -502,6 +635,7 @@ public:
               &item_l3_lat_,
               &item_eff_ghz_,
               &item_bound_,
+              &item_pipeline_,
           } {}
 
     IPluginItem* GetItem(int index) override {
@@ -515,6 +649,8 @@ public:
         SharedTelemetry data{};
         if (!reader_.Read(data)) {
             item_stalls_.Update(nullptr);
+            pipeline_reader_.Close();
+            item_pipeline_.Update(nullptr);
             item_ipc_.SetUnavailable();
             item_l3_hit_.SetUnavailable();
             item_cpi_.SetUnavailable();
@@ -532,6 +668,11 @@ public:
         }
 
         item_stalls_.Update(&data);
+        PipelineTelemetry pipeline{};
+        // Ignore an extension from an old producer when the legacy mapping has
+        // been restarted or replaced by an older executable.
+        const bool has_pipeline = pipeline_reader_.Read(pipeline) && pipeline.pid == data.pid;
+        item_pipeline_.Update(has_pipeline ? &pipeline : nullptr);
         item_ipc_.SetValue(FormatFixed(data.ipc, L"%.2f"));
         item_l3_hit_.SetValue(FormatFixed(data.l3_hit_pct, L"%.1f%%"));
         item_cpi_.SetValue(FormatFixed(data.cpi, L"%.2f"));
@@ -545,7 +686,7 @@ public:
         item_eff_ghz_.SetValue(FormatFixed(data.eff_ghz, L"%.2f"));
         item_bound_.SetValue(DominantGroupLabel(data));
 
-        BuildTooltip(data);
+        BuildTooltip(data, has_pipeline ? &pipeline : nullptr);
     }
 
     const wchar_t* GetInfo(PluginInfoIndex index) override {
@@ -553,13 +694,13 @@ public:
             case TMI_NAME:
                 return L"zen2top PMU Telemetry";
             case TMI_DESCRIPTION:
-                return L"Live AMD Zen 2 PMU stall stack and cache/IPC metrics from zen2top --traffic-monitor.";
+                return L"Live AMD Zen 2 PMU stall stack, pipeline pressure proxy and cache/IPC metrics from zen2top --traffic-monitor.";
             case TMI_AUTHOR:
                 return L"zen2top";
             case TMI_COPYRIGHT:
                 return L"zen2top";
             case TMI_VERSION:
-                return L"1.0.0";
+                return L"1.1.0";
             case TMI_URL:
                 return L"https://github.com/ondrejmalik/zenperfcountertui";
             default:
@@ -570,7 +711,7 @@ public:
     const wchar_t* GetTooltipInfo() override { return tooltip_.c_str(); }
 
 private:
-    void BuildTooltip(const SharedTelemetry& d) {
+    void BuildTooltip(const SharedTelemetry& d, const PipelineTelemetry* pipeline) {
         std::wstring tip = L"zen2top PMU";
         if ((d.flags & kFlagPmuHeld) != 0u) {
             tip += L" [held]";
@@ -634,11 +775,23 @@ private:
                 (br / total) * 100.0);
             tip += line;
         }
+        tip += L"\r\nPipeline proxy (independent 0-100% rails):";
+        if (pipeline == nullptr || (pipeline->flags & kFlagPmuHeld) != 0u) {
+            tip += L"\r\nFE / partial BE / SPEC: unavailable or stale";
+        } else {
+            tip += L"\r\nFE: " + FormatFixed(pipeline->frontend_pct, L"%.1f%%")
+                + L"\r\nPartial BE observed resource stalls: lower " + FormatFixed(pipeline->backend_lower_pct, L"%.1f%%")
+                + L"  AE/AF union upper " + FormatFixed(pipeline->backend_upper_pct, L"%.1f%%")
+                + L"\r\nBE bounds cover observed AE/AF events only, not complete BE."
+                + L"\r\nSPEC proxy: " + FormatFixed(pipeline->speculation_pct, L"%.1f%%");
+        }
         tooltip_ = std::move(tip);
     }
 
-    SharedMemoryReader reader_;
+    SharedMemoryReader<SharedTelemetry> reader_{kMappingName, kShmVersion};
+    SharedMemoryReader<PipelineTelemetry> pipeline_reader_{kPipelineMappingName, kPipelineShmVersion};
     StallStackItem item_stalls_;
+    PipelineStallsItem item_pipeline_;
     TextMetricItem item_ipc_;
     TextMetricItem item_l3_hit_;
     TextMetricItem item_cpi_;
@@ -651,7 +804,7 @@ private:
     TextMetricItem item_l3_lat_;
     TextMetricItem item_eff_ghz_;
     TextMetricItem item_bound_;
-    std::array<IPluginItem*, 13> items_;
+    std::array<IPluginItem*, 14> items_;
     std::wstring tooltip_{L"zen2top: inactive (run zen2top --traffic-monitor)"};
 };
 

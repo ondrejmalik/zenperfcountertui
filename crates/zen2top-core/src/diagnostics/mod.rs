@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 use crate::baseline::BaselineDiff;
 use crate::config::Zen2Config;
+use crate::metrics::{BackendQueues6, PipelineStalls};
 use crate::packs::MetricPack;
 
 pub mod pmu_rules;
@@ -180,6 +181,8 @@ pub struct DiagnosticInput {
     pub retiring_exact: bool,
     pub eff_ghz: f64,
     pub tier_cpi: TierCpiSummary,
+    pub pipeline_stalls: PipelineStalls,
+    pub backend_queues6: BackendQueues6,
     pub dram_mpki: f64,
     pub dem_dram_mpki: f64,
     pub hwpf_dram_mpki: f64,
@@ -251,6 +254,25 @@ pub struct DiagnosticInput {
 }
 
 impl DiagnosticInput {
+    // Reuse the existing frontend verdict floor (0.20 CPI), expressed in
+    // observed queue-empty cycles per retired instruction. A9 is not a
+    // cause-attributed stall counter and the floor is a diagnostic heuristic.
+    fn frontend_queue_empty_cpi(&self) -> Option<f64> {
+        if !self.has_metrics(&["pipeline.frontend_pct", "actual_cpi"]) || self.actual_cpi <= 0.0 {
+            return None;
+        }
+        self.pipeline_stalls
+            .frontend_pct
+            .map(|pct| pct * self.actual_cpi / 100.0)
+    }
+
+    fn frontend_bound_supported(&self) -> bool {
+        !self.has_pack(MetricPack::PipelineStalls)
+            || self
+                .frontend_queue_empty_cpi()
+                .is_some_and(|cpi| cpi >= 0.20)
+    }
+
     pub fn has_pack(&self, pack: MetricPack) -> bool {
         !self.no_pmu && self.enabled_packs.contains(&pack)
     }
@@ -258,7 +280,34 @@ impl DiagnosticInput {
         if !self.available_metrics.iter().any(|metric| metric == name) {
             return false;
         }
+        if (name.starts_with("pipeline.") && !self.has_pack(MetricPack::PipelineStalls))
+            || (name.starts_with("backend_queues6.") && !self.has_pack(MetricPack::BackendQueues6))
+        {
+            return false;
+        }
         let value = match name {
+            "pipeline.frontend_pct" => self.pipeline_stalls.frontend_pct.unwrap_or(f64::NAN),
+            "pipeline.backend_lower_pct" => {
+                self.pipeline_stalls.backend_lower_pct.unwrap_or(f64::NAN)
+            }
+            "pipeline.backend_upper_pct" => {
+                self.pipeline_stalls.backend_upper_pct.unwrap_or(f64::NAN)
+            }
+            "pipeline.backend_ae_pct" => self.pipeline_stalls.backend_ae_pct.unwrap_or(f64::NAN),
+            "pipeline.backend_af_pct" => self.pipeline_stalls.backend_af_pct.unwrap_or(f64::NAN),
+            "pipeline.speculation_ops_pct" => {
+                self.pipeline_stalls.speculation_ops_pct.unwrap_or(f64::NAN)
+            }
+            "backend_queues6.int_misc_pct" => self.backend_queues6.int_misc_pct.unwrap_or(f64::NAN),
+            "backend_queues6.alu_pct" => self.backend_queues6.alu_pct.unwrap_or(f64::NAN),
+            "backend_queues6.load_queue_pct" => {
+                self.backend_queues6.load_queue_pct.unwrap_or(f64::NAN)
+            }
+            "backend_queues6.store_queue_pct" => {
+                self.backend_queues6.store_queue_pct.unwrap_or(f64::NAN)
+            }
+            "backend_queues6.fp_sched_pct" => self.backend_queues6.fp_sched_pct.unwrap_or(f64::NAN),
+            "backend_queues6.prf_pct" => self.backend_queues6.prf_pct.unwrap_or(f64::NAN),
             "avg_c0_pct" => self.avg_c0_pct,
             "inst_per_sec" => self.inst_per_sec,
             "ipc" => self.ipc,
@@ -936,7 +985,9 @@ fn resolve_verdict(
         }
     }
     if let (Some(id), Some(proof)) = (&signals.preferred_verdict_id, &signals.preferred_proof) {
-        if !proof.trim().is_empty() {
+        if !proof.trim().is_empty()
+            && (id != "frontend_code_bound" || input.frontend_bound_supported())
+        {
             let label = signals
                 .preferred_verdict_label
                 .clone()
@@ -1027,7 +1078,11 @@ fn resolve_verdict(
         ]
         .into_iter()
         .filter(|(_, name, pack, value, threshold, _)| {
-            input.has_pack(*pack) && input.has_metric(name) && value >= threshold
+            input.has_pack(*pack)
+                && input.has_metric(name)
+                && value >= threshold
+                && (!matches!(*pack, MetricPack::L1L2Ic | MetricPack::ItlbFull)
+                    || input.frontend_bound_supported())
         })
         .max_by(|a, b| a.3.total_cmp(&b.3));
         if let Some((id, _, _, cpi, _, description)) = dominant {
@@ -1085,6 +1140,8 @@ fn resolve_verdict(
         .filter(|(_, finding)| {
             matches!(finding.severity, Severity::Hi | Severity::Md)
                 && finding_verdict(finding).is_some()
+                && (finding_verdict(finding) != Some("frontend_code_bound")
+                    || input.frontend_bound_supported())
         })
         .min_by(|(_, a), (_, b)| {
             a.severity

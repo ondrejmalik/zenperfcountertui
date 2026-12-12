@@ -12,9 +12,9 @@ LockUserSettings=0
 EmbeddedImage=Overlay-BG.png
 PingAddr=
 [General]
-Sources=133
+Sources=145
 Tables=1
-Layers=66
+Layers=80
 [Source0]
 Name=Framerate
 Units=FPS
@@ -1207,6 +1207,114 @@ Provider=PerfCounter
 ObjectName=zen2topMetrics
 CounterName=PMU_CPI
 Dynamic=1
+[Source133]
+Name=z2 pipe FE
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_pipeline_frontend_stall_pct
+Dynamic=1
+[Source134]
+Name=z2 pipe FE valid
+Units=
+Format=%.0f
+Formula=(validate("z2 pipe FE"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source135]
+Name=z2 pipe BE low
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_pipeline_backend_stall_lower_bound_pct
+Dynamic=1
+[Source136]
+Name=z2 pipe BE low valid
+Units=
+Format=%.0f
+Formula=(validate("z2 pipe BE low"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source137]
+Name=z2 pipe BE high
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_pipeline_backend_stall_upper_bound_pct
+Dynamic=1
+[Source138]
+Name=z2 pipe BE high valid
+Units=
+Format=%.0f
+Formula=(validate("z2 pipe BE high"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source139]
+Name=z2 pipe SPEC
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_pipeline_speculation_ops_pct
+Dynamic=1
+[Source140]
+Name=z2 pipe SPEC valid
+Units=
+Format=%.0f
+Formula=(validate("z2 pipe SPEC"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source141]
+Name=z2 pipe DR demand
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_DRAM_demand_share_pct
+Dynamic=1
+[Source142]
+Name=z2 pipe DR demand valid
+Units=
+Format=%.0f
+Formula=(validate("z2 pipe DR demand"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source143]
+Name=z2 pipe DR HWPF
+Units=%
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_DRAM_HWPF_share_pct
+Dynamic=1
+[Source144]
+Name=z2 pipe DR HWPF valid
+Units=
+Format=%.0f
+Formula=(validate("z2 pipe DR HWPF"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
 [Table0]
 Name=
 Lines=1
@@ -1219,15 +1327,15 @@ Name=
 Text=
 PositionSticky=1
 ExtentX=434
-ExtentY=124
+ExtentY=178
 ExtentOrigin=0
 BgndColor=80000000
 [Layer1]
 Name=Panel separator
-Text=<G=z2 full,1,116,0,0,100,8>
+Text=<G=z2 full,1,170,0,0,100,8>
 PositionSticky=1
 ExtentX=1
-ExtentY=116
+ExtentY=170
 ExtentOrigin=1
 MarginLeft=23
 MarginTop=4
@@ -1426,7 +1534,7 @@ MarginTop=69
 TextColor=FF00
 [Layer21]
 Name=PMU | Stall header
-Text=<A=18>STALLS<IF z2 partial model>*<IF>  <C=8EC2F5>CPI<C> <IF z2 actual CPI valid>%z2 actual CPI%<ELSE>--<IF><A><A=-10><IF z2 gear fast><C=6EE7B7>1.0c<C><IF><IF z2 gear heavy><C=94A3B8>%z2 gear ceiling%c<C><IF><IF z2 gear clipped><C=FDA4AF>%z2 gear ceiling%c!<C><IF><A>
+Text=<A=22>STALLS<IF z2 partial model>*<IF> <C=CDD6E0>M<IF z2 modeled valid>%z2 demand cpi%<ELSE>--<IF><C> <C=8EC2F5>R<IF z2 actual CPI valid>%z2 actual CPI%<ELSE>--<IF><C><A><A=-6><IF z2 gear fast><C=6EE7B7>1.0c<C><IF><IF z2 gear heavy><C=94A3B8>%z2 gear ceiling%c<C><IF><IF z2 gear clipped><C=FDA4AF>%z2 gear ceiling%c!<C><IF><A>
 PositionSticky=1
 ExtentX=176
 ExtentY=12
@@ -1910,3 +2018,153 @@ MarginTop=108
 TextColor=8E99AA
 Size=86
 VisibilitySource=z2 partial model
+[Layer66]
+Name=PMU | FE track
+Text=<G=z2 full,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=125
+TextColor=171D28
+[Layer67]
+Name=PMU | FE fill
+Text=<G=z2 pipe FE,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=125
+TextColor=32636F
+VisibilitySource=z2 pipe FE valid
+[Layer68]
+Name=PMU | FE label
+Text= FE cyc <IF z2 pipe FE valid>%z2 pipe FE%%<ELSE>--<IF>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=125
+TextColor=FFFFFF
+Size=92
+[Layer69]
+Name=PMU | BE track
+Text=<G=z2 full,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=138
+TextColor=171D28
+[Layer70]
+Name=PMU | BE high fill
+Text=<G=z2 pipe BE high,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=138
+TextColor=54373B
+VisibilitySource=z2 pipe BE high valid
+[Layer71]
+Name=PMU | BE low fill
+Text=<G=z2 pipe BE low,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=138
+TextColor=974F50
+VisibilitySource=z2 pipe BE low valid
+[Layer72]
+Name=PMU | BE label
+Text= BE* cyc LB <IF z2 pipe BE low valid>%z2 pipe BE low%%<ELSE>--<IF> UB <IF z2 pipe BE high valid>%z2 pipe BE high%%<ELSE>--<IF>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=138
+TextColor=FFFFFF
+Size=88
+[Layer73]
+Name=PMU | SPEC track
+Text=<G=z2 full,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=151
+TextColor=171D28
+[Layer74]
+Name=PMU | SPEC fill
+Text=<G=z2 pipe SPEC,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=151
+TextColor=664C7A
+VisibilitySource=z2 pipe SPEC valid
+[Layer75]
+Name=PMU | SPEC label
+Text= SPEC ops <IF z2 pipe SPEC valid>%z2 pipe SPEC%%<ELSE>--<IF>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=151
+TextColor=FFFFFF
+Size=92
+[Layer76]
+Name=PMU | DRAM PF track
+Text=<G=z2 full,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=164
+TextColor=171D28
+[Layer77]
+Name=PMU | DR demand fill
+Text=<G=z2 pipe DR demand,176,11,0,0,100,8>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=164
+TextColor=86484A
+VisibilitySource=z2 pipe DR demand valid
+[Layer78]
+Name=PMU | DR HWPF fill
+Text=<G=z2 pipe DR HWPF,176,11,0,0,100,48>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=164
+TextColor=365D83
+VisibilitySource=z2 pipe DR HWPF valid
+[Layer79]
+Name=PMU | DRAM PF label
+Text= DR <IF z2 pipe DR demand valid>%z2 pipe DR demand%%<ELSE>--<IF> HWPF <IF z2 pipe DR HWPF valid>%z2 pipe DR HWPF%%<ELSE>--<IF>
+PositionSticky=1
+ExtentX=176
+ExtentY=11
+ExtentOrigin=1
+MarginLeft=120
+MarginTop=164
+TextColor=FFFFFF
+Size=88

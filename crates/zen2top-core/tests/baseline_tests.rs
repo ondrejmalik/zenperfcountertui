@@ -79,6 +79,7 @@ fn sample_counters() -> RawCumulativeCounters {
         stlf_interlock: 400_000,
         misal_access: 600_000,
         base_mhz: 3800.0,
+        ..RawCumulativeCounters::default()
     }
 }
 

@@ -25,8 +25,7 @@ pub const FREE_BASE_L3_EVENTS: [&str; 4] = [
     "l3/l3_mtype=(0xFF0F000000401F9A)",
 ];
 
-/// The 12 atomic AMD Zen 2 Core PMC metric packs.
-/// Together they fill 24/24 slots (4 exact mux groups of 6) on Zen 2 (`0x17`).
+/// Atomic AMD Zen 2 Core PMC metric packs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum MetricPack {
     DcDemand,
@@ -41,6 +40,9 @@ pub enum MetricPack {
     OpCacheDecode,
     StlfSplits,
     ExactRetiring,
+    PipelineStalls,
+    BackendQueues6,
+    DirectL2Hits,
 }
 
 struct PackDef {
@@ -142,13 +144,47 @@ impl MetricPack {
                 short_name: "Retiring",
                 events: &["core/ret_uops=(0x4300C1)"],
             },
+            Self::PipelineStalls => PackDef {
+                id: "PipelineStalls",
+                display_name: "Pipeline Stall Cycle Proxies",
+                short_name: "Pipeline",
+                // A9 is queue-empty cycles. AE/AF use CntMask=1 to ensure
+                // at most one increment per cycle across their enabled subevents.
+                // AF/08 is the only supported AF mask in Rome PPR 55803
+                // and the installed Matisse uProf catalog. The wider Linux
+                // catalog conflicts with these sources; do not use reserved bits.
+                events: &[
+                    "core/fe_queue_empty=(0x4300A9)",
+                    "core/be_stall_ae=(0x0143FFAE)",
+                    "core/be_stall_af=(0x014308AF)",
+                ],
+            },
+            Self::BackendQueues6 => PackDef {
+                id: "BackendQueues6",
+                display_name: "Backend Resource Stall Cycles",
+                short_name: "Backend 6Q",
+                events: &[
+                    "core/be_int_misc=(0x4308AE)",
+                    "core/be_alu=(0x4308AF)",
+                    "core/be_load_queue=(0x4302AE)",
+                    "core/be_store_queue=(0x4304AE)",
+                    "core/be_fp_sched=(0x4340AE)",
+                    "core/be_prf=(0x014321AE)",
+                ],
+            },
+            Self::DirectL2Hits => PackDef {
+                id: "DirectL2Hits",
+                display_name: "Direct L2 Hits (D Demand / I Requests)",
+                short_name: "L2 Hits",
+                events: &["core/l2_dc_hit=(0x430143)", "core/l2_ic_hit=(0x430664)"],
+            },
         }
     }
 }
 
 impl MetricPack {
-    /// All 12 metric packs in canonical order.
-    pub const ALL: [MetricPack; 12] = [
+    /// All metric packs in canonical order.
+    pub const ALL: [MetricPack; 15] = [
         Self::DcDemand,
         Self::DcHwpf,
         Self::L1L2Dc,
@@ -161,6 +197,9 @@ impl MetricPack {
         Self::OpCacheDecode,
         Self::StlfSplits,
         Self::ExactRetiring,
+        Self::PipelineStalls,
+        Self::BackendQueues6,
+        Self::DirectL2Hits,
     ];
 
     pub const fn canonical_index(self) -> usize {
@@ -222,6 +261,8 @@ impl MetricPack {
             "opcache" => Some(Self::OpCacheDecode),
             "stlf" => Some(Self::StlfSplits),
             "retiring" => Some(Self::ExactRetiring),
+            "pipeline" => Some(Self::PipelineStalls),
+            "backend6q" => Some(Self::BackendQueues6),
             _ => Self::ALL
                 .into_iter()
                 .find(|pack| pack.id_str().eq_ignore_ascii_case(&normalized)),
@@ -229,7 +270,7 @@ impl MetricPack {
     }
 }
 
-/// The 6 canonical quick presets for `zen2top`.
+/// The canonical quick presets for `zen2top`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PresetId {
     Rtss,
@@ -238,6 +279,8 @@ pub enum PresetId {
     TlbOnly,
     MemCcxLab,
     MicroArch,
+    Pipeline,
+    Backend6q,
 }
 
 struct PresetDef {
@@ -255,13 +298,17 @@ impl PresetId {
                 display_name: "RTSS Overlay",
                 packs: &[
                     DcDemand,
+                    DcHwpf,
                     L1L2Dc,
                     L1L2Ic,
+                    L2Hwpf,
                     Branches,
                     ItlbFull,
                     DtlbFull,
                     OpCacheDecode,
                     ExactRetiring,
+                    PipelineStalls,
+                    DirectL2Hits,
                 ],
             },
             Self::KitchenSink => PresetDef {
@@ -289,18 +336,30 @@ impl PresetId {
                 display_name: "Micro-Arch",
                 packs: &[CrossCcxLocks, OpCacheDecode, StlfSplits],
             },
+            Self::Pipeline => PresetDef {
+                slug: "pipeline",
+                display_name: "Pipeline",
+                packs: &[OpCacheDecode, ExactRetiring, PipelineStalls],
+            },
+            Self::Backend6q => PresetDef {
+                slug: "backend-6q",
+                display_name: "Backend 6Q",
+                packs: &[BackendQueues6],
+            },
         }
     }
 }
 
 impl PresetId {
-    pub const ALL: [PresetId; 6] = [
+    pub const ALL: [PresetId; 8] = [
         Self::Rtss,
         Self::KitchenSink,
         Self::Balanced,
         Self::TlbOnly,
         Self::MemCcxLab,
         Self::MicroArch,
+        Self::Pipeline,
+        Self::Backend6q,
     ];
     pub const fn slug(self) -> &'static str {
         self.definition().slug
@@ -464,21 +523,58 @@ pub fn pack_core_pmcs_for_family(
         .iter()
         .map(|p| p.slots_for_family(cpu_family))
         .sum();
-    let mut ffd_order = selected_packs.clone();
+    // Keep the dispatched and retired operation counters together. When
+    // selected, all three pipeline packs occupy exactly one six-PMC group.
+    // Treat that combination as one FFD item without changing pack identities.
+    let coupled_ops = selected_packs.contains(&MetricPack::OpCacheDecode)
+        && selected_packs.contains(&MetricPack::PipelineStalls);
+    let coupled_l2 = selected_packs.contains(&MetricPack::DirectL2Hits);
+    let mut ffd_order: Vec<Vec<MetricPack>> = Vec::new();
+    let mut coupled = Vec::new();
+    let mut l2_group = Vec::new();
+    for &pack in &selected_packs {
+        if coupled_ops
+            && matches!(
+                pack,
+                MetricPack::OpCacheDecode | MetricPack::ExactRetiring | MetricPack::PipelineStalls
+            )
+        {
+            coupled.push(pack);
+        } else if coupled_l2
+            && matches!(
+                pack,
+                MetricPack::DcDemand | MetricPack::L1L2Ic | MetricPack::DirectL2Hits
+            )
+        {
+            l2_group.push(pack);
+        } else {
+            ffd_order.push(vec![pack]);
+        }
+    }
+    if !coupled.is_empty() {
+        ffd_order.push(coupled);
+    }
+    if !l2_group.is_empty() {
+        ffd_order.push(l2_group);
+    }
+    let group_slots =
+        |group: &[MetricPack]| -> u8 { group.iter().map(|p| p.slots_for_family(cpu_family)).sum() };
     ffd_order.sort_by(|a, b| {
-        b.slots_for_family(cpu_family)
-            .cmp(&a.slots_for_family(cpu_family))
-            .then_with(|| a.canonical_index().cmp(&b.canonical_index()))
+        group_slots(b)
+            .cmp(&group_slots(a))
+            .then_with(|| a[0].canonical_index().cmp(&b[0].canonical_index()))
     });
 
     let mut bins: Vec<PackBin> = Vec::new();
-    for pack in ffd_order {
-        let slots = pack.slots_for_family(cpu_family);
+    for group in ffd_order {
+        let slots = group_slots(&group);
         if let Some(bin) = bins
             .iter_mut()
             .find(|b| b.used + slots <= CORE_PMC_SLOTS_PER_GROUP)
         {
-            push_pack_to_bin(bin, pack, cpu_family, false);
+            for pack in group {
+                push_pack_to_bin(bin, pack, cpu_family, false);
+            }
         } else {
             let mut bin = PackBin {
                 group: (bins.len() + 1) as u8,
@@ -488,7 +584,9 @@ pub fn pack_core_pmcs_for_family(
                 packs: Vec::new(),
                 events: Vec::new(),
             };
-            push_pack_to_bin(&mut bin, pack, cpu_family, false);
+            for pack in group {
+                push_pack_to_bin(&mut bin, pack, cpu_family, false);
+            }
             bins.push(bin);
         }
     }
@@ -497,9 +595,12 @@ pub fn pack_core_pmcs_for_family(
     if bins.len() > 1 && !selected_packs.contains(&MetricPack::ExactRetiring) {
         let last_idx = bins.len() - 1;
         for bin in &mut bins[..last_idx] {
-            if bin.used == CORE_PMC_SLOTS_PER_GROUP - 1 {
+            if bin.used == CORE_PMC_SLOTS_PER_GROUP - 1
+                && (!coupled_ops || bin.packs.contains(&MetricPack::OpCacheDecode))
+            {
                 push_pack_to_bin(bin, MetricPack::ExactRetiring, cpu_family, true);
                 auto_padded_retiring = true;
+                break;
             }
         }
     }

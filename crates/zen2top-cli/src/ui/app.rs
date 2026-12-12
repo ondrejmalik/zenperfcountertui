@@ -450,6 +450,9 @@ pub struct App {
     /// Keep the overview selection attached to a metric even when CPI sorting changes.
     pub overview_selected: Option<&'static str>,
     pub overview_detail: Option<&'static str>,
+    /// Dedicated pipeline subview; keeps the original seven primary tabs.
+    pub overview_pipeline: bool,
+    pub pipeline_selected: usize,
     pub stall_gear_lock: StallGearLock,
     /// Active PMU core/CPU/CCX scope filter (default `All`).
     pub core_scope: CoreScopeFilter,
@@ -522,6 +525,8 @@ impl App {
             history: MetricHistory::new(HISTORY_CAPACITY),
             overview_selected: None,
             overview_detail: None,
+            overview_pipeline: false,
+            pipeline_selected: 0,
             stall_gear_lock: StallGearLock::Auto,
             core_scope: CoreScopeFilter::All,
             processes: Vec::new(),
@@ -996,6 +1001,7 @@ impl App {
         self.history = MetricHistory::new(HISTORY_CAPACITY);
         self.overview_selected = None;
         self.overview_detail = None;
+        self.pipeline_selected = 0;
         #[cfg(windows)]
         {
             self.affinity_dialog = None;
@@ -1058,6 +1064,7 @@ impl App {
         let changed = self.active_tab != tab;
         self.active_tab = tab;
         self.overview_detail = None;
+        self.overview_pipeline = false;
         self.selected_row = 0;
         if changed {
             self.status_message = None;
@@ -1241,6 +1248,10 @@ impl App {
             }
             KeyCode::Esc => {
                 if self.active_tab == Tab::Overview && self.overview_detail.take().is_some() {
+                    return cmds;
+                }
+                if self.active_tab == Tab::Overview && self.overview_pipeline {
+                    self.overview_pipeline = false;
                     return cmds;
                 }
                 if matches!(self.target, TargetState::Waiting { .. }) {

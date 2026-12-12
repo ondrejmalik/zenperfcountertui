@@ -14,6 +14,10 @@ const MUTEX_NAME: &str = "Local\\zen2top-traffic-monitor-mutex-v1";
 
 pub const SHM_MAGIC: u32 = 0x5A32_544D; // "Z2TM"
 pub const SHM_VERSION: u32 = 2;
+// Keep the v2 mapping intact for installed plugins. The independent extension
+// has its own mapping so an old reader cannot pin an undersized mapping.
+const PIPELINE_MAPPING_SUFFIX: &str = "-pipeline";
+pub const PIPELINE_SHM_VERSION: u32 = 3;
 
 pub const FLAG_ACTIVE: u32 = 1 << 0;
 pub const FLAG_PMU_HELD: u32 = 1 << 1;
@@ -185,6 +189,75 @@ impl SharedTelemetry {
     }
 }
 
+/// Versioned pipeline-pressure extension; percentages are independent, not
+/// additive shares of execution slots. Missing values are NaN.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PipelineTelemetry {
+    pub magic: u32,
+    pub version: u32,
+    pub seq: u32,
+    pub flags: u32,
+    pub pid: u32,
+    pub interval_ms: u32,
+    pub heartbeat_ms: u64,
+    pub frontend_pct: f64,
+    /// Lower bound on observed backend resource stalls; not complete BE.
+    pub backend_lower_pct: f64,
+    /// Upper bound on the observed AE/AF union only; not complete BE.
+    pub backend_upper_pct: f64,
+    pub speculation_pct: f64,
+}
+
+impl PipelineTelemetry {
+    fn unavailable(pid: u32, interval_ms: u32, heartbeat_ms: u64, active: bool) -> Self {
+        Self {
+            magic: SHM_MAGIC,
+            version: PIPELINE_SHM_VERSION,
+            seq: 0,
+            flags: if active { FLAG_ACTIVE } else { 0 },
+            pid,
+            interval_ms,
+            heartbeat_ms,
+            frontend_pct: f64::NAN,
+            backend_lower_pct: f64::NAN,
+            backend_upper_pct: f64::NAN,
+            speculation_pct: f64::NAN,
+        }
+    }
+
+    pub fn from_values(values: &[(&str, Option<f64>)], legacy: &SharedTelemetry) -> Self {
+        let mut out = Self::unavailable(
+            legacy.pid,
+            legacy.interval_ms,
+            legacy.heartbeat_ms,
+            legacy.flags & FLAG_ACTIVE != 0,
+        );
+        out.flags |= legacy.flags & FLAG_PMU_HELD;
+        // A held sample is not a fresh observation. The legacy graph retains
+        // its existing behavior, while the pipeline graph marks it stale.
+        if out.flags & FLAG_PMU_HELD != 0 {
+            return out;
+        }
+        for &(name, raw) in values {
+            let value = raw
+                .filter(|v| (0.0..=100.0).contains(v))
+                .unwrap_or(f64::NAN);
+            match name {
+                "PMU_pipeline_frontend_stall_pct" => out.frontend_pct = value,
+                "PMU_pipeline_backend_stall_lower_bound_pct" => out.backend_lower_pct = value,
+                "PMU_pipeline_backend_stall_upper_bound_pct" => out.backend_upper_pct = value,
+                "PMU_pipeline_speculation_ops_pct" => out.speculation_pct = value,
+                _ => {}
+            }
+        }
+        if !out.backend_lower_pct.is_finite() || out.backend_upper_pct < out.backend_lower_pct {
+            out.backend_upper_pct = f64::NAN;
+        }
+        out
+    }
+}
+
 // SAFETY: Signatures match Windows SDK kernel32 APIs.
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -272,23 +345,13 @@ fn exclusive_guard(mutex_name: &str) -> Result<SafeHandle> {
     Ok(guard)
 }
 
-/// Exclusive shared-memory publisher consumed by the TrafficMonitor plugin DLL.
-pub struct Publisher {
-    _guard: SafeHandle,
+struct MappedTelemetry<T> {
     _mapping: SafeHandle,
-    view: NonNull<SharedTelemetry>,
-    seq: u32,
-    pid: u32,
-    interval_ms: u32,
+    view: NonNull<T>,
 }
 
-impl Publisher {
-    pub fn new(interval_ms: u32) -> Result<Self> {
-        Self::with_names(MAPPING_NAME, MUTEX_NAME, interval_ms)
-    }
-
-    fn with_names(mapping_name: &str, mutex_name: &str, interval_ms: u32) -> Result<Self> {
-        let guard = exclusive_guard(mutex_name)?;
+impl<T> MappedTelemetry<T> {
+    fn create(mapping_name: &str) -> Result<Self> {
         let sd = OwnedSecurityDescriptor::read_authenticated()?;
         let sa = SecurityAttributes {
             length: std::mem::size_of::<SecurityAttributes>() as u32,
@@ -296,7 +359,7 @@ impl Publisher {
             inherit_handle: 0,
         };
         let wide_name = wide(mapping_name);
-        let size = std::mem::size_of::<SharedTelemetry>() as u32;
+        let size = std::mem::size_of::<T>() as u32;
         // SAFETY: Valid security attributes, pagefile-backed mapping, and NUL-terminated name.
         let raw_mapping = unsafe {
             CreateFileMappingW(
@@ -312,61 +375,99 @@ impl Publisher {
         let mapping = unsafe { SafeHandle::from_raw_owned(raw_mapping) }
             .ok_or_else(std::io::Error::last_os_error)
             .context("create TrafficMonitor shared-memory mapping")?;
-        // SAFETY: Mapping handle is live and covers at least size_of::<SharedTelemetry>() bytes.
+        // SAFETY: Mapping handle is live and the requested view size is checked by Windows.
         let raw_view = unsafe {
             MapViewOfFile(
                 mapping.as_raw_handle(),
                 FILE_MAP_WRITE,
                 0,
                 0,
-                std::mem::size_of::<SharedTelemetry>(),
+                std::mem::size_of::<T>(),
             )
         };
-        let view = NonNull::new(raw_view.cast::<SharedTelemetry>())
+        let view = NonNull::new(raw_view.cast::<T>())
             .ok_or_else(std::io::Error::last_os_error)
             .context("map TrafficMonitor shared-memory view")?;
-        let mut publisher = Self {
-            _guard: guard,
+        Ok(Self {
             _mapping: mapping,
             view,
+        })
+    }
+}
+
+impl<T> Drop for MappedTelemetry<T> {
+    fn drop(&mut self) {
+        // SAFETY: View was created by MapViewOfFile and is unmapped exactly once on drop.
+        let _ = unsafe { UnmapViewOfFile(self.view.as_ptr().cast()) };
+    }
+}
+
+/// Exclusive shared-memory publisher consumed by the TrafficMonitor plugin DLL.
+pub struct Publisher {
+    // Drop the guard last, after both views have been unmapped.
+    legacy: MappedTelemetry<SharedTelemetry>,
+    pipeline: MappedTelemetry<PipelineTelemetry>,
+    _guard: SafeHandle,
+    seq: u32,
+    pid: u32,
+    interval_ms: u32,
+}
+
+impl Publisher {
+    pub fn new(interval_ms: u32) -> Result<Self> {
+        Self::with_names(MAPPING_NAME, MUTEX_NAME, interval_ms)
+    }
+
+    fn with_names(mapping_name: &str, mutex_name: &str, interval_ms: u32) -> Result<Self> {
+        let guard = exclusive_guard(mutex_name)?;
+        let legacy = MappedTelemetry::create(mapping_name)?;
+        let pipeline =
+            MappedTelemetry::create(&format!("{mapping_name}{PIPELINE_MAPPING_SUFFIX}"))?;
+        let mut publisher = Self {
+            legacy,
+            pipeline,
+            _guard: guard,
             seq: 0,
             pid: std::process::id(),
             interval_ms,
         };
-        publisher.write_payload(SharedTelemetry::unavailable(
-            publisher.pid,
-            publisher.interval_ms,
-            tick_ms(),
-            true,
-        ));
+        let initial =
+            SharedTelemetry::unavailable(publisher.pid, publisher.interval_ms, tick_ms(), true);
+        publisher.write_payload(initial, PipelineTelemetry::from_values(&[], &initial));
         Ok(publisher)
     }
 
     pub fn publish(&mut self, values: &[(&str, Option<f64>)], interval_ms: u32) -> Result<()> {
         self.interval_ms = interval_ms;
         let payload = SharedTelemetry::from_values(values, self.pid, interval_ms, tick_ms());
-        self.write_payload(payload);
+        let pipeline = PipelineTelemetry::from_values(values, &payload);
+        self.write_payload(payload, pipeline);
         Ok(())
     }
 
-    fn write_payload(&mut self, mut payload: SharedTelemetry) {
+    fn write_payload(&mut self, mut payload: SharedTelemetry, mut pipeline: PipelineTelemetry) {
         let odd_seq = self.seq.wrapping_add(1) | 1;
         let even_seq = odd_seq.wrapping_add(1);
-        let ptr = self.view.as_ptr();
+        let ptr = self.legacy.view.as_ptr();
+        let pipeline_ptr = self.pipeline.view.as_ptr();
         // SAFETY: Mapped view is owned for writing by this exclusive publisher; write seq odd first.
         unsafe {
             ptr::write_volatile(ptr::addr_of_mut!((*ptr).seq), odd_seq);
+            ptr::write_volatile(ptr::addr_of_mut!((*pipeline_ptr).seq), odd_seq);
         }
         fence(Ordering::Release);
         payload.seq = odd_seq;
-        // SAFETY: View covers the entire SharedTelemetry struct and is aligned to a page boundary.
+        pipeline.seq = odd_seq;
+        // SAFETY: Both views cover their respective structs and are page-aligned.
         unsafe {
             ptr::write_volatile(ptr, payload);
+            ptr::write_volatile(pipeline_ptr, pipeline);
         }
         fence(Ordering::Release);
         // SAFETY: Publish completed snapshot by advancing seq to the next even number.
         unsafe {
             ptr::write_volatile(ptr::addr_of_mut!((*ptr).seq), even_seq);
+            ptr::write_volatile(ptr::addr_of_mut!((*pipeline_ptr).seq), even_seq);
         }
         self.seq = even_seq;
     }
@@ -374,14 +475,8 @@ impl Publisher {
 
 impl Drop for Publisher {
     fn drop(&mut self) {
-        self.write_payload(SharedTelemetry::unavailable(
-            self.pid,
-            self.interval_ms,
-            tick_ms(),
-            false,
-        ));
-        // SAFETY: View was created by MapViewOfFile and is unmapped exactly once on drop.
-        let _ = unsafe { UnmapViewOfFile(self.view.as_ptr().cast()) };
+        let inactive = SharedTelemetry::unavailable(self.pid, self.interval_ms, tick_ms(), false);
+        self.write_payload(inactive, PipelineTelemetry::from_values(&[], &inactive));
     }
 }
 
@@ -402,27 +497,27 @@ mod tests {
         fn OpenFileMappingW(desired_access: u32, inherit_handle: i32, name: *const u16) -> Handle;
     }
 
-    fn read_shared(mapping_name: &str) -> Option<SharedTelemetry> {
+    fn read_shared<T: Copy>(mapping_name: &str) -> Option<T> {
         let name = wide(mapping_name);
         // SAFETY: Valid NUL-terminated UTF-16 mapping name.
         let raw = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
         // SAFETY: Non-null handle is owned and closed on drop.
         let handle = unsafe { SafeHandle::from_raw_owned(raw) }?;
-        // SAFETY: Handle is live and readable for at least size_of::<SharedTelemetry>() bytes.
+        // SAFETY: Handle is live; Windows checks the requested view size.
         let raw_view = unsafe {
             MapViewOfFile(
                 handle.as_raw_handle(),
                 FILE_MAP_READ,
                 0,
                 0,
-                std::mem::size_of::<SharedTelemetry>(),
+                std::mem::size_of::<T>(),
             )
         };
         if raw_view.is_null() {
             return None;
         }
-        // SAFETY: Read-only view covers the full repr(C) SharedTelemetry struct.
-        let snapshot = unsafe { ptr::read_volatile(raw_view.cast::<SharedTelemetry>()) };
+        // SAFETY: Test callers read only the matching repr(C) telemetry type.
+        let snapshot = unsafe { ptr::read_volatile(raw_view.cast::<T>()) };
         // SAFETY: Unmap the temporary read-only view.
         let _ = unsafe { UnmapViewOfFile(raw_view) };
         Some(snapshot)
@@ -442,6 +537,62 @@ mod tests {
         );
         assert_eq!(std::mem::offset_of!(SharedTelemetry, fetch_ghost_cpi), 232);
         assert_eq!(std::mem::offset_of!(SharedTelemetry, data_ghost_cpi), 240);
+        assert_eq!(std::mem::size_of::<PipelineTelemetry>(), 64);
+        assert_eq!(std::mem::offset_of!(PipelineTelemetry, seq), 8);
+        assert_eq!(std::mem::offset_of!(PipelineTelemetry, heartbeat_ms), 24);
+        assert_eq!(std::mem::offset_of!(PipelineTelemetry, frontend_pct), 32);
+        assert_eq!(
+            std::mem::offset_of!(PipelineTelemetry, backend_lower_pct),
+            40
+        );
+        assert_eq!(
+            std::mem::offset_of!(PipelineTelemetry, backend_upper_pct),
+            48
+        );
+        assert_eq!(std::mem::offset_of!(PipelineTelemetry, speculation_pct), 56);
+    }
+
+    #[test]
+    fn pipeline_metrics_are_independent_and_missing_or_held_are_not_zero() {
+        let values = [
+            ("PMU_pipeline_frontend_stall_pct", Some(80.0)),
+            ("PMU_pipeline_backend_stall_lower_bound_pct", Some(75.0)),
+            ("PMU_pipeline_backend_stall_upper_bound_pct", Some(90.0)),
+            ("PMU_pipeline_speculation_ops_pct", Some(0.0)),
+        ];
+        let legacy = SharedTelemetry::from_values(&values, 123, 250, 9999);
+        let pipeline = PipelineTelemetry::from_values(&values, &legacy);
+        assert_eq!(pipeline.version, PIPELINE_SHM_VERSION);
+        assert_eq!(pipeline.frontend_pct, 80.0);
+        assert_eq!(pipeline.backend_lower_pct, 75.0);
+        assert_eq!(pipeline.backend_upper_pct, 90.0);
+        assert_eq!(pipeline.speculation_pct, 0.0);
+        assert_eq!(pipeline.pid, legacy.pid);
+        assert_eq!(pipeline.heartbeat_ms, legacy.heartbeat_ms);
+
+        let invalid = [
+            ("PMU_pipeline_frontend_stall_pct", Some(101.0)),
+            ("PMU_pipeline_backend_stall_lower_bound_pct", Some(60.0)),
+            ("PMU_pipeline_backend_stall_upper_bound_pct", Some(50.0)),
+            ("PMU_pipeline_speculation_ops_pct", Some(f64::NAN)),
+        ];
+        let pipeline = PipelineTelemetry::from_values(&invalid, &legacy);
+        assert!(pipeline.frontend_pct.is_nan());
+        assert_eq!(pipeline.backend_lower_pct, 60.0);
+        assert!(pipeline.backend_upper_pct.is_nan());
+        assert!(pipeline.speculation_pct.is_nan());
+        let pipeline = PipelineTelemetry::from_values(&[], &legacy);
+        assert!(pipeline.frontend_pct.is_nan());
+        assert!(pipeline.backend_lower_pct.is_nan());
+        assert!(pipeline.backend_upper_pct.is_nan());
+        assert!(pipeline.speculation_pct.is_nan());
+        let held = SharedTelemetry::from_values(&[("PMU_held", Some(1.0))], 123, 250, 9999);
+        let pipeline = PipelineTelemetry::from_values(&values, &held);
+        assert_ne!(pipeline.flags & FLAG_PMU_HELD, 0);
+        assert!(pipeline.frontend_pct.is_nan());
+        assert!(pipeline.backend_lower_pct.is_nan());
+        assert!(pipeline.backend_upper_pct.is_nan());
+        assert!(pipeline.speculation_pct.is_nan());
     }
 
     #[test]
@@ -488,30 +639,46 @@ mod tests {
         let mut pub1 = Publisher::with_names(&mapping, &mutex, 250).unwrap();
         assert!(Publisher::with_names(&mapping, &mutex, 250).is_err());
 
-        let initial = read_shared(&mapping).expect("mapping should be readable");
+        let initial = read_shared::<SharedTelemetry>(&mapping).expect("mapping should be readable");
         assert_eq!(initial.magic, SHM_MAGIC);
         assert_eq!(initial.version, SHM_VERSION);
         assert_eq!(initial.seq % 2, 0);
         assert_ne!(initial.flags & FLAG_ACTIVE, 0);
         assert!(initial.ipc.is_nan());
+        let pipeline_mapping = format!("{mapping}{PIPELINE_MAPPING_SUFFIX}");
+        let initial_pipeline = read_shared::<PipelineTelemetry>(&pipeline_mapping).unwrap();
+        assert_eq!(initial_pipeline.version, PIPELINE_SHM_VERSION);
+        assert_eq!(initial_pipeline.seq, initial.seq);
+        assert!(initial_pipeline.frontend_pct.is_nan());
 
         pub1.publish(
             &[
                 ("PMU_IPC", Some(1.85)),
                 ("PMU_L3_hit_pct", Some(91.5)),
                 ("PMU_DRAM_demand_modeled_CPI", Some(0.32)),
+                ("PMU_pipeline_frontend_stall_pct", Some(80.0)),
+                ("PMU_pipeline_backend_stall_lower_bound_pct", Some(75.0)),
+                ("PMU_pipeline_backend_stall_upper_bound_pct", Some(95.0)),
             ],
             300,
         )
         .unwrap();
 
-        let live = read_shared(&mapping).expect("updated mapping should be readable");
+        let live =
+            read_shared::<SharedTelemetry>(&mapping).expect("updated mapping should be readable");
         assert_eq!(live.seq % 2, 0);
         assert!(live.seq > initial.seq);
         assert_eq!(live.interval_ms, 300);
         assert_eq!(live.ipc, 1.85);
         assert_eq!(live.l3_hit_pct, 91.5);
         assert_eq!(live.cpi_dram, 0.32);
+        let pipeline_live = read_shared::<PipelineTelemetry>(&pipeline_mapping).unwrap();
+        assert_eq!(pipeline_live.seq, live.seq);
+        assert_eq!(pipeline_live.heartbeat_ms, live.heartbeat_ms);
+        assert_eq!(pipeline_live.frontend_pct, 80.0);
+        assert_eq!(pipeline_live.backend_lower_pct, 75.0);
+        assert_eq!(pipeline_live.backend_upper_pct, 95.0);
+        assert!(pipeline_live.speculation_pct.is_nan());
 
         // Hold an extra reader handle open across drop so we can observe the inactive marker.
         let wide_name = wide(&mapping);
@@ -519,12 +686,23 @@ mod tests {
         let keep_raw = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide_name.as_ptr()) };
         // SAFETY: Handle is owned and closed on drop.
         let _keep = unsafe { SafeHandle::from_raw_owned(keep_raw) }.unwrap();
+        let pipeline_wide = wide(&pipeline_mapping);
+        // SAFETY: Valid NUL-terminated UTF-16 mapping name.
+        let pipeline_keep_raw =
+            unsafe { OpenFileMappingW(FILE_MAP_READ, 0, pipeline_wide.as_ptr()) };
+        // SAFETY: Handle is owned and closed on drop.
+        let _pipeline_keep = unsafe { SafeHandle::from_raw_owned(pipeline_keep_raw) }.unwrap();
 
         drop(pub1);
 
-        let closed = read_shared(&mapping).expect("mapping held open should show inactive state");
+        let closed = read_shared::<SharedTelemetry>(&mapping)
+            .expect("mapping held open should show inactive state");
         assert_eq!(closed.seq % 2, 0);
         assert_eq!(closed.flags & FLAG_ACTIVE, 0);
         assert!(closed.ipc.is_nan());
+        let closed_pipeline = read_shared::<PipelineTelemetry>(&pipeline_mapping).unwrap();
+        assert_eq!(closed_pipeline.seq, closed.seq);
+        assert_eq!(closed_pipeline.flags & FLAG_ACTIVE, 0);
+        assert!(closed_pipeline.frontend_pct.is_nan());
     }
 }

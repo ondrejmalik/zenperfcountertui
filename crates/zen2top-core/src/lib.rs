@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn canonical_presets_match_spec_slugs_and_slot_counts() {
         let presets = canonical_presets();
-        assert_eq!(presets.len(), 6);
+        assert_eq!(presets.len(), 8);
         let slugs: Vec<&str> = presets.iter().map(|p| p.slug.as_str()).collect();
         assert_eq!(
             slugs,
@@ -89,13 +89,20 @@ mod tests {
                 "tlb-only",
                 "mem-ccx-lab",
                 "micro-arch",
+                "pipeline",
+                "backend-6q",
             ]
         );
-        for (preset, (slots, groups)) in
-            presets
-                .iter()
-                .zip([(17, 3), (25, 5), (14, 3), (6, 1), (6, 1), (6, 1)])
-        {
+        for (preset, (slots, groups)) in presets.iter().zip([
+            (26, 5),
+            (36, 6),
+            (14, 3),
+            (6, 1),
+            (6, 1),
+            (6, 1),
+            (6, 1),
+            (6, 1),
+        ]) {
             assert_eq!(preset.core_pmc_slots, slots);
             assert_eq!(preset.mux_groups, groups);
             assert_eq!(
@@ -117,11 +124,11 @@ mod tests {
         }
         let zen2 = canonical_presets_for_family(Some(0x17));
         let rtss = zen2.iter().find(|p| p.slug == "rtss").unwrap();
-        assert_eq!((rtss.core_pmc_slots, rtss.mux_groups), (17, 3));
+        assert_eq!((rtss.core_pmc_slots, rtss.mux_groups), (26, 5));
         let kitchen_sink = zen2.iter().find(|p| p.slug == "kitchen-sink").unwrap();
         assert_eq!(
             (kitchen_sink.core_pmc_slots, kitchen_sink.mux_groups),
-            (24, 4)
+            (35, 6)
         );
     }
 

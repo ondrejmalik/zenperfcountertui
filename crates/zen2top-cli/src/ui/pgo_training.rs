@@ -12,7 +12,7 @@ use zen2top_platform::{
     },
     live::LiveWin32Result,
     pmu::recommended_sampling_interval_ms,
-    win32::traffic_monitor::SharedTelemetry,
+    win32::traffic_monitor::{PipelineTelemetry, SharedTelemetry},
 };
 
 use super::*;
@@ -94,7 +94,7 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
         if terminal.is_some() {
             let _ = app.handle_key(KeyEvent::new(KeyCode::Char(tab), KeyModifiers::NONE));
         }
-        for _ in 0..count {
+        for frame_idx in 0..count {
             let (core, l3) = &rows[state.sample_count as usize % rows.len()];
             state.sample_count += 1;
             let timestamp = origin_ms + state.sample_count * interval_ms;
@@ -113,15 +113,30 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
             saw_advisor |= snapshot.advisor.evidence_gate_passed;
             app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snapshot)));
             if let Some(terminal) = terminal.as_mut() {
+                // Exercise the new selectable pipeline view and its detail renderer
+                // during the dominant Overview portion of the training trace.
+                if tab == '1' && count >= 40 {
+                    let key = match frame_idx {
+                        20 => Some(KeyCode::Char('v')),
+                        23 => Some(KeyCode::Down),
+                        24 => Some(KeyCode::Enter),
+                        28 | 30 => Some(KeyCode::Esc),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        let _ = app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+                    }
+                }
                 terminal.draw(|frame| draw_ui(frame, &app))?;
             } else {
                 update_rtss(&app, true, &mut last_publish, |values| {
-                    black_box(SharedTelemetry::from_values(
+                    let legacy = black_box(SharedTelemetry::from_values(
                         values,
                         0,
                         interval_ms as u32,
                         timestamp,
                     ));
+                    black_box(PipelineTelemetry::from_values(values, &legacy));
                     Ok(())
                 })?;
             }
@@ -199,8 +214,19 @@ fn fixture_csv(names: &BTreeSet<&str>, interval_ms: u64, tick: usize) -> (String
                 "aperf" | "cycles" => 3_600_000,
                 "mperf" => 3_500_000,
                 "ret_uops" => 2_900_000,
-                "oc_uops" => 2_200_000,
+                "oc_uops" => 2_350_000,
                 "dec_uops" => 700_000,
+                "fe_queue_empty" => 560_000 + variation * 4_000,
+                "be_stall_ae" => 950_000 + variation * 2_000,
+                "be_stall_af" => 1_200_000 + variation * 3_000,
+                "be_retire" => 650_000,
+                "be_alu" => 180_000,
+                "be_int_misc" => 130_000,
+                "be_load_queue" => 440_000,
+                "be_store_queue" => 90_000,
+                "be_fp_sched" => 75_000,
+                "be_prf" => 120_000,
+                "l2_dc_hit" | "l2_ic_hit" => 32_000,
                 "branches" => 500_000,
                 "l1_dc_access" => 900_000,
                 "branch_miss" => 4_000 + variation * 240,

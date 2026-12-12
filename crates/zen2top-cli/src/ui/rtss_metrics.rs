@@ -39,7 +39,15 @@ pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)
             .and_then(|(m, a)| checked_ratio(m * 100.0, a))
             .map(|m| (100.0 - m).clamp(0.0, 100.0))
     };
-    let appended_cache_hits = [
+    // Both HWPF paths must be present; an absent path is not a measured zero.
+    // This is a share of the counted demand and prefetch events, not bandwidth.
+    let dram_demand_share = count(CounterId::DcDemDram, c.dc_dem_dram)
+        .zip(count(CounterId::DcHwpfDram, c.dc_hwpf_dram))
+        .zip(count(CounterId::L2PfDram, c.l2_pf_dram))
+        .and_then(|((demand, dc_hwpf), l2_hwpf)| {
+            checked_ratio(demand * 100.0, demand + dc_hwpf + l2_hwpf)
+        });
+    let appended_metrics = [
         (
             "PMU_L1D_hit_pct",
             hit_pct(
@@ -90,6 +98,52 @@ pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)
                 .valid
                 .then_some(snapshot.stall_dynamics.data_ghost_cpi)
                 .flatten(),
+        ),
+        (
+            "PMU_pipeline_frontend_stall_pct",
+            core.pipeline_stalls.frontend_pct,
+        ),
+        (
+            "PMU_pipeline_backend_stall_lower_bound_pct",
+            core.pipeline_stalls.backend_lower_pct,
+        ),
+        (
+            "PMU_pipeline_backend_stall_upper_bound_pct",
+            core.pipeline_stalls.backend_upper_pct,
+        ),
+        (
+            "PMU_pipeline_speculation_ops_pct",
+            core.pipeline_stalls.speculation_ops_pct,
+        ),
+        (
+            "PMU_queue_rob_pressure_pct",
+            core.backend_queues6.retire_pct,
+        ),
+        (
+            "PMU_queue_int_sched_pressure_pct",
+            core.backend_queues6.alu_pct,
+        ),
+        (
+            "PMU_queue_fp_sched_pressure_pct",
+            core.backend_queues6.fp_sched_pct,
+        ),
+        (
+            "PMU_queue_load_pressure_pct",
+            core.backend_queues6.load_queue_pct,
+        ),
+        (
+            "PMU_queue_store_pressure_pct",
+            core.backend_queues6.store_queue_pct,
+        ),
+        ("PMU_queue_prf_pressure_pct", core.backend_queues6.prf_pct),
+        ("PMU_DRAM_demand_share_pct", dram_demand_share),
+        (
+            "PMU_DRAM_HWPF_share_pct",
+            dram_demand_share.map(|share| 100.0 - share),
+        ),
+        (
+            "PMU_queue_int_misc_pressure_pct",
+            core.backend_queues6.int_misc_pct,
         ),
     ];
     let usr = measured("cpu_usr_pct", os.cpu_usr_pct).and_then(observed);
@@ -268,26 +322,23 @@ pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)
             *value = None;
         }
     }
-    let appended_cache_hits: Vec<_> = appended_cache_hits
-        .into_iter()
-        .map(|(name, value)| {
-            let value = if snapshot.pmu_unavailable_reason.is_some() {
-                None
-            } else {
-                value.and_then(observed)
-            };
-            (name, value)
-        })
-        .collect();
+    let appended_metrics = appended_metrics.map(|(name, value)| {
+        let value = if snapshot.pmu_unavailable_reason.is_some() {
+            None
+        } else {
+            value.and_then(observed)
+        };
+        (name, value)
+    });
     let has_pmu = result
         .iter()
-        .chain(&appended_cache_hits)
+        .chain(&appended_metrics)
         .any(|(name, value)| name.starts_with("PMU_") && value.is_some());
     result.push((
         "PMU_held",
         has_pmu.then_some(u8::from(snapshot.pmu_held) as f64),
     ));
-    result.extend(appended_cache_hits);
+    result.extend(appended_metrics);
     result
 }
 
@@ -493,5 +544,55 @@ mod tests {
         assert_eq!(v["PMU_serialized_locks_MPKI"], None);
         assert_eq!(v["PMU_retiring_exact_pct"], Some(40.0));
         assert_eq!(v["PMU_retiring_estimated_pct"], None);
+    }
+
+    #[test]
+    fn pipeline_exports_keep_independent_units_and_missing_evidence() {
+        let mut snapshot = LiveSnapshot::default();
+        snapshot.core_metrics.pipeline_stalls.frontend_pct = Some(0.0);
+        snapshot.core_metrics.pipeline_stalls.backend_lower_pct = Some(32.0);
+        snapshot.core_metrics.pipeline_stalls.speculation_ops_pct = Some(7.5);
+        snapshot.core_metrics.backend_queues6.int_misc_pct = Some(19.0);
+        snapshot.core_metrics.backend_queues6.load_queue_pct = Some(45.0);
+        let v = metrics(&snapshot);
+        assert_eq!(v["PMU_pipeline_frontend_stall_pct"], Some(0.0));
+        assert_eq!(v["PMU_pipeline_backend_stall_lower_bound_pct"], Some(32.0));
+        assert_eq!(v["PMU_pipeline_backend_stall_upper_bound_pct"], None);
+        assert_eq!(v["PMU_pipeline_speculation_ops_pct"], Some(7.5));
+        assert_eq!(v["PMU_queue_int_misc_pressure_pct"], Some(19.0));
+        assert_eq!(v["PMU_queue_load_pressure_pct"], Some(45.0));
+        assert_eq!(v["PMU_queue_rob_pressure_pct"], None);
+        assert_eq!(v["PMU_held"], Some(0.0));
+        snapshot.pmu_unavailable_reason = Some("collection stopped".into());
+        let v = metrics(&snapshot);
+        assert_eq!(v["PMU_pipeline_frontend_stall_pct"], None);
+        assert_eq!(v["PMU_queue_int_misc_pressure_pct"], None);
+        assert_eq!(v["PMU_held"], None);
+    }
+
+    #[test]
+    fn dram_share_requires_both_prefetch_counters_and_nonzero_total() {
+        let mut snapshot = LiveSnapshot::default();
+        let c = &mut snapshot.core_counters;
+        c.dc_dem_dram = 30.0;
+        c.dc_hwpf_dram = 40.0;
+        c.l2_pf_dram = 30.0;
+        c.present.insert_counter(CounterId::DcDemDram);
+        c.present.insert_counter(CounterId::DcHwpfDram);
+        assert_eq!(metrics(&snapshot)["PMU_DRAM_demand_share_pct"], None);
+        snapshot
+            .core_counters
+            .present
+            .insert_counter(CounterId::L2PfDram);
+        let v = metrics(&snapshot);
+        assert_eq!(v["PMU_DRAM_demand_share_pct"], Some(30.0));
+        assert_eq!(v["PMU_DRAM_HWPF_share_pct"], Some(70.0));
+        snapshot.core_counters.dc_dem_dram = 0.0;
+        let v = metrics(&snapshot);
+        assert_eq!(v["PMU_DRAM_demand_share_pct"], Some(0.0));
+        assert_eq!(v["PMU_DRAM_HWPF_share_pct"], Some(100.0));
+        snapshot.core_counters.dc_hwpf_dram = 0.0;
+        snapshot.core_counters.l2_pf_dram = 0.0;
+        assert_eq!(metrics(&snapshot)["PMU_DRAM_HWPF_share_pct"], None);
     }
 }

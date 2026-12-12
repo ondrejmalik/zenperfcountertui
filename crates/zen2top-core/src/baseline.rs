@@ -1,5 +1,8 @@
-use crate::csv_parser::{checked_ratio, checked_raw_count, CounterSet};
+use crate::csv_parser::{checked_ratio, checked_raw_count, CoreCounters, CounterSet};
 use crate::diagnostics::MetricName;
+use crate::metrics::{
+    compute_backend_queues6, compute_pipeline_stalls, BackendQueues6, PipelineStalls,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -55,6 +58,18 @@ pub struct RawCumulativeCounters {
     pub oc_uops: u64,
     pub stlf_interlock: u64,
     pub misal_access: u64,
+    pub fe_queue_empty: u64,
+    pub be_stall_ae: u64,
+    pub be_stall_af: u64,
+    pub be_retire: u64,
+    pub be_alu: u64,
+    pub be_load_queue: u64,
+    pub be_store_queue: u64,
+    pub be_fp_sched: u64,
+    pub be_prf: u64,
+    pub l2_dc_hit: u64,
+    pub l2_ic_hit: u64,
+    pub be_int_misc: u64,
     pub base_mhz: f64,
 }
 
@@ -96,6 +111,18 @@ impl Default for RawCumulativeCounters {
             oc_uops: 0,
             stlf_interlock: 0,
             misal_access: 0,
+            fe_queue_empty: 0,
+            be_stall_ae: 0,
+            be_stall_af: 0,
+            be_retire: 0,
+            be_alu: 0,
+            be_load_queue: 0,
+            be_store_queue: 0,
+            be_fp_sched: 0,
+            be_prf: 0,
+            l2_dc_hit: 0,
+            l2_ic_hit: 0,
+            be_int_misc: 0,
             base_mhz: DEFAULT_BASE_MHZ,
         }
     }
@@ -135,6 +162,19 @@ pub struct DerivedBaselineRates {
     pub stlf_interlock_mpki: Option<f64>,
     pub misal_access_mpki: Option<f64>,
     pub retiring_pct: Option<f64>,
+    /// Direct observed hit traffic. Keep the legacy estimate separately so
+    /// old and new captures are never silently compared as the same event.
+    #[serde(default)]
+    pub l2_dc_hit_mpki: Option<f64>,
+    #[serde(default)]
+    pub l2_ic_hit_mpki: Option<f64>,
+    /// Share of observed demand DC fills sourced from L2 (not all L2 requests).
+    #[serde(default)]
+    pub l2_dc_demand_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub pipeline_stalls: PipelineStalls,
+    #[serde(default)]
+    pub backend_queues6: BackendQueues6,
 }
 
 impl DerivedBaselineRates {
@@ -204,6 +244,18 @@ impl RawCumulativeCounters {
             ("oc_uops", self.oc_uops),
             ("stlf_interlock", self.stlf_interlock),
             ("misal_access", self.misal_access),
+            ("fe_queue_empty", self.fe_queue_empty),
+            ("be_stall_ae", self.be_stall_ae),
+            ("be_stall_af", self.be_stall_af),
+            ("be_retire", self.be_retire),
+            ("be_alu", self.be_alu),
+            ("be_load_queue", self.be_load_queue),
+            ("be_store_queue", self.be_store_queue),
+            ("be_fp_sched", self.be_fp_sched),
+            ("be_prf", self.be_prf),
+            ("l2_dc_hit", self.l2_dc_hit),
+            ("l2_ic_hit", self.l2_ic_hit),
+            ("be_int_misc", self.be_int_misc),
         ];
 
         for name in self.present.names() {
@@ -297,6 +349,24 @@ impl RawCumulativeCounters {
                 available.insert(name.into());
             }
         }
+        let pipeline_counters = CoreCounters {
+            present: self.present,
+            aperf: self.aperf as f64,
+            cycles: self.cycles as f64,
+            dec_uops: self.dec_uops as f64,
+            oc_uops: self.oc_uops as f64,
+            ret_uops: self.ret_uops as f64,
+            fe_queue_empty: self.fe_queue_empty as f64,
+            be_stall_ae: self.be_stall_ae as f64,
+            be_stall_af: self.be_stall_af as f64,
+            be_int_misc: self.be_int_misc as f64,
+            be_alu: self.be_alu as f64,
+            be_load_queue: self.be_load_queue as f64,
+            be_store_queue: self.be_store_queue as f64,
+            be_fp_sched: self.be_fp_sched as f64,
+            be_prf: self.be_prf as f64,
+            ..CoreCounters::default()
+        };
         let mut rates = DerivedBaselineRates {
             available,
             ipc: ipc.unwrap_or_default(),
@@ -340,6 +410,13 @@ impl RawCumulativeCounters {
                 .flatten(),
             l2_ic_hit_pct: has_pack(MetricPack::L1L2Ic)
                 .then(|| {
+                    if has_pack(MetricPack::DirectL2Hits) && self.has("l2_ic_hit") {
+                        return self.ratio(
+                            &["l2_ic_hit", "l2_ic_miss"],
+                            self.l2_ic_hit as f64 * 100.0,
+                            self.l2_ic_hit as f64 + self.l2_ic_miss as f64,
+                        );
+                    }
                     self.ratio(
                         &["l1_ic_miss", "l2_ic_miss"],
                         self.l2_ic_miss as f64 * 100.0,
@@ -388,6 +465,32 @@ impl RawCumulativeCounters {
                         .map(|v| v.clamp(0.0, 100.0))
                 })
                 .flatten(),
+            l2_dc_hit_mpki: mpki(MetricPack::DirectL2Hits, "l2_dc_hit", self.l2_dc_hit),
+            l2_ic_hit_mpki: mpki(MetricPack::DirectL2Hits, "l2_ic_hit", self.l2_ic_hit),
+            l2_dc_demand_hit_pct: (has_pack(MetricPack::DirectL2Hits)
+                && has_pack(MetricPack::DcDemand))
+            .then(|| {
+                self.ratio(
+                    &["l2_dc_hit", "dc_dem_l3", "dc_dem_dram"],
+                    self.l2_dc_hit as f64 * 100.0,
+                    self.l2_dc_hit as f64 + self.dc_dem_l3 as f64 + self.dc_dem_dram as f64,
+                )
+            })
+            .flatten(),
+            pipeline_stalls: if has_pack(MetricPack::PipelineStalls) {
+                let mut stalls = compute_pipeline_stalls(&pipeline_counters);
+                if !has_pack(MetricPack::OpCacheDecode) || !has_pack(MetricPack::ExactRetiring) {
+                    stalls.speculation_ops_pct = None;
+                }
+                stalls
+            } else {
+                PipelineStalls::default()
+            },
+            backend_queues6: if has_pack(MetricPack::BackendQueues6) {
+                compute_backend_queues6(&pipeline_counters)
+            } else {
+                BackendQueues6::default()
+            },
         };
         rates.dram_mpki = rates.dram_mpki_for_packs(enabled_packs);
         rates
@@ -701,9 +804,102 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
             c.misal_access_mpki,
         ),
         ("retiring_pct", "Retiring %", b.retiring_pct, c.retiring_pct),
+        (
+            "l2_dc_hit_mpki",
+            "Direct Demand L2 Data Hit MPKI",
+            b.l2_dc_hit_mpki,
+            c.l2_dc_hit_mpki,
+        ),
+        (
+            "l2_ic_hit_mpki",
+            "Direct L2 Instruction Hit MPKI",
+            b.l2_ic_hit_mpki,
+            c.l2_ic_hit_mpki,
+        ),
+        (
+            "l2_dc_demand_hit_pct",
+            "Demand Data Fill from L2 %",
+            b.l2_dc_demand_hit_pct,
+            c.l2_dc_demand_hit_pct,
+        ),
+        (
+            "pipeline.frontend_pct",
+            "FE Queue Empty Cycles %",
+            b.pipeline_stalls.frontend_pct,
+            c.pipeline_stalls.frontend_pct,
+        ),
+        (
+            "pipeline.backend_lower_pct",
+            "BE Observed Stall Lower Bound %",
+            b.pipeline_stalls.backend_lower_pct,
+            c.pipeline_stalls.backend_lower_pct,
+        ),
+        (
+            "pipeline.backend_upper_pct",
+            "BE Observed Stall Upper Bound %",
+            b.pipeline_stalls.backend_upper_pct,
+            c.pipeline_stalls.backend_upper_pct,
+        ),
+        (
+            "pipeline.backend_ae_pct",
+            "AE Resource Stall Cycles %",
+            b.pipeline_stalls.backend_ae_pct,
+            c.pipeline_stalls.backend_ae_pct,
+        ),
+        (
+            "pipeline.backend_af_pct",
+            "AF ALU Stall Cycles %",
+            b.pipeline_stalls.backend_af_pct,
+            c.pipeline_stalls.backend_af_pct,
+        ),
+        (
+            "pipeline.speculation_ops_pct",
+            "Dispatched Op Excess %",
+            b.pipeline_stalls.speculation_ops_pct,
+            c.pipeline_stalls.speculation_ops_pct,
+        ),
+        (
+            "backend_queues6.int_misc_pct",
+            "INT Misc Stall Cycles %",
+            b.backend_queues6.int_misc_pct,
+            c.backend_queues6.int_misc_pct,
+        ),
+        (
+            "backend_queues6.alu_pct",
+            "ALU Token Stall Cycles %",
+            b.backend_queues6.alu_pct,
+            c.backend_queues6.alu_pct,
+        ),
+        (
+            "backend_queues6.load_queue_pct",
+            "Load Queue Stall Cycles %",
+            b.backend_queues6.load_queue_pct,
+            c.backend_queues6.load_queue_pct,
+        ),
+        (
+            "backend_queues6.store_queue_pct",
+            "Store Queue Stall Cycles %",
+            b.backend_queues6.store_queue_pct,
+            c.backend_queues6.store_queue_pct,
+        ),
+        (
+            "backend_queues6.fp_sched_pct",
+            "FP Scheduler Stall Cycles %",
+            b.backend_queues6.fp_sched_pct,
+            c.backend_queues6.fp_sched_pct,
+        ),
+        (
+            "backend_queues6.prf_pct",
+            "PRF Stall Cycles %",
+            b.backend_queues6.prf_pct,
+            c.backend_queues6.prf_pct,
+        ),
     ] {
+        let cycle_metric = key == "retiring_pct"
+            || (key.starts_with("pipeline.") && key != "pipeline.speculation_ops_pct")
+            || key.starts_with("backend_queues6.");
         match (bv, cv) {
-            (Some(bv), Some(cv)) if comparable && (key != "retiring_pct" || same_cycle_source) => {
+            (Some(bv), Some(cv)) if comparable && (!cycle_metric || same_cycle_source) => {
                 deltas.push(metric_delta(key, label, bv, cv))
             }
             (None, None) => {}

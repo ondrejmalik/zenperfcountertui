@@ -1102,6 +1102,97 @@ fn icache_finding_combines_l2_ic_and_l2_ic_l3_tiers_for_gain_and_verdict() {
 }
 
 #[test]
+fn frontend_verdict_requires_queue_empty_evidence_when_pipeline_is_active() {
+    let mut input = base_pmu_input(&[
+        MetricPack::PipelineStalls,
+        MetricPack::L1L2Ic,
+        MetricPack::DcDemand,
+        MetricPack::OpCacheDecode,
+    ]);
+    input.actual_cpi = 1.0;
+    input.ipc = 1.0;
+    input.modeled_cpi = 1.42;
+    input.l1_ic_miss_mpki = 40.0;
+    input.l2_ic_miss_mpki = 12.0;
+    input.tier_cpi.l2_ic = 0.32;
+    input.tier_cpi.l2_ic_l3 = 0.50;
+    input.tier_cpi.l3_hit = 0.60;
+    input.opcache_hit_pct = 40.0;
+    input.legacy_decode_pct = 60.0;
+    input
+        .available_metrics
+        .extend(["tier_cpi.l2_ic_l3".into(), "pipeline.frontend_pct".into()]);
+    for pct in [None, Some(0.0), Some(5.0)] {
+        input.pipeline_stalls.frontend_pct = pct;
+        let report = DiagnosticEngine::evaluate(&input);
+        assert_eq!(report.verdict_id, "l3_capacity_or_cross_ccx");
+        for id in ["pmu.icache_capacity_pressure", "uarch.opcache_thrashing"] {
+            let f = report.findings.iter().find(|f| f.rule_id == id).unwrap();
+            assert!(!f.title.contains("starv"));
+            assert_eq!(f.severity, zen2top_core::diagnostics::Severity::Info);
+            assert!(matches!(f.est_gain, EstGain::Qualitative { .. }));
+        }
+    }
+
+    input.pipeline_stalls.frontend_pct = Some(60.0);
+    let report = DiagnosticEngine::evaluate(&input);
+    assert_eq!(report.verdict_id, "frontend_code_bound");
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "pmu.icache_capacity_pressure")
+        .unwrap();
+    assert!(f.title.contains("alongside frontend queue starvation"));
+    assert!(f
+        .observed_metrics
+        .iter()
+        .any(|(key, value)| key == "A9 queue empty" && value == "60.0%"));
+    assert!(f.cascade.contains("does not identify its cause"));
+
+    // Missing A9 provenance is not a measurement, even when a value exists.
+    input
+        .available_metrics
+        .retain(|m| m != "pipeline.frontend_pct");
+    assert_ne!(
+        DiagnosticEngine::evaluate(&input).verdict_id,
+        "frontend_code_bound"
+    );
+
+    // Without the pack the original modeled verdict remains compatible.
+    input
+        .enabled_packs
+        .retain(|p| *p != MetricPack::PipelineStalls);
+    assert_eq!(
+        DiagnosticEngine::evaluate(&input).verdict_id,
+        "frontend_code_bound"
+    );
+}
+
+#[test]
+fn modeled_frontend_verdict_cannot_bypass_a9_without_an_anomaly_finding() {
+    let mut input = base_pmu_input(&[
+        MetricPack::PipelineStalls,
+        MetricPack::L1L2Ic,
+        MetricPack::ItlbFull,
+    ]);
+    input.actual_cpi = 1.0;
+    input.ipc = 1.0;
+    input.modeled_cpi = 0.7;
+    input.tier_cpi.l2_ic = 0.4;
+    input.tier_cpi.l2_itlb = 0.3;
+    input.available_metrics.push("pipeline.frontend_pct".into());
+    input.pipeline_stalls.frontend_pct = Some(5.0);
+    let report = DiagnosticEngine::evaluate(&input);
+    assert_ne!(report.verdict_id, "frontend_code_bound");
+    assert_ne!(report.verdict_id, "tlb_translation_bound");
+    input.pipeline_stalls.frontend_pct = Some(40.0);
+    assert_eq!(
+        DiagnosticEngine::evaluate(&input).verdict_id,
+        "frontend_code_bound"
+    );
+}
+
+#[test]
 fn zen2_locks_only_fires_without_cross_ccx_and_partial_stack_annotates_gain() {
     // On Zen 2 where 0x430443 is omitted, dc_cross_ccx_mpki is absent: locks still fire,
     // cross_ccx_cache_bouncing does not fire, and no Verified Healthy check claims Cross-CCX 0.00.

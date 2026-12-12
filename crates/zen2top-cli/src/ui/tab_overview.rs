@@ -24,13 +24,19 @@ use super::{
         delta_pct_style, format_delta_span, format_mib, format_rate, render_h_rule, severity_style,
         Theme,
     },
+    text_arena::{self, text},
 };
 
 pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
     if key.code == KeyCode::Esc && app.overview_detail.take().is_some() {
         return true;
     }
-    if key.code == KeyCode::Char('g') && app.overview_detail.is_none() {
+    if key.code == KeyCode::Char('v') && app.overview_detail.is_none() {
+        app.overview_pipeline = !app.overview_pipeline;
+        app.overview_detail = None;
+        return true;
+    }
+    if key.code == KeyCode::Char('g') && app.overview_detail.is_none() && !app.overview_pipeline {
         app.stall_gear_lock = app.stall_gear_lock.cycle_tui();
         cmds.push(WorkerCommand::SetStallGearLock(app.stall_gear_lock));
         app.set_status(format!("Stall scale: {}", app.stall_gear_lock.label()));
@@ -47,18 +53,44 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
     ) {
         return false;
     }
+    if app.overview_detail.is_some() {
+        return true;
+    }
+    let pipeline = pipeline_rows(app);
+    if app.overview_pipeline {
+        let mut enabled = pipeline.iter().filter(|row| row.enabled);
+        let count = enabled.clone().count();
+        if count == 0 {
+            return true;
+        }
+        let last = count - 1;
+        app.pipeline_selected = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => app.pipeline_selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => (app.pipeline_selected + 1).min(last),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            _ => app.pipeline_selected.min(last),
+        };
+        if key.code == KeyCode::Enter {
+            app.overview_detail = enabled.nth(app.pipeline_selected).map(|row| row.name);
+        }
+        return true;
+    }
     let stalls = build_stall_rows(app, None);
     let uarch = build_uarch_rows(app, None);
     let names: Vec<_> = stalls
         .iter()
         .map(|r| r.name)
+        .chain(
+            pipeline[..PIPELINE_SUMMARY_LEN]
+                .iter()
+                .filter(|row| row.enabled)
+                .map(|row| row.name),
+        )
         .chain(uarch.iter().map(|r| r.name))
         .collect();
     if names.is_empty() {
         return false;
-    }
-    if app.overview_detail.is_some() {
-        return true;
     }
     let current = app
         .overview_selected
@@ -162,6 +194,126 @@ struct UarchRow {
     hatched: bool,
     scale_max: f64,
     color: Color,
+}
+
+// All of these observations are separate event rates. In particular, the
+// backend union is bounded, not a sum of the AE and AF stall counters.
+const PIPELINE_SUMMARY_LEN: usize = 4;
+const PIPELINE_METRIC_COUNT: usize = PIPELINE_SUMMARY_LEN + 6;
+
+#[derive(Clone, Copy)]
+struct PipelineRow {
+    name: &'static str,
+    short: &'static str,
+    live: Option<f64>,
+    enabled: bool,
+    prefix: &'static str,
+    note: &'static str,
+}
+
+fn pipeline_rows(app: &App) -> [PipelineRow; PIPELINE_METRIC_COUNT] {
+    let pipeline = &app.snapshot.core_metrics.pipeline_stalls;
+    let queues = &app.snapshot.core_metrics.backend_queues6;
+    let stalls_enabled = !app.no_pmu && app.has_pack(MetricPack::PipelineStalls);
+    let spec_enabled = stalls_enabled
+        && app.has_pack(MetricPack::OpCacheDecode)
+        && app.has_pack(MetricPack::ExactRetiring);
+    let queues_enabled = !app.no_pmu && app.has_pack(MetricPack::BackendQueues6);
+    let pmu_available = app.snapshot.pmu_unavailable_reason.is_none();
+    let row = |name, short, live, enabled, prefix, note| PipelineRow {
+        name,
+        short,
+        live: if enabled && pmu_available {
+            observed(live).filter(|value| *value <= 100.0)
+        } else {
+            None
+        },
+        enabled,
+        prefix,
+        note,
+    };
+    [
+        row(
+            "Frontend queue empty",
+            "FE empty",
+            pipeline.frontend_pct,
+            stalls_enabled,
+            "",
+            "Measured instruction queue empty cycles / active cycles; not frontend slots lost.",
+        ),
+        row(
+            "Backend token stalls (lower)",
+            "BE lo",
+            pipeline.backend_lower_pct,
+            stalls_enabled,
+            "≥",
+            "Lower bound on covered dispatch stalls: documented AE/FF and AF/08 may overlap.",
+        ),
+        row(
+            "Backend token stalls (upper)",
+            "BE hi",
+            pipeline.backend_upper_pct,
+            stalls_enabled,
+            "≤",
+            "Upper bound on covered dispatch stalls, not all backend-bound cycles.",
+        ),
+        row(
+            "Speculation ops proxy",
+            "SPEC ops",
+            pipeline.speculation_ops_pct,
+            spec_enabled,
+            "",
+            "Dispatched versus retired operation evidence; not a percentage of lost cycles.",
+        ),
+        row(
+            "Integer misc token stall",
+            "INT misc",
+            queues.int_misc_pct,
+            queues_enabled,
+            "",
+            "Cycles dispatch stalled on documented integer miscellaneous tokens.",
+        ),
+        row(
+            "ALU token stall",
+            "ALU tokens",
+            queues.alu_pct,
+            queues_enabled,
+            "",
+            "Cycles dispatch stalled on ALU tokens; not integer scheduler occupancy.",
+        ),
+        row(
+            "FP scheduler stall",
+            "FP sched",
+            queues.fp_sched_pct,
+            queues_enabled,
+            "",
+            "Cycles dispatch stalled on floating-point scheduling resources.",
+        ),
+        row(
+            "Load queue stall",
+            "Load queue",
+            queues.load_queue_pct,
+            queues_enabled,
+            "",
+            "Cycles dispatch stalled on load queue resources; not queue occupancy.",
+        ),
+        row(
+            "Store queue stall",
+            "Store queue",
+            queues.store_queue_pct,
+            queues_enabled,
+            "",
+            "Cycles dispatch stalled on store queue resources; not queue occupancy.",
+        ),
+        row(
+            "Physical register stall",
+            "PRF",
+            queues.prf_pct,
+            queues_enabled,
+            "",
+            "Cycles dispatch stalled on physical register resources.",
+        ),
+    ]
 }
 
 fn active_baseline_rates(app: &App) -> Option<DerivedBaselineRates> {
@@ -469,15 +621,27 @@ fn top_stall_row(rows: &[StallRow]) -> Option<&StallRow> {
     }
 }
 
+thread_local! {
+    static OBSERVATIONS: std::cell::RefCell<Vec<(&'static str, Option<f64>)>> =
+        std::cell::RefCell::new(Vec::with_capacity(32));
+}
+
 pub(super) fn record_history(app: &mut App) {
     let stalls = build_stall_rows(app, None);
     let uarch = build_uarch_rows(app, None);
-    let observations: Vec<_> = stalls
-        .iter()
-        .map(|r| (r.name, r.mpki))
-        .chain(uarch.iter().map(|r| (r.name, observed(r.live))))
-        .collect();
-    app.history.push_overview(&observations);
+    let pipeline = pipeline_rows(app);
+    OBSERVATIONS.with_borrow_mut(|observations| {
+        observations.clear();
+        observations.extend(stalls.iter().map(|r| (r.name, r.mpki)));
+        observations.extend(uarch.iter().map(|r| (r.name, observed(r.live))));
+        observations.extend(
+            pipeline
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| (r.name, r.live)),
+        );
+        app.history.push_overview(observations);
+    });
 }
 
 struct RowMetric {
@@ -489,6 +653,8 @@ struct RowMetric {
     color: Color,
     higher_is_better: bool,
     note: Option<&'static str>,
+    prefix: &'static str,
+    average_label: &'static str,
 }
 
 impl From<&StallRow> for RowMetric {
@@ -502,6 +668,8 @@ impl From<&StallRow> for RowMetric {
             color: row.color,
             higher_is_better: false,
             note: row.note,
+            prefix: "",
+            average_label: "Session avg",
         }
     }
 }
@@ -517,6 +685,25 @@ impl From<&UarchRow> for RowMetric {
             color: row.color,
             higher_is_better: row.higher_is_better,
             note: None,
+            prefix: "",
+            average_label: "Session avg",
+        }
+    }
+}
+
+impl PipelineRow {
+    fn metric(self, app: &App) -> RowMetric {
+        RowMetric {
+            name: self.name,
+            unit: "%",
+            live: self.live,
+            avg: app.history.overview(self.name).and_then(RingBuffer::mean),
+            base: None,
+            color: Theme::CYAN,
+            higher_is_better: false,
+            note: Some(self.note),
+            prefix: self.prefix,
+            average_label: "Window avg",
         }
     }
 }
@@ -524,7 +711,8 @@ impl From<&UarchRow> for RowMetric {
 fn render_metric_plot(frame: &mut Frame, area: Rect, app: &App, metric: &RowMetric, title: &str) {
     let empty = RingBuffer::new(1);
     let history = app.history.overview(metric.name).unwrap_or(&empty);
-    let fmt = |v: Option<f64>| v.map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));
+    let fmt =
+        |v: Option<f64>| v.map_or_else(|| "N/A".into(), |v| format!("{}{v:.2}", metric.prefix));
     let mut stats = vec![Span::styled(
         fmt(metric.live),
         Style::default()
@@ -540,7 +728,7 @@ fn render_metric_plot(frame: &mut Frame, area: Rect, app: &App, metric: &RowMetr
         ));
     }
     stats.push(Span::styled(
-        format!(" │ session avg {}", fmt(metric.avg)),
+        format!(" │ {} {}", metric.average_label, fmt(metric.avg)),
         Theme::dim(),
     ));
     render_braille_plot(
@@ -561,15 +749,16 @@ fn render_metric_plot(frame: &mut Frame, area: Rect, app: &App, metric: &RowMetr
 }
 
 fn render_detail(frame: &mut Frame, mut area: Rect, app: &App, metric: RowMetric) {
-    let fmt =
-        |v: Option<f64>| v.map_or_else(|| "N/A".into(), |v| format!("{v:.3} {}", metric.unit));
+    let fmt = |v: Option<f64>| {
+        v.map_or_else(
+            || "N/A".into(),
+            |v| format!("{}{v:.3} {}", metric.prefix, metric.unit),
+        )
+    };
     text_line(
         frame,
         take(&mut area, 1),
-        Line::styled(
-            format!(" {} — Esc: back to Overview", metric.name),
-            Theme::bright(),
-        ),
+        Line::styled(format!(" {} — Esc: back", metric.name), Theme::bright()),
     );
     text_line(
         frame,
@@ -577,8 +766,9 @@ fn render_detail(frame: &mut Frame, mut area: Rect, app: &App, metric: RowMetric
         Line::from(vec![
             Span::styled(
                 format!(
-                    " Live {} │ Session avg {} │ Baseline {} ",
+                    " Live {} │ {} {} │ Baseline {} ",
                     fmt(metric.live),
+                    metric.average_label,
                     fmt(metric.avg),
                     fmt(metric.base)
                 ),
@@ -603,8 +793,222 @@ fn render_detail(frame: &mut Frame, mut area: Rect, app: &App, metric: RowMetric
     render_metric_plot(frame, area, app, &metric, &title);
 }
 
+fn pipeline_value(arena: &bumpalo::Bump, row: PipelineRow) -> &str {
+    match row.live {
+        Some(value) => text!(arena, "{}{value:.1}%", row.prefix),
+        None => "N/A",
+    }
+}
+
+fn pipeline_items_per_line(width: u16) -> usize {
+    match width {
+        80.. => 4,
+        42.. => 2,
+        _ => 1,
+    }
+}
+
+fn pipeline_summary_height(area: Rect, rows: &[PipelineRow]) -> u16 {
+    let count = rows.iter().filter(|row| row.enabled).count();
+    if count == 0 {
+        return 0;
+    }
+    1 + count.div_ceil(pipeline_items_per_line(area.width)) as u16
+}
+
+fn render_pipeline_summary(frame: &mut Frame, mut area: Rect, app: &App, rows: &[PipelineRow]) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let enabled = rows.iter().filter(|row| row.enabled);
+    let count = enabled.clone().count();
+    if count == 0 {
+        return;
+    }
+    if area.height > 1 {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                " PIPELINE EVIDENCE │ FE/BE overlapping cycles, SPEC ops │ v uPipe",
+                Theme::dim(),
+            ),
+        );
+    }
+    let per_line = pipeline_items_per_line(area.width);
+    let capacity = per_line * usize::from(area.height);
+    let selected = enabled
+        .clone()
+        .position(|row| Some(row.name) == app.overview_selected);
+    let offset = selected.map_or(0, |index| {
+        if index < capacity {
+            0
+        } else {
+            (index / per_line) * per_line
+        }
+    });
+    let mut enabled = enabled.skip(offset).peekable();
+    text_arena::with_text_arena(|arena| {
+        while area.height > 0 && enabled.peek().is_some() {
+            let mut spans = Vec::with_capacity(per_line * 3);
+            for row in enabled.by_ref().take(per_line) {
+                let selected = app.overview_selected == Some(row.name);
+                let style = if selected {
+                    Theme::bright().bg(Theme::BG_ROW_HI)
+                } else {
+                    Theme::fg_style()
+                };
+                let prefix = if selected { "›" } else { " " };
+                spans.push(Span::styled(prefix, style));
+                spans.push(Span::styled(
+                    text!(arena, "{} {}", row.short, pipeline_value(arena, *row)),
+                    style,
+                ));
+                spans.push(Span::styled("  ", Theme::dim()));
+            }
+            text_line(frame, take(&mut area, 1), Line::from(spans));
+        }
+    });
+}
+
+fn render_pipeline_row(
+    frame: &mut Frame,
+    area: Rect,
+    row: PipelineRow,
+    selected: bool,
+    arena: &bumpalo::Bump,
+) {
+    let width = usize::from(area.width);
+    let (label, label_width) = if width >= 60 {
+        (row.name, 32)
+    } else {
+        (row.short, 12)
+    };
+    let style = if selected {
+        Theme::bright().bg(Theme::BG_ROW_HI)
+    } else {
+        Theme::fg_style()
+    };
+    let prefix = if selected { "› " } else { "  " };
+    let value = pipeline_value(arena, row);
+    let mut spans = vec![
+        Span::styled(prefix, style),
+        Span::styled(text!(arena, "{label:label_width$}"), style),
+        Span::styled(text!(arena, "{value:>8}"), style),
+    ];
+    let bar_width = width.saturating_sub(label_width + 13).min(34);
+    // Missing rates have no bar. A measured zero still has an empty track.
+    if let Some(value) = row.live.filter(|v| *v <= 100.0) {
+        if bar_width > 0 {
+            let filled = (value / 100.0 * bar_width as f64).round() as usize;
+            spans.push(Span::raw("   "));
+            spans.push(Span::styled(bar_text("█", filled), Theme::fg_style()));
+            spans.push(Span::styled(
+                bar_text("·", bar_width - filled),
+                Theme::dim(),
+            ));
+        }
+    }
+    text_line(frame, area, Line::from(spans));
+}
+
+fn render_pipeline(frame: &mut Frame, mut area: Rect, app: &App, rows: &[PipelineRow]) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    text_line(
+        frame,
+        take(&mut area, 1),
+        Line::styled(
+            " uPipe │ Zen 2 event proxies │ Esc Overview",
+            Theme::bright(),
+        ),
+    );
+    let enabled = rows.iter().filter(|row| row.enabled);
+    let count = enabled.clone().count();
+    if count == 0 {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                if app.no_pmu {
+                    " Hardware PMCs disabled."
+                } else {
+                    " Press m to enable Pipeline or Backend 6Q packs."
+                },
+                Theme::dim(),
+            ),
+        );
+        return;
+    }
+    if area.height > 2 {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                " Fetch → Decode / OpCache → Dispatch → Execute → Retire",
+                Theme::dim(),
+            ),
+        );
+    }
+    if area.height > 2 {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                " Independent rates; queue bars show stall cycles, never queue occupancy.",
+                Theme::dim(),
+            ),
+        );
+    }
+    if area.height > count as u16 + 1 {
+        render_h_rule(frame, take(&mut area, 1));
+    }
+    let selected = app.pipeline_selected.min(count - 1);
+    let visible = usize::from(area.height).min(count);
+    let offset = (selected + 1).saturating_sub(visible);
+    text_arena::with_text_arena(|arena| {
+        for (index, row) in enabled.enumerate().skip(offset).take(visible) {
+            render_pipeline_row(frame, take(&mut area, 1), *row, index == selected, arena);
+        }
+    });
+    if area.height > 0 && !rows[PIPELINE_SUMMARY_LEN..].iter().any(|row| row.enabled) {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                " Enable Backend 6Q in m for the six resource stall histories.",
+                Theme::dim(),
+            ),
+        );
+    } else if area.height > 0 {
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                " ROB occupancy unavailable; no validated retire-token event.",
+                Theme::dim(),
+            ),
+        );
+    }
+}
+
 pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let pipeline = pipeline_rows(app);
+    let summary = &pipeline[..PIPELINE_SUMMARY_LEN];
+    if let Some(row) = pipeline
+        .iter()
+        .find(|row| row.enabled && Some(row.name) == app.overview_detail)
+    {
+        render_detail(frame, area, app, row.metric(app));
+        return;
+    }
+    if app.overview_pipeline {
+        render_pipeline(frame, area, app, &pipeline);
         return;
     }
 
@@ -630,7 +1034,14 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     }
     // At very small heights, make the explicitly selected list row reachable.
     if app.overview_selected.is_some() && area.height < 16 {
-        render_tables(frame, area, app, &stall_rows, &uarch_rows);
+        if summary
+            .iter()
+            .any(|row| row.enabled && Some(row.name) == app.overview_selected)
+        {
+            render_pipeline_summary(frame, area, app, summary);
+        } else {
+            render_tables(frame, area, app, &stall_rows, &uarch_rows);
+        }
         return;
     }
 
@@ -666,13 +1077,19 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         + u16::from(has_decode);
     let footer_height = u16::from(area.height >= 8) * 2;
     let table_min = if area.height >= 16 { 5u16 } else { 0u16 };
+    let summary_height = pipeline_summary_height(area, summary).min(
+        area.height
+            .saturating_sub(stack_height + table_min + footer_height),
+    );
     let desired_graph_h = ((usize::from(area.height) * 30) / 100).clamp(5, 10) as u16;
     let avail_for_graphs = area
         .height
-        .saturating_sub(stack_height + footer_height + table_min + 2);
-    let graph_height = desired_graph_h
-        .min(avail_for_graphs)
-        .max(if area.height >= 9 { 3 } else { 0 });
+        .saturating_sub(stack_height + footer_height + table_min + summary_height + 2);
+    let graph_height = if avail_for_graphs >= 3 {
+        desired_graph_h.min(avail_for_graphs)
+    } else {
+        0
+    };
 
     if graph_height > 0 {
         render_graphs(
@@ -684,6 +1101,10 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             base_rates.as_ref(),
         );
         render_h_rule(frame, take(&mut area, 1));
+    }
+
+    if summary_height > 0 {
+        render_pipeline_summary(frame, take(&mut area, summary_height), app, summary);
     }
 
     let cpi_h = stack_height.min(area.height);
@@ -2082,9 +2503,6 @@ fn render_tables_inner(
 
     let selected = app
         .overview_selected
-        .filter(|name| {
-            stall_rows.iter().any(|r| r.name == *name) || uarch_rows.iter().any(|r| r.name == *name)
-        })
         .or_else(|| stall_rows.first().map(|r| r.name))
         .or_else(|| uarch_rows.first().map(|r| r.name));
     let selected_stall = stall_rows.iter().position(|r| Some(r.name) == selected);
@@ -2639,6 +3057,136 @@ mod tests {
             app.history.overview("Op-Cache Hit %").unwrap().latest(),
             None
         );
+    }
+
+    #[test]
+    fn pipeline_summary_preserves_modeled_stalls_and_selects_independent_history() {
+        let mut app = app();
+        app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
+        app.set_cpu_family(None);
+        app.snapshot.core_metrics.cpi_stack.dram = tier(6.0, 1.5);
+        app.snapshot.core_metrics.pipeline_stalls.frontend_pct = Some(0.0);
+        app.snapshot.core_metrics.pipeline_stalls.backend_lower_pct = Some(21.0);
+        app.snapshot.core_metrics.pipeline_stalls.backend_upper_pct = Some(35.0);
+        record_history(&mut app);
+
+        let text = rows(&render_buf(&app, 140, 38)).join("\n");
+        assert!(text.contains("PIPELINE EVIDENCE"), "{text}");
+        assert!(text.contains("FE empty 0.0%"), "{text}");
+        assert!(text.contains("BE lo ≥21.0%"), "{text}");
+        assert!(text.contains("BE hi ≤35.0%"), "{text}");
+        assert!(text.contains("SPEC ops N/A"), "{text}");
+        assert!(text.contains("STALL SOURCE"), "{text}");
+
+        app.snapshot.core_metrics.pipeline_stalls.frontend_pct = None;
+        app.snapshot.core_metrics.pipeline_stalls.backend_lower_pct = Some(13.0);
+        record_history(&mut app);
+        assert_eq!(
+            app.history
+                .overview("Frontend queue empty")
+                .unwrap()
+                .to_vec(),
+            vec![Some(0.0), None]
+        );
+        assert_eq!(
+            app.history
+                .overview("Backend token stalls (lower)")
+                .unwrap()
+                .to_vec(),
+            vec![Some(21.0), Some(13.0)]
+        );
+
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        press(&mut app, KeyCode::Home);
+        for _ in 0..build_stall_rows(&app, None).len() {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.overview_selected, Some("Frontend queue empty"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.overview_detail, Some("Frontend queue empty"));
+        let detail = rows(&render_buf(&app, 100, 24)).join("\n");
+        assert!(detail.contains("Live N/A"), "{detail}");
+        assert!(detail.contains("Window avg 0.000 %"), "{detail}");
+        assert!(
+            detail.contains("Frontend queue empty history (%)"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn upipe_exposes_six_documented_resource_stalls_and_scrollable_details() {
+        let mut app = app();
+        app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
+        app.set_cpu_family(None);
+        let queues = &mut app.snapshot.core_metrics.backend_queues6;
+        queues.int_misc_pct = Some(0.0);
+        queues.alu_pct = Some(15.0);
+        queues.fp_sched_pct = Some(25.0);
+        queues.load_queue_pct = Some(35.0);
+        queues.store_queue_pct = None;
+        queues.prf_pct = Some(55.0);
+        record_history(&mut app);
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        press(&mut app, KeyCode::Char('v'));
+        assert!(app.overview_pipeline);
+        let view = rows(&render_buf(&app, 100, 30)).join("\n");
+        for label in [
+            "uPipe",
+            "Fetch → Decode / OpCache → Dispatch",
+            "Integer misc token stall",
+            "ALU token stall",
+            "FP scheduler stall",
+            "Load queue stall",
+            "Store queue stall",
+            "Physical register stall",
+            "ROB occupancy unavailable",
+        ] {
+            assert!(view.contains(label), "missing {label}: {view}");
+        }
+        let store = view
+            .lines()
+            .find(|line| line.contains("Store queue stall"))
+            .unwrap();
+        assert!(store.contains("N/A") && !store.contains('█'), "{store}");
+        let int = view
+            .lines()
+            .find(|line| line.contains("Integer misc token stall"))
+            .unwrap();
+        assert!(int.contains("0.0%") && int.contains('·'), "{int}");
+
+        press(&mut app, KeyCode::End);
+        let small_view = rows(&render_buf(&app, 48, 12)).join("\n");
+        assert!(small_view.contains("PRF"), "{small_view}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.overview_detail, Some("Physical register stall"));
+        let detail = rows(&render_buf(&app, 100, 24)).join("\n");
+        assert!(detail.contains("Live 55.000 %"), "{detail}");
+        assert!(
+            detail.contains("Physical register stall history (%)"),
+            "{detail}"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overview_pipeline && app.overview_detail.is_none());
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.overview_pipeline);
+    }
+
+    #[test]
+    fn upipe_disabled_packs_show_hint_instead_of_missing_rows() {
+        let mut app = app();
+        app.enabled_packs = vec![MetricPack::DcDemand];
+        app.set_cpu_family(None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let view = rows(&render_buf(&app, 100, 24)).join("\n");
+        assert!(
+            view.contains("Press m to enable Pipeline or Backend 6Q"),
+            "{view}"
+        );
+        assert!(!view.contains("ALU token stall"), "{view}");
     }
 
     #[test]

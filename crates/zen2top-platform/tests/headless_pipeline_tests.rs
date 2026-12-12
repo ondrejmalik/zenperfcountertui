@@ -88,6 +88,9 @@ fn no_pmu_capture_emits_full_schema_v1_report_with_allocator_and_evidence_gate()
     for metric in ["l3_hit_pct", "l3_lat_cyc", "l3_lat_ns"] {
         assert!(json["summary"].get(metric).unwrap().is_null());
     }
+    assert!(json["summary"]["pipeline_stalls"]["frontend_pct"].is_null());
+    assert!(json["summary"]["pipeline_stalls"]["backend_lower_pct"].is_null());
+    assert!(json["summary"]["backend_queues6"]["load_queue_pct"].is_null());
     assert_eq!(report.meta.mux_groups, 3);
     assert!(!report.meta.evidence_gate_passed);
     assert_eq!(report.advisor.verdict_id, "insufficient_data");
@@ -205,6 +208,38 @@ ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=
 }
 
 const FIXED: &str = "cpu,inst,aperf,mperf\n0,4000000000,2000000000,1900000000\n";
+
+#[test]
+fn pipeline_report_keeps_independent_cycle_and_operation_proxies() {
+    // Two accepted intervals: FE and BE overlap and SPEC has a different
+    // denominator. The cumulative report must not normalize them to 100%.
+    let csv = "cpu,inst,aperf,mperf,fe_queue_empty,be_stall_ae,be_stall_af,dec_uops,oc_uops,ret_uops\n0,1000000000,1000000000,900000000,600000000,700000000,400000000,400000000,600000000,800000000\n";
+    let mut coord = PmuCoordinator::new(QueuePmuBackend {
+        running: false,
+        samples: (1..=2)
+            .map(|i| sample(i * 1000, 1, Some(csv), None))
+            .collect(),
+    });
+    let req = CaptureRequest {
+        preset: "pipeline".into(),
+        duration_sec: 2,
+        topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
+        ..CaptureRequest::default()
+    };
+    let (code, report) = run_headless_capture(&req, Some(&mut coord), None, None).unwrap();
+    assert_eq!(code, HeadlessExitCode::Ok);
+    let stalls = report.summary.pipeline_stalls;
+    assert_eq!(stalls.frontend_pct, Some(60.0));
+    assert_eq!(stalls.backend_lower_pct, Some(70.0));
+    assert_eq!(stalls.backend_upper_pct, Some(100.0));
+    assert_eq!(stalls.speculation_ops_pct, Some(20.0));
+    assert_eq!(report.summary.backend_queues6.load_queue_pct, None);
+    assert_eq!(
+        report.summary.raw_cumulative_counters.be_stall_ae,
+        1_400_000_000
+    );
+    assert!(report.summary.raw_cumulative_counters.has("be_stall_ae"));
+}
 const ALL_LEGACY: &str =
     "cpu,inst,aperf,mperf,dec_uops,oc_uops\n0,4000000000,2000000000,1900000000,5000000000,0\n";
 

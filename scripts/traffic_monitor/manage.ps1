@@ -22,7 +22,7 @@ $repoRoot = Split-Path (Split-Path $PSScriptRoot)
 $sourceCpp = Join-Path $PSScriptRoot 'zen2top_tm_plugin.cpp'
 $buildDir = Join-Path $repoRoot 'target\traffic-monitor'
 $dllName = 'zen2topTrafficMonitor.dll'
-$defaultPluginItems = @('zen2top_stalls', 'zen2top_ipc', 'zen2top_l3_hit')
+$defaultPluginItems = @('zen2top_stalls', 'zen2top_pipeline_stalls', 'zen2top_ipc', 'zen2top_l3_hit')
 
 function Test-Elevated {
     $principal = [Security.Principal.WindowsPrincipal]::new(

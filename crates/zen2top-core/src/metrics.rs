@@ -210,8 +210,9 @@ impl From<&CpiStack> for TierCpiSummary {
     }
 }
 
-/// Builds the Exclusive CPI Stack. `L2D_excl = max(0, L1D - L2D)` and `L2I_excl = max(0, L1I - L2I)`
-/// are clamped so multiplexed counter skew never yields negative MPKI/CPI. The DRAM tier uses
+/// Builds the Exclusive CPI Stack, preferring observed L2-hit events and falling
+/// back to the legacy clamped L1-minus-L2 estimate when those events are absent.
+/// The DRAM tier uses
 /// `live_dram_lat_cyc` when it is finite and positive, else `lat.dram_fallback`.
 pub fn compute_cpi_stack(
     c: &CoreCounters,
@@ -261,13 +262,17 @@ fn compute_selected_cpi_stack(
         c.branch_miss,
         lat.branch_mispredict,
     );
-    let l2_ic = exclusive_tier(
-        L1L2Ic,
-        CounterId::L1IcMiss,
-        c.l1_ic_miss,
-        CounterId::L2IcMiss,
-        c.l2_ic_miss,
-    );
+    let l2_ic = if active(DirectL2Hits) && c.has_counter(CounterId::L2IcHit) {
+        single_tier(DirectL2Hits, CounterId::L2IcHit, c.l2_ic_hit, lat.l2_hit)
+    } else {
+        exclusive_tier(
+            L1L2Ic,
+            CounterId::L1IcMiss,
+            c.l1_ic_miss,
+            CounterId::L2IcMiss,
+            c.l2_ic_miss,
+        )
+    };
     let l2_ic_l3 = single_tier(L1L2Ic, CounterId::L2IcMiss, c.l2_ic_miss, lat.l3_hit);
     let l2_itlb = single_tier(
         ItlbFull,
@@ -275,13 +280,17 @@ fn compute_selected_cpi_stack(
         c.l2_itlb_miss,
         lat.l2_itlb_walk,
     );
-    let l2_dc = exclusive_tier(
-        L1L2Dc,
-        CounterId::L1DcMiss,
-        c.l1_dc_miss,
-        CounterId::L2DcMiss,
-        c.l2_dc_miss,
-    );
+    let l2_dc = if active(DirectL2Hits) && c.has_counter(CounterId::L2DcHit) {
+        single_tier(DirectL2Hits, CounterId::L2DcHit, c.l2_dc_hit, lat.l2_hit)
+    } else {
+        exclusive_tier(
+            L1L2Dc,
+            CounterId::L1DcMiss,
+            c.l1_dc_miss,
+            CounterId::L2DcMiss,
+            c.l2_dc_miss,
+        )
+    };
     let l3_hit = single_tier(DcDemand, CounterId::DcDemL3, c.dc_dem_l3, lat.l3_hit);
     let dram = single_tier(
         DcDemand,
@@ -619,12 +628,100 @@ impl StallStackTracker {
     }
 }
 
+/// Independent Zen 2 pipeline cycle and operation proxies. These are not
+/// exclusive categories or a normalized top-down slot partition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PipelineStalls {
+    /// Cycles with an empty micro-op queue (A9), relative to measured cycles.
+    pub frontend_pct: Option<f64>,
+    /// Maximum of the observed AE/FF and AF/08 subsets, if scope is comparable.
+    pub backend_lower_pct: Option<f64>,
+    /// Sum capped at 100%; the overlap is unknown. This bounds only the
+    /// union of observed event families, not all backend stall cycles.
+    pub backend_upper_pct: Option<f64>,
+    pub backend_ae_pct: Option<f64>,
+    pub backend_af_pct: Option<f64>,
+    /// Dispatched minus retired ops, divided by dispatched ops. This is
+    /// an operation-count proxy; it is not mispredicted cycles or slot loss.
+    pub speculation_ops_pct: Option<f64>,
+}
+
+/// Independent fractions of cycles in which a dispatch group stalls on a
+/// selected resource. These are not queue occupancy or exclusive shares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BackendQueues6 {
+    /// Unavailable until a retire-token event is validated on this silicon.
+    pub retire_pct: Option<f64>,
+    /// Integer scheduler miscellaneous resource stalls, not occupancy.
+    pub int_misc_pct: Option<f64>,
+    /// Total ALU tokens unavailable, not scheduler occupancy.
+    pub alu_pct: Option<f64>,
+    pub load_queue_pct: Option<f64>,
+    pub store_queue_pct: Option<f64>,
+    pub fp_sched_pct: Option<f64>,
+    /// Integer or FP physical register file unavailable.
+    pub prf_pct: Option<f64>,
+}
+
+fn stall_cycle_pct(c: &CoreCounters, id: CounterId, count: f64) -> Option<f64> {
+    observed_count(c, id, count)
+        .zip(effective_cycles(c))
+        // A contradictory count can indicate differing scope or multiplex
+        // scaling. Do not silently clamp it to an apparent 100% stall.
+        .filter(|(count, cycles)| count <= cycles)
+        .and_then(|(count, cycles)| checked_ratio(count * 100.0, cycles))
+}
+
+/// Compute pipeline proxies for a single consistently scoped measurement.
+/// The plan couples AE/AF and, when selected, AA decoder/op-cache with C1.
+/// APERF or the existing cycles fallback is the measured denominator;
+/// hardware/thread scope and multiplex scaling can still affect estimates.
+pub fn compute_pipeline_stalls(c: &CoreCounters) -> PipelineStalls {
+    let frontend_pct = stall_cycle_pct(c, CounterId::FeQueueEmpty, c.fe_queue_empty);
+    let backend_ae_pct = stall_cycle_pct(c, CounterId::BeStallAe, c.be_stall_ae);
+    let backend_af_pct = stall_cycle_pct(c, CounterId::BeStallAf, c.be_stall_af);
+    let bounds = backend_ae_pct.zip(backend_af_pct);
+    let speculation_ops_pct = observed_count(c, CounterId::DecUops, c.dec_uops)
+        .zip(observed_count(c, CounterId::OcUops, c.oc_uops))
+        .zip(observed_count(c, CounterId::RetUops, c.ret_uops))
+        .and_then(|((decoder, opcache), retired)| {
+            let dispatched = decoder + opcache;
+            // Counts can differ because operations cross the sample boundary
+            // or C1 includes assists. A negative excess is not a measured zero.
+            checked_ratio((dispatched - retired) * 100.0, dispatched)
+        });
+    PipelineStalls {
+        frontend_pct,
+        backend_lower_pct: bounds.map(|(ae, af)| ae.max(af)),
+        backend_upper_pct: bounds.map(|(ae, af)| (ae + af).min(100.0)),
+        backend_ae_pct,
+        backend_af_pct,
+        speculation_ops_pct,
+    }
+}
+
+pub fn compute_backend_queues6(c: &CoreCounters) -> BackendQueues6 {
+    BackendQueues6 {
+        retire_pct: None,
+        int_misc_pct: stall_cycle_pct(c, CounterId::BeIntMisc, c.be_int_misc),
+        alu_pct: stall_cycle_pct(c, CounterId::BeAlu, c.be_alu),
+        load_queue_pct: stall_cycle_pct(c, CounterId::BeLoadQueue, c.be_load_queue),
+        store_queue_pct: stall_cycle_pct(c, CounterId::BeStoreQueue, c.be_store_queue),
+        fp_sched_pct: stall_cycle_pct(c, CounterId::BeFpSched, c.be_fp_sched),
+        prf_pct: stall_cycle_pct(c, CounterId::BePrf, c.be_prf),
+    }
+}
+
 /// All per-sample core metrics for one aggregate window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct CoreMetrics {
     pub throughput: Throughput,
     pub retiring: Retiring,
     pub cpi_stack: CpiStack,
+    #[serde(default)]
+    pub pipeline_stalls: PipelineStalls,
+    #[serde(default)]
+    pub backend_queues6: BackendQueues6,
 }
 
 /// Computes throughput, Retiring % and the CPI stack from counters, config and active packs.
@@ -659,6 +756,20 @@ pub fn compute_core_metrics(
             throughput.actual_cpi_valid.then_some(throughput.actual_cpi),
             active,
         ),
+        pipeline_stalls: if active(MetricPack::PipelineStalls) {
+            let mut stalls = compute_pipeline_stalls(c);
+            if !active(MetricPack::OpCacheDecode) || !active(MetricPack::ExactRetiring) {
+                stalls.speculation_ops_pct = None;
+            }
+            stalls
+        } else {
+            PipelineStalls::default()
+        },
+        backend_queues6: if active(MetricPack::BackendQueues6) {
+            compute_backend_queues6(c)
+        } else {
+            BackendQueues6::default()
+        },
     }
 }
 

@@ -15,9 +15,9 @@ fn empty_pack_selection_returns_error() {
 }
 
 #[test]
-fn exhaustive_all_4095_subsets_satisfy_bin_packing_invariants() {
+fn exhaustive_all_subsets_satisfy_bin_packing_invariants() {
     let total_masks = (1u16 << MetricPack::ALL.len()) - 1;
-    assert_eq!(total_masks, 4095);
+    assert_eq!(total_masks, 32767);
     for mask in 1u16..=total_masks {
         let mut selected = Vec::new();
         for (idx, pack) in MetricPack::ALL.iter().copied().enumerate() {
@@ -52,7 +52,10 @@ fn exhaustive_all_4095_subsets_satisfy_bin_packing_invariants() {
             let sum_pack_slots: u8 = bin.packs.iter().map(|p| p.slots()).sum();
             assert_eq!(bin.used, sum_pack_slots);
             assert_eq!(bin.events.len(), bin.used as usize);
-            if bin_idx + 1 < plan.bins.len() {
+            if bin_idx + 1 < plan.bins.len()
+                && !selected.contains(&MetricPack::PipelineStalls)
+                && !selected.contains(&MetricPack::DirectL2Hits)
+            {
                 assert_eq!(
                     bin.used, CORE_PMC_SLOTS_PER_GROUP,
                     "non-final bin must fill the hardware group"
@@ -88,10 +91,13 @@ fn exhaustive_all_4095_subsets_satisfy_bin_packing_invariants() {
         let retiring_selected = selected.contains(&MetricPack::ExactRetiring);
         if plan.bins.len() > 1 && !retiring_selected {
             for bin in &plan.bins[..plan.bins.len() - 1] {
-                assert_ne!(
-                    bin.used, 5,
-                    "non-final 5-slot bin was not auto-padded for mask {mask:#06x}"
-                );
+                if !plan.auto_padded_retiring
+                    && (!selected.contains(&MetricPack::PipelineStalls)
+                        || !selected.contains(&MetricPack::OpCacheDecode)
+                        || bin.packs.contains(&MetricPack::OpCacheDecode))
+                {
+                    assert_ne!(bin.used, 5, "eligible non-final 5-slot bin was not padded");
+                }
             }
         } else {
             assert!(!plan.auto_padded_retiring);
@@ -113,6 +119,31 @@ fn exhaustive_all_4095_subsets_satisfy_bin_packing_invariants() {
             })
             .collect();
         assert_eq!(plan.effective_packs, expected_effective);
+        let group = |pack| {
+            plan.bins
+                .iter()
+                .find(|bin| bin.packs.contains(&pack))
+                .map(|bin| bin.group)
+        };
+        if plan.has(MetricPack::PipelineStalls) && plan.has(MetricPack::OpCacheDecode) {
+            assert_eq!(
+                group(MetricPack::PipelineStalls),
+                group(MetricPack::OpCacheDecode)
+            );
+            if plan.has(MetricPack::ExactRetiring) {
+                assert_eq!(
+                    group(MetricPack::PipelineStalls),
+                    group(MetricPack::ExactRetiring)
+                );
+            }
+        }
+        if plan.has(MetricPack::DirectL2Hits) {
+            for pack in [MetricPack::DcDemand, MetricPack::L1L2Ic] {
+                if plan.has(pack) {
+                    assert_eq!(group(MetricPack::DirectL2Hits), group(pack));
+                }
+            }
+        }
         assert_eq!(seen_packs, expected_effective.into_iter().collect());
         let expected_events: Vec<_> = plan
             .bins
@@ -130,9 +161,11 @@ fn exhaustive_all_4095_subsets_satisfy_bin_packing_invariants() {
 #[test]
 fn canonical_presets_and_legacy_aliases_resolve_accurately() {
     let cases = [
-        ("rtss", PresetId::Rtss, 17u8, 3u8, false),
-        ("kitchen-sink", PresetId::KitchenSink, 25u8, 5u8, false),
-        ("all", PresetId::KitchenSink, 25u8, 5u8, false),
+        ("rtss", PresetId::Rtss, 26u8, 5u8, false),
+        ("kitchen-sink", PresetId::KitchenSink, 36u8, 6u8, false),
+        ("all", PresetId::KitchenSink, 36u8, 6u8, false),
+        ("pipeline", PresetId::Pipeline, 6u8, 1u8, false),
+        ("backend-6q", PresetId::Backend6q, 6u8, 1u8, false),
         ("balanced", PresetId::Balanced, 14u8, 3u8, true),
         ("daily", PresetId::Balanced, 14u8, 3u8, true),
         ("tlb-only", PresetId::TlbOnly, 6u8, 1u8, false),
@@ -173,7 +206,7 @@ fn canonical_presets_and_legacy_aliases_resolve_accurately() {
 #[test]
 fn pack_hex_codes_and_base_events_match_zen2_spec() {
     let total_slots: u8 = MetricPack::ALL.iter().map(|p| p.slots()).sum();
-    assert_eq!(total_slots, 25);
+    assert_eq!(total_slots, 36);
 
     assert_eq!(
         FREE_BASE_FIXED_MSRS,
@@ -395,11 +428,11 @@ fn zen2_family_skips_0x430443_making_cross_ccx_locks_one_slot() {
     // and RTSS fits the full stall stack + decode + retiring into 17/18 slots (3-Mux).
     let ks_zen2 =
         pack_core_pmcs_for_family(PresetId::KitchenSink.packs(), Some(AMD_FAMILY_ZEN2)).unwrap();
-    assert_eq!((ks_zen2.core_slots, ks_zen2.mux_groups), (24, 4));
+    assert_eq!((ks_zen2.core_slots, ks_zen2.mux_groups), (35, 6));
     assert!(ks_zen2.core_events.iter().any(|e| e.contains("0x430729")));
     let rtss_zen2 =
         pack_core_pmcs_for_family(PresetId::Rtss.packs(), Some(AMD_FAMILY_ZEN2)).unwrap();
-    assert_eq!((rtss_zen2.core_slots, rtss_zen2.mux_groups), (17, 3));
+    assert_eq!((rtss_zen2.core_slots, rtss_zen2.mux_groups), (26, 5));
 
     // Saving 1 slot keeps a 4-pack custom selection in a single 6-slot mux group (100% duty).
     let custom = [

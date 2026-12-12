@@ -40,6 +40,9 @@ pub struct CaptureSummary {
     pub l3_lat_cyc: Option<f64>,
     pub l3_lat_ns: Option<f64>,
     pub cpi_stack: CpiStack,
+    /// Observed pipeline proxies, not an exclusive top-down slot decomposition.
+    pub pipeline_stalls: PipelineStalls,
+    pub backend_queues6: BackendQueues6,
     pub ccx_summary: Vec<CcxSummary>,
     pub smt_pairs: Vec<SmtPair>,
     pub raw_cumulative_counters: RawCumulativeCounters,
@@ -646,6 +649,47 @@ pub fn map_pmu_diagnostics(
     if d.no_pmu {
         return;
     }
+    d.pipeline_stalls = r.pipeline_stalls;
+    d.backend_queues6 = r.backend_queues6;
+    for (name, value) in [
+        ("pipeline.frontend_pct", r.pipeline_stalls.frontend_pct),
+        (
+            "pipeline.backend_lower_pct",
+            r.pipeline_stalls.backend_lower_pct,
+        ),
+        (
+            "pipeline.backend_upper_pct",
+            r.pipeline_stalls.backend_upper_pct,
+        ),
+        ("pipeline.backend_ae_pct", r.pipeline_stalls.backend_ae_pct),
+        ("pipeline.backend_af_pct", r.pipeline_stalls.backend_af_pct),
+        (
+            "pipeline.speculation_ops_pct",
+            r.pipeline_stalls.speculation_ops_pct,
+        ),
+        (
+            "backend_queues6.int_misc_pct",
+            r.backend_queues6.int_misc_pct,
+        ),
+        ("backend_queues6.alu_pct", r.backend_queues6.alu_pct),
+        (
+            "backend_queues6.load_queue_pct",
+            r.backend_queues6.load_queue_pct,
+        ),
+        (
+            "backend_queues6.store_queue_pct",
+            r.backend_queues6.store_queue_pct,
+        ),
+        (
+            "backend_queues6.fp_sched_pct",
+            r.backend_queues6.fp_sched_pct,
+        ),
+        ("backend_queues6.prf_pct", r.backend_queues6.prf_pct),
+    ] {
+        if value.is_some() {
+            d.available_metrics.push(name.into());
+        }
+    }
     for (name, value, destination) in [
         ("dram_mpki", r.dram_mpki, &mut d.dram_mpki),
         ("dem_dram_mpki", r.dem_dram_mpki, &mut d.dem_dram_mpki),
@@ -1130,6 +1174,18 @@ fn collect_pmu<B: PmuBackend>(
         mperf: counter_total(&present, "mperf", totals.mperf)?,
         cycles: counter_total(&present, "cycles", totals.cycles)?,
         ret_uops: counter_total(&present, "ret_uops", totals.ret_uops)?,
+        fe_queue_empty: counter_total(&present, "fe_queue_empty", totals.fe_queue_empty)?,
+        be_stall_ae: counter_total(&present, "be_stall_ae", totals.be_stall_ae)?,
+        be_stall_af: counter_total(&present, "be_stall_af", totals.be_stall_af)?,
+        be_retire: counter_total(&present, "be_retire", totals.be_retire)?,
+        be_alu: counter_total(&present, "be_alu", totals.be_alu)?,
+        be_int_misc: counter_total(&present, "be_int_misc", totals.be_int_misc)?,
+        be_load_queue: counter_total(&present, "be_load_queue", totals.be_load_queue)?,
+        be_store_queue: counter_total(&present, "be_store_queue", totals.be_store_queue)?,
+        be_fp_sched: counter_total(&present, "be_fp_sched", totals.be_fp_sched)?,
+        be_prf: counter_total(&present, "be_prf", totals.be_prf)?,
+        l2_dc_hit: counter_total(&present, "l2_dc_hit", totals.l2_dc_hit)?,
+        l2_ic_hit: counter_total(&present, "l2_ic_hit", totals.l2_ic_hit)?,
         dc_dem_l3: counter_total(&present, "dc_dem_l3", totals.dc_dem_l3)?,
         dc_dem_dram: counter_total(&present, "dc_dem_dram", totals.dc_dem_dram)?,
         dc_hwpf_l3: counter_total(&present, "dc_hwpf_l3", totals.dc_hwpf_l3)?,
@@ -1175,6 +1231,58 @@ fn collect_pmu<B: PmuBackend>(
         ("inst_per_sec", metrics.throughput.inst_per_sec_valid),
         ("cyc_per_sec", metrics.throughput.cyc_per_sec_valid),
         ("retiring_pct", metrics.retiring.valid),
+        (
+            "pipeline.frontend_pct",
+            metrics.pipeline_stalls.frontend_pct.is_some(),
+        ),
+        (
+            "pipeline.backend_lower_pct",
+            metrics.pipeline_stalls.backend_lower_pct.is_some(),
+        ),
+        (
+            "pipeline.backend_upper_pct",
+            metrics.pipeline_stalls.backend_upper_pct.is_some(),
+        ),
+        (
+            "pipeline.backend_ae_pct",
+            metrics.pipeline_stalls.backend_ae_pct.is_some(),
+        ),
+        (
+            "pipeline.backend_af_pct",
+            metrics.pipeline_stalls.backend_af_pct.is_some(),
+        ),
+        (
+            "pipeline.speculation_ops_pct",
+            metrics.pipeline_stalls.speculation_ops_pct.is_some(),
+        ),
+        (
+            "backend_queues6.retire_pct",
+            metrics.backend_queues6.retire_pct.is_some(),
+        ),
+        (
+            "backend_queues6.alu_pct",
+            metrics.backend_queues6.alu_pct.is_some(),
+        ),
+        (
+            "backend_queues6.int_misc_pct",
+            metrics.backend_queues6.int_misc_pct.is_some(),
+        ),
+        (
+            "backend_queues6.load_queue_pct",
+            metrics.backend_queues6.load_queue_pct.is_some(),
+        ),
+        (
+            "backend_queues6.store_queue_pct",
+            metrics.backend_queues6.store_queue_pct.is_some(),
+        ),
+        (
+            "backend_queues6.fp_sched_pct",
+            metrics.backend_queues6.fp_sched_pct.is_some(),
+        ),
+        (
+            "backend_queues6.prf_pct",
+            metrics.backend_queues6.prf_pct.is_some(),
+        ),
         ("eff_ghz", core.total.valid.eff_ghz),
         ("avg_c0_pct", core.total.valid.c0_pct),
         ("l3_hit_pct", l3.hit_valid),
@@ -1216,6 +1324,8 @@ fn collect_pmu<B: PmuBackend>(
         l3_lat_cyc: l3.lat_cyc_valid.then_some(l3.lat_cyc),
         l3_lat_ns: l3.lat_ns_valid.then_some(l3.lat_ns),
         cpi_stack: metrics.cpi_stack,
+        pipeline_stalls: metrics.pipeline_stalls,
+        backend_queues6: metrics.backend_queues6,
         ccx_summary: summarize_ccx(&core, &parsed_l3),
         smt_pairs: aggregate_smt_pairs(&core.per_cpu, &req.smt_pairs),
         raw_cumulative_counters: raw,

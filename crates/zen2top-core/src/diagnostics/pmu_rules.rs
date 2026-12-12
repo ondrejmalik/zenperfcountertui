@@ -281,6 +281,47 @@ struct RuleContext<'a> {
 
 type Obs<'a> = &'a [(&'static str, String)];
 
+/// Queue-empty cycles are evidence of an empty frontend queue, not of which
+/// instruction-side event caused it. Preserve legacy behavior without A9.
+fn qualify_frontend_pressure(
+    input: &DiagnosticInput,
+    finding: &mut Finding,
+    pressure_title: &str,
+    supported_title: &str,
+) {
+    if !input.has_pack(crate::packs::MetricPack::PipelineStalls) {
+        return;
+    }
+    let cpi = input.frontend_queue_empty_cpi();
+    let evidence = if let Some(cpi) = cpi {
+        let pct = input.pipeline_stalls.frontend_pct.expect("validated A9");
+        finding
+            .observed_metrics
+            .push(("A9 queue empty".into(), format!("{pct:.1}%")));
+        format!("A9 queue empty {pct:.1}% ({cpi:.3} cycles/inst)")
+    } else {
+        "A9 queue-empty evidence unavailable".into()
+    };
+    if input.frontend_bound_supported() {
+        finding.title = supported_title.into();
+        finding.cascade = format!(
+            "{evidence}; queue-empty cycles coexist with the observed pressure, but A9 does not identify its cause."
+        );
+    } else {
+        finding.title = pressure_title.into();
+        finding.severity = Info;
+        finding.confidence = Med;
+        finding.impact = 0.0;
+        finding.est_gain = EstGain::Qualitative {
+            label: "Pressure investigation".into(),
+            detail: "No demonstrated frontend throughput loss attributable to this source.".into(),
+        };
+        finding.cascade = format!(
+            "{evidence}; insufficient evidence for the existing 0.20 CPI frontend verdict floor. Fetch/decode pressure need not limit execution."
+        );
+    }
+}
+
 impl RuleContext<'_> {
     fn emit(
         &mut self,
@@ -501,6 +542,12 @@ fn eval_tlb(cx: &mut RuleContext<'_>) {
         );
         f.why = format!(
             "{n} candidate 4 KiB DLLs coexist with elevated iTLB misses; causality is unverified."
+        );
+        qualify_frontend_pressure(
+            i,
+            f,
+            "Instruction TLB pressure alongside candidate 4 KiB PE modules",
+            "Instruction TLB pressure alongside frontend queue starvation",
         );
     }
     let hp = i.mimalloc_huge_free_pct.filter(|p| super::valid_pct(*p));
@@ -763,7 +810,7 @@ fn eval_mem_clk(cx: &mut RuleContext<'_>) {
             (false, true) => ("tier_cpi.l2_ic_l3", t.l2_ic_l3),
             (false, false) => ("tier_cpi.l2_ic", t.l2_ic),
         };
-        cx.emit(
+        let f = cx.emit(
             &ICACHE,
             if l2 >= 3.5 { Hi } else { Md },
             cx.tier_impact(ic_metric, ic_cpi, 0.12),
@@ -780,6 +827,15 @@ fn eval_mem_clk(cx: &mut RuleContext<'_>) {
                 ("L1IC", format!("{l1:.1}")),
                 ("ICCPI", cx.metric_text(ic_metric, ic_cpi)),
             ],
+        );
+        if i.has_pack(crate::packs::MetricPack::PipelineStalls) {
+            f.why = "Elevated instruction-cache request misses indicate fetch pressure; PMCx064 includes prefetch and speculative fetches, so modeled CPI cannot establish a blocking stall or code footprint attribution.".into();
+        }
+        qualify_frontend_pressure(
+            i,
+            f,
+            "Instruction cache capacity pressure",
+            "Instruction cache pressure alongside frontend queue starvation",
         );
     }
     let base = i.config.base_mhz / 1000.0;
@@ -971,7 +1027,7 @@ fn eval_uarch(cx: &mut RuleContext<'_>) {
                 (OC_THRASH, if leg >= 45.0 { Hi } else { Md }, 0.14)
             };
             let (gl, gd) = G[usize::from(!msk)];
-            cx.emit(
+            let f = cx.emit(
                 &r,
                 s,
                 m,
@@ -985,6 +1041,12 @@ fn eval_uarch(cx: &mut RuleContext<'_>) {
                     ("OC%", format!("{oc:.1}")),
                     ("L3", cx.metric_text("l3_miss_mpki", i.l3_miss_mpki)),
                 ],
+            );
+            qualify_frontend_pressure(
+                i,
+                f,
+                "High legacy decode share (possible OpCache pressure)",
+                "High legacy decode share alongside frontend queue starvation",
             );
         }
     }

@@ -508,7 +508,7 @@ fn pack_picker_lines(app: &App, height: u16) -> Vec<Line<'static>> {
     };
     let mut rows = vec![
         Line::from(Span::styled(
-            " ↑↓ Select │ Space/Enter Toggle │ 1-6 Presets │ n No-PMU │ Esc Close",
+            " ↑↓ Select │ Space/Enter Toggle │ 1-8 Presets │ n No-PMU │ Esc Close",
             Theme::dim(),
         )),
         summary_line,
@@ -1201,15 +1201,15 @@ mod pack_picker_tests {
             vec![WorkerCommand::ApplyPacks {
                 packs: PresetId::KitchenSink.packs().to_vec(),
                 no_pmu: false,
-                interval_ms: recommended_sampling_interval_ms(4),
+                interval_ms: recommended_sampling_interval_ms(6),
             }]
         );
         let plan = app.pack_plan.as_ref().unwrap();
-        assert_eq!(plan.core_slots, 24);
-        assert_eq!(plan.mux_groups, 4);
+        assert_eq!(plan.core_slots, 35);
+        assert_eq!(plan.mux_groups, 6);
         assert!(plan.bins.iter().all(|bin| bin.used <= 6));
-        assert!(screen(&app).contains("6/6 6/6 6/6 6/6"));
-        // Selecting RTSS Overlay fits the full stall stack + decode + retiring into 3-Mux (17/18).
+        assert!(screen(&app).contains("35 Core PMC slots"));
+        // RTSS keeps its existing stall stack and includes the new pipeline metrics.
         app.selected_row = MetricPack::ALL.len();
         assert!(screen(&app).contains("RTSS Overlay"));
         assert_eq!(
@@ -1217,14 +1217,30 @@ mod pack_picker_tests {
             vec![WorkerCommand::ApplyPacks {
                 packs: PresetId::Rtss.packs().to_vec(),
                 no_pmu: false,
-                interval_ms: recommended_sampling_interval_ms(3),
+                interval_ms: recommended_sampling_interval_ms(5),
             }]
         );
         let plan_rtss = app.pack_plan.as_ref().unwrap();
-        assert_eq!(plan_rtss.core_slots, 17);
-        assert_eq!(plan_rtss.mux_groups, 3);
+        assert_eq!(plan_rtss.core_slots, 26);
+        assert_eq!(plan_rtss.mux_groups, 5);
         key(&mut app, KeyCode::End);
-        assert!(screen(&app).contains("Micro-Arch"));
+        assert!(screen(&app).contains("Backend 6Q"));
+        assert_eq!(
+            key(&mut app, KeyCode::Char('7')),
+            vec![WorkerCommand::ApplyPacks {
+                packs: PresetId::Pipeline.packs().to_vec(),
+                no_pmu: false,
+                interval_ms: recommended_sampling_interval_ms(1),
+            }]
+        );
+        assert_eq!(
+            key(&mut app, KeyCode::Char('8')),
+            vec![WorkerCommand::ApplyPacks {
+                packs: PresetId::Backend6q.packs().to_vec(),
+                no_pmu: false,
+                interval_ms: recommended_sampling_interval_ms(1),
+            }]
+        );
         key(&mut app, KeyCode::Home);
         assert!(screen(&app).contains("D-Cache L3/DRAM Demand"));
     }
@@ -1246,13 +1262,13 @@ mod pack_picker_tests {
             vec![WorkerCommand::ApplyPacks {
                 packs: PresetId::KitchenSink.packs().to_vec(),
                 no_pmu: true,
-                interval_ms: recommended_sampling_interval_ms(4),
+                interval_ms: recommended_sampling_interval_ms(6),
             }]
         );
         assert!(app.no_pmu && app.pack_plan.is_none());
         assert!(screen(&app).contains("No-PMU (saved)"));
         key(&mut app, KeyCode::Char('n'));
-        assert_eq!(app.pack_plan.as_ref().unwrap().mux_groups, 4);
+        assert_eq!(app.pack_plan.as_ref().unwrap().mux_groups, 6);
     }
 
     #[test]
@@ -1670,7 +1686,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " c  Toggle CCX/SMT strip (click CCX/P#/C##; [/] Core; {/} or ←/→ CPU; C CCX; 0 All)",
             " Space  Pause/resume where not used by current tab",
             " ↑/↓  Navigate rows",
-            " Overview: ↑/↓ select metric; Enter history detail; Esc back; g cycle stall scale gear.",
+            " Overview: ↑/↓ select metric; Enter history detail; v uPipe; Esc back; g cycle stall scale gear.",
             " u  Open PMC contention warning when locked",
             " TLB: Space/Enter or U propose IFEO change; Y confirms; r refresh.",
             " Threads: Enter/l lock PMU filter to thread's CPU; a affinity; R revert.",
@@ -1684,12 +1700,16 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             rows.push(Line::from(format!(" {event}")));
         }
         for pack in MetricPack::ALL {
-            rows.push(Line::from(format!(
-                " {:<13} {} slot(s)  {}",
-                pack.short_name(),
-                pack.slots(),
-                pack.hex_codes().join(", ")
-            )));
+            // Give larger packs explicit continuation rows. Scroll operates
+            // on logical lines, so a wrapped tail must also be reachable.
+            for (index, codes) in pack.hex_codes().chunks(3).enumerate() {
+                let prefix = if index == 0 {
+                    format!(" {:<13} {} slot(s)  ", pack.short_name(), pack.slots())
+                } else {
+                    " ".repeat(26)
+                };
+                rows.push(Line::from(format!("{prefix}{}", codes.join(", "))));
+            }
         }
     }
     if tab == 4 {
@@ -2132,8 +2152,14 @@ mod help_eviction_tests {
         assert!(keys.contains("Ctrl+C"));
         assert!(!keys.contains("0x43"));
         press(&mut app, KeyCode::Char('2'));
-        let hex = buffer(&app);
+        let mut hex = buffer(&app);
         assert!(hex.contains("Zen 2 PMC Hex Codes"));
+        // The expanded event list exceeds a single 24-line viewport.
+        // Check the actual rendered pages rather than the backing strings.
+        for _ in 0..help_lines(&app).len().saturating_sub(3) {
+            press(&mut app, KeyCode::Down);
+            hex.push_str(&buffer(&app));
+        }
         for pack in MetricPack::ALL {
             for code in pack.hex_codes() {
                 assert!(hex.contains(code), "Missing {code} from help");
@@ -2180,12 +2206,15 @@ mod help_eviction_tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(!text(&terminal).contains("0x4300C1"));
+        let last_pack = *MetricPack::ALL.last().unwrap();
+        let last_codes = last_pack.hex_codes();
+        let last_code = *last_codes.last().unwrap();
+        assert!(!text(&terminal).contains(last_code));
         press(&mut app, KeyCode::End);
         terminal
             .draw(|frame| render(frame, frame.area(), &app))
             .unwrap();
-        assert!(text(&terminal).contains("0x4300C1"));
+        assert!(text(&terminal).contains(last_code));
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.help_scroll, 0);
     }

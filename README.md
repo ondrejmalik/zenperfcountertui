@@ -131,12 +131,14 @@ Zen 2 has six programmable core PMC slots per hardware counter group. zen2top co
 
 | Preset | Coverage | Zen 2 Plan & Default Rate | When to use it |
 |---|---|---|---|
-| `rtss` | All stall tiers, L1D/L2D/L2I hierarchy, decode and exact retiring | 17/18 slots, 3-Mux, 144 ms (6.9 Hz) | Default for `--rtss` and `--traffic-monitor`; supplies every bundled stall-stack overlay metric in 3 mux groups. |
-| `kitchen-sink` | All 12 core packs (incl. L1D hit %, HWPF, decode, locks, STLF/splits) | 24/24 slots, 4-Mux, 128 ms (7.8 Hz) | Default for new TUI/headless configs; full 4-Mux diagnostic coverage (`all` alias). |
-| `balanced` | Demand memory, L1/L2 cache hierarchy + L1D hit %, branches, dTLB and locks | 12/12 slots, 2-Mux, 128 ms (7.8 Hz) | Routine monitoring with half the multiplexing overhead. |
+| `rtss` | Pipeline proxies, miss pressure, cache hierarchy, HWPF, decode and retirement | See `--print-presets` | Default for `--rtss` and `--traffic-monitor`; omits the optional six-resource pack. |
+| `kitchen-sink` | All core packs, including pipeline and six backend resource proxies | See `--print-presets` | Default for new TUI/headless configs; full diagnostic coverage (`all` alias). |
+| `balanced` | Demand memory, L1/L2 cache hierarchy + L1D hit %, branches, dTLB and locks | See `--print-presets` | Routine monitoring without pipeline or queue counters. |
 | `tlb-only` | iTLB, dTLB and exact retiring | 6/6 slots, 0-Mux, 125 ms (8.0 Hz) | Address translation and page-size experiments. |
-| `mem-ccx-lab` | Demand L3/DRAM, dTLB and serialized locks | 5/6 slots, 0-Mux, 125 ms (8.0 Hz) | Focused memory and synchronization experiments. |
+| `mem-ccx-lab` | Demand L3/DRAM, dTLB and serialized locks | See `--print-presets` | Focused memory and synchronization experiments. |
 | `micro-arch` | Op-cache/decode, store-to-load forwarding, splits and locks | 5/6 slots, 0-Mux, 125 ms (8.0 Hz) | Front-end and execution-side experiments. |
+| `pipeline` | Micro-op queue empty, two backend token stall event groups, dispatched and retired operations | 6/6 slots, 0-Mux, 125 ms | Simultaneous pipeline proxy observations. |
+| `backend-6q` | ALU tokens, INT miscellaneous, load/store queues, FP scheduler and register resources | 6/6 slots, 0-Mux, 125 ms | Focused independent resource stall observations. |
 
 List the actual counter plans and group counts for the host:
 
@@ -151,7 +153,7 @@ zen2top --packs Branches,DcDemand,ExactRetiring
 zen2top --packs OpCacheDecode,StlfSplits,CrossCcxLocks
 ```
 
-The canonical packs are `DcDemand`, `DcHwpf`, `L1L2Dc`, `L1L2Ic`, `L2Hwpf`, `Branches`, `ItlbFull`, `DtlbFull`, `CrossCcxLocks`, `OpCacheDecode`, `StlfSplits` and `ExactRetiring`. The Zen 2 counter plan omits the unsupported dedicated cross-CCX fill event; topology evidence is not a substitute for a direct measurement of that event.
+The canonical packs are `DcDemand`, `DcHwpf`, `L1L2Dc`, `L1L2Ic`, `L2Hwpf`, `Branches`, `ItlbFull`, `DtlbFull`, `CrossCcxLocks`, `OpCacheDecode`, `StlfSplits`, `ExactRetiring`, `PipelineStalls` and `BackendQueues6`. The Zen 2 counter plan omits the unsupported dedicated cross-CCX fill event; topology evidence is not a substitute for a direct measurement of that event.
 
 ### Sampling rate
 
@@ -181,6 +183,14 @@ Metric names identify their units and scope. Examples include `PMU_IPC`, `PMU_CP
 All metric names are registered even when zen2top is not running. Missing measurements use a reserved raw marker that the exported formula maps to unavailable, never zero. RTSS raw lifetime statistics (before correction) can include that marker; use corrected graph/sliding-window statistics instead. Measurements are rounded to three decimal places by the provider. `PMU_held` indicates whether the PMU values are cached while waiting for the next measurement. RTSS controls the graph history and refresh rate; polling faster than zen2top samples does not produce additional measurements. Pausing, changing the target or sampling settings, and exiting clear outdated sources. Headless RTSS streaming is distinct from standalone JSON captures.
 
 ## How the CPI stack and Advisor work
+
+The Overview separates pipeline observations from the existing additive miss-pressure stack. Press `v` on Overview for uPipe; use Up/Down and Enter for metric history, and Esc to return. The standalone `pipeline` preset collects FE, backend and dispatched/retired operation counters in one group. For resource drill-down use `backend-6q`, or collect everything with Kitchen Sink.
+
+Zen 2 does not support native top-down slot accounting. Micro-op queue-empty cycles (A9) are a frontend proxy, not a complete measure of lost frontend slots. AE/AF token stall events can overlap; when both are observed over comparable cycles, the union of observed backend events (not total backend stalls) is bounded by max(AE, AF) and min(100%, AE + AF). With multiplexing those are estimates rather than proven bounds on simultaneous cycles. SPEC is the excess dispatched-operation fraction, not stalled cycles or a direct count of mispredictions. Resource token stalls are not queue occupancy. The installed Matisse event catalog documents AF/08 but not AF/20, so ROB token stalls remain unavailable. DirectL2Hits collects demand L2 fills and instruction L2 requests separately. The retirement-width reference is a utilization proxy, not a mutually exclusive slot category. See the [Zen 2 event catalog](https://lists.openwall.net/linux-kernel/2020/03/16/1170) and [frontend event correction](https://lkml.rescloud.iu.edu/2403.3/04211.html).
+
+The Advisor uses observed A9 queue-empty cycles per instruction to qualify frontend bottleneck verdicts when the pipeline pack is selected; high modeled pressure alone does not establish starvation.
+
+Headless reports expose `summary.pipeline_stalls` and `summary.backend_queues6` with null for unavailable observations. RTSS and TrafficMonitor publish the same underlying metrics; TrafficMonitor's independent `zen2top_pipeline_stalls` item can sit beside its existing miss-pressure bar. A high modeled L3+ pressure with low queue-empty cycles is consistent with latency overlap or backpressure; it cannot prove the specific tier was absorbed by the ROB.
 
 zen2top turns raw counter deltas into normalized metrics such as IPC, CPI and MPKI (misses per thousand instructions). For example:
 
