@@ -169,14 +169,63 @@ fn rtss_flags_select_singleton_and_allow_headless_streaming() {
 }
 
 #[test]
-fn cli_smooth_flag_accepts_1_through_5_and_rejects_out_of_range() {
+fn traffic_monitor_flags_mirror_rtss_and_allow_combining_with_rtss() {
+    assert!(!Cli::try_parse_from(["zen2top"]).unwrap().traffic_monitor);
+    let tm_default = Cli::try_parse_from(["zen2top", "--traffic-monitor"]).unwrap();
+    assert!(tm_default.traffic_monitor);
+    assert!(!tm_default.rtss);
+    assert_eq!(tm_default.effective_preset(), Some("rtss"));
+    let tm_override =
+        Cli::try_parse_from(["zen2top", "--traffic-monitor", "--preset", "kitchen-sink"]).unwrap();
+    assert_eq!(tm_override.effective_preset(), Some("kitchen-sink"));
+    let tm_packs =
+        Cli::try_parse_from(["zen2top", "--traffic-monitor", "--packs", "Branches"]).unwrap();
+    assert_eq!(tm_packs.effective_preset(), None);
+    let streaming = Cli::try_parse_from(["zen2top", "--traffic-monitor", "--headless"]).unwrap();
+    assert!(streaming.traffic_monitor && streaming.headless);
+    assert_eq!(streaming.duration, None);
+    let combined =
+        Cli::try_parse_from(["zen2top", "--rtss", "--traffic-monitor", "--headless"]).unwrap();
+    assert!(combined.rtss && combined.traffic_monitor && combined.headless);
+    assert_eq!(combined.effective_preset(), Some("rtss"));
+    let bounded = Cli::try_parse_from([
+        "zen2top",
+        "--traffic-monitor",
+        "--headless",
+        "--duration",
+        "5",
+    ])
+    .unwrap();
+    assert_eq!(bounded.duration, Some(5));
+    assert!(Cli::try_parse_from([
+        "zen2top",
+        "--traffic-monitor",
+        "--headless",
+        "--json-report",
+        "-"
+    ])
+    .is_err());
+    for flag in ["--calibrate", "--unlock-pmc", "--print-presets"] {
+        assert!(Cli::try_parse_from(["zen2top", "--traffic-monitor", flag]).is_err());
+    }
+    assert!(Cli::try_parse_from([
+        "zen2top",
+        "--traffic-monitor",
+        "--rtss-export-sources",
+        "sources.ovl"
+    ])
+    .is_err());
+}
+
+#[test]
+fn cli_smooth_flag_accepts_1_through_20_and_rejects_out_of_range() {
     assert_eq!(Cli::try_parse_from(["zen2top"]).unwrap().smooth, 1);
-    for n in 1..=5 {
+    for n in 1..=20 {
         let arg = n.to_string();
         let cli = Cli::try_parse_from(["zen2top", "--smooth", &arg]).unwrap();
         assert_eq!(cli.smooth, n);
     }
-    for invalid in ["0", "6", "-1", "abc"] {
+    for invalid in ["0", "21", "-1", "abc"] {
         assert!(Cli::try_parse_from(["zen2top", "--smooth", invalid]).is_err());
     }
 }

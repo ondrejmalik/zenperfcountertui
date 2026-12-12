@@ -13,7 +13,7 @@ use zen2top_platform::core::{
     packs::{resolve_preset, MetricPack, PackPlan},
 };
 
-use super::app::{App, StatusBanner, Tab, TargetState};
+use super::app::{App, CoreScopeFilter, StatusBanner, Tab, TargetState};
 
 /// Exact RGB color palette mirrored from `prototype/styles/zen2top.css`.
 pub struct Theme;
@@ -150,13 +150,13 @@ pub fn bottom_hint(app: &App) -> &'static str {
         Tab::Tlb => "↑/↓ Select │ Space/Enter Toggle DLL │ U Master IFEO │ s Sort",
         Tab::Memory if attached => "v Toggle VA/JIT Map │ Space Pause │ d Detach",
         Tab::Advisor => "↑/↓ Select │ Enter Jump │ f HW Burst",
-        Tab::Threads if attached => "↑/↓ Select Thread │ s Sort │ a Affinity │ R Revert Edits",
+        Tab::Threads if attached => "↑/↓ Select │ Enter Lock Core │ s Sort │ a Affinity │ R Revert",
         Tab::Profiler if attached => {
             "o On/Off-CPU │ f HW Burst │ v Flat/Tree │ t Scope │ r Clear │ / Filter"
         }
         Tab::Memory | Tab::Threads | Tab::Profiler => "/ Filter │ s Sort │ Enter Attach",
         Tab::Overview => "↑/↓ Select │ Enter Detail │ Esc Back │ Space Pause",
-        Tab::Cache => "M Fast Preset │ Space Pause │ d Detach",
+        Tab::Cache => "v +CPI │ M Fast Preset │ Space Pause │ d Detach",
     }
 }
 
@@ -208,6 +208,15 @@ fn render_top_line_1(frame: &mut Frame, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ));
         }
+    }
+    if let Some(badge) = app.core_scope.short_badge() {
+        left.push(Span::styled(
+            format!(" [{badge}]"),
+            Style::default()
+                .fg(Theme::CYAN)
+                .bg(Theme::BG_SELECT)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
 
     left.push(sep.clone());
@@ -562,9 +571,463 @@ pub fn ccx_strip_height(app: &App) -> u16 {
     (ccx_rows + 1).clamp(3, 5) as u16
 }
 
+/// Clickable hit-box inside the global CCX / SMT strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CcxHitRegion {
+    x0: u16,
+    x1: u16,
+    y: u16,
+    scope: CoreScopeFilter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CcxGridDensity {
+    Full,
+    Medium,
+    Compact,
+}
+
+struct CcxStripLayout {
+    split: bool,
+    left_rect: Rect,
+    rule_rect: Rect,
+    right_rect: Rect,
+    left_lines: Vec<Line<'static>>,
+    right_lines: Vec<Line<'static>>,
+    hits: Vec<CcxHitRegion>,
+}
+
+fn build_ccx_strip_layout(area: Rect, app: &App) -> CcxStripLayout {
+    let split = area.width >= 96;
+    let left_w = if split {
+        47u16.min(area.width / 2)
+    } else {
+        area.width
+    };
+    let left_rect = Rect::new(area.x, area.y, left_w, area.height);
+    let rule_rect = if split {
+        Rect::new(area.x + left_w, area.y, 1, area.height)
+    } else {
+        Rect::default()
+    };
+    let right_rect = if split {
+        Rect::new(
+            area.x + left_w + 1,
+            area.y,
+            area.width.saturating_sub(left_w + 1),
+            area.height,
+        )
+    } else {
+        area
+    };
+
+    let fmt_opt = |v: Option<f64>, prec: usize, suffix: &str| {
+        v.filter(|x| x.is_finite() && *x >= 0.0)
+            .map_or_else(|| "N/A".to_string(), |x| format!("{x:.prec$}{suffix}"))
+    };
+    let has_dram = app.has_pack(MetricPack::DcDemand);
+    let mut hits = Vec::new();
+
+    // Build left CCX table lines (1 header + 1 row per CCX).
+    let mut left_lines = vec![Line::styled(
+        format!(
+            " {:<4} {:>4} {:>5} {:>5} {:>6} {:>6} {:>5} {:>4}",
+            "CCX", "CPUs", "IPC", "GHz", "L3Hit", "L3Lat", "DRAM", "C0%"
+        ),
+        Theme::dim(),
+    )];
+    let show_left = split || area.height > 3;
+    if app.snapshot.ccx_summary.is_empty() {
+        left_lines.push(Line::styled(" CCX counters N/A", Theme::dim()));
+    } else {
+        for (idx, ccx) in app.snapshot.ccx_summary.iter().enumerate() {
+            let selected = app.core_scope == CoreScopeFilter::Ccx(ccx.ccx_id);
+            let row_bg = if selected {
+                Theme::BG_SELECT
+            } else {
+                Theme::BG
+            };
+            let ipc_style = ccx
+                .ipc
+                .map_or_else(Theme::dim, |v| severity_style(v, 0.80, 0.55, true))
+                .bg(row_bg);
+            let lat_style = ccx
+                .l3_lat_cyc
+                .map_or_else(Theme::dim, |v| severity_style(v, 220.0, 270.0, false))
+                .bg(row_bg);
+            let dram_str = if has_dram {
+                fmt_opt(ccx.dram_mpki, 2, "")
+            } else {
+                "--".to_string()
+            };
+            let prefix = if selected {
+                format!("▸CCX{:<1} ", ccx.ccx_id)
+            } else {
+                format!(" CCX{:<1} ", ccx.ccx_id)
+            };
+            let ccx_lbl_style = if selected {
+                Theme::cyan().bg(row_bg).add_modifier(Modifier::BOLD)
+            } else {
+                Theme::bright().bg(row_bg)
+            };
+            left_lines.push(Line::from(vec![
+                Span::styled(prefix, ccx_lbl_style),
+                Span::styled(format!("{:>3}T ", ccx.cpu_count), Theme::dim().bg(row_bg)),
+                Span::styled(format!("{:>5} ", fmt_opt(ccx.ipc, 2, "")), ipc_style),
+                Span::styled(
+                    format!("{:>5} ", fmt_opt(ccx.eff_ghz, 2, "")),
+                    Theme::fg_style().bg(row_bg),
+                ),
+                Span::styled(
+                    format!("{:>6} ", fmt_opt(ccx.l3_hit_pct, 1, "%")),
+                    Theme::fg_style().bg(row_bg),
+                ),
+                Span::styled(
+                    format!("{:>6} ", fmt_opt(ccx.l3_lat_ns, 0, "ns")),
+                    lat_style,
+                ),
+                Span::styled(
+                    format!("{:>5} ", dram_str),
+                    if has_dram {
+                        Theme::fg_style().bg(row_bg)
+                    } else {
+                        Theme::muted().bg(row_bg)
+                    },
+                ),
+                Span::styled(
+                    format!("{:>4}", fmt_opt(ccx.c0_pct, 0, "%")),
+                    Theme::dim().bg(row_bg),
+                ),
+            ]));
+            if show_left {
+                let row_y = left_rect.y.saturating_add(1 + idx as u16);
+                if row_y < area.y.saturating_add(area.height) {
+                    hits.push(CcxHitRegion {
+                        x0: left_rect.x,
+                        x1: left_rect.x.saturating_add(left_rect.width),
+                        y: row_y,
+                        scope: CoreScopeFilter::Ccx(ccx.ccx_id),
+                    });
+                }
+            }
+        }
+    }
+
+    // Build right wide 2-row horizontal core grid (CCX0 on row 1, CCX1 on row 2),
+    // showing explicit logical CPU IDs (`C00`..`C11`) matching Tab 6 Threads 1:1.
+    let right_y0 = if split || area.height <= 3 {
+        right_rect.y
+    } else {
+        area.y.saturating_add(left_lines.len() as u16)
+    };
+    let right_x0 = right_rect.x;
+    let right_w = usize::from(right_rect.width);
+    let ccx_count = app.snapshot.ccx_summary.len().max(1);
+    let cores_per_ccx = app.snapshot.smt_pairs.len().div_ceil(ccx_count).max(1);
+
+    // Choose Full / Medium / Compact cell width so all cores + C## IDs fit cleanly.
+    let full_need = 6 + cores_per_ccx * 32 + cores_per_ccx.saturating_sub(1);
+    let med_need = 6 + cores_per_ccx * 30 + cores_per_ccx.saturating_sub(1);
+    let density = if right_w >= full_need {
+        CcxGridDensity::Full
+    } else if right_w >= med_need {
+        CcxGridDensity::Medium
+    } else {
+        CcxGridDensity::Compact
+    };
+    let sib_w: usize = match density {
+        CcxGridDensity::Full => 9,
+        CcxGridDensity::Medium => 8,
+        CcxGridDensity::Compact => 4,
+    };
+    let col_gap = match density {
+        CcxGridDensity::Full => {
+            if right_w >= 6 + cores_per_ccx * 32 + cores_per_ccx.saturating_sub(1) * 2 {
+                2
+            } else {
+                1
+            }
+        }
+        CcxGridDensity::Medium => 1,
+        CcxGridDensity::Compact => {
+            if right_w >= 6 + cores_per_ccx * 20 + cores_per_ccx.saturating_sub(1) * 2 {
+                2
+            } else {
+                1
+            }
+        }
+    };
+
+    // Header row with active scope pill + clickable [ALL] reset button.
+    let mut hdr_spans = vec![Span::styled(" CCX / SMT Strip", Theme::bright())];
+    let mut hdr_x = 16usize;
+    if let Some(badge) = app.core_scope.short_badge() {
+        let lock_txt = format!(" LOCK:{badge} ");
+        let all_txt = " [ALL] ";
+        hdr_spans.push(Span::raw("  "));
+        hdr_x += 2;
+        hdr_spans.push(Span::styled(
+            lock_txt.clone(),
+            Theme::cyan()
+                .bg(Theme::BG_SELECT)
+                .add_modifier(Modifier::BOLD),
+        ));
+        hdr_x += lock_txt.chars().count();
+        hdr_spans.push(Span::raw(" "));
+        hdr_x += 1;
+        let all_x0 = right_x0.saturating_add(hdr_x as u16);
+        let all_w = all_txt.chars().count();
+        hdr_spans.push(Span::styled(all_txt, Theme::bright().bg(Theme::BG_ROW_HI)));
+        if right_y0 < area.y.saturating_add(area.height) {
+            hits.push(CcxHitRegion {
+                x0: all_x0,
+                x1: all_x0.saturating_add(all_w as u16),
+                y: right_y0,
+                scope: CoreScopeFilter::All,
+            });
+        }
+        hdr_x += all_w;
+        if hdr_x + 12 <= right_w {
+            hdr_spans.push(Span::styled("  0 clear", Theme::dim()));
+        }
+    } else {
+        let hint = if right_w >= 66 {
+            "  click CCX/P#/C## │ [/] Core {/} CPU"
+        } else {
+            "  click P#/C## │ [/] {/}"
+        };
+        hdr_spans.push(Span::styled(hint, Theme::dim()));
+    }
+    let mut right_lines = vec![Line::from(hdr_spans)];
+
+    if app.snapshot.smt_pairs.is_empty() {
+        right_lines.push(Line::styled(" SMT sibling counters N/A", Theme::dim()));
+    } else {
+        let fmt_sib =
+            |ipc: Option<f64>, c0: Option<f64>, right_align: bool, bg: Color| -> Span<'static> {
+                let (raw, style) = if c0.is_some_and(|v| v.is_finite() && v < SMT_IDLE_C0_PCT) {
+                    let s = if density == CcxGridDensity::Compact {
+                        "-"
+                    } else {
+                        "idle"
+                    };
+                    (s.to_string(), Theme::muted().bg(bg))
+                } else {
+                    let ipc_s = fmt_opt(
+                        ipc,
+                        if density == CcxGridDensity::Full {
+                            2
+                        } else {
+                            1
+                        },
+                        "",
+                    );
+                    let st = ipc
+                        .filter(|v| *v >= 1.25)
+                        .map_or_else(|| Theme::fg_style().bg(bg), |_| Theme::green().bg(bg));
+                    if density == CcxGridDensity::Compact {
+                        (ipc_s, st)
+                    } else {
+                        let c0_s = c0
+                            .filter(|x| x.is_finite() && *x >= 0.0)
+                            .map_or_else(|| "?".to_string(), |x| format!("{x:.0}%"));
+                        (format!("{ipc_s}({c0_s})"), st)
+                    }
+                };
+                let aligned = if right_align {
+                    format!("{raw:>sib_w$}")
+                } else {
+                    format!("{raw:<sib_w$}")
+                };
+                Span::styled(aligned, style)
+            };
+
+        for ccx_idx in 0..ccx_count {
+            let start = ccx_idx * cores_per_ccx;
+            if start >= app.snapshot.smt_pairs.len() {
+                break;
+            }
+            let end = (start + cores_per_ccx).min(app.snapshot.smt_pairs.len());
+            let ccx_id = app
+                .snapshot
+                .ccx_summary
+                .get(ccx_idx)
+                .map_or(ccx_idx, |c| c.ccx_id);
+            let row_y = right_y0.saturating_add(1 + ccx_idx as u16);
+            let ccx_selected = app.core_scope == CoreScopeFilter::Ccx(ccx_id);
+            let ccx_tag = format!(" CCX{ccx_id} ");
+            let ccx_tag_len = ccx_tag.chars().count();
+            let mut spans = vec![Span::styled(
+                ccx_tag,
+                if ccx_selected {
+                    Theme::cyan()
+                        .bg(Theme::BG_SELECT)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Theme::dim()
+                },
+            )];
+            let mut cx = ccx_tag_len;
+            if row_y < area.y.saturating_add(area.height) {
+                hits.push(CcxHitRegion {
+                    x0: right_x0,
+                    x1: right_x0.saturating_add(ccx_tag_len as u16),
+                    y: row_y,
+                    scope: CoreScopeFilter::Ccx(ccx_id),
+                });
+            }
+
+            for (col_idx, pair) in app.snapshot.smt_pairs[start..end].iter().enumerate() {
+                if col_idx > 0 {
+                    spans.push(Span::raw(" ".repeat(col_gap)));
+                    cx += col_gap;
+                }
+                let p_scope = CoreScopeFilter::PhysicalCore {
+                    core_index: pair.core_index,
+                    cpu_a: pair.cpu_a,
+                    cpu_b: pair.cpu_b,
+                };
+                let p_sel = app.core_scope == p_scope;
+                let a_sel = app.core_scope == CoreScopeFilter::LogicalCpu(pair.cpu_a);
+                let b_sel = app.core_scope == CoreScopeFilter::LogicalCpu(pair.cpu_b);
+
+                let p_bg = if p_sel { Theme::BG_SELECT } else { Theme::BG };
+                let a_bg = if p_sel || a_sel {
+                    Theme::BG_SELECT
+                } else {
+                    Theme::BG
+                };
+                let b_bg = if p_sel || b_sel {
+                    Theme::BG_SELECT
+                } else {
+                    Theme::BG
+                };
+
+                // Physical core label ("P0 ")
+                let p_txt = format!("P{:<2}", pair.core_index);
+                let p_len = p_txt.chars().count();
+                let p_x0 = right_x0.saturating_add(cx as u16);
+                spans.push(Span::styled(
+                    p_txt,
+                    if p_sel {
+                        Theme::cyan().bg(p_bg).add_modifier(Modifier::BOLD)
+                    } else {
+                        Theme::bright().bg(p_bg)
+                    },
+                ));
+                if row_y < area.y.saturating_add(area.height) {
+                    hits.push(CcxHitRegion {
+                        x0: p_x0,
+                        x1: p_x0.saturating_add(p_len as u16),
+                        y: row_y,
+                        scope: p_scope,
+                    });
+                }
+                cx += p_len;
+
+                // Left logical CPU sibling ("C00 " + stats)
+                let a_x0 = right_x0.saturating_add(cx as u16);
+                let ca_txt = format!("C{:02} ", pair.cpu_a);
+                let ca_len = ca_txt.chars().count();
+                spans.push(Span::styled(
+                    ca_txt,
+                    if a_sel {
+                        Theme::cyan().bg(a_bg).add_modifier(Modifier::BOLD)
+                    } else {
+                        Theme::dim().bg(a_bg)
+                    },
+                ));
+                spans.push(fmt_sib(pair.ipc_a, pair.c0_a, true, a_bg));
+                let a_len = ca_len + sib_w;
+                if row_y < area.y.saturating_add(area.height) {
+                    hits.push(CcxHitRegion {
+                        x0: a_x0,
+                        x1: a_x0.saturating_add(a_len as u16),
+                        y: row_y,
+                        scope: CoreScopeFilter::LogicalCpu(pair.cpu_a),
+                    });
+                }
+                cx += a_len;
+
+                // SMT separator (clicking separator also toggles the enclosing physical core)
+                let sep_x0 = right_x0.saturating_add(cx as u16);
+                let (sep_txt, sep_style) = match (density == CcxGridDensity::Compact, pair.state) {
+                    (true, SmtPairState::BothActive) => {
+                        ("⇄", Theme::yellow().bg(p_bg).add_modifier(Modifier::BOLD))
+                    }
+                    (true, _) => ("│", Theme::muted().bg(p_bg)),
+                    (false, SmtPairState::BothActive) => {
+                        (" ⇄ ", Theme::yellow().bg(p_bg).add_modifier(Modifier::BOLD))
+                    }
+                    (false, _) => (" │ ", Theme::muted().bg(p_bg)),
+                };
+                let sep_len = sep_txt.chars().count();
+                spans.push(Span::styled(sep_txt, sep_style));
+                if row_y < area.y.saturating_add(area.height) {
+                    hits.push(CcxHitRegion {
+                        x0: sep_x0,
+                        x1: sep_x0.saturating_add(sep_len as u16),
+                        y: row_y,
+                        scope: p_scope,
+                    });
+                }
+                cx += sep_len;
+
+                // Right logical CPU sibling (stats + " C01")
+                let b_x0 = right_x0.saturating_add(cx as u16);
+                let cb_txt = format!(" C{:02}", pair.cpu_b);
+                let cb_len = cb_txt.chars().count();
+                spans.push(fmt_sib(pair.ipc_b, pair.c0_b, false, b_bg));
+                spans.push(Span::styled(
+                    cb_txt,
+                    if b_sel {
+                        Theme::cyan().bg(b_bg).add_modifier(Modifier::BOLD)
+                    } else {
+                        Theme::dim().bg(b_bg)
+                    },
+                ));
+                let b_len = sib_w + cb_len;
+                if row_y < area.y.saturating_add(area.height) {
+                    hits.push(CcxHitRegion {
+                        x0: b_x0,
+                        x1: b_x0.saturating_add(b_len as u16),
+                        y: row_y,
+                        scope: CoreScopeFilter::LogicalCpu(pair.cpu_b),
+                    });
+                }
+                cx += b_len;
+            }
+            right_lines.push(Line::from(spans));
+        }
+    }
+
+    CcxStripLayout {
+        split,
+        left_rect,
+        rule_rect,
+        right_rect,
+        left_lines,
+        right_lines,
+        hits,
+    }
+}
+
+/// Hit-tests a mouse click inside the rendered CCX / SMT strip and returns the clicked scope.
+pub fn hit_test_ccx_strip(col: u16, row: u16, area: Rect, app: &App) -> Option<CoreScopeFilter> {
+    if app.no_pmu || area.width == 0 || area.height == 0 {
+        return None;
+    }
+    let layout = build_ccx_strip_layout(area, app);
+    layout
+        .hits
+        .into_iter()
+        .find(|hit| hit.y == row && col >= hit.x0 && col < hit.x1)
+        .map(|hit| hit.scope)
+}
+
 /// Renders the global CCX0 vs CCX1 + physical-core SMT sibling strip above any active tab.
 /// Uses a wide 2-row horizontal core grid (CCX0 cores on row 1, CCX1 cores on row 2)
-/// with vertically aligned `│` / `⇄` columns matching the prototype.
+/// with vertically aligned `│` / `⇄` columns and clickable `CCX` / `P#` / `C##` selectors.
 pub fn render_ccx_strip(frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -578,169 +1041,23 @@ pub fn render_ccx_strip(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let fmt_opt = |v: Option<f64>, prec: usize, suffix: &str| {
-        v.filter(|x| x.is_finite() && *x >= 0.0)
-            .map_or_else(|| "N/A".to_string(), |x| format!("{x:.prec$}{suffix}"))
-    };
-    let has_dram = app.has_pack(MetricPack::DcDemand);
-
-    // Build left CCX table lines (1 header + 1 row per CCX).
-    let mut left_lines = vec![Line::styled(
-        format!(
-            " {:<4} {:>4} {:>5} {:>5} {:>6} {:>6} {:>5} {:>4}",
-            "CCX", "CPUs", "IPC", "GHz", "L3Hit", "L3Lat", "DRAM", "C0%"
-        ),
-        Theme::dim(),
-    )];
-    if app.snapshot.ccx_summary.is_empty() {
-        left_lines.push(Line::styled(" CCX counters N/A", Theme::dim()));
-    } else {
-        for ccx in &app.snapshot.ccx_summary {
-            let ipc_style = ccx
-                .ipc
-                .map_or_else(Theme::dim, |v| severity_style(v, 0.80, 0.55, true));
-            let lat_style = ccx
-                .l3_lat_cyc
-                .map_or_else(Theme::dim, |v| severity_style(v, 220.0, 270.0, false));
-            let dram_str = if has_dram {
-                fmt_opt(ccx.dram_mpki, 2, "")
-            } else {
-                "--".to_string()
-            };
-            left_lines.push(Line::from(vec![
-                Span::styled(format!(" CCX{:<1} ", ccx.ccx_id), Theme::bright()),
-                Span::styled(format!("{:>3}T ", ccx.cpu_count), Theme::dim()),
-                Span::styled(format!("{:>5} ", fmt_opt(ccx.ipc, 2, "")), ipc_style),
-                Span::styled(
-                    format!("{:>5} ", fmt_opt(ccx.eff_ghz, 2, "")),
-                    Theme::fg_style(),
-                ),
-                Span::styled(
-                    format!("{:>6} ", fmt_opt(ccx.l3_hit_pct, 1, "%")),
-                    Theme::fg_style(),
-                ),
-                Span::styled(
-                    format!("{:>6} ", fmt_opt(ccx.l3_lat_ns, 0, "ns")),
-                    lat_style,
-                ),
-                Span::styled(
-                    format!("{:>5} ", dram_str),
-                    if has_dram {
-                        Theme::fg_style()
-                    } else {
-                        Theme::muted()
-                    },
-                ),
-                Span::styled(format!("{:>4}", fmt_opt(ccx.c0_pct, 0, "%")), Theme::dim()),
-            ]));
-        }
-    }
-
-    // Build right wide 2-row horizontal core grid (CCX0 on row 1, CCX1 on row 2),
-    // with each physical core column fixed-width so P0/P3, P1/P4, P2/P5 and their
-    // `│` / `⇄` separators align vertically between rows.
-    let right_w = if area.width >= 96 {
-        usize::from(area.width.saturating_sub(47u16.min(area.width / 2) + 1))
-    } else {
-        usize::from(area.width)
-    };
-    let ccx_count = app.snapshot.ccx_summary.len().max(1);
-    let cores_per_ccx = app.snapshot.smt_pairs.len().div_ceil(ccx_count).max(1);
-
-    // Choose compact vs full sibling cell width to fit cleanly on both wide and half-screen terminals.
-    let compact = right_w < (7 + cores_per_ccx * 28);
-    let sib_w: usize = if compact { 8 } else { 9 };
-
-    let mut right_lines = vec![Line::from(vec![
-        Span::styled(" CCX / SMT Strip", Theme::bright()),
-        Span::styled(
-            if compact {
-                "  IPC(C0)"
-            } else {
-                "  T0 │ T1 IPC(C0%)  │  ⇄ SMT active"
-            },
-            Theme::dim(),
-        ),
-    ])];
-
-    if app.snapshot.smt_pairs.is_empty() {
-        right_lines.push(Line::styled(" SMT sibling counters N/A", Theme::dim()));
-    } else {
-        let fmt_sib = |ipc: Option<f64>, c0: Option<f64>, right_align: bool| -> Span<'static> {
-            let (raw, style) = if c0.is_some_and(|v| v.is_finite() && v < SMT_IDLE_C0_PCT) {
-                ("idle".to_string(), Theme::muted())
-            } else {
-                let ipc_s = fmt_opt(ipc, if compact { 1 } else { 2 }, "");
-                let c0_s = c0
-                    .filter(|x| x.is_finite() && *x >= 0.0)
-                    .map_or_else(|| "?".to_string(), |x| format!("{x:.0}%"));
-                let st = ipc
-                    .filter(|v| *v >= 1.25)
-                    .map_or_else(Theme::fg_style, |_| Theme::green());
-                (format!("{ipc_s}({c0_s})"), st)
-            };
-            let aligned = if right_align {
-                format!("{raw:>sib_w$}")
-            } else {
-                format!("{raw:<sib_w$}")
-            };
-            Span::styled(aligned, style)
-        };
-
-        for ccx_idx in 0..ccx_count {
-            let start = ccx_idx * cores_per_ccx;
-            if start >= app.snapshot.smt_pairs.len() {
-                break;
-            }
-            let end = (start + cores_per_ccx).min(app.snapshot.smt_pairs.len());
-            let ccx_id = app
-                .snapshot
-                .ccx_summary
-                .get(ccx_idx)
-                .map_or(ccx_idx, |c| c.ccx_id);
-            let mut spans = vec![Span::styled(format!(" CCX{ccx_id}  "), Theme::dim())];
-            for (col_idx, pair) in app.snapshot.smt_pairs[start..end].iter().enumerate() {
-                if col_idx > 0 {
-                    spans.push(Span::raw(if compact { "  " } else { "   " }));
-                }
-                spans.push(Span::styled(
-                    format!("P{:<2} ", pair.core_index),
-                    Theme::bright(),
-                ));
-                spans.push(fmt_sib(pair.ipc_a, pair.c0_a, true));
-                let sep = if pair.state == SmtPairState::BothActive {
-                    Span::styled(" ⇄ ", Theme::yellow().add_modifier(Modifier::BOLD))
-                } else {
-                    Span::styled(" │ ", Theme::muted())
-                };
-                spans.push(sep);
-                spans.push(fmt_sib(pair.ipc_b, pair.c0_b, false));
-            }
-            right_lines.push(Line::from(spans));
-        }
-    }
-
-    if area.width >= 96 {
-        let left_w = 47u16.min(area.width / 2);
-        let left_rect = Rect::new(area.x, area.y, left_w, area.height);
-        let rule_rect = Rect::new(area.x + left_w, area.y, 1, area.height);
-        let right_rect = Rect::new(
-            area.x + left_w + 1,
-            area.y,
-            area.width.saturating_sub(left_w + 1),
-            area.height,
+    let layout = build_ccx_strip_layout(area, app);
+    if layout.split {
+        frame.render_widget(
+            Paragraph::new(layout.left_lines).style(Theme::bg()),
+            layout.left_rect,
         );
-        frame.render_widget(Paragraph::new(left_lines).style(Theme::bg()), left_rect);
-        render_v_rule(frame, rule_rect);
-        frame.render_widget(Paragraph::new(right_lines).style(Theme::bg()), right_rect);
+        render_v_rule(frame, layout.rule_rect);
+        frame.render_widget(
+            Paragraph::new(layout.right_lines).style(Theme::bg()),
+            layout.right_rect,
+        );
+    } else if area.height <= 3 {
+        frame.render_widget(Paragraph::new(layout.right_lines).style(Theme::bg()), area);
     } else {
-        // Half-screen compact: prioritize the wide 2-row core strip if height <= 3.
-        if area.height <= 3 {
-            frame.render_widget(Paragraph::new(right_lines).style(Theme::bg()), area);
-        } else {
-            left_lines.extend(right_lines);
-            frame.render_widget(Paragraph::new(left_lines).style(Theme::bg()), area);
-        }
+        let mut combined = layout.left_lines;
+        combined.extend(layout.right_lines);
+        frame.render_widget(Paragraph::new(combined).style(Theme::bg()), area);
     }
 }
 

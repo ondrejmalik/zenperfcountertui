@@ -1310,7 +1310,14 @@ mod tests {
             .unwrap();
         assert!(sample.cpu_delta.is_none());
         assert!(sample.times.total_100ns() < u64::MAX);
-        assert_ne!(sample.start_address, 0);
+        // Windows can return zero for an unavailable start address.
+        let native_threads = query_system_processes().unwrap();
+        let native = parse_target_threads(&native_threads, pid).unwrap();
+        let native_thread = native
+            .iter()
+            .find(|thread| thread.unique_thread == tid as usize)
+            .unwrap();
+        assert_eq!(sample.start_address, native_thread.start_address);
         assert_eq!(
             sample.description.as_deref(),
             Some("zen2top-affinity-test-λ")

@@ -218,7 +218,6 @@ fn calibrate_persists_scratch_config_and_rejects_alias() {
 fn early_target_exit_before_and_after_valid_samples() {
     let scratch = ScratchDir::new("early-exit");
     let cmd_exe = PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
-    let ping_exe = PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe");
 
     // 1. Exit immediately BEFORE completing first interval -> exit code 2.
     let fast_out = zen2top_cmd(&scratch)
@@ -252,21 +251,25 @@ fn early_target_exit_before_and_after_valid_samples() {
         "target_unavailable"
     );
 
-    // 2. Stay alive ~2s (ping -n 3 127.0.0.1) during a 5s capture -> completes >=1 interval then exits -> exit code 0 + exited_early: true.
+    // 2. A nested OS-only capture stays alive across several outer sample intervals.
+    let child_report = scratch.path().join("child.json");
     let mid_out = zen2top_cmd(&scratch)
         .args([
             "--headless",
             "--no-pmu",
             "--duration",
-            "6",
+            "10",
             "--interval",
             "1",
             "--launch",
-            ping_exe.to_str().unwrap(),
+            env!("CARGO_BIN_EXE_zen2top"),
             "--",
-            "-n",
+            "--headless",
+            "--no-pmu",
+            "--duration",
             "3",
-            "127.0.0.1",
+            "--json-report",
+            child_report.to_str().unwrap(),
         ])
         .output()
         .expect("run mid-exiting child");
@@ -278,6 +281,7 @@ fn early_target_exit_before_and_after_valid_samples() {
     );
     let mid_json = parse_json(&mid_out);
     assert_eq!(mid_json["target"]["exited_early"], true);
+    assert!(child_report.is_file(), "the child completed its capture");
     assert!(
         mid_json["meta"]["sample_count"].as_u64().unwrap_or(0) >= 1,
         "expected preserved samples: {}",

@@ -32,7 +32,7 @@ Uninstall uses only this provider's GUID and leaves the resource files in
 place. Neither action modifies RTSS profiles or layouts.
 
 The registration stays installed even when zen2top is not running. Check it
-with `typeperf -q zen2topMetrics`, which should list all 65 named counters.
+with `typeperf -q zen2topMetrics`, which should list all 68 named counters.
 No zen2top service or startup task is needed.
 
 ## Run zen2top

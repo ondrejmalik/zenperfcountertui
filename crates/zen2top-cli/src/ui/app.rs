@@ -11,7 +11,9 @@ use zen2top_platform::{
         config::Zen2Config,
         csv_parser::CoreCounters,
         diagnostics::{DiagnosticReport, Severity},
-        metrics::{CcxSummary, CoreMetrics, MetricHistory, SmtPair},
+        metrics::{
+            CcxSummary, CoreMetrics, MetricHistory, SmtPair, StallGearLock, StallStackDynamics,
+        },
         packs::{pack_core_pmcs_for_family, MetricPack, PackPlan, PresetId},
     },
     headless::Win32EtwSummary,
@@ -28,8 +30,11 @@ use super::{
 /// Default history capacity for Braille trend plots (matches HTML prototype `HISTORY_LEN = 220`).
 pub const HISTORY_CAPACITY: usize = 220;
 
+/// Stepping presets cycled by the `w` shortcut (`1 -> 2 -> 5 -> 10 -> 15 -> 20 -> 1`).
+pub const SMOOTH_STEPS: [u8; 6] = [1, 2, 5, 10, 15, 20];
+
 /// Maximum number of raw PMU samples combined in the live counter-weighted smoothing window.
-pub const MAX_SMOOTH_SAMPLES: u8 = 5;
+pub const MAX_SMOOTH_SAMPLES: u8 = 20;
 
 /// Requested or measured interval, expressed as duration and frequency.
 pub fn interval_label(ms: u64) -> String {
@@ -38,6 +43,67 @@ pub fn interval_label(ms: u64) -> String {
         "{ms}ms ({}Hz)",
         hz.trim_end_matches('0').trim_end_matches('.')
     )
+}
+
+/// User-selected PMU core/CPU/CCX scope filter controlled from the `c` CCX strip or shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoreScopeFilter {
+    /// Aggregate across all observed CPUs (default, respecting any process affinity mask).
+    #[default]
+    All,
+    /// Filter Core PMCs and L3 uncore PMCs to one CCX (`CCX0` / `CCX1`).
+    Ccx(usize),
+    /// Filter Core PMCs to both SMT siblings of one physical core (`P0..Pn`); L3 to its CCX.
+    PhysicalCore {
+        core_index: usize,
+        cpu_a: usize,
+        cpu_b: usize,
+    },
+    /// Filter Core PMCs to a single logical CPU (`C00..C11`); L3 to its owning CCX.
+    LogicalCpu(usize),
+}
+
+impl CoreScopeFilter {
+    pub const fn is_filtered(self) -> bool {
+        !matches!(self, Self::All)
+    }
+
+    pub const fn matches_cpu(self, cpu_id: usize, ccx_id: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ccx(id) => ccx_id == id,
+            Self::PhysicalCore { cpu_a, cpu_b, .. } => cpu_id == cpu_a || cpu_id == cpu_b,
+            Self::LogicalCpu(cpu) => cpu_id == cpu,
+        }
+    }
+
+    /// Compact badge for the top chrome bar (`[C04]`, `[P2 C04/05]`, `[CCX0]`).
+    pub fn short_badge(self) -> Option<String> {
+        match self {
+            Self::All => None,
+            Self::Ccx(id) => Some(format!("CCX{id}")),
+            Self::PhysicalCore {
+                core_index,
+                cpu_a,
+                cpu_b,
+            } => Some(format!("P{core_index} C{cpu_a:02}/{cpu_b:02}")),
+            Self::LogicalCpu(cpu) => Some(format!("C{cpu:02}")),
+        }
+    }
+
+    /// Human-readable description for status toasts and CCX strip header.
+    pub fn label(self) -> String {
+        match self {
+            Self::All => "ALL CPUs".to_string(),
+            Self::Ccx(id) => format!("CCX{id}"),
+            Self::PhysicalCore {
+                core_index,
+                cpu_a,
+                cpu_b,
+            } => format!("P{core_index} (C{cpu_a:02}/C{cpu_b:02})"),
+            Self::LogicalCpu(cpu) => format!("C{cpu:02}"),
+        }
+    }
 }
 
 /// Canonical 7-tab positions matching `docs/ARCHITECTURE_RULES.md` §6 and the HTML prototype.
@@ -199,6 +265,7 @@ pub struct LiveSnapshot {
     pub avg_c0_pct: Option<f64>,
     pub core_counters: CoreCounters,
     pub core_metrics: CoreMetrics,
+    pub stall_dynamics: StallStackDynamics,
     pub l3_hit_pct: Option<f64>,
     pub l3_lat_cyc: Option<f64>,
     pub l3_lat_ns: Option<f64>,
@@ -227,6 +294,8 @@ pub enum WorkerCommand {
     SetPaused(bool),
     SetInterval(u64), // milliseconds
     SetSmoothing(u8), // 1..=MAX_SMOOTH_SAMPLES
+    SetStallGearLock(StallGearLock),
+    SetCoreScope(CoreScopeFilter),
     ApplyPacks {
         packs: Vec<MetricPack>,
         no_pmu: bool,
@@ -379,6 +448,9 @@ pub struct App {
     /// Keep the overview selection attached to a metric even when CPI sorting changes.
     pub overview_selected: Option<&'static str>,
     pub overview_detail: Option<&'static str>,
+    pub stall_gear_lock: StallGearLock,
+    /// Active PMU core/CPU/CCX scope filter (default `All`).
+    pub core_scope: CoreScopeFilter,
     pub processes: Vec<ProcessEntry>,
     pub processes_ready: bool,
     pub process_sort: ProcessSort,
@@ -391,6 +463,7 @@ pub struct App {
     pub help_tab: u8,
     pub help_scroll: usize,
     pub mem_show_va_map: bool,
+    pub cache_show_cpi: bool,
     pub thread_sort: ThreadSort,
     pub last_click: Option<(Instant, u16, u16)>,
 }
@@ -445,6 +518,8 @@ impl App {
             history: MetricHistory::new(HISTORY_CAPACITY),
             overview_selected: None,
             overview_detail: None,
+            stall_gear_lock: StallGearLock::Auto,
+            core_scope: CoreScopeFilter::All,
             processes: Vec::new(),
             processes_ready: false,
             process_sort: ProcessSort::default(),
@@ -457,6 +532,7 @@ impl App {
             help_tab: 1,
             help_scroll: 0,
             mem_show_va_map: false,
+            cache_show_cpi: false,
             thread_sort: ThreadSort::default(),
             last_click: None,
         }
@@ -549,9 +625,13 @@ impl App {
         }
     }
 
-    /// Cycles the counter-weighted live smoothing window (`1 -> 2 -> 3 -> 4 -> 5 -> 1`).
+    /// Cycles the counter-weighted live smoothing window (`1 -> 2 -> 5 -> 10 -> 15 -> 20 -> 1`).
     pub fn cycle_smooth_samples(&mut self) -> WorkerCommand {
-        self.smooth_samples = (self.smooth_samples % MAX_SMOOTH_SAMPLES) + 1;
+        self.smooth_samples = SMOOTH_STEPS
+            .iter()
+            .copied()
+            .find(|&step| step > self.smooth_samples)
+            .unwrap_or(SMOOTH_STEPS[0]);
         let msg = if self.smooth_samples == 1 {
             "Smoothing: 1 sample (raw)".to_string()
         } else {
@@ -559,6 +639,79 @@ impl App {
         };
         self.set_status(msg);
         WorkerCommand::SetSmoothing(self.smooth_samples)
+    }
+
+    /// Applies a new PMU core/CPU/CCX scope filter, clearing per-core graph history.
+    pub fn apply_core_scope(&mut self, scope: CoreScopeFilter) -> WorkerCommand {
+        self.core_scope = scope;
+        self.history = MetricHistory::new(HISTORY_CAPACITY);
+        self.set_status(format!("Core filter: {}", scope.label()));
+        WorkerCommand::SetCoreScope(scope)
+    }
+
+    /// Toggles `target`: selecting the currently locked scope clears back to `All`.
+    pub fn toggle_core_scope(&mut self, target: CoreScopeFilter) -> WorkerCommand {
+        let next = if target == CoreScopeFilter::All || target == self.core_scope {
+            CoreScopeFilter::All
+        } else {
+            target
+        };
+        self.apply_core_scope(next)
+    }
+
+    /// Cycles physical core filter (`All -> P0 -> P1 -> ... -> Pn -> All`).
+    pub fn cycle_physical_core(&mut self, forward: bool) -> Option<WorkerCommand> {
+        let mut choices = vec![CoreScopeFilter::All];
+        for pair in &self.snapshot.smt_pairs {
+            choices.push(CoreScopeFilter::PhysicalCore {
+                core_index: pair.core_index,
+                cpu_a: pair.cpu_a,
+                cpu_b: pair.cpu_b,
+            });
+        }
+        if choices.len() <= 1 {
+            return None;
+        }
+        let next = cycle_scope_choice(&choices, self.core_scope, forward);
+        Some(self.apply_core_scope(next))
+    }
+
+    /// Cycles logical CPU filter (`All -> C00 -> C01 -> ... -> Cnn -> All`).
+    pub fn cycle_logical_cpu(&mut self, forward: bool) -> Option<WorkerCommand> {
+        let mut cpus: Vec<usize> = Vec::new();
+        for pair in &self.snapshot.smt_pairs {
+            cpus.push(pair.cpu_a);
+            if pair.cpu_b != pair.cpu_a {
+                cpus.push(pair.cpu_b);
+            }
+        }
+        if cpus.is_empty() {
+            if let Some(count) = self.logical_cpus {
+                cpus.extend(0..count);
+            }
+        }
+        cpus.sort_unstable();
+        cpus.dedup();
+        if cpus.is_empty() {
+            return None;
+        }
+        let mut choices = vec![CoreScopeFilter::All];
+        choices.extend(cpus.into_iter().map(CoreScopeFilter::LogicalCpu));
+        let next = cycle_scope_choice(&choices, self.core_scope, forward);
+        Some(self.apply_core_scope(next))
+    }
+
+    /// Cycles CCX filter (`All -> CCX0 -> CCX1 -> All`).
+    pub fn cycle_ccx_scope(&mut self) -> Option<WorkerCommand> {
+        if self.snapshot.ccx_summary.is_empty() {
+            return None;
+        }
+        let mut choices = vec![CoreScopeFilter::All];
+        for ccx in &self.snapshot.ccx_summary {
+            choices.push(CoreScopeFilter::Ccx(ccx.ccx_id));
+        }
+        let next = cycle_scope_choice(&choices, self.core_scope, true);
+        Some(self.apply_core_scope(next))
     }
 
     pub fn recommended_interval_ms(&self) -> u64 {
@@ -1002,6 +1155,52 @@ impl App {
                 self.ccx_open = !self.ccx_open;
                 return cmds;
             }
+            KeyCode::Char('C') => {
+                if let Some(cmd) = self.cycle_ccx_scope() {
+                    cmds.push(cmd);
+                }
+                return cmds;
+            }
+            KeyCode::Char('[') => {
+                if let Some(cmd) = self.cycle_physical_core(false) {
+                    cmds.push(cmd);
+                }
+                return cmds;
+            }
+            KeyCode::Char(']') => {
+                if let Some(cmd) = self.cycle_physical_core(true) {
+                    cmds.push(cmd);
+                }
+                return cmds;
+            }
+            KeyCode::Char('{') => {
+                if let Some(cmd) = self.cycle_logical_cpu(false) {
+                    cmds.push(cmd);
+                }
+                return cmds;
+            }
+            KeyCode::Char('}') => {
+                if let Some(cmd) = self.cycle_logical_cpu(true) {
+                    cmds.push(cmd);
+                }
+                return cmds;
+            }
+            KeyCode::Char('0') if self.core_scope.is_filtered() => {
+                cmds.push(self.apply_core_scope(CoreScopeFilter::All));
+                return cmds;
+            }
+            KeyCode::Left if self.ccx_open => {
+                if let Some(cmd) = self.cycle_logical_cpu(false) {
+                    cmds.push(cmd);
+                }
+                return cmds;
+            }
+            KeyCode::Right if self.ccx_open => {
+                if let Some(cmd) = self.cycle_logical_cpu(true) {
+                    cmds.push(cmd);
+                }
+                return cmds;
+            }
             KeyCode::Char('K') => {
                 self.set_status("Calibrating host latencies (~1s)...");
                 cmds.push(WorkerCommand::RunCalibration);
@@ -1151,14 +1350,23 @@ impl App {
                 }
                 TargetState::SystemWide => "SYSTEM-WIDE".len(),
             };
+            let scope_badge_len = self
+                .core_scope
+                .short_badge()
+                .map_or(0, |b| format!(" [{b}]").chars().count());
             let target_start = " zen2top │ ".chars().count();
             let target_end = target_start + target_len;
-            let plan_start = target_end + 3;
+            let scope_end = target_end + scope_badge_len;
+            let plan_start = scope_end + 3;
             let plan_label =
                 super::chrome::format_plan_top_bar_label(self.pack_plan.as_ref(), self.no_pmu);
             let plan_end = plan_start + plan_label.chars().count();
             if (target_start..=target_end).contains(&rel_x) {
                 self.open_process_picker(&mut cmds);
+                return cmds;
+            }
+            if scope_badge_len > 0 && (target_end + 1..=scope_end).contains(&rel_x) {
+                self.ccx_open = !self.ccx_open;
                 return cmds;
             }
             if (plan_start..=plan_end).contains(&rel_x) {
@@ -1214,7 +1422,29 @@ impl App {
             return cmds;
         }
 
-        // 4. Bottom chrome line: primary buttons on left + context hints on right.
+        // 4. CCX / SMT Core Selector strip clicks (when toggled ON with 'c').
+        if self.ccx_open {
+            let mut ccx_y = area.y + 2;
+            let mut avail_h = area.height.saturating_sub(3);
+            if self.status_banner().is_some() && avail_h > 0 {
+                ccx_y += 1;
+                avail_h -= 1;
+            }
+            if avail_h >= 6 {
+                let ccx_h = super::chrome::ccx_strip_height(self).min(avail_h.saturating_sub(3));
+                let ccx_rect = Rect::new(area.x, ccx_y, area.width, ccx_h);
+                if row >= ccx_rect.y && row < ccx_rect.y + ccx_rect.height {
+                    if let Some(target_scope) =
+                        super::chrome::hit_test_ccx_strip(col, row, ccx_rect, self)
+                    {
+                        cmds.push(self.toggle_core_scope(target_scope));
+                    }
+                    return cmds;
+                }
+            }
+        }
+
+        // 5. Bottom chrome line: primary buttons on left + context hints on right.
         if row == area.y + area.height - 1 {
             let rel_x = col.saturating_sub(area.x) as usize;
             let mut cursor = 1usize;
@@ -1251,29 +1481,30 @@ impl App {
                 for segment in hint.split(" │ ") {
                     let seg_len = segment.chars().count();
                     if offset >= pos && offset <= pos + seg_len {
-                        let key_code = if segment.contains("Toggle VA/JIT") {
-                            Some(KeyCode::Char('v'))
-                        } else if segment.contains("Pause") {
-                            Some(KeyCode::Char(' '))
-                        } else if segment.contains("Detach") {
-                            Some(KeyCode::Char('d'))
-                        } else if segment.contains("Fast Preset") {
-                            Some(KeyCode::Char('M'))
-                        } else if segment.contains("Toggle DLL") {
-                            Some(KeyCode::Enter)
-                        } else if segment.contains("Master IFEO") {
-                            Some(KeyCode::Char('U'))
-                        } else if segment.contains("Sort") {
-                            Some(KeyCode::Char('s'))
-                        } else if segment.contains("Jump") {
-                            Some(KeyCode::Enter)
-                        } else if segment.contains("Affinity") {
-                            Some(KeyCode::Char('a'))
-                        } else if segment.contains("Revert") {
-                            Some(KeyCode::Char('R'))
-                        } else {
-                            None
-                        };
+                        let key_code =
+                            if segment.contains("Toggle VA/JIT") || segment.contains("+CPI") {
+                                Some(KeyCode::Char('v'))
+                            } else if segment.contains("Pause") {
+                                Some(KeyCode::Char(' '))
+                            } else if segment.contains("Detach") {
+                                Some(KeyCode::Char('d'))
+                            } else if segment.contains("Fast Preset") {
+                                Some(KeyCode::Char('M'))
+                            } else if segment.contains("Toggle DLL") {
+                                Some(KeyCode::Enter)
+                            } else if segment.contains("Master IFEO") {
+                                Some(KeyCode::Char('U'))
+                            } else if segment.contains("Sort") {
+                                Some(KeyCode::Char('s'))
+                            } else if segment.contains("Jump") {
+                                Some(KeyCode::Enter)
+                            } else if segment.contains("Affinity") {
+                                Some(KeyCode::Char('a'))
+                            } else if segment.contains("Revert") {
+                                Some(KeyCode::Char('R'))
+                            } else {
+                                None
+                            };
                         if let Some(code) = key_code {
                             return self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
                         }
@@ -1438,4 +1669,19 @@ impl App {
 
         cmds
     }
+}
+
+fn cycle_scope_choice(
+    choices: &[CoreScopeFilter],
+    current: CoreScopeFilter,
+    forward: bool,
+) -> CoreScopeFilter {
+    let idx = choices.iter().position(|&c| c == current);
+    let next = match (idx, forward) {
+        (Some(i), true) => (i + 1) % choices.len(),
+        (Some(i), false) => (i + choices.len() - 1) % choices.len(),
+        (None, true) => 1 % choices.len(),
+        (None, false) => choices.len() - 1,
+    };
+    choices[next]
 }

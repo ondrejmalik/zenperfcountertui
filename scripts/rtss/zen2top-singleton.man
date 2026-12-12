@@ -329,6 +329,21 @@
               <counterAttribute name="displayAsReal" />
             </counterAttributes>
           </counter>
+          <counter id="66" uri="zen2top.PerfCounters.Singleton.PMU_stall_gear_ceiling_CPI" symbol="ZEN2TOP_SINGLETON_PMU_stall_gear_ceiling_CPI" name="PMU_stall_gear_ceiling_CPI" nameID="364" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="366" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
+          <counter id="67" uri="zen2top.PerfCounters.Singleton.PMU_fetch_ghost_CPI" symbol="ZEN2TOP_SINGLETON_PMU_fetch_ghost_CPI" name="PMU_fetch_ghost_CPI" nameID="368" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="370" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
+          <counter id="68" uri="zen2top.PerfCounters.Singleton.PMU_data_ghost_CPI" symbol="ZEN2TOP_SINGLETON_PMU_data_ghost_CPI" name="PMU_data_ghost_CPI" nameID="372" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="374" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
         </counterSet>
       </provider>
     </counters>

@@ -4,6 +4,8 @@ pub mod app;
 pub mod braille;
 pub mod chrome;
 pub mod modals;
+#[cfg(all(windows, zen2top_pgo_training))]
+pub(crate) mod pgo_training;
 #[cfg(windows)]
 pub(super) mod rtss_metrics;
 pub mod tab_advisor;
@@ -50,16 +52,17 @@ use zen2top_platform::{
         },
         config::{parse_config, Zen2Config},
         csv_parser::{
-            checked_ratio, checked_raw_count, merge_core_samples, merge_l3_samples,
-            parse_report_core_csv, parse_report_l3_csv, CcxL3Row, CoreCounters, CounterId,
-            CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv,
+            aggregate_filtered_core_rows, checked_ratio, checked_raw_count, filter_parsed_core,
+            filter_parsed_l3_ccx, merge_core_samples, merge_l3_samples, parse_report_core_csv,
+            parse_report_l3_csv, CcxL3Row, CoreCounters, CounterId, CsvSampleOptions,
+            ParsedCoreCsv, ParsedL3Csv,
         },
         diagnostics::{
             DiagnosticCcxLatency, DiagnosticCpu, DiagnosticEngine, DiagnosticInput, TierCpiSummary,
         },
         metrics::{
             aggregate_smt_pairs, compute_core_metrics, summarize_ccx, CcxSummary, CoreMetrics,
-            SmtPair,
+            SmtPair, StallStackDynamics, StallStackTracker,
         },
         packs::{pack_core_pmcs_for_family, MetricPack, PackPlan},
         HeadlessExitCode,
@@ -78,8 +81,8 @@ use zen2top_platform::{
 
 use self::{
     app::{
-        App, AppInit, LiveSnapshot, ModalKind, ProcessEntry, Tab, TargetState, WorkerCommand,
-        WorkerEvent, MAX_SMOOTH_SAMPLES,
+        App, AppInit, CoreScopeFilter, LiveSnapshot, ModalKind, ProcessEntry, Tab, TargetState,
+        WorkerCommand, WorkerEvent, MAX_SMOOTH_SAMPLES,
     },
     chrome::Theme,
 };
@@ -344,10 +347,9 @@ fn run_rtss_stream(
     Ok(())
 }
 
-/// Runs the shared live telemetry worker with a TUI or a headless RTSS consumer.
+/// Runs the shared live telemetry worker with a TUI or a headless RTSS/TrafficMonitor consumer.
 pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
-    // Lower priority so live TUI/RTSS polling does not preempt normal-priority targets
-    // and trigger CR3 TLB flushes on Zen 2 (which lacks PCID).
+    // Lower priority to reduce scheduling contention with normal-priority targets.
     #[cfg(windows)]
     let _ = zen2top_platform::win32::threads::lower_current_process_priority();
 
@@ -355,7 +357,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     let stop = if cli.headless {
         Some(
             zen2top_platform::win32::console_stop::ConsoleStop::new()
-                .context("install RTSS console interrupt handler")?,
+                .context("install headless console interrupt handler")?,
         )
     } else {
         None
@@ -369,8 +371,22 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     } else {
         None
     };
+    #[cfg(windows)]
+    let mut traffic_monitor = if cli.traffic_monitor {
+        Some(
+            zen2top_platform::win32::traffic_monitor::Publisher::new(0)
+                .context("initialize TrafficMonitor publisher")?,
+        )
+    } else {
+        None
+    };
     #[cfg(not(windows))]
     anyhow::ensure!(!cli.rtss, "RTSS data publishing requires Windows");
+    #[cfg(not(windows))]
+    anyhow::ensure!(
+        !cli.traffic_monitor,
+        "TrafficMonitor data publishing requires Windows"
+    );
     let config = if let Some(path) = cli.config.as_deref() {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         parse_config(&text).with_context(|| format!("parse {}", path.display()))?
@@ -434,8 +450,8 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             topology,
             enabled_packs,
             no_pmu: cli.no_pmu,
-            rtss: cli.rtss,
-            headless_rtss: cli.rtss && cli.headless,
+            rtss: cli.rtss || cli.traffic_monitor,
+            headless_rtss: (cli.rtss || cli.traffic_monitor) && cli.headless,
             interval_ms,
             smooth_samples: app.smooth_samples,
             baseline: active_baseline,
@@ -444,19 +460,43 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         event_tx,
     );
 
+    #[cfg(windows)]
+    if let Some(publisher) = traffic_monitor.as_mut() {
+        publisher.publish(
+            &rtss_metrics::values(&app::LiveSnapshot::default()),
+            interval_ms as u32,
+        )?;
+    }
+
     let loop_result = (|| -> anyhow::Result<()> {
         #[cfg(windows)]
         if let Some(stop) = &stop {
-            let publisher = rtss
-                .as_mut()
-                .context("headless RTSS publisher not initialized")?;
-            eprintln!("zen2top: streaming RTSS metrics without TUI; Ctrl+C to stop.");
+            anyhow::ensure!(
+                rtss.is_some() || traffic_monitor.is_some(),
+                "headless live publisher not initialized"
+            );
+            let target_label = match (rtss.is_some(), traffic_monitor.is_some()) {
+                (true, true) => "RTSS and TrafficMonitor",
+                (true, false) => "RTSS",
+                (false, true) => "TrafficMonitor",
+                (false, false) => unreachable!(),
+            };
+            eprintln!("zen2top: streaming {target_label} metrics without TUI; Ctrl+C to stop.");
+            let stream_interval_ms = app.interval_ms as u32;
             return run_rtss_stream(
                 &mut app,
                 &event_rx,
                 cli.duration.map(Duration::from_secs),
                 || stop.requested(),
-                |values| publisher.publish(values),
+                |values| {
+                    if let Some(publisher) = rtss.as_mut() {
+                        publisher.publish(values)?;
+                    }
+                    if let Some(publisher) = traffic_monitor.as_mut() {
+                        publisher.publish(values, stream_interval_ms)?;
+                    }
+                    Ok(())
+                },
             );
         }
         let mut guard = TerminalGuard::enter()?;
@@ -468,6 +508,8 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             let mut dirty = false;
             #[cfg(windows)]
             let mut rtss_changed = false;
+            #[cfg(windows)]
+            let publishing = rtss.is_some() || traffic_monitor.is_some();
 
             // At high sample rates, process a bounded batch before polling input.
             // Every received sample can still update history, without redrawing
@@ -477,7 +519,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                     break;
                 };
                 #[cfg(windows)]
-                if rtss.is_some()
+                if publishing
                     && app.accepts_live_snapshot()
                     && matches!(&ev, WorkerEvent::Snapshot(_))
                 {
@@ -491,9 +533,16 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             }
 
             #[cfg(windows)]
-            if let Some(publisher) = rtss.as_mut() {
+            if publishing {
+                let publish_interval_ms = app.interval_ms as u32;
                 update_rtss(&app, rtss_changed, &mut rtss_last_sample, |values| {
-                    publisher.publish(values)
+                    if let Some(publisher) = rtss.as_mut() {
+                        publisher.publish(values)?;
+                    }
+                    if let Some(publisher) = traffic_monitor.as_mut() {
+                        publisher.publish(values, publish_interval_ms)?;
+                    }
+                    Ok(())
                 })?;
             }
 
@@ -579,6 +628,8 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
 
     #[cfg(windows)]
     drop(rtss);
+    #[cfg(windows)]
+    drop(traffic_monitor);
     let _ = cmd_tx.send(WorkerCommand::Shutdown);
     let worker_result = worker_handle.join();
 
@@ -814,6 +865,7 @@ fn raw_baseline_sample(
     core: &ParsedCoreCsv,
     l3: Option<&ParsedL3Csv>,
     opts: &CsvSampleOptions,
+    scope: CoreScopeFilter,
 ) -> anyhow::Result<RawCumulativeCounters> {
     let ids: BTreeSet<_> = core.per_cpu.iter().map(|row| row.cpu_id).collect();
     let expected: BTreeSet<_> = opts
@@ -822,6 +874,10 @@ fn raw_baseline_sample(
         .filter(|&id| {
             opts.affinity_mask
                 .is_none_or(|mask| id < 64 && mask & (1u64 << id) != 0)
+                && opts
+                    .topology
+                    .ccx_for_cpu(id)
+                    .is_some_and(|ccx| scope.matches_cpu(id, ccx))
         })
         .collect();
     anyhow::ensure!(
@@ -978,6 +1034,7 @@ struct CachedPmuObservation {
     avg_c0_pct: Option<f64>,
     core_counters: CoreCounters,
     core_metrics: CoreMetrics,
+    stall_dynamics: StallStackDynamics,
     l3_hit_pct: Option<f64>,
     l3_lat_cyc: Option<f64>,
     l3_lat_ns: Option<f64>,
@@ -1028,6 +1085,8 @@ struct WorkerState {
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
     pmu_smooth_buf: VecDeque<RawPmuWindow>,
+    core_scope: CoreScopeFilter,
+    stall_tracker: StallStackTracker,
     cached_pmu: Option<CachedPmuObservation>,
     pmu_unavailable_reason: Option<String>,
     win32_cpu_interrupts: BTreeMap<u32, CpuInterruptAccum>,
@@ -1078,6 +1137,8 @@ impl WorkerState {
             thread_affinities: std::collections::HashMap::new(),
             coordinator: None,
             pmu_smooth_buf: VecDeque::with_capacity(usize::from(MAX_SMOOTH_SAMPLES)),
+            core_scope: CoreScopeFilter::All,
+            stall_tracker: StallStackTracker::new(),
             cached_pmu: None,
             pmu_unavailable_reason: None,
             win32_cpu_interrupts: BTreeMap::new(),
@@ -1109,6 +1170,7 @@ impl WorkerState {
     fn start_pmu_if_enabled(&mut self, _event_tx: &SyncSender<WorkerEvent>) {
         self.recovery_sample = None;
         self.pmu_smooth_buf.clear();
+        self.stall_tracker.reset();
         self.cached_pmu = None;
         self.pmu_unavailable_reason = None;
         if self.pmc_locked {
@@ -1321,11 +1383,16 @@ impl WorkerState {
         self.sample_count = 0;
         self.elapsed_sec = 0.0;
         self.pmu_smooth_buf.clear();
+        self.stall_tracker.reset();
         self.cached_pmu = None;
         self.reset_baseline_window("measurement window reset");
     }
 
-    fn recompute_smoothed_pmu(&mut self, os_cpu_topology: &[DiagnosticCpu]) -> bool {
+    fn recompute_smoothed_pmu(
+        &mut self,
+        os_cpu_topology: &[DiagnosticCpu],
+        advance_tracker: bool,
+    ) -> bool {
         let take_n = usize::from(self.smooth_samples.clamp(1, MAX_SMOOTH_SAMPLES));
         let len = self.pmu_smooth_buf.len();
         if len == 0 {
@@ -1343,7 +1410,6 @@ impl WorkerState {
         else {
             return false;
         };
-        let agg = &parsed_core.total;
 
         // Combine only the contiguous trailing L3 observations inside the smoothing window
         // so L3 access/miss rates divide by the matching summed L3 interval.
@@ -1357,12 +1423,42 @@ impl WorkerState {
             l3_interval_sec += w.interval_sec;
         }
         l3_inputs.reverse();
-        let parsed_l3 = if l3_inputs.is_empty() {
+        let parsed_l3_full = if l3_inputs.is_empty() {
             None
         } else {
-            merge_l3_samples(&l3_inputs, agg.eff_ghz)
+            merge_l3_samples(&l3_inputs, parsed_core.total.eff_ghz)
         };
-        let l3_row: Option<&CcxL3Row> = parsed_l3.as_ref().map(|l3| &l3.total);
+
+        // CCX / SMT strip and per-CPU topology always reflect the full machine view so
+        // users can compare cores side by side and switch the active filter at any time.
+        let ccx_summary = parsed_l3_full
+            .as_ref()
+            .map(|l3| summarize_ccx(&parsed_core, l3))
+            .unwrap_or_default();
+        let smt_pairs = aggregate_smt_pairs(&parsed_core.per_cpu, &self.topology.smt_pairs);
+
+        // Apply optional Core/CPU/CCX scope filter to the primary aggregated telemetry.
+        let agg = if self.core_scope.is_filtered() {
+            aggregate_filtered_core_rows(&parsed_core, self.config.base_mhz, |r| {
+                self.core_scope.matches_cpu(r.cpu_id, r.ccx_id)
+            })
+            .unwrap_or_else(|| parsed_core.total.clone())
+        } else {
+            parsed_core.total.clone()
+        };
+        let scoped_l3: Option<CcxL3Row> = if self.core_scope.is_filtered() {
+            agg.ccx_id
+                .and_then(|ccx_id| {
+                    parsed_l3_full
+                        .as_ref()
+                        .and_then(|l3| filter_parsed_l3_ccx(l3, ccx_id, agg.eff_ghz))
+                        .map(|filtered| filtered.total)
+                })
+                .or_else(|| parsed_l3_full.as_ref().map(|l3| l3.total.clone()))
+        } else {
+            parsed_l3_full.as_ref().map(|l3| l3.total.clone())
+        };
+        let l3_row: Option<&CcxL3Row> = scoped_l3.as_ref();
 
         let plan = (!self.no_pmu)
             .then(|| pack_core_pmcs_for_family(&self.enabled_packs, self.topology.cpu_family).ok())
@@ -1377,11 +1473,6 @@ impl WorkerState {
             l3_row,
             core_interval_sec,
         );
-        let ccx_summary = parsed_l3
-            .as_ref()
-            .map(|l3| summarize_ccx(&parsed_core, l3))
-            .unwrap_or_default();
-        let smt_pairs = aggregate_smt_pairs(&parsed_core.per_cpu, &self.topology.smt_pairs);
 
         let mut cpu_topology = Vec::with_capacity(parsed_core.per_cpu.len());
         for row in &parsed_core.per_cpu {
@@ -1415,11 +1506,23 @@ impl WorkerState {
             })
             .collect();
 
+        let latest_dt = self
+            .pmu_smooth_buf
+            .back()
+            .map_or(core_interval_sec, |w| w.interval_sec);
+        let stall_dynamics = if advance_tracker {
+            self.stall_tracker
+                .update(&core_metrics.cpi_stack, latest_dt)
+        } else {
+            self.stall_tracker.snapshot(&core_metrics.cpi_stack)
+        };
+
         self.cached_pmu = Some(CachedPmuObservation {
             eff_ghz: agg.valid.eff_ghz.then_some(agg.eff_ghz),
             avg_c0_pct: agg.valid.c0_pct.then_some(agg.c0_pct),
             core_counters: agg.counters.clone(),
             core_metrics,
+            stall_dynamics,
             l3_hit_pct: l3_row.filter(|r| r.hit_valid).map(|r| r.l3_hit_pct),
             l3_lat_cyc: l3_row.filter(|r| r.lat_cyc_valid).map(|r| r.lat_cyc),
             l3_lat_ns: l3_row.filter(|r| r.lat_ns_valid).map(|r| r.lat_ns),
@@ -1592,8 +1695,23 @@ impl WorkerState {
                 Err(error) => anyhow::bail!("{error:#}"),
             };
             let plan = pack_core_pmcs_for_family(&self.enabled_packs, self.topology.cpu_family)?;
-            let counters =
-                raw_baseline_sample(&parsed.parsed_core, parsed.parsed_l3.as_ref(), &parsed.opts)?;
+            let scoped_core = if self.core_scope.is_filtered() {
+                Some(
+                    filter_parsed_core(&parsed.parsed_core, self.config.base_mhz, |r| {
+                        self.core_scope.matches_cpu(r.cpu_id, r.ccx_id)
+                    })
+                    .context("missing PMU rows for selected core scope")?,
+                )
+            } else {
+                None
+            };
+            let core = scoped_core.as_ref().unwrap_or(&parsed.parsed_core);
+            let counters = raw_baseline_sample(
+                core,
+                parsed.parsed_l3.as_ref(),
+                &parsed.opts,
+                self.core_scope,
+            )?;
             let snapshot = BaselineSnapshot {
                 name: "live".into(),
                 elapsed_sec: parsed.interval_sec,
@@ -2230,6 +2348,8 @@ fn telemetry_worker_loop(
                 let control_only = matches!(
                     &cmd,
                     WorkerCommand::SetSmoothing(_)
+                        | WorkerCommand::SetStallGearLock(_)
+                        | WorkerCommand::SetCoreScope(_)
                         | WorkerCommand::RefreshIfeo { .. }
                         | WorkerCommand::WriteIfeo(_)
                         | WorkerCommand::RefreshProcesses
@@ -2487,7 +2607,22 @@ fn handle_worker_command(
         }
         WorkerCommand::SetSmoothing(samples) => {
             state.smooth_samples = samples.clamp(1, MAX_SMOOTH_SAMPLES);
-            state.recompute_smoothed_pmu(&[]);
+            state.recompute_smoothed_pmu(&[], false);
+        }
+        WorkerCommand::SetStallGearLock(lock) => {
+            state.stall_tracker.set_lock(lock);
+            if let Some(cached) = &mut state.cached_pmu {
+                cached.stall_dynamics =
+                    state.stall_tracker.snapshot(&cached.core_metrics.cpi_stack);
+            }
+        }
+        WorkerCommand::SetCoreScope(scope) => {
+            if scope != state.core_scope {
+                state.core_scope = scope;
+                state.stall_tracker.reset();
+                state.reset_baseline_window("core scope filter changed");
+                state.recompute_smoothed_pmu(&[], false);
+            }
         }
         WorkerCommand::ApplyPacks {
             packs,
@@ -2580,6 +2715,8 @@ fn handle_worker_command(
                                 l3_row.as_ref(),
                                 cached.l3_interval_sec,
                             );
+                            cached.stall_dynamics =
+                                state.stall_tracker.snapshot(&cached.core_metrics.cpi_stack);
                         }
                         state.critical_events.push_back(WorkerEvent::Calibrated {
                             config: Box::new(updated),
@@ -2839,7 +2976,7 @@ fn build_live_snapshot_with_parsed(
             interval_sec: parsed.interval_sec,
             affinity_mask: win32.affinity_mask,
         });
-        pmu_refreshed = state.recompute_smoothed_pmu(&snap.win32_etw.cpu_topology);
+        pmu_refreshed = state.recompute_smoothed_pmu(&snap.win32_etw.cpu_topology, true);
     }
 
     if !state.no_pmu {
@@ -2849,6 +2986,7 @@ fn build_live_snapshot_with_parsed(
             snap.pmu_held |= !pmu_refreshed;
             snap.core_counters = cached.core_counters.clone();
             snap.core_metrics = cached.core_metrics;
+            snap.stall_dynamics = cached.stall_dynamics;
             snap.eff_ghz = cached.eff_ghz;
             if cached.avg_c0_pct.is_some() {
                 snap.avg_c0_pct = cached.avg_c0_pct;
@@ -4617,11 +4755,11 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
     }
 
     #[test]
-    fn smoothing_keybind_cycles_1_to_5_and_loops_around_with_chrome_indicator() {
+    fn smoothing_keybind_cycles_steps_and_loops_around_with_chrome_indicator() {
         let mut app = make_test_app();
         assert_eq!(app.smooth_samples, 1);
 
-        for expected in [2u8, 3, 4, 5, 1] {
+        for expected in [2u8, 5, 10, 15, 20, 1] {
             let cmds = app.handle_key(key(KeyCode::Char('w')));
             assert_eq!(app.smooth_samples, expected);
             assert_eq!(cmds, vec![WorkerCommand::SetSmoothing(expected)]);
@@ -4632,6 +4770,12 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
                 lines[1]
             );
         }
+
+        // Starting from a custom CLI value advances to the next configured step.
+        app.smooth_samples = 7;
+        let cmds = app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.smooth_samples, 10);
+        assert_eq!(cmds, vec![WorkerCommand::SetSmoothing(10)]);
     }
 
     #[test]
@@ -4814,5 +4958,227 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
         assert_eq!(snap.raw_cumulative.inst, 1_000_000);
         assert!((snap.core_metrics.throughput.ipc - 2.0).abs() < 1e-9);
         assert!((snap.l3_hit_pct.unwrap() - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scoped_baseline_uses_single_parse_and_excludes_partial_ccx_uncore() {
+        let mut state = baseline_fixture_worker(1);
+        state.core_scope = CoreScopeFilter::LogicalCpu(0);
+        let sample = baseline_fixture_sample(1000, 1, true);
+        let parsed = state.parse_pmu_sample(&sample, Some(3));
+        state.observe_baseline_parsed(&sample, &parsed);
+        let counters = &state.baseline_window.snapshot.as_ref().unwrap().counters;
+        assert_eq!(counters.cpu_ids, BTreeSet::from([0]));
+        assert_eq!(counters.inst, 100);
+        assert!(!counters.has("l3_access"));
+
+        state.core_scope = CoreScopeFilter::Ccx(0);
+        state.reset_baseline_window("core scope filter changed");
+        state.baseline_not_before_ms = 0;
+        state.observe_baseline_parsed(&sample, &parsed);
+        let counters = &state.baseline_window.snapshot.as_ref().unwrap().counters;
+        assert_eq!(counters.cpu_ids, BTreeSet::from([0, 1]));
+        assert_eq!(counters.inst, 300);
+        assert_eq!(counters.l3_access, 100);
+    }
+
+    #[test]
+    fn worker_core_scope_filters_metrics_and_l3_ccx_while_preserving_ccx_strip() {
+        let (tx, _rx) = mpsc::sync_channel::<WorkerEvent>(8);
+        let mut state = baseline_fixture_worker(1);
+        state.config.base_mhz = 4000.0;
+        state.topology.ccx_topology = Some(
+            zen2top_platform::core::csv_parser::CcxTopology::from_cpu_ccx_pairs(&[
+                (0, 0),
+                (1, 0),
+                (2, 1),
+                (3, 1),
+            ]),
+        );
+        state.topology.smt_pairs = vec![(0, 1), (2, 3)];
+
+        // CPU 0: IPC 2.0 (2M/1M), DRAM 10k (5 MPKI)  | CCX0 L3 hit = 90%
+        // CPU 1: IPC 1.0 (1M/1M), DRAM 0   (0 MPKI)  | CCX0 L3 hit = 90%
+        // CPU 2: IPC 0.5 (500k/1M), DRAM 20k (40 MPKI)| CCX1 L3 hit = 50%
+        // CPU 3: IPC 1.5 (1.5M/1M), DRAM 0 (0 MPKI)  | CCX1 L3 hit = 50%
+        let sample = PmuSample {
+            timestamp_ms: 20_000,
+            interval_sec: 1,
+            interval_ms: Some(1000),
+            raw_csv_core: Some(
+                "cpu,inst,aperf,mperf,dc_dem_dram\n\
+                 0,2000000,1000000,1000000,10000\n\
+                 1,1000000,1000000,1000000,0\n\
+                 2,500000,1000000,1000000,20000\n\
+                 3,1500000,1000000,1000000,0\n"
+                    .into(),
+            ),
+            raw_csv_l3: Some(
+                "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n\
+                 0,1000,100,100,100\n\
+                 1,1000,500,100,100\n"
+                    .into(),
+            ),
+        };
+        let win32 = zen2top_platform::live::LiveWin32Result::default();
+        let all_snap = build_live_snapshot(&mut state, win32, Some(sample), false);
+        // Combined 4-CPU IPC = 5M / 4M = 1.25; combined L3 hit = 1400 / 2000 = 70%.
+        assert!((all_snap.core_metrics.throughput.ipc - 1.25).abs() < 1e-9);
+        assert!((all_snap.l3_hit_pct.unwrap() - 70.0).abs() < 1e-9);
+        assert_eq!(all_snap.smt_pairs.len(), 2);
+        assert_eq!(all_snap.ccx_summary.len(), 2);
+
+        // Lock to Logical CPU 2 (on CCX1): IPC = 0.5, L3 hit = CCX1 50%, strip keeps all cores!
+        handle_worker_command(
+            WorkerCommand::SetCoreScope(CoreScopeFilter::LogicalCpu(2)),
+            &mut state,
+            &tx,
+        );
+        let c2 = state.cached_pmu.as_ref().unwrap();
+        assert!((c2.core_metrics.throughput.ipc - 0.5).abs() < 1e-9);
+        assert!((c2.l3_hit_pct.unwrap() - 50.0).abs() < 1e-9);
+        assert_eq!(c2.smt_pairs.len(), 2);
+        assert_eq!(c2.ccx_summary.len(), 2);
+
+        // Lock to Physical Core P0 (CPU 0 + CPU 1 on CCX0): IPC = 3M/2M = 1.5, L3 hit = CCX0 90%.
+        handle_worker_command(
+            WorkerCommand::SetCoreScope(CoreScopeFilter::PhysicalCore {
+                core_index: 0,
+                cpu_a: 0,
+                cpu_b: 1,
+            }),
+            &mut state,
+            &tx,
+        );
+        let p0 = state.cached_pmu.as_ref().unwrap();
+        assert!((p0.core_metrics.throughput.ipc - 1.5).abs() < 1e-9);
+        assert!((p0.l3_hit_pct.unwrap() - 90.0).abs() < 1e-9);
+
+        // Clear back to All restores 4-CPU IPC = 1.25 and combined L3 hit = 70%.
+        handle_worker_command(
+            WorkerCommand::SetCoreScope(CoreScopeFilter::All),
+            &mut state,
+            &tx,
+        );
+        let back = state.cached_pmu.as_ref().unwrap();
+        assert!((back.core_metrics.throughput.ipc - 1.25).abs() < 1e-9);
+        assert!((back.l3_hit_pct.unwrap() - 70.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ccx_strip_mouse_clicks_and_keyboard_shortcuts_control_core_scope() {
+        use zen2top_platform::core::metrics::SmtPairState;
+
+        let mut app = make_test_app();
+        app.no_pmu = false;
+        app.snapshot.ccx_summary = vec![
+            CcxSummary {
+                ccx_id: 0,
+                cpu_count: 2,
+                ipc: Some(1.30),
+                ..CcxSummary::default()
+            },
+            CcxSummary {
+                ccx_id: 1,
+                cpu_count: 2,
+                ipc: Some(0.90),
+                ..CcxSummary::default()
+            },
+        ];
+        app.snapshot.smt_pairs = vec![
+            SmtPair {
+                core_index: 0,
+                cpu_a: 0,
+                cpu_b: 1,
+                ipc_a: Some(1.40),
+                ipc_b: Some(0.80),
+                c0_a: Some(88.0),
+                c0_b: Some(25.0),
+                state: SmtPairState::BothActive,
+            },
+            SmtPair {
+                core_index: 1,
+                cpu_a: 2,
+                cpu_b: 3,
+                ipc_a: Some(0.95),
+                ipc_b: Some(0.0),
+                c0_a: Some(60.0),
+                c0_b: Some(1.0),
+                state: SmtPairState::SingleThread,
+            },
+        ];
+
+        // Open CCX strip with 'c' and verify explicit C00..C03 labels appear matching Threads tab.
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.ccx_open);
+        let area = ratatui::layout::Rect::new(0, 0, 140, 28);
+        let lines = render_lines(&app, area.width, area.height);
+        let joined = lines.join("\n");
+        for token in ["C00", "C01", "C02", "C03", "P0", "P1"] {
+            assert!(
+                joined.contains(token),
+                "missing {token} in CCX strip:\n{joined}"
+            );
+        }
+
+        // Click directly on "C02" in the CCX1 row -> locks LogicalCpu(2) and shows [C02] in top bar.
+        let ccx1_row_y = lines.iter().position(|l| l.contains("C02")).unwrap() as u16;
+        let c02_col = lines[usize::from(ccx1_row_y)]
+            .find("C02")
+            .map(|b| lines[usize::from(ccx1_row_y)][..b].chars().count())
+            .unwrap() as u16;
+        let click = |col: u16, row: u16| crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        let cmds = app.handle_mouse(click(c02_col, ccx1_row_y), area);
+        assert_eq!(
+            cmds,
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::LogicalCpu(2))]
+        );
+        assert_eq!(app.core_scope, CoreScopeFilter::LogicalCpu(2));
+        let locked_lines = render_lines(&app, area.width, area.height);
+        assert!(locked_lines[0].contains("[C02]"), "{}", locked_lines[0]);
+        assert!(locked_lines[2].contains("[ALL]"), "{}", locked_lines[2]);
+
+        // Clicking [ALL] in the strip header resets back to All CPUs.
+        let all_col = locked_lines[2]
+            .find("[ALL]")
+            .map(|b| locked_lines[2][..b].chars().count() + 1)
+            .unwrap() as u16;
+        let cmds = app.handle_mouse(click(all_col, 2), area);
+        assert_eq!(
+            cmds,
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::All)]
+        );
+        assert_eq!(app.core_scope, CoreScopeFilter::All);
+
+        // Keyboard shortcuts: ']' cycles P0 -> P1, '}' cycles C00, 'C' cycles CCX0, '0' clears.
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char(']'))),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::PhysicalCore {
+                core_index: 0,
+                cpu_a: 0,
+                cpu_b: 1,
+            })]
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('}'))),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::LogicalCpu(0))]
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Right)),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::LogicalCpu(1))]
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('C'))),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::Ccx(0))]
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('0'))),
+            vec![WorkerCommand::SetCoreScope(CoreScopeFilter::All)]
+        );
     }
 }

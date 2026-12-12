@@ -1,17 +1,17 @@
-//! Tab 2: Cache & Memory matching `prototype/js/render-tabs.js` — active-pack-only
-//! CACHE HIERARCHY table, Always-On Free Base L3 summary strip, and Split-2 Braille graphs
-//! (DRAM MPKI │ L3 Miss Latency ns).
+//! Tab 2: Cache & Memory — 3-column hardware flowchart (`L1 -> L2 -> L3 -> DRAM`)
+//! with Demand vs. HWPF split bars, conditional HWPF/baseline collapsing, optional `+CPI`
+//! stall overlay (`v`), and Split-2 Braille graphs (`DRAM MPKI │ L3 Miss Latency ns`).
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
-    layout::{Alignment, Constraint, Rect},
-    style::Modifier,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Cell, Paragraph, Row, Table},
+    widgets::{Block, Borders, Paragraph},
     Frame,
 };
 use zen2top_platform::core::{
-    baseline::DerivedBaselineRates,
+    baseline::{BaselineSnapshot, DerivedBaselineRates},
     csv_parser::{checked_ratio, checked_raw_count, CounterId},
     packs::MetricPack,
 };
@@ -22,7 +22,44 @@ use super::{
     chrome::{format_delta_span, format_rate, render_h_rule, severity_style, Theme},
 };
 
-pub fn handle_key(_app: &mut App, _key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) -> bool {
+// Palette aligned with Tab 1 Overview's Opposing Bookends stall stack & Cache target design.
+const CARD_BG: Color = Color::Rgb(0x0d, 0x10, 0x15);
+const CARD_BORDER: Color = Color::Rgb(0x30, 0x38, 0x46);
+const DRAM_BG: Color = Color::Rgb(0x16, 0x0f, 0x13);
+const DRAM_BORDER: Color = Color::Rgb(0x8c, 0x34, 0x44);
+const DRAM_DIVIDER: Color = Color::Rgb(0x4c, 0x1e, 0x28);
+const HWPF_BG: Color = Color::Rgb(0x0c, 0x13, 0x1b);
+const HWPF_BORDER: Color = Color::Rgb(0x28, 0x5c, 0x7c);
+
+const TRACK_BG: Color = Color::Rgb(0x0b, 0x0d, 0x11);
+const TRACK_FG: Color = Color::Rgb(0x2a, 0x30, 0x3c);
+const HWPF_HATCH_BG: Color = Color::Rgb(0x12, 0x2a, 0x38);
+
+const FETCH_AMBER: Color = Color::Rgb(240, 196, 108);
+const FETCH_CYAN: Color = Color::Rgb(94, 196, 242);
+const DATA_PEACH: Color = Color::Rgb(245, 178, 108);
+const DATA_ORANGE: Color = Color::Rgb(224, 140, 46);
+const DATA_ROSE: Color = Color::Rgb(240, 100, 114);
+const HWPF_SKY: Color = Color::Rgb(78, 194, 248);
+const HIT_EMERALD: Color = Color::Rgb(93, 194, 127);
+
+const BADGE_CRIT_FG: Color = Color::Rgb(0xfe, 0xe2, 0xe2);
+const BADGE_CRIT_BG: Color = Color::Rgb(0x78, 0x20, 0x2e);
+const BADGE_DEM_FG: Color = Color::Rgb(0xfd, 0xa4, 0xaf);
+const BADGE_DEM_BG: Color = Color::Rgb(0x3a, 0x16, 0x1e);
+const BADGE_PF_FG: Color = Color::Rgb(0x7d, 0xd3, 0xfc);
+const BADGE_PF_BG: Color = Color::Rgb(0x12, 0x2a, 0x38);
+
+pub fn handle_key(app: &mut App, key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) -> bool {
+    if key.code == KeyCode::Char('v') {
+        app.cache_show_cpi = !app.cache_show_cpi;
+        app.set_status(if app.cache_show_cpi {
+            "Cache flowchart: +CPI stall overlay ON"
+        } else {
+            "Cache flowchart: +CPI stall overlay OFF"
+        });
+        return true;
+    }
     false
 }
 
@@ -38,9 +75,30 @@ fn take(area: &mut Rect, height: u16) -> Rect {
     slice
 }
 
+fn measured_baseline(app: &App) -> Option<&BaselineSnapshot> {
+    app.active_baseline.as_ref().filter(|b| b.is_measured())
+}
+
 fn active_baseline_rates(app: &App) -> Option<DerivedBaselineRates> {
-    let base = app.active_baseline.as_ref().filter(|b| b.is_measured())?;
+    let base = measured_baseline(app)?;
     Some(base.counters.derived_rates(&base.enabled_packs))
+}
+
+fn baseline_raw_mpki(
+    base: &BaselineSnapshot,
+    required_pack: Option<MetricPack>,
+    key: &str,
+    count: u64,
+) -> Option<f64> {
+    if let Some(pack) = required_pack {
+        if !base.enabled_packs.contains(&pack) {
+            return None;
+        }
+    }
+    if !base.counters.has("inst") || !base.counters.has(key) || base.counters.inst == 0 {
+        return None;
+    }
+    checked_ratio(count as f64 * 1000.0, base.counters.inst as f64)
 }
 
 fn counter_mpki(snap: &LiveSnapshot, id: CounterId, count: f64) -> Option<f64> {
@@ -81,23 +139,1700 @@ fn mpki_to_rate(snap: &LiveSnapshot, mpki: Option<f64>) -> Option<f64> {
     mpki.map(|m| m * (tp.inst_per_sec / 1000.0))
 }
 
-struct CacheRow {
-    label: &'static str,
-    rate: Option<f64>,
-    demand: Option<f64>,
-    hwpf: Option<f64>,
-    total: Option<f64>,
-    base_total: Option<f64>,
-    is_dram_like: bool,
-    note: String,
+fn sum_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x + y),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 fn fmt_mpki(v: Option<f64>) -> String {
     observed(v).map_or_else(|| "N/A".to_string(), |x| format!("{x:.2}"))
 }
 
-fn fmt_opt_mpki(v: Option<f64>) -> String {
-    observed(v).map_or_else(|| "·".to_string(), |x| format!("{x:.2}"))
+fn fmt_pct(v: Option<f64>) -> String {
+    observed(v).map_or_else(|| "N/A".to_string(), |x| format!("{x:.1}%"))
+}
+
+fn fmt_rate_opt(v: Option<f64>) -> String {
+    observed(v).map_or_else(|| "N/A".to_string(), format_rate)
+}
+
+/// Inline green/red MPKI delta `(+0.00 / -0.00)` shown only when a measured baseline is active.
+fn mpki_delta_spans(live: Option<f64>, base: Option<f64>, bg: Color) -> Vec<Span<'static>> {
+    let (Some(live), Some(base)) = (observed(live), observed(base)) else {
+        return Vec::new();
+    };
+    let diff = live - base;
+    if !diff.is_finite() {
+        return Vec::new();
+    }
+    let (text, style) = if diff.abs() < 0.005 {
+        ("0.00".to_string(), Theme::dim().bg(bg))
+    } else if diff > 0.0 {
+        (format!("+{diff:.2}"), Theme::red().bg(bg))
+    } else {
+        (format!("{diff:.2}"), Theme::green().bg(bg))
+    };
+    vec![
+        Span::styled(" (", Theme::dim().bg(bg)),
+        Span::styled(text, style),
+        Span::styled(")", Theme::dim().bg(bg)),
+    ]
+}
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|s| s.content.chars().count()).sum()
+}
+
+fn compose_lr_line(
+    width: usize,
+    mut left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    bg: Color,
+) -> Line<'static> {
+    let lw = spans_width(&left);
+    let rw = spans_width(&right);
+    let bg_style = Style::default().bg(bg);
+    if width > lw + rw {
+        left.push(Span::styled(" ".repeat(width - lw - rw), bg_style));
+    } else if !left.is_empty() && !right.is_empty() && lw + rw < width.saturating_add(1) {
+        left.push(Span::styled(" ", bg_style));
+    }
+    left.extend(right);
+    Line::from(left).style(bg_style)
+}
+
+fn divider_line(width: usize, fg: Color, bg: Color) -> Line<'static> {
+    Line::from(Span::styled(
+        "─".repeat(width),
+        Style::default().fg(fg).bg(bg),
+    ))
+}
+
+fn single_bar_spans(
+    pct: Option<f64>,
+    width: usize,
+    fill_ch: char,
+    fill_style: Style,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let track = Style::default().fg(TRACK_FG).bg(TRACK_BG);
+    let Some(pct) = observed(pct) else {
+        return vec![Span::styled("░".repeat(width), track)];
+    };
+    let clamped = pct.clamp(0.0, 100.0);
+    let mut filled = ((clamped / 100.0) * width as f64).round() as usize;
+    if clamped > 0.0 && filled == 0 {
+        filled = 1;
+    }
+    filled = filled.min(width);
+    let rest = width - filled;
+    let mut out = Vec::with_capacity(2);
+    if filled > 0 {
+        out.push(Span::styled(fill_ch.to_string().repeat(filled), fill_style));
+    }
+    if rest > 0 {
+        out.push(Span::styled("░".repeat(rest), track));
+    }
+    out
+}
+
+fn split_bar_spans(
+    width: usize,
+    (first_val, first_ch, first_style): (Option<f64>, char, Style),
+    (second_val, second_ch, second_style): (Option<f64>, char, Style),
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let track = Style::default().fg(TRACK_FG).bg(TRACK_BG);
+    let a = observed(first_val).unwrap_or(0.0);
+    let b = observed(second_val).unwrap_or(0.0);
+    let total = a + b;
+    if total <= 0.0 {
+        return vec![Span::styled("░".repeat(width), track)];
+    }
+    let mut first_w = ((a / total) * width as f64).round() as usize;
+    if a > 0.0 && b > 0.0 && width >= 2 {
+        first_w = first_w.clamp(1, width - 1);
+    } else {
+        first_w = first_w.min(width);
+    }
+    let second_w = width - first_w;
+    let mut out = Vec::with_capacity(2);
+    if first_w > 0 {
+        out.push(Span::styled(
+            first_ch.to_string().repeat(first_w),
+            first_style,
+        ));
+    }
+    if second_w > 0 {
+        out.push(Span::styled(
+            second_ch.to_string().repeat(second_w),
+            second_style,
+        ));
+    }
+    out
+}
+
+fn padded_bar_line(width: usize, bar: Vec<Span<'static>>, bg: Color) -> Line<'static> {
+    let mut spans = Vec::with_capacity(bar.len() + 2);
+    let pad = Style::default().bg(bg);
+    if width >= 3 {
+        spans.push(Span::styled(" ", pad));
+        spans.extend(bar);
+        spans.push(Span::styled(" ", pad));
+    } else {
+        spans.extend(bar);
+    }
+    Line::from(spans).style(pad)
+}
+
+struct CacheFlowData {
+    has_l1l2_ic: bool,
+    has_l1l2_dc: bool,
+    has_dc_dem: bool,
+    has_dc_hwpf: bool,
+    has_l2_hwpf: bool,
+    show_cpi: bool,
+    has_base: bool,
+
+    // FETCH (I-Cache)
+    l1i_mpki: Option<f64>,
+    l1i_rate: Option<f64>,
+    l2i_hit_pct: Option<f64>,
+    l2i_hit_mpki: Option<f64>,
+    l2i_miss_pct: Option<f64>,
+    l2i_to_l3: Option<f64>,
+    base_l1i: Option<f64>,
+    cpi_l2i_hit: Option<f64>,
+    cpi_l2i_miss: Option<f64>,
+    cpi_fetch: Option<f64>,
+
+    // DATA (D-Cache)
+    l1d_hit_pct: Option<f64>,
+    l1d_mpki: Option<f64>,
+    l1d_rate: Option<f64>,
+    l2d_hit_pct: Option<f64>,
+    l2d_hit_mpki: Option<f64>,
+    l2d_miss_pct: Option<f64>,
+    l2d_to_l3: Option<f64>,
+    base_l1d: Option<f64>,
+    cpi_l2d_hit: Option<f64>,
+    cpi_data: Option<f64>,
+
+    // L2 HWPF Streamer
+    l2pf_l3_mpki: Option<f64>,
+    l2pf_l3_rate: Option<f64>,
+    l2pf_dram_mpki: Option<f64>,
+    l2pf_dram_rate: Option<f64>,
+    l2pf_tot_mpki: Option<f64>,
+    l2pf_tot_rate: Option<f64>,
+    l2pf_l3_hit_pct: Option<f64>,
+    l2pf_dram_pct: Option<f64>,
+    base_l2pf_dram: Option<f64>,
+
+    // L3 Unified CCX (0-Mux Free)
+    l3_acc_rate: Option<f64>,
+    l3_hit_pct: Option<f64>,
+    l3_miss_pct: Option<f64>,
+    ccx_miss_mpki: Option<f64>,
+    ccx_miss_rate: Option<f64>,
+    base_ccx_miss: Option<f64>,
+    lat_cyc: Option<f64>,
+    lat_ns: Option<f64>,
+
+    // D-Cache -> L3 / DRAM
+    dc_l3_dem: Option<f64>,
+    dc_l3_pf: Option<f64>,
+    dc_l3_tot: Option<f64>,
+    dc_l3_rate: Option<f64>,
+    dc_l3_share_pct: Option<f64>,
+    base_dc_l3: Option<f64>,
+    cpi_dc_l3_dem: Option<f64>,
+
+    dc_dram_dem: Option<f64>,
+    dc_dram_pf: Option<f64>,
+    dc_dram_tot: Option<f64>,
+    dc_dram_rate: Option<f64>,
+    dc_dram_dem_pct: Option<f64>,
+    base_dc_dram: Option<f64>,
+    cpi_dc_dram_dem: Option<f64>,
+}
+
+impl CacheFlowData {
+    fn from_app(app: &App, base_rates: Option<&DerivedBaselineRates>) -> Self {
+        let snap = &app.snapshot;
+        let c = &snap.core_counters;
+        let stack = &snap.core_metrics.cpi_stack;
+        let base_snap = measured_baseline(app);
+
+        let has_l1l2_ic = app.has_pack(MetricPack::L1L2Ic);
+        let has_l1l2_dc = app.has_pack(MetricPack::L1L2Dc);
+        let has_dc_dem = app.has_pack(MetricPack::DcDemand);
+        let has_dc_hwpf = app.has_pack(MetricPack::DcHwpf);
+        let has_l2_hwpf = app.has_pack(MetricPack::L2Hwpf);
+
+        // FETCH (I-Cache)
+        let l1i_mpki = has_l1l2_ic
+            .then(|| counter_mpki(snap, CounterId::L1IcMiss, c.l1_ic_miss))
+            .flatten();
+        let l2i_to_l3 = has_l1l2_ic
+            .then(|| counter_mpki(snap, CounterId::L2IcMiss, c.l2_ic_miss))
+            .flatten();
+        let l2i_hit_pct = has_l1l2_ic
+            .then(|| {
+                hit_pct(
+                    snap,
+                    CounterId::L2IcMiss,
+                    c.l2_ic_miss,
+                    CounterId::L1IcMiss,
+                    c.l1_ic_miss,
+                )
+            })
+            .flatten();
+        let l2i_miss_pct = l2i_hit_pct.map(|h| (100.0 - h).clamp(0.0, 100.0));
+        let l2i_hit_mpki = l1i_mpki.zip(l2i_to_l3).map(|(a, b)| (a - b).max(0.0));
+        let cpi_l2i_hit = (has_l1l2_ic && stack.l2_ic.valid).then_some(stack.l2_ic.cpi);
+        let cpi_l2i_miss = (has_l1l2_ic && stack.l2_ic_l3.valid).then_some(stack.l2_ic_l3.cpi);
+        let cpi_fetch = sum_opt(cpi_l2i_hit, cpi_l2i_miss);
+
+        // DATA (D-Cache)
+        let l1d_hit_pct = has_l1l2_dc
+            .then(|| {
+                hit_pct(
+                    snap,
+                    CounterId::L1DcMiss,
+                    c.l1_dc_miss,
+                    CounterId::L1DcAccess,
+                    c.l1_dc_access,
+                )
+            })
+            .flatten();
+        let l1d_mpki = has_l1l2_dc
+            .then(|| counter_mpki(snap, CounterId::L1DcMiss, c.l1_dc_miss))
+            .flatten();
+        let l2d_to_l3 = has_l1l2_dc
+            .then(|| counter_mpki(snap, CounterId::L2DcMiss, c.l2_dc_miss))
+            .flatten();
+        let l2d_hit_pct = has_l1l2_dc
+            .then(|| {
+                hit_pct(
+                    snap,
+                    CounterId::L2DcMiss,
+                    c.l2_dc_miss,
+                    CounterId::L1DcMiss,
+                    c.l1_dc_miss,
+                )
+            })
+            .flatten();
+        let l2d_miss_pct = l2d_hit_pct.map(|h| (100.0 - h).clamp(0.0, 100.0));
+        let l2d_hit_mpki = l1d_mpki.zip(l2d_to_l3).map(|(a, b)| (a - b).max(0.0));
+
+        // D-Cache -> L3 / DRAM
+        let dc_l3_dem = has_dc_dem
+            .then(|| counter_mpki(snap, CounterId::DcDemL3, c.dc_dem_l3))
+            .flatten();
+        let dc_dram_dem = has_dc_dem
+            .then(|| counter_mpki(snap, CounterId::DcDemDram, c.dc_dem_dram))
+            .flatten();
+        let dc_l3_pf = has_dc_hwpf
+            .then(|| counter_mpki(snap, CounterId::DcHwpfL3, c.dc_hwpf_l3))
+            .flatten();
+        let dc_dram_pf = has_dc_hwpf
+            .then(|| counter_mpki(snap, CounterId::DcHwpfDram, c.dc_hwpf_dram))
+            .flatten();
+        let dc_l3_tot = sum_opt(dc_l3_dem, dc_l3_pf);
+        let dc_dram_tot = sum_opt(dc_dram_dem, dc_dram_pf);
+        let dc_l3_share_pct = match (dc_l3_dem, dc_dram_dem) {
+            (Some(l3), Some(dr)) if l3 + dr > 0.0 => Some((l3 / (l3 + dr)) * 100.0),
+            _ => None,
+        };
+        let dc_dram_dem_pct = match (dc_dram_dem, dc_dram_pf) {
+            (Some(d), Some(h)) if d + h > 0.0 => Some((d / (d + h)) * 100.0),
+            (Some(_), None) => Some(100.0),
+            (None, Some(_)) => Some(0.0),
+            _ => None,
+        };
+
+        let cpi_l2d_hit = (has_l1l2_dc && stack.l2_dc.valid).then_some(stack.l2_dc.cpi);
+        let cpi_dc_l3_dem = (has_dc_dem && stack.l3_hit.valid).then_some(stack.l3_hit.cpi);
+        let cpi_dc_dram_dem = (has_dc_dem && stack.dram.valid).then_some(stack.dram.cpi);
+        let cpi_data = sum_opt(sum_opt(cpi_l2d_hit, cpi_dc_l3_dem), cpi_dc_dram_dem);
+
+        // L2 HWPF Streamer
+        let l2pf_l3_mpki = has_l2_hwpf
+            .then(|| counter_mpki(snap, CounterId::L2PfL3, c.l2_pf_l3))
+            .flatten();
+        let l2pf_dram_mpki = has_l2_hwpf
+            .then(|| counter_mpki(snap, CounterId::L2PfDram, c.l2_pf_dram))
+            .flatten();
+        let l2pf_tot_mpki = sum_opt(l2pf_l3_mpki, l2pf_dram_mpki);
+        let (l2pf_l3_hit_pct, l2pf_dram_pct) = match (l2pf_l3_mpki, l2pf_dram_mpki) {
+            (Some(a), Some(b)) if a + b > 0.0 => {
+                (Some((a / (a + b)) * 100.0), Some((b / (a + b)) * 100.0))
+            }
+            _ => (None, None),
+        };
+
+        // Unified CCX L3 (Always-On Free Base)
+        let l3_acc_rate = observed(snap.l3_access).and_then(|a| {
+            if snap.l3_interval_sec > 0.0 {
+                checked_ratio(a, snap.l3_interval_sec)
+            } else {
+                None
+            }
+        });
+        let l3_hit_pct = observed(snap.l3_hit_pct.filter(|v| *v <= 100.0));
+        let l3_miss_pct = l3_hit_pct.map(|h| (100.0 - h).clamp(0.0, 100.0));
+        let ccx_miss_mpki = observed(snap.l3_miss)
+            .filter(|_| c.has_counter(CounterId::Inst) && c.inst > 0.0)
+            .and_then(|m| checked_ratio(m * 1000.0, c.inst));
+        let ccx_miss_rate = observed(snap.l3_miss).and_then(|m| {
+            if snap.l3_interval_sec > 0.0 {
+                checked_ratio(m, snap.l3_interval_sec)
+            } else {
+                mpki_to_rate(snap, ccx_miss_mpki)
+            }
+        });
+
+        // Baseline comparisons matched strictly to active pack constituents
+        let base_l1i = base_rates.and_then(|b| b.l1_ic_miss_mpki);
+        let base_l1d = base_snap.and_then(|b| {
+            baseline_raw_mpki(
+                b,
+                Some(MetricPack::L1L2Dc),
+                "l1_dc_miss",
+                b.counters.l1_dc_miss,
+            )
+        });
+        let base_dc_l3 = match (has_dc_dem, has_dc_hwpf) {
+            (true, true) => base_snap.and_then(|b| {
+                let dem = base_rates?.l3_hit_mpki?;
+                let pf = baseline_raw_mpki(
+                    b,
+                    Some(MetricPack::DcHwpf),
+                    "dc_hwpf_l3",
+                    b.counters.dc_hwpf_l3,
+                )?;
+                Some(dem + pf)
+            }),
+            (true, false) => base_rates.and_then(|b| b.l3_hit_mpki),
+            (false, true) => base_snap.and_then(|b| {
+                baseline_raw_mpki(
+                    b,
+                    Some(MetricPack::DcHwpf),
+                    "dc_hwpf_l3",
+                    b.counters.dc_hwpf_l3,
+                )
+            }),
+            (false, false) => None,
+        };
+        let base_dc_dram = match (has_dc_dem, has_dc_hwpf) {
+            (true, true) => base_rates.and_then(|b| Some(b.dem_dram_mpki? + b.hwpf_dram_mpki?)),
+            (true, false) => base_rates.and_then(|b| b.dem_dram_mpki),
+            (false, true) => base_rates.and_then(|b| b.hwpf_dram_mpki),
+            (false, false) => None,
+        };
+        let base_ccx_miss =
+            base_snap.and_then(|b| baseline_raw_mpki(b, None, "l3_miss", b.counters.l3_miss));
+        let base_l2pf_dram = base_rates.and_then(|b| b.l2_pf_dram_mpki);
+
+        Self {
+            has_l1l2_ic,
+            has_l1l2_dc,
+            has_dc_dem,
+            has_dc_hwpf,
+            has_l2_hwpf,
+            show_cpi: app.cache_show_cpi,
+            has_base: base_snap.is_some(),
+
+            l1i_mpki,
+            l1i_rate: mpki_to_rate(snap, l1i_mpki),
+            l2i_hit_pct,
+            l2i_hit_mpki,
+            l2i_miss_pct,
+            l2i_to_l3,
+            base_l1i,
+            cpi_l2i_hit,
+            cpi_l2i_miss,
+            cpi_fetch,
+
+            l1d_hit_pct,
+            l1d_mpki,
+            l1d_rate: mpki_to_rate(snap, l1d_mpki),
+            l2d_hit_pct,
+            l2d_hit_mpki,
+            l2d_miss_pct,
+            l2d_to_l3,
+            base_l1d,
+            cpi_l2d_hit,
+            cpi_data,
+
+            l2pf_l3_mpki,
+            l2pf_l3_rate: mpki_to_rate(snap, l2pf_l3_mpki),
+            l2pf_dram_mpki,
+            l2pf_dram_rate: mpki_to_rate(snap, l2pf_dram_mpki),
+            l2pf_tot_mpki,
+            l2pf_tot_rate: mpki_to_rate(snap, l2pf_tot_mpki),
+            l2pf_l3_hit_pct,
+            l2pf_dram_pct,
+            base_l2pf_dram,
+
+            l3_acc_rate,
+            l3_hit_pct,
+            l3_miss_pct,
+            ccx_miss_mpki,
+            ccx_miss_rate,
+            base_ccx_miss,
+            lat_cyc: observed(snap.l3_lat_cyc),
+            lat_ns: observed(snap.l3_lat_ns),
+
+            dc_l3_dem,
+            dc_l3_pf,
+            dc_l3_tot,
+            dc_l3_rate: mpki_to_rate(snap, dc_l3_tot),
+            dc_l3_share_pct,
+            base_dc_l3,
+            cpi_dc_l3_dem,
+
+            dc_dram_dem,
+            dc_dram_pf,
+            dc_dram_tot,
+            dc_dram_rate: mpki_to_rate(snap, dc_dram_tot),
+            dc_dram_dem_pct,
+            base_dc_dram,
+            cpi_dc_dram_dem,
+        }
+    }
+
+    fn has_dc_fills(&self) -> bool {
+        self.has_dc_dem || self.has_dc_hwpf
+    }
+
+    fn col1_desired_height(&self) -> u16 {
+        let mut h = 0u16;
+        if self.has_l1l2_ic {
+            h += 5;
+        }
+        if self.has_l1l2_dc {
+            h += 5;
+        }
+        if self.has_l2_hwpf {
+            h += 3;
+        }
+        if h == 0 {
+            3
+        } else {
+            h
+        }
+    }
+
+    fn col23_desired_height(&self, align_with_col1: bool) -> u16 {
+        // Borders (2) + Band 1 Unified CCX (3)
+        let mut inner = 3u16;
+        if self.has_dc_fills() {
+            // Divider (1) + Band 2 DC fills (3 core rows + 1 optional/alignment row)
+            let extra = u16::from(
+                self.show_cpi
+                    || self.has_base
+                    || (align_with_col1 && self.has_l1l2_ic && self.has_l1l2_dc),
+            );
+            inner += 1 + 3 + extra;
+        }
+        if self.has_l2_hwpf {
+            // Divider (1) + Band 3 L2 HWPF (2 rows)
+            inner += 1 + 2;
+        }
+        inner + 2
+    }
+}
+
+fn render_header_strip(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let w = usize::from(area.width);
+    let left_full = vec![
+        Span::styled(" L1 ──▶ L2 (Core Private)", Theme::bright()),
+        Span::styled(" ──▶ ", Theme::muted()),
+        Span::styled(
+            "L3 (Unified CCX · 16M)",
+            Style::default()
+                .fg(FETCH_AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ──▶ ", Theme::muted()),
+        Span::styled(
+            "DRAM (Off-Chip)",
+            Style::default().fg(DATA_ROSE).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let left_short = vec![
+        Span::styled(" L1 ─▶ L2 (Core)", Theme::bright()),
+        Span::styled(" ─▶ ", Theme::muted()),
+        Span::styled(
+            "L3 (CCX)",
+            Style::default()
+                .fg(FETCH_AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ─▶ ", Theme::muted()),
+        Span::styled(
+            "DRAM",
+            Style::default().fg(DATA_ROSE).add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    let mut right_full = vec![
+        Span::styled("█", Style::default().fg(DATA_ROSE)),
+        Span::styled(" Demand ", Theme::bright()),
+        Span::styled("(stalled)  ", Theme::dim()),
+        Span::styled("▒", Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG)),
+        Span::styled(
+            " HWPF ",
+            Style::default().fg(HWPF_SKY).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("(prefetched) ", Theme::dim()),
+    ];
+    let mut right_short = vec![
+        Span::styled("█", Style::default().fg(DATA_ROSE)),
+        Span::styled(" Dem  ", Theme::bright()),
+        Span::styled("▒", Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG)),
+        Span::styled(
+            " HWPF ",
+            Style::default().fg(HWPF_SKY).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if d.show_cpi {
+        let pill = Span::styled(
+            "[+CPI] ",
+            Style::default()
+                .fg(FETCH_AMBER)
+                .add_modifier(Modifier::BOLD),
+        );
+        right_full.insert(0, pill.clone());
+        right_short.insert(0, pill);
+    }
+
+    let (left, right) = if spans_width(&left_full) + spans_width(&right_full) + 2 <= w {
+        (left_full, right_full)
+    } else if spans_width(&left_full) + spans_width(&right_short) + 2 <= w {
+        (left_full, right_short)
+    } else if spans_width(&left_short) + spans_width(&right_short) < w {
+        (left_short, right_short)
+    } else {
+        (left_short, Vec::new())
+    };
+
+    let line = compose_lr_line(w, left, right, Theme::BG);
+    frame.render_widget(Paragraph::new(line).style(Theme::bg()), area);
+}
+
+fn render_col1(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let mut constraints: Vec<Constraint> = Vec::new();
+    let mut cards: Vec<u8> = Vec::new(); // 1=FETCH, 2=DATA, 3=L2PF
+    if d.has_l1l2_ic {
+        constraints.push(Constraint::Length(5));
+        cards.push(1);
+    }
+    if d.has_l1l2_dc {
+        constraints.push(Constraint::Length(5));
+        cards.push(2);
+    }
+    if d.has_l2_hwpf {
+        constraints.push(Constraint::Length(3));
+        cards.push(3);
+    }
+
+    if cards.is_empty() {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(CARD_BORDER).bg(CARD_BG))
+            .style(Style::default().bg(CARD_BG))
+            .title(Span::styled(" L1 → L2 · Core Private ", Theme::dim()));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " L1/L2 packs inactive (press 'm')",
+                    Theme::dim().bg(CARD_BG),
+                )))
+                .style(Style::default().bg(CARD_BG)),
+                inner,
+            );
+        }
+        return;
+    }
+
+    let chunks = Layout::vertical(constraints).split(area);
+    for (idx, kind) in cards.into_iter().enumerate() {
+        match kind {
+            1 => render_fetch_card(frame, chunks[idx], d),
+            2 => render_data_card(frame, chunks[idx], d),
+            3 => render_l2pf_card(frame, chunks[idx], d),
+            _ => {}
+        }
+    }
+}
+
+fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+    if area.height < 2 || area.width < 4 {
+        return;
+    }
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(CARD_BORDER).bg(CARD_BG))
+        .style(Style::default().bg(CARD_BG))
+        .title(Span::styled(
+            " FETCH · I-Cache ",
+            Style::default()
+                .fg(FETCH_AMBER)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+    if d.show_cpi {
+        if let Some(cpi) = observed(d.cpi_fetch) {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    format!(" {cpi:.2}c "),
+                    Style::default()
+                        .fg(FETCH_AMBER)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+        }
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+
+    // Row 1: L1i Miss ──▶ {mpki} MPKI (+delta)     {rate}
+    let delta = if d.has_base {
+        mpki_delta_spans(d.l1i_mpki, d.base_l1i, CARD_BG)
+    } else {
+        Vec::new()
+    };
+    let rate_right = vec![Span::styled(
+        format!("{} ", fmt_rate_opt(d.l1i_rate)),
+        Theme::dim().bg(CARD_BG),
+    )];
+    let mut row1_left = vec![
+        Span::styled(" L1i Miss ", Theme::dim().bg(CARD_BG)),
+        Span::styled("──▶ ", Theme::muted().bg(CARD_BG)),
+        Span::styled(fmt_mpki(d.l1i_mpki), Theme::bright().bg(CARD_BG)),
+    ];
+    let want_unit =
+        spans_width(&row1_left) + 5 + spans_width(&delta) + spans_width(&rate_right) < w;
+    if want_unit {
+        row1_left.push(Span::styled(" MPKI", Theme::dim().bg(CARD_BG)));
+    }
+    row1_left.extend(delta);
+    let line1 = compose_lr_line(w, row1_left, rate_right, CARD_BG);
+
+    // Compute aligned inline bar width for rows 2 & 3
+    let cpi_hit_str = if d.show_cpi {
+        observed(d.cpi_l2i_hit).map(|c| format!(" ({c:.2}c)"))
+    } else {
+        None
+    };
+    let cpi_miss_str = if d.show_cpi {
+        observed(d.cpi_l2i_miss).map(|c| format!(" ({c:.2}c)"))
+    } else {
+        None
+    };
+    let extra_cpi_w = cpi_hit_str
+        .as_deref()
+        .map_or(0, str::len)
+        .max(cpi_miss_str.as_deref().map_or(0, str::len));
+    // Fixed prefix " ├─ L2i Hit  100.0% " (~20) + " 123.45" (7) + " in L2 " (7) = 34
+    let bar_w = w.saturating_sub(34 + extra_cpi_w).clamp(4, 14);
+
+    // Row 2: ├─ L2i Hit  {pct}% [bar] {hit_mpki}  in L2
+    let mut row2_left = vec![
+        Span::styled(" ├─ ", Theme::muted().bg(CARD_BG)),
+        Span::styled(
+            "L2i Hit ",
+            Style::default()
+                .fg(FETCH_CYAN)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{:>5} ", fmt_pct(d.l2i_hit_pct)),
+            Style::default()
+                .fg(HIT_EMERALD)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    row2_left.extend(single_bar_spans(
+        d.l2i_hit_pct,
+        bar_w,
+        '█',
+        Style::default().fg(FETCH_CYAN).bg(TRACK_BG),
+    ));
+    row2_left.push(Span::styled(
+        format!(" {:>5}", fmt_mpki(d.l2i_hit_mpki)),
+        Theme::fg_style().bg(CARD_BG),
+    ));
+    if let Some(cpi_s) = cpi_hit_str {
+        if spans_width(&row2_left) + cpi_s.len() + 7 <= w {
+            row2_left.push(Span::styled(
+                cpi_s,
+                Style::default().fg(FETCH_CYAN).bg(CARD_BG),
+            ));
+        }
+    }
+    let line2 = compose_lr_line(
+        w,
+        row2_left,
+        vec![Span::styled("in L2 ", Theme::muted().bg(CARD_BG))],
+        CARD_BG,
+    );
+
+    // Row 3: └─ L2i→L3+  {miss_pct}% ────── {to_l3}  ──▶
+    let mut row3_left = vec![
+        Span::styled(" └─ ", Theme::muted().bg(CARD_BG)),
+        Span::styled(
+            "L2i→L3+ ",
+            Style::default()
+                .fg(FETCH_AMBER)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{:>5} ", fmt_pct(d.l2i_miss_pct)),
+            Style::default().fg(FETCH_AMBER).bg(CARD_BG),
+        ),
+        Span::styled("─".repeat(bar_w), Theme::muted().bg(CARD_BG)),
+        Span::styled(
+            format!(" {:>5}", fmt_mpki(d.l2i_to_l3)),
+            Style::default()
+                .fg(FETCH_AMBER)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(cpi_s) = cpi_miss_str {
+        if spans_width(&row3_left) + cpi_s.len() + 5 <= w {
+            row3_left.push(Span::styled(
+                cpi_s,
+                Style::default().fg(FETCH_AMBER).bg(CARD_BG),
+            ));
+        }
+    }
+    let line3 = compose_lr_line(
+        w,
+        row3_left,
+        vec![Span::styled(
+            "──▶ ",
+            Style::default()
+                .fg(FETCH_AMBER)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        )],
+        CARD_BG,
+    );
+
+    frame.render_widget(
+        Paragraph::new(vec![line1, line2, line3]).style(Style::default().bg(CARD_BG)),
+        inner,
+    );
+}
+
+fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+    if area.height < 2 || area.width < 4 {
+        return;
+    }
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(CARD_BORDER).bg(CARD_BG))
+        .style(Style::default().bg(CARD_BG))
+        .title(Span::styled(
+            " DATA · D-Cache ",
+            Style::default()
+                .fg(DATA_ROSE)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+    if d.show_cpi {
+        if let Some(cpi) = observed(d.cpi_data) {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    format!(" {cpi:.2}c "),
+                    Style::default()
+                        .fg(DATA_ROSE)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+        }
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+
+    // Row 1: L1d Hit {pct}% ─▶ {l1d_mpki} MPKI (+delta)   {rate}
+    let delta = if d.has_base {
+        mpki_delta_spans(d.l1d_mpki, d.base_l1d, CARD_BG)
+    } else {
+        Vec::new()
+    };
+    let rate_right = vec![Span::styled(
+        format!("{} ", fmt_rate_opt(d.l1d_rate)),
+        Theme::dim().bg(CARD_BG),
+    )];
+    let mut row1_left = vec![
+        Span::styled(" L1d Hit ", Theme::dim().bg(CARD_BG)),
+        Span::styled(
+            fmt_pct(d.l1d_hit_pct),
+            Style::default()
+                .fg(HIT_EMERALD)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ─▶ ", Theme::muted().bg(CARD_BG)),
+        Span::styled(fmt_mpki(d.l1d_mpki), Theme::bright().bg(CARD_BG)),
+    ];
+    let want_unit =
+        spans_width(&row1_left) + 5 + spans_width(&delta) + spans_width(&rate_right) < w;
+    if want_unit {
+        row1_left.push(Span::styled(" MPKI", Theme::dim().bg(CARD_BG)));
+    }
+    row1_left.extend(delta);
+    let line1 = compose_lr_line(w, row1_left, rate_right, CARD_BG);
+
+    let cpi_hit_str = if d.show_cpi {
+        observed(d.cpi_l2d_hit).map(|c| format!(" ({c:.2}c)"))
+    } else {
+        None
+    };
+    let extra_cpi_w = cpi_hit_str.as_deref().map_or(0, str::len);
+    let bar_w = w.saturating_sub(34 + extra_cpi_w).clamp(4, 14);
+
+    // Row 2: ├─ L2d Hit  {pct}% [bar] {hit_mpki}  in L2
+    let mut row2_left = vec![
+        Span::styled(" ├─ ", Theme::muted().bg(CARD_BG)),
+        Span::styled(
+            "L2d Hit ",
+            Style::default()
+                .fg(DATA_PEACH)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{:>5} ", fmt_pct(d.l2d_hit_pct)),
+            Style::default()
+                .fg(HIT_EMERALD)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    row2_left.extend(single_bar_spans(
+        d.l2d_hit_pct,
+        bar_w,
+        '█',
+        Style::default().fg(DATA_PEACH).bg(TRACK_BG),
+    ));
+    row2_left.push(Span::styled(
+        format!(" {:>5}", fmt_mpki(d.l2d_hit_mpki)),
+        Theme::fg_style().bg(CARD_BG),
+    ));
+    if let Some(cpi_s) = cpi_hit_str {
+        if spans_width(&row2_left) + cpi_s.len() + 7 <= w {
+            row2_left.push(Span::styled(
+                cpi_s,
+                Style::default().fg(DATA_PEACH).bg(CARD_BG),
+            ));
+        }
+    }
+    let line2 = compose_lr_line(
+        w,
+        row2_left,
+        vec![Span::styled("in L2 ", Theme::muted().bg(CARD_BG))],
+        CARD_BG,
+    );
+
+    // Row 3: └─ L2d→L3   {miss_pct}% ────── {to_l3}  ──▶
+    let row3_left = vec![
+        Span::styled(" └─ ", Theme::muted().bg(CARD_BG)),
+        Span::styled(
+            "L2d→L3  ",
+            Style::default()
+                .fg(DATA_ORANGE)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{:>5} ", fmt_pct(d.l2d_miss_pct)),
+            Style::default().fg(DATA_PEACH).bg(CARD_BG),
+        ),
+        Span::styled("─".repeat(bar_w), Theme::muted().bg(CARD_BG)),
+        Span::styled(
+            format!(" {:>5}", fmt_mpki(d.l2d_to_l3)),
+            Style::default()
+                .fg(DATA_ORANGE)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let line3 = compose_lr_line(
+        w,
+        row3_left,
+        vec![Span::styled(
+            "──▶ ",
+            Style::default()
+                .fg(DATA_ORANGE)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        )],
+        CARD_BG,
+    );
+
+    frame.render_widget(
+        Paragraph::new(vec![line1, line2, line3]).style(Style::default().bg(CARD_BG)),
+        inner,
+    );
+}
+
+fn render_l2pf_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+    if area.height < 2 || area.width < 4 {
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(HWPF_BORDER).bg(HWPF_BG))
+        .style(Style::default().bg(HWPF_BG))
+        .title(Span::styled(
+            " L2 HWPF Streamer ",
+            Style::default()
+                .fg(HWPF_SKY)
+                .bg(HWPF_BG)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
+            Line::from(Span::styled(" Prefetch-only ", Theme::dim().bg(HWPF_BG))).right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+
+    let rate_str = format!("({})", fmt_rate_opt(d.l2pf_tot_rate));
+    let right_full = vec![
+        Span::styled("L3 Hit ", Theme::dim().bg(HWPF_BG)),
+        Span::styled(
+            fmt_pct(d.l2pf_l3_hit_pct),
+            Style::default()
+                .fg(HIT_EMERALD)
+                .bg(HWPF_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " ──▶ ",
+            Style::default()
+                .fg(HWPF_SKY)
+                .bg(HWPF_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let right_compact = vec![
+        Span::styled("L3 ", Theme::dim().bg(HWPF_BG)),
+        Span::styled(
+            fmt_pct(d.l2pf_l3_hit_pct),
+            Style::default()
+                .fg(HIT_EMERALD)
+                .bg(HWPF_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " ─▶ ",
+            Style::default()
+                .fg(HWPF_SKY)
+                .bg(HWPF_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    let mut left = vec![
+        Span::styled(" Issued ", Theme::dim().bg(HWPF_BG)),
+        Span::styled(
+            fmt_mpki(d.l2pf_tot_mpki),
+            Style::default()
+                .fg(HWPF_SKY)
+                .bg(HWPF_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let right = if spans_width(&left) + 1 + rate_str.len() + 1 + spans_width(&right_full) <= w {
+        right_full
+    } else {
+        right_compact
+    };
+    if spans_width(&left) + 5 + 1 + rate_str.len() + 1 + spans_width(&right) <= w {
+        left.push(Span::styled(" MPKI", Theme::dim().bg(HWPF_BG)));
+    }
+    left.push(Span::styled(
+        format!(" {rate_str}"),
+        Theme::dim().bg(HWPF_BG),
+    ));
+
+    let line = compose_lr_line(w, left, right, HWPF_BG);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(HWPF_BG)),
+        inner,
+    );
+}
+
+fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+    if area.height < 2 || area.width < 4 {
+        return;
+    }
+    let title_left = if area.width >= 38 {
+        " L3 · Unified CCX (16M) "
+    } else {
+        " L3 · Unified CCX "
+    };
+    let title_right = if area.width >= 34 {
+        " 0-Mux Free "
+    } else {
+        " 0-Mux "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(CARD_BORDER).bg(CARD_BG))
+        .style(Style::default().bg(CARD_BG))
+        .title(Span::styled(
+            title_left,
+            Style::default()
+                .fg(FETCH_AMBER)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_top(Line::from(Span::styled(title_right, Theme::dim().bg(CARD_BG))).right_aligned());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    let bar_w = w.saturating_sub(2);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
+
+    // Band 1: Unified CCX L3 Overview (0-Mux Free)
+    lines.push(compose_lr_line(
+        w,
+        vec![
+            Span::styled(" Access ", Theme::dim().bg(CARD_BG)),
+            Span::styled(fmt_rate_opt(d.l3_acc_rate), Theme::bright().bg(CARD_BG)),
+        ],
+        vec![
+            Span::styled("Hit ", Theme::dim().bg(CARD_BG)),
+            Span::styled(
+                format!("{} ", fmt_pct(d.l3_hit_pct)),
+                Style::default()
+                    .fg(HIT_EMERALD)
+                    .bg(CARD_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ],
+        CARD_BG,
+    ));
+    let l3_bar = split_bar_spans(
+        bar_w,
+        (
+            d.l3_hit_pct,
+            '█',
+            Style::default().fg(FETCH_AMBER).bg(TRACK_BG),
+        ),
+        (
+            d.l3_miss_pct,
+            '█',
+            Style::default().fg(DATA_ROSE).bg(TRACK_BG),
+        ),
+    );
+    lines.push(padded_bar_line(w, l3_bar, CARD_BG));
+    let miss_lbl = vec![Span::styled(
+        format!("{} miss ──▶ ", fmt_pct(d.l3_miss_pct)),
+        Style::default()
+            .fg(DATA_ROSE)
+            .bg(CARD_BG)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let unified_lbl = if w >= 22 + spans_width(&miss_lbl) {
+        " I + D + HWPF unified"
+    } else if w >= 18 + spans_width(&miss_lbl) {
+        " I+D+HWPF unified"
+    } else {
+        " I+D+HWPF"
+    };
+    lines.push(compose_lr_line(
+        w,
+        vec![Span::styled(unified_lbl, Theme::dim().bg(CARD_BG))],
+        miss_lbl,
+        CARD_BG,
+    ));
+
+    // Band 2: D-Cache -> L3 Hit (Demand vs HWPF)
+    if d.has_dc_fills() {
+        lines.push(divider_line(w, CARD_BORDER, CARD_BG));
+        lines.push(compose_lr_line(
+            w,
+            vec![Span::styled(
+                " DC → L3 Hit",
+                Style::default()
+                    .fg(DATA_ORANGE)
+                    .bg(CARD_BG)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            vec![
+                Span::styled(fmt_mpki(d.dc_l3_tot), Theme::bright().bg(CARD_BG)),
+                Span::styled(
+                    format!(" {} ", fmt_rate_opt(d.dc_l3_rate)),
+                    Theme::dim().bg(CARD_BG),
+                ),
+            ],
+            CARD_BG,
+        ));
+        let dc_l3_bar = split_bar_spans(
+            bar_w,
+            (
+                d.dc_l3_dem,
+                '█',
+                Style::default().fg(DATA_ORANGE).bg(TRACK_BG),
+            ),
+            (
+                d.dc_l3_pf.filter(|_| d.has_dc_hwpf),
+                '▒',
+                Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG),
+            ),
+        );
+        lines.push(padded_bar_line(w, dc_l3_bar, CARD_BG));
+
+        let share_right = if d.has_dc_dem {
+            vec![Span::styled(
+                format!(
+                    "{} ",
+                    d.dc_l3_share_pct
+                        .map_or_else(|| "N/A".to_string(), |p| format!("{p:.1}% DC"))
+                ),
+                Style::default()
+                    .fg(HIT_EMERALD)
+                    .bg(CARD_BG)
+                    .add_modifier(Modifier::BOLD),
+            )]
+        } else {
+            vec![Span::styled(
+                "HWPF only ",
+                Style::default().fg(HWPF_SKY).bg(CARD_BG),
+            )]
+        };
+
+        let left_full = match (d.has_dc_dem, d.has_dc_hwpf) {
+            (true, true) => vec![
+                Span::styled(
+                    format!(" {}", fmt_mpki(d.dc_l3_dem)),
+                    Style::default()
+                        .fg(DATA_PEACH)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Dem", Theme::dim().bg(CARD_BG)),
+                Span::styled(" + ", Theme::muted().bg(CARD_BG)),
+                Span::styled(
+                    fmt_mpki(d.dc_l3_pf),
+                    Style::default()
+                        .fg(HWPF_SKY)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" PF", Theme::dim().bg(CARD_BG)),
+            ],
+            (true, false) => vec![
+                Span::styled(
+                    format!(" {}", fmt_mpki(d.dc_l3_dem)),
+                    Style::default()
+                        .fg(DATA_PEACH)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Dem", Theme::dim().bg(CARD_BG)),
+            ],
+            (false, true) => vec![
+                Span::styled(
+                    format!(" {}", fmt_mpki(d.dc_l3_pf)),
+                    Style::default()
+                        .fg(HWPF_SKY)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" PF", Theme::dim().bg(CARD_BG)),
+            ],
+            (false, false) => Vec::new(),
+        };
+        let left_compact = if d.has_dc_dem && d.has_dc_hwpf {
+            vec![
+                Span::styled(
+                    format!(" {}", fmt_mpki(d.dc_l3_dem)),
+                    Style::default()
+                        .fg(DATA_PEACH)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("d+", Theme::muted().bg(CARD_BG)),
+                Span::styled(
+                    fmt_mpki(d.dc_l3_pf),
+                    Style::default()
+                        .fg(HWPF_SKY)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("pf", Theme::dim().bg(CARD_BG)),
+            ]
+        } else {
+            left_full.clone()
+        };
+        let left = if spans_width(&left_full) + spans_width(&share_right) < w {
+            left_full
+        } else {
+            left_compact
+        };
+        lines.push(compose_lr_line(w, left, share_right, CARD_BG));
+
+        // Optional 4th row for +CPI stall / baseline delta / alignment spacer
+        let band3_need = if d.has_l2_hwpf { 3 } else { 0 };
+        if lines.len() + 1 + band3_need <= usize::from(inner.height) {
+            let cpi_left = if d.show_cpi {
+                observed(d.cpi_dc_l3_dem)
+                    .map(|c| {
+                        vec![Span::styled(
+                            format!(" Dem stall: {c:.2}c"),
+                            Style::default().fg(DATA_ORANGE).bg(CARD_BG),
+                        )]
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut base_right = if d.has_base {
+                mpki_delta_spans(d.dc_l3_tot, d.base_dc_l3, CARD_BG)
+            } else {
+                Vec::new()
+            };
+            if !base_right.is_empty() {
+                base_right.push(Span::styled(" ", Style::default().bg(CARD_BG)));
+            }
+            lines.push(compose_lr_line(w, cpi_left, base_right, CARD_BG));
+        }
+    }
+
+    // Band 3: L2 HWPF -> L3 Hit (only when L2Hwpf pack active)
+    if d.has_l2_hwpf {
+        lines.push(divider_line(w, CARD_BORDER, CARD_BG));
+        lines.push(compose_lr_line(
+            w,
+            vec![Span::styled(
+                " L2 HWPF → L3",
+                Style::default()
+                    .fg(HWPF_SKY)
+                    .bg(CARD_BG)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            vec![
+                Span::styled(
+                    fmt_mpki(d.l2pf_l3_mpki),
+                    Style::default()
+                        .fg(HWPF_SKY)
+                        .bg(CARD_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {} ", fmt_rate_opt(d.l2pf_l3_rate)),
+                    Theme::dim().bg(CARD_BG),
+                ),
+            ],
+            CARD_BG,
+        ));
+        let hit_lbl = format!(" {} hit ", fmt_pct(d.l2pf_l3_hit_pct));
+        let pf_bar_w = w.saturating_sub(hit_lbl.chars().count() + 2).max(3);
+        let mut row = vec![Span::styled(" ", Style::default().bg(CARD_BG))];
+        row.extend(single_bar_spans(
+            d.l2pf_l3_hit_pct,
+            pf_bar_w,
+            '▒',
+            Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG),
+        ));
+        let right = vec![Span::styled(
+            hit_lbl,
+            Style::default()
+                .fg(HIT_EMERALD)
+                .bg(CARD_BG)
+                .add_modifier(Modifier::BOLD),
+        )];
+        lines.push(compose_lr_line(w, row, right, CARD_BG));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(CARD_BG)),
+        inner,
+    );
+}
+
+fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+    if area.height < 2 || area.width < 4 {
+        return;
+    }
+    let lat_pill = match (d.lat_ns, d.lat_cyc) {
+        (Some(ns), _) => format!(" {ns:.1}ns "),
+        (None, Some(cyc)) => format!(" {cyc:.0}c "),
+        (None, None) => " N/A ".to_string(),
+    };
+    let title_left = if usize::from(area.width) >= 18 + lat_pill.len() {
+        " DRAM · Off-Chip "
+    } else {
+        " DRAM "
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(DRAM_BORDER).bg(DRAM_BG))
+        .style(Style::default().bg(DRAM_BG))
+        .title(Span::styled(
+            title_left,
+            Style::default()
+                .fg(DATA_ROSE)
+                .bg(DRAM_BG)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_top(
+            Line::from(Span::styled(
+                lat_pill,
+                Style::default()
+                    .fg(FETCH_AMBER)
+                    .bg(DRAM_BG)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let w = usize::from(inner.width);
+    let bar_w = w.saturating_sub(2);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
+
+    // Band 1: Unified CCX L3 Miss + Latency
+    let ccx_mpki_str = fmt_mpki(d.ccx_miss_mpki);
+    let ccx_right = if w >= 10 + ccx_mpki_str.len() + 6 {
+        vec![
+            Span::styled(
+                ccx_mpki_str,
+                Style::default()
+                    .fg(DATA_ROSE)
+                    .bg(DRAM_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" MPKI ", Theme::dim().bg(DRAM_BG)),
+        ]
+    } else {
+        vec![Span::styled(
+            format!("{ccx_mpki_str} "),
+            Style::default()
+                .fg(DATA_ROSE)
+                .bg(DRAM_BG)
+                .add_modifier(Modifier::BOLD),
+        )]
+    };
+    lines.push(compose_lr_line(
+        w,
+        vec![Span::styled(
+            " CCX Miss",
+            Style::default()
+                .fg(DATA_ROSE)
+                .bg(DRAM_BG)
+                .add_modifier(Modifier::BOLD),
+        )],
+        ccx_right,
+        DRAM_BG,
+    ));
+    let cyc_str = d
+        .lat_cyc
+        .map_or_else(|| "N/A".to_string(), |c| format!("{c:.0} cyc"));
+    lines.push(compose_lr_line(
+        w,
+        vec![Span::styled(
+            format!(" {}", fmt_rate_opt(d.ccx_miss_rate)),
+            Theme::dim().bg(DRAM_BG),
+        )],
+        vec![Span::styled(
+            format!("{cyc_str} "),
+            Style::default()
+                .fg(FETCH_AMBER)
+                .bg(DRAM_BG)
+                .add_modifier(Modifier::BOLD),
+        )],
+        DRAM_BG,
+    ));
+    let mut ccx_base_right = if d.has_base {
+        mpki_delta_spans(d.ccx_miss_mpki, d.base_ccx_miss, DRAM_BG)
+    } else {
+        Vec::new()
+    };
+    if !ccx_base_right.is_empty() {
+        ccx_base_right.push(Span::styled(" ", Style::default().bg(DRAM_BG)));
+    }
+    lines.push(compose_lr_line(w, Vec::new(), ccx_base_right, DRAM_BG));
+
+    // Band 2: D-Cache -> DRAM (Demand Stall vs HWPF)
+    if d.has_dc_fills() {
+        lines.push(divider_line(w, DRAM_DIVIDER, DRAM_BG));
+        let dram_right = vec![
+            Span::styled(fmt_mpki(d.dc_dram_tot), Theme::bright().bg(DRAM_BG)),
+            Span::styled(
+                format!(" {} ", fmt_rate_opt(d.dc_dram_rate)),
+                Theme::dim().bg(DRAM_BG),
+            ),
+        ];
+        let dram_lbl = if 10 + 1 + spans_width(&dram_right) <= w {
+            " DC → DRAM"
+        } else if 8 + 1 + spans_width(&dram_right) <= w {
+            " DC→DRAM"
+        } else {
+            " DC→DR"
+        };
+        lines.push(compose_lr_line(
+            w,
+            vec![Span::styled(
+                dram_lbl,
+                Style::default()
+                    .fg(DATA_ROSE)
+                    .bg(DRAM_BG)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            dram_right,
+            DRAM_BG,
+        ));
+        let dc_dram_bar = split_bar_spans(
+            bar_w,
+            (
+                d.dc_dram_dem,
+                '█',
+                Style::default().fg(DATA_ROSE).bg(TRACK_BG),
+            ),
+            (
+                d.dc_dram_pf.filter(|_| d.has_dc_hwpf),
+                '▒',
+                Style::default().fg(HWPF_SKY).bg(HWPF_HATCH_BG),
+            ),
+        );
+        lines.push(padded_bar_line(w, dc_dram_bar, DRAM_BG));
+
+        let badge_span = match (d.has_dc_dem, d.has_dc_hwpf) {
+            (true, true) => {
+                let dem_pct = d.dc_dram_dem_pct;
+                let text = dem_pct.map_or_else(|| " N/A ".into(), |p| format!(" {p:.0}% Dem "));
+                let rounded = dem_pct.map_or(0.0, f64::round);
+                let dem_mpki = d.dc_dram_dem.unwrap_or(0.0);
+                let style = if rounded >= 70.0 && dem_mpki >= 1.0 {
+                    Style::default()
+                        .fg(BADGE_CRIT_FG)
+                        .bg(BADGE_CRIT_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else if rounded <= 20.0 && dem_pct.is_some() {
+                    Style::default()
+                        .fg(BADGE_PF_FG)
+                        .bg(BADGE_PF_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(BADGE_DEM_FG)
+                        .bg(BADGE_DEM_BG)
+                        .add_modifier(Modifier::BOLD)
+                };
+                Span::styled(text, style)
+            }
+            (true, false) => Span::styled(
+                " Demand only ",
+                Style::default()
+                    .fg(BADGE_DEM_FG)
+                    .bg(BADGE_DEM_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            (false, true) => Span::styled(
+                " HWPF only ",
+                Style::default()
+                    .fg(BADGE_PF_FG)
+                    .bg(BADGE_PF_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            (false, false) => Span::styled("", Style::default().bg(DRAM_BG)),
+        };
+        let badge_right = vec![badge_span, Span::styled(" ", Style::default().bg(DRAM_BG))];
+
+        let left_full = match (d.has_dc_dem, d.has_dc_hwpf) {
+            (true, true) => vec![
+                Span::styled(
+                    format!(" {}", fmt_mpki(d.dc_dram_dem)),
+                    Style::default()
+                        .fg(DATA_ROSE)
+                        .bg(DRAM_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("d", Style::default().fg(BADGE_DEM_FG).bg(DRAM_BG)),
+                Span::styled("+", Theme::muted().bg(DRAM_BG)),
+                Span::styled(
+                    fmt_mpki(d.dc_dram_pf),
+                    Style::default()
+                        .fg(HWPF_SKY)
+                        .bg(DRAM_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("pf", Theme::dim().bg(DRAM_BG)),
+            ],
+            (true, false) => vec![
+                Span::styled(
+                    format!(" {}", fmt_mpki(d.dc_dram_dem)),
+                    Style::default()
+                        .fg(DATA_ROSE)
+                        .bg(DRAM_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("d", Style::default().fg(BADGE_DEM_FG).bg(DRAM_BG)),
+            ],
+            (false, true) => vec![
+                Span::styled(
+                    format!(" {}", fmt_mpki(d.dc_dram_pf)),
+                    Style::default()
+                        .fg(HWPF_SKY)
+                        .bg(DRAM_BG)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("pf", Theme::dim().bg(DRAM_BG)),
+            ],
+            (false, false) => Vec::new(),
+        };
+        lines.push(compose_lr_line(w, left_full, badge_right, DRAM_BG));
+
+        let band3_need = if d.has_l2_hwpf { 3 } else { 0 };
+        if lines.len() + 1 + band3_need <= usize::from(inner.height) {
+            let cpi_left = if d.show_cpi {
+                observed(d.cpi_dc_dram_dem)
+                    .map(|c| {
+                        let txt = if w >= 22 {
+                            format!(" Dem stall: {c:.2}c")
+                        } else {
+                            format!(" Dem: {c:.2}c")
+                        };
+                        vec![Span::styled(
+                            txt,
+                            Style::default().fg(DATA_ROSE).bg(DRAM_BG),
+                        )]
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut base_right = if d.has_base {
+                mpki_delta_spans(d.dc_dram_tot, d.base_dc_dram, DRAM_BG)
+            } else {
+                Vec::new()
+            };
+            if !base_right.is_empty() {
+                base_right.push(Span::styled(" ", Style::default().bg(DRAM_BG)));
+            }
+            lines.push(compose_lr_line(w, cpi_left, base_right, DRAM_BG));
+        }
+    }
+
+    // Band 3: L2 HWPF -> DRAM (only when L2Hwpf pack active)
+    if d.has_l2_hwpf {
+        lines.push(divider_line(w, DRAM_DIVIDER, DRAM_BG));
+        let l2pf_dr_right = vec![
+            Span::styled(
+                fmt_mpki(d.l2pf_dram_mpki),
+                Style::default()
+                    .fg(HWPF_SKY)
+                    .bg(DRAM_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {} ", fmt_rate_opt(d.l2pf_dram_rate)),
+                Theme::dim().bg(DRAM_BG),
+            ),
+        ];
+        let l2pf_dr_lbl = if 10 + 1 + spans_width(&l2pf_dr_right) <= w {
+            " L2PF → DR"
+        } else {
+            " L2PF→DR"
+        };
+        lines.push(compose_lr_line(
+            w,
+            vec![Span::styled(
+                l2pf_dr_lbl,
+                Style::default()
+                    .fg(HWPF_SKY)
+                    .bg(DRAM_BG)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            l2pf_dr_right,
+            DRAM_BG,
+        ));
+        let dram_pct_str = format!("{} DRAM ", fmt_pct(d.l2pf_dram_pct));
+        let pf_lbl = if w >= 13 + dram_pct_str.len() {
+            " Prefetch BW"
+        } else {
+            " PF BW"
+        };
+        let mut right = vec![Span::styled(
+            dram_pct_str,
+            Style::default()
+                .fg(HWPF_SKY)
+                .bg(DRAM_BG)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if d.has_base {
+            let delta = mpki_delta_spans(d.l2pf_dram_mpki, d.base_l2pf_dram, DRAM_BG);
+            if !delta.is_empty() && pf_lbl.len() + spans_width(&right) + spans_width(&delta) < w {
+                let mut combined = delta;
+                combined.push(Span::styled(" ", Style::default().bg(DRAM_BG)));
+                combined.extend(right);
+                right = combined;
+            }
+        }
+        lines.push(compose_lr_line(
+            w,
+            vec![Span::styled(pf_lbl, Theme::dim().bg(DRAM_BG))],
+            right,
+            DRAM_BG,
+        ));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(DRAM_BG)),
+        inner,
+    );
 }
 
 pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
@@ -125,379 +1860,55 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     }
 
     let snap = &app.snapshot;
-    let c = &snap.core_counters;
     let base = active_baseline_rates(app);
     let cum = snap.cumulative_rates.as_ref();
+    let flow = CacheFlowData::from_app(app, base.as_ref());
 
-    let has_l1l2_ic = app.has_pack(MetricPack::L1L2Ic);
-    let has_l1l2_dc = app.has_pack(MetricPack::L1L2Dc);
-    let has_dc_dem = app.has_pack(MetricPack::DcDemand);
-    let has_dc_hwpf = app.has_pack(MetricPack::DcHwpf);
-    let has_l2_hwpf = app.has_pack(MetricPack::L2Hwpf);
+    // 1. Top stage flow header & Demand/HWPF legend (1 row)
+    render_header_strip(frame, take(&mut area, 1), &flow);
 
-    let l1_dc_hit = has_l1l2_dc
-        .then(|| {
-            hit_pct(
-                snap,
-                CounterId::L1DcMiss,
-                c.l1_dc_miss,
-                CounterId::L1DcAccess,
-                c.l1_dc_access,
-            )
-        })
-        .flatten();
-    let l2_dc_hit = has_l1l2_dc
-        .then(|| {
-            hit_pct(
-                snap,
-                CounterId::L2DcMiss,
-                c.l2_dc_miss,
-                CounterId::L1DcMiss,
-                c.l1_dc_miss,
-            )
-        })
-        .flatten();
-    let l2_ic_hit = has_l1l2_ic
-        .then(|| {
-            hit_pct(
-                snap,
-                CounterId::L2IcMiss,
-                c.l2_ic_miss,
-                CounterId::L1IcMiss,
-                c.l1_ic_miss,
-            )
-        })
-        .flatten();
-
-    let mut rows: Vec<CacheRow> = Vec::new();
-
-    if has_l1l2_ic {
-        let l1 = counter_mpki(snap, CounterId::L1IcMiss, c.l1_ic_miss);
-        let l2 = counter_mpki(snap, CounterId::L2IcMiss, c.l2_ic_miss);
-        let note = match l2_ic_hit {
-            Some(h2) => format!("L2 Hit {h2:.1}% │ L2->L3 {}", fmt_mpki(l2)),
-            None => format!("L2->L3: {} MPKI", fmt_mpki(l2)),
-        };
-        rows.push(CacheRow {
-            label: "L1 -> L2 I-Cache",
-            rate: mpki_to_rate(snap, l1),
-            demand: l1,
-            hwpf: None,
-            total: l1,
-            base_total: base.as_ref().and_then(|b| b.l1_ic_miss_mpki),
-            is_dram_like: false,
-            note,
-        });
-    }
-    if has_l1l2_dc {
-        let l1 = counter_mpki(snap, CounterId::L1DcMiss, c.l1_dc_miss);
-        let l2 = counter_mpki(snap, CounterId::L2DcMiss, c.l2_dc_miss);
-        let note = match (l1_dc_hit, l2_dc_hit) {
-            (Some(h1), _) => format!("Hit {h1:.1}% │ L2->L3 {}", fmt_mpki(l2)),
-            (None, Some(h2)) => format!("L2 Hit {h2:.1}% │ L2->L3 {}", fmt_mpki(l2)),
-            (None, None) => format!("L2->L3: {} MPKI", fmt_mpki(l2)),
-        };
-        rows.push(CacheRow {
-            label: "L1 -> L2 D-Cache",
-            rate: mpki_to_rate(snap, l1),
-            demand: l1,
-            hwpf: None,
-            total: l1,
-            base_total: None,
-            is_dram_like: false,
-            note,
-        });
-    }
-    if has_dc_dem || has_dc_hwpf {
-        let dem_l3 = if has_dc_dem {
-            counter_mpki(snap, CounterId::DcDemL3, c.dc_dem_l3)
-        } else {
-            None
-        };
-        let dem_dram = if has_dc_dem {
-            counter_mpki(snap, CounterId::DcDemDram, c.dc_dem_dram)
-        } else {
-            None
-        };
-        let hwpf_l3 = if has_dc_hwpf {
-            counter_mpki(snap, CounterId::DcHwpfL3, c.dc_hwpf_l3)
-        } else {
-            None
-        };
-        let hwpf_dram = if has_dc_hwpf {
-            counter_mpki(snap, CounterId::DcHwpfDram, c.dc_hwpf_dram)
-        } else {
-            None
-        };
-        let tot_l3 = match (dem_l3, hwpf_l3) {
-            (Some(a), Some(b)) => Some(a + b),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let tot_dram = match (dem_dram, hwpf_dram) {
-            (Some(a), Some(b)) => Some(a + b),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let l3_note = match (dem_l3, dem_dram) {
-            (Some(l3), Some(dr)) if l3 + dr > 0.0 => {
-                format!("{:.1}% of DC fills", (l3 / (l3 + dr)) * 100.0)
-            }
-            _ if has_dc_hwpf && !has_dc_dem => "L1 HWPF only".into(),
-            _ => "N/A".into(),
-        };
-        let dram_note = match (dem_dram, hwpf_dram) {
-            (Some(d), Some(h)) if d + h > 0.0 => format!("{:.0}% Demand", (d / (d + h)) * 100.0),
-            (Some(_), None) => "Demand only".into(),
-            (None, Some(_)) => "L1 HWPF only".into(),
-            _ => "N/A".into(),
-        };
-        rows.push(CacheRow {
-            label: "D-Cache -> L3 Hit",
-            rate: mpki_to_rate(snap, tot_l3),
-            demand: dem_l3,
-            hwpf: hwpf_l3,
-            total: tot_l3,
-            base_total: base.as_ref().and_then(|b| b.l3_hit_mpki),
-            is_dram_like: false,
-            note: l3_note,
-        });
-        rows.push(CacheRow {
-            label: "D-Cache -> DRAM",
-            rate: mpki_to_rate(snap, tot_dram),
-            demand: dem_dram,
-            hwpf: hwpf_dram,
-            total: tot_dram,
-            base_total: base.as_ref().and_then(|b| b.dram_mpki),
-            is_dram_like: true,
-            note: dram_note,
-        });
-    }
-    if has_l2_hwpf {
-        let pf_l3 = counter_mpki(snap, CounterId::L2PfL3, c.l2_pf_l3);
-        let pf_dram = counter_mpki(snap, CounterId::L2PfDram, c.l2_pf_dram);
-        let (l3_note, dram_note) = match (pf_l3, pf_dram) {
-            (Some(a), Some(b)) if a + b > 0.0 => (
-                format!("{:.1}% L3 hit", (a / (a + b)) * 100.0),
-                format!("{:.1}% DRAM", (b / (a + b)) * 100.0),
-            ),
-            _ => ("N/A".into(), "N/A".into()),
-        };
-        rows.push(CacheRow {
-            label: "L2 HWPF -> L3",
-            rate: mpki_to_rate(snap, pf_l3),
-            demand: None,
-            hwpf: pf_l3,
-            total: pf_l3,
-            base_total: None,
-            is_dram_like: false,
-            note: l3_note,
-        });
-        rows.push(CacheRow {
-            label: "L2 HWPF -> DRAM",
-            rate: mpki_to_rate(snap, pf_dram),
-            demand: None,
-            hwpf: pf_dram,
-            total: pf_dram,
-            base_total: base.as_ref().and_then(|b| b.l2_pf_dram_mpki),
-            is_dram_like: true,
-            note: dram_note,
-        });
-    }
-
-    // Always-On Free Base Unified CCX L3 Miss row.
-    let l3_miss_mpki = observed(snap.l3_miss)
-        .filter(|_| c.has_counter(CounterId::Inst) && c.inst > 0.0)
-        .and_then(|m| checked_ratio(m * 1000.0, c.inst));
-    let l3_miss_rate = observed(snap.l3_miss).and_then(|m| {
-        if snap.l3_interval_sec > 0.0 {
-            checked_ratio(m, snap.l3_interval_sec)
-        } else {
-            mpki_to_rate(snap, l3_miss_mpki)
-        }
-    });
-    let l3_hit = observed(snap.l3_hit_pct.filter(|v| *v <= 100.0));
-    rows.push(CacheRow {
-        label: "Unified CCX L3 Miss",
-        rate: l3_miss_rate,
-        demand: None,
-        hwpf: None,
-        total: l3_miss_mpki,
-        base_total: None,
-        is_dram_like: true,
-        note: l3_hit.map_or_else(|| "CCX Free Base".into(), |h| format!("Hit {h:.1}%")),
-    });
-
-    // Render full-width spacious 7-column CACHE HIERARCHY Table matching prototype.
-    let table_lines_needed = (rows.len() + 1) as u16;
-    let header = Row::new([
-        Cell::from(Line::from(Span::styled(" CACHE HIERARCHY", Theme::dim()))),
-        Cell::from(Line::from(Span::styled("RATE", Theme::dim())).alignment(Alignment::Right)),
-        Cell::from(Line::from(Span::styled("DEMAND", Theme::dim())).alignment(Alignment::Right)),
-        Cell::from(Line::from(Span::styled("HWPF", Theme::dim())).alignment(Alignment::Right)),
-        Cell::from(
-            Line::from(Span::styled("TOTAL MPKI", Theme::dim())).alignment(Alignment::Right),
-        ),
-        Cell::from(Line::from(Span::styled("vs BASE", Theme::dim())).alignment(Alignment::Right)),
-        Cell::from(Line::from(Span::styled("  SHARE / HIT", Theme::dim()))),
-    ])
-    .height(1);
-
-    let table_rows: Vec<Row<'static>> = rows
-        .iter()
-        .map(|r| {
-            let rate_s = r.rate.map_or_else(|| "N/A".to_string(), format_rate);
-            let dem_s = fmt_opt_mpki(r.demand);
-            let hwpf_s = fmt_opt_mpki(r.hwpf);
-            let tot_s = fmt_mpki(r.total);
-            let tot_style = if r.is_dram_like {
-                r.total
-                    .map_or_else(Theme::dim, |v| severity_style(v, 1.5, 3.2, false))
-            } else {
-                Theme::bright()
-            };
-            let delta = format_delta_span(r.total, r.base_total, false);
-            Row::new([
-                Cell::from(Line::from(Span::styled(
-                    format!(" {}", r.label),
-                    Theme::fg_style(),
-                ))),
-                Cell::from(
-                    Line::from(Span::styled(rate_s, Theme::dim())).alignment(Alignment::Right),
-                ),
-                Cell::from(
-                    Line::from(Span::styled(dem_s, Theme::fg_style())).alignment(Alignment::Right),
-                ),
-                Cell::from(
-                    Line::from(Span::styled(hwpf_s, Theme::fg_style())).alignment(Alignment::Right),
-                ),
-                Cell::from(Line::from(Span::styled(tot_s, tot_style)).alignment(Alignment::Right)),
-                Cell::from(Line::from(delta).alignment(Alignment::Right)),
-                Cell::from(Line::from(Span::styled(
-                    format!("  {}", r.note),
-                    Theme::dim(),
-                ))),
+    // 2. Main 3-column hardware flowchart (horizontal >= 100 cols, stacked vertically < 100 cols)
+    if area.width >= 100 {
+        let desired_flow_h = flow
+            .col1_desired_height()
+            .max(flow.col23_desired_height(true));
+        let reserve_charts = if area.height >= 16 { 5u16 } else { 0u16 };
+        let flow_h = desired_flow_h.min(area.height.saturating_sub(reserve_charts));
+        if flow_h >= 3 {
+            let flow_area = take(&mut area, flow_h);
+            let cols = Layout::horizontal([
+                Constraint::Percentage(44),
+                Constraint::Percentage(32),
+                Constraint::Percentage(24),
             ])
-        })
-        .collect();
-
-    let table_h = table_lines_needed.min(area.height);
-    let widths = if area.width >= 104 {
-        [
-            Constraint::Percentage(24),
-            Constraint::Percentage(11),
-            Constraint::Percentage(10),
-            Constraint::Percentage(10),
-            Constraint::Percentage(11),
-            Constraint::Percentage(11),
-            Constraint::Percentage(23),
-        ]
+            .spacing(1)
+            .split(flow_area);
+            render_col1(frame, cols[0], &flow);
+            render_col2_l3(frame, cols[1], &flow);
+            render_col3_dram(frame, cols[2], &flow);
+        }
     } else {
-        [
-            Constraint::Percentage(28),
-            Constraint::Percentage(12),
-            Constraint::Percentage(10),
-            Constraint::Percentage(10),
-            Constraint::Percentage(13),
-            Constraint::Percentage(11),
-            Constraint::Percentage(16),
-        ]
-    };
-    let table = Table::new(table_rows, widths)
-        .header(header)
-        .column_spacing(1)
-        .style(Theme::bg());
-    frame.render_widget(table, take(&mut area, table_h));
-
-    // L1/L2 Hit Rate summary strip (when L1/L2 cache packs are active)
-    if (has_l1l2_dc || has_l1l2_ic) && area.height > 1 {
-        let mut l1_spans: Vec<Span<'static>> = Vec::new();
-        let push_sep = |spans: &mut Vec<Span<'static>>| {
-            if !spans.is_empty() {
-                spans.push(Span::styled(" │ ", Theme::muted()));
-            }
+        let h1 = flow.col1_desired_height();
+        let h23 = flow.col23_desired_height(false);
+        let desired_total = h1.saturating_add(h23).saturating_add(h23);
+        let reserve_charts = if area.height >= desired_total.saturating_add(4) {
+            4u16
+        } else {
+            0u16
         };
-        if has_l1l2_dc {
-            push_sep(&mut l1_spans);
-            l1_spans.push(Span::styled(" L1D Hit Rate: ", Theme::dim()));
-            l1_spans.push(Span::styled(
-                l1_dc_hit.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%")),
-                l1_dc_hit.map_or_else(Theme::dim, |v| severity_style(v, 90.0, 80.0, true)),
-            ));
-            if let Some(h2) = l2_dc_hit {
-                l1_spans.push(Span::styled(format!(" (L2D {h2:.1}%)"), Theme::dim()));
-            }
+        let stack_h = desired_total.min(area.height.saturating_sub(reserve_charts));
+        if stack_h >= 3 {
+            let flow_area = take(&mut area, stack_h);
+            let rows = Layout::vertical([
+                Constraint::Length(h1),
+                Constraint::Length(h23),
+                Constraint::Length(h23),
+            ])
+            .split(flow_area);
+            render_col1(frame, rows[0], &flow);
+            render_col2_l3(frame, rows[1], &flow);
+            render_col3_dram(frame, rows[2], &flow);
         }
-        if has_l1l2_ic {
-            push_sep(&mut l1_spans);
-            let prefix = if l1_spans.is_empty() {
-                " L2I Hit Rate: "
-            } else {
-                "L2I Hit Rate: "
-            };
-            l1_spans.push(Span::styled(prefix, Theme::dim()));
-            l1_spans.push(Span::styled(
-                l2_ic_hit.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%")),
-                l2_ic_hit.map_or_else(Theme::dim, |v| severity_style(v, 90.0, 80.0, true)),
-            ));
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(l1_spans)).style(Theme::bg()),
-            take(&mut area, 1),
-        );
-    }
-
-    // L3 Summary strip
-    if area.height > 0 {
-        let l3_acc_rate = observed(snap.l3_access).and_then(|a| {
-            if snap.l3_interval_sec > 0.0 {
-                checked_ratio(a, snap.l3_interval_sec)
-            } else {
-                None
-            }
-        });
-        let lat_cyc = observed(snap.l3_lat_cyc);
-        let lat_ns = observed(snap.l3_lat_ns);
-        let lat_style = lat_cyc
-            .map_or_else(Theme::dim, |v| severity_style(v, 220.0, 270.0, false))
-            .add_modifier(Modifier::BOLD);
-        let mut left = vec![
-            Span::styled(" Unified L3 Hit Rate: ", Theme::dim()),
-            Span::styled(
-                l3_hit.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%")),
-                Theme::bright(),
-            ),
-            Span::styled(" │ ", Theme::muted()),
-            Span::styled("L3 Access: ", Theme::dim()),
-            Span::styled(
-                l3_acc_rate.map_or_else(|| "N/A".into(), format_rate),
-                Theme::fg_style(),
-            ),
-            Span::styled(" │ ", Theme::muted()),
-            Span::styled("Measured L3 Miss Latency: ", Theme::dim()),
-            Span::styled(
-                match (lat_cyc, lat_ns) {
-                    (Some(c), Some(n)) => format!("{c:.0} cyc ({n:.1} ns)"),
-                    (Some(c), None) => format!("{c:.0} cyc"),
-                    (None, Some(n)) => format!("{n:.1} ns"),
-                    (None, None) => "N/A".into(),
-                },
-                lat_style,
-            ),
-        ];
-        let right = "Always-On Free Base (CCX, 0-Mux) ";
-        let lw: usize = left.iter().map(|s| s.content.chars().count()).sum();
-        let rw = right.chars().count();
-        if lw + rw + 2 <= usize::from(area.width) {
-            left.push(Span::raw(" ".repeat(usize::from(area.width) - lw - rw)));
-            left.push(Span::styled(right, Theme::dim()));
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(left)).style(Theme::bg()),
-            take(&mut area, 1),
-        );
     }
 
     if area.height < 3 {
@@ -505,9 +1916,10 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     }
     render_h_rule(frame, take(&mut area, 1));
 
-    // Bottom Split-2 Braille Graphs: DRAM MPKI │ L3 Miss Latency (ns)
+    // 3. Bottom Split-2 Braille Graphs: DRAM MPKI │ L3 Miss Latency (ns) — UNCHANGED
     let (left, right) = split_two_graphs(frame, area);
 
+    let has_dc_dem = flow.has_dc_dem;
     let dram_val = observed(
         (has_dc_dem && snap.core_metrics.cpi_stack.dram.valid)
             .then_some(snap.core_metrics.cpi_stack.dram.mpki),
@@ -595,9 +2007,12 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
 mod tests {
     use super::*;
     use crate::ui::app::{AppInit, TargetState};
+    use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
+    use std::collections::BTreeSet;
     use zen2top_platform::core::{
-        config::Zen2Config, csv_parser::CoreCounters, metrics::compute_core_metrics,
+        baseline::RawCumulativeCounters, config::Zen2Config, csv_parser::CoreCounters,
+        metrics::compute_core_metrics,
     };
 
     fn app_with_packs(packs: &[MetricPack]) -> App {
@@ -636,7 +2051,7 @@ mod tests {
             dc_dem_l3: 50_000.0,
             dc_dem_dram: 10_000.0,
             dc_hwpf_l3: 40_000.0,
-            dc_hwpf_dram: 0.0,
+            dc_hwpf_dram: 10_000.0,
             l2_pf_l3: 60_000.0,
             l2_pf_dram: 4_000.0,
             ..CoreCounters::default()
@@ -654,8 +2069,8 @@ mod tests {
         app
     }
 
-    fn render_text(app: &App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+    fn render_text_sized(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
                 let area = frame.area();
@@ -663,9 +2078,9 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        (0..26)
+        (0..height)
             .map(|y| {
-                (0..120)
+                (0..width)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             })
@@ -673,8 +2088,12 @@ mod tests {
             .join("\n")
     }
 
+    fn render_text(app: &App) -> String {
+        render_text_sized(app, 120, 26)
+    }
+
     #[test]
-    fn active_cache_packs_render_hierarchy_l3_summary_and_braille_graphs() {
+    fn active_cache_packs_render_flowchart_hwpf_and_braille_graphs() {
         let app = app_with_packs(&[
             MetricPack::L1L2Ic,
             MetricPack::L1L2Dc,
@@ -684,18 +2103,31 @@ mod tests {
         ]);
         let rendered = render_text(&app);
         for expected in [
-            "CACHE HIERARCHY",
-            "L1 -> L2 I-Cache",
-            "L1 -> L2 D-Cache",
-            "L1D Hit Rate: 96.0%",
-            "L2I Hit Rate: 80.0%",
-            "D-Cache -> L3 Hit",
-            "D-Cache -> DRAM",
-            "L2 HWPF -> L3",
-            "L2 HWPF -> DRAM",
-            "Unified CCX L3 Miss",
-            "88.5%",
-            "220 cyc (55.0 ns)",
+            "L1 ──▶ L2 (Core Private)",
+            "FETCH · I-Cache",
+            "L1i Miss",
+            "L2i Hit",
+            "80.0%",
+            "L2i→L3+",
+            "DATA · D-Cache",
+            "L1d Hit 96.0%",
+            "L2d Hit",
+            "62.5%",
+            "L2d→L3",
+            "L2 HWPF Streamer",
+            "Prefetch-only",
+            "L3 · Unified CCX (16M)",
+            "0-Mux Free",
+            "Hit 88.5%",
+            "DC → L3 Hit",
+            "L2 HWPF → L3",
+            "DRAM · Off-Chip",
+            "55.0ns",
+            "CCX Miss",
+            "220 cyc",
+            "DC → DRAM",
+            "50% Dem",
+            "L2PF → DR",
             "DRAM MPKI",
             "L3 Miss Latency (ns)",
         ] {
@@ -704,6 +2136,8 @@ mod tests {
                 "missing {expected}:\n{rendered}"
             );
         }
+        assert!(rendered.contains('█'));
+        assert!(rendered.contains('▒'));
         assert!(!rendered.contains("0x"));
         assert!(rendered
             .chars()
@@ -711,17 +2145,152 @@ mod tests {
     }
 
     #[test]
+    fn three_mux_without_hwpf_collapses_hwpf_bands_cleanly() {
+        let app = app_with_packs(&[MetricPack::L1L2Ic, MetricPack::L1L2Dc, MetricPack::DcDemand]);
+        let rendered = render_text(&app);
+        assert!(rendered.contains("FETCH · I-Cache"));
+        assert!(rendered.contains("DATA · D-Cache"));
+        assert!(rendered.contains("DC → L3 Hit"));
+        assert!(rendered.contains("DC → DRAM"));
+        assert!(rendered.contains("Demand only"));
+        assert!(!rendered.contains("L2 HWPF Streamer"));
+        assert!(!rendered.contains("L2 HWPF → L3"));
+        assert!(!rendered.contains("L2PF → DR"));
+        assert!(!rendered.contains("+ 20.00 PF"));
+    }
+
+    #[test]
     fn disabled_packs_are_omitted_and_no_pmu_hides_stale_data() {
         let mut app = app_with_packs(&[MetricPack::Branches]);
         let rendered = render_text(&app);
-        assert!(rendered.contains("Unified CCX L3 Miss"));
-        assert!(!rendered.contains("L1 -> L2 I-Cache"));
-        assert!(!rendered.contains("D-Cache -> DRAM"));
-        assert!(rendered.contains("88.5%"));
+        assert!(rendered.contains("CCX Miss"));
+        assert!(rendered.contains("Hit 88.5%"));
+        assert!(!rendered.contains("FETCH · I-Cache"));
+        assert!(!rendered.contains("DATA · D-Cache"));
+        assert!(!rendered.contains("DC → DRAM"));
+        assert!(!rendered.contains("L2 HWPF Streamer"));
 
         app.toggle_no_pmu();
         let rendered = render_text(&app);
         assert!(rendered.contains("No-PMU mode"));
         assert!(!rendered.contains("88.5%"));
+    }
+
+    #[test]
+    fn baseline_deltas_and_cpi_overlay_toggle_render_conditionally() {
+        let packs = [
+            MetricPack::L1L2Ic,
+            MetricPack::L1L2Dc,
+            MetricPack::DcDemand,
+            MetricPack::DcHwpf,
+            MetricPack::L2Hwpf,
+        ];
+        let mut app = app_with_packs(&packs);
+
+        // Baseline hidden by default
+        let default_view = render_text(&app);
+        assert!(!default_view.contains("Dem stall:"));
+        assert!(!default_view.contains("[+CPI]"));
+
+        // Toggle +CPI overlay via 'v'
+        let mut cmds = Vec::new();
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut cmds,
+        ));
+        assert!(app.cache_show_cpi);
+        let cpi_view = render_text(&app);
+        assert!(cpi_view.contains("[+CPI]"));
+        assert!(cpi_view.contains("Dem stall:"));
+
+        // Attach a measured baseline and verify inline MPKI deltas appear
+        let present: BTreeSet<String> = [
+            "inst",
+            "aperf",
+            "mperf",
+            "l1_ic_miss",
+            "l2_ic_miss",
+            "l1_dc_access",
+            "l1_dc_miss",
+            "l2_dc_miss",
+            "dc_dem_l3",
+            "dc_dem_dram",
+            "dc_hwpf_l3",
+            "dc_hwpf_dram",
+            "l2_pf_l3",
+            "l2_pf_dram",
+            "l3_access",
+            "l3_miss",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        app.active_baseline = Some(BaselineSnapshot {
+            name: "snap #1".into(),
+            enabled_packs: packs.to_vec(),
+            sample_count: 5,
+            elapsed_sec: 5.0,
+            counters: RawCumulativeCounters {
+                present,
+                cpu_ids: [0, 1].into_iter().collect(),
+                inst: 2_000_000,
+                aperf: 2_000_000,
+                mperf: 2_000_000,
+                l1_ic_miss: 90_000, // 45.00 vs 50.00 -> +5.00
+                l2_ic_miss: 20_000,
+                l1_dc_access: 2_000_000,
+                l1_dc_miss: 100_000, // 50.00 vs 40.00 -> -10.00
+                l2_dc_miss: 30_000,
+                dc_dem_l3: 40_000,
+                dc_dem_dram: 12_000,
+                dc_hwpf_l3: 40_000,
+                dc_hwpf_dram: 10_000,
+                l2_pf_l3: 60_000,
+                l2_pf_dram: 6_000,
+                l3_access: 40_000_000,
+                l3_miss: 4_000_000,
+                ..RawCumulativeCounters::default()
+            },
+            ..BaselineSnapshot::default()
+        });
+        let base_view = render_text(&app);
+        assert!(
+            base_view.contains("(+5.00)"),
+            "expected L1i delta:\n{base_view}"
+        );
+        assert!(
+            base_view.contains("(-10.00)"),
+            "expected L1d delta:\n{base_view}"
+        );
+    }
+
+    #[test]
+    fn narrow_terminal_stacks_columns_vertically_without_panicking() {
+        let app = app_with_packs(&[
+            MetricPack::L1L2Ic,
+            MetricPack::L1L2Dc,
+            MetricPack::DcDemand,
+            MetricPack::DcHwpf,
+            MetricPack::L2Hwpf,
+        ]);
+        let rendered = render_text_sized(&app, 80, 42);
+        assert!(rendered.contains("FETCH · I-Cache"));
+        assert!(rendered.contains("DATA · D-Cache"));
+        assert!(rendered.contains("L3 · Unified CCX"));
+        assert!(rendered.contains("DRAM · Off-Chip"));
+        assert!(rendered.contains("DRAM MPKI"));
+
+        // Also ensure 100-col compact horizontal & tiny viewports never clip or panic
+        let w100 = render_text_sized(&app, 100, 26);
+        assert!(
+            w100.contains("10.0k/s"),
+            "clipped rate at 100 cols:\n{w100}"
+        );
+        assert!(
+            w100.contains("93.8% hit "),
+            "missing right margin at 100 cols:\n{w100}"
+        );
+        let _ = render_text_sized(&app, 40, 10);
     }
 }

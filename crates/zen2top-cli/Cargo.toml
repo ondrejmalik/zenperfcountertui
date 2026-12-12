@@ -17,3 +17,6 @@ crossterm.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
 zen2top-platform = { path = "../zen2top-platform" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zen2top_pgo_training)'] }

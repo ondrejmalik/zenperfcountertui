@@ -57,6 +57,15 @@ cargo build --release --locked -p zen2top-cli
 
 See [GitHub Releases](https://github.com/ondrejmalik/zenperfcountertui/releases) for published Windows x64 binaries, when available.
 
+To build the PGO release and retain the merged profile for inspection:
+
+```powershell
+rustup component add llvm-tools
+python scripts/build_pgo_release.py --output dist/zen2top.exe --profile-output target/zen2top.profdata
+```
+
+Training replays a 12-logical-CPU Zen 2 stream through the live PMU math, Advisor, terminal renderer, and overlay metric mapping. Overview and Cache get most redraws. Shorter native Win32 captures exercise system-wide monitoring and process attachment. Training uses scratch configuration, avoids desktop interaction, and requires neither AMD uProf hardware access nor installed RTSS counters. The mix is a starting point for profiling real deployments. Use `--no-pgo` to build a comparison binary with the same LTO and linker settings.
+
 If uProf is installed in a nonstandard location, set the path explicitly for your terminal session:
 
 ```powershell
@@ -122,7 +131,7 @@ Zen 2 has six programmable core PMC slots per hardware counter group. zen2top co
 
 | Preset | Coverage | Zen 2 Plan & Default Rate | When to use it |
 |---|---|---|---|
-| `rtss` | All stall tiers, L1D/L2D/L2I hierarchy, decode and exact retiring | 17/18 slots, 3-Mux, 144 ms (6.9 Hz) | Default for `--rtss`; supplies every bundled stall-stack overlay metric in 3 mux groups. |
+| `rtss` | All stall tiers, L1D/L2D/L2I hierarchy, decode and exact retiring | 17/18 slots, 3-Mux, 144 ms (6.9 Hz) | Default for `--rtss` and `--traffic-monitor`; supplies every bundled stall-stack overlay metric in 3 mux groups. |
 | `kitchen-sink` | All 12 core packs (incl. L1D hit %, HWPF, decode, locks, STLF/splits) | 24/24 slots, 4-Mux, 128 ms (7.8 Hz) | Default for new TUI/headless configs; full 4-Mux diagnostic coverage (`all` alias). |
 | `balanced` | Demand memory, L1/L2 cache hierarchy + L1D hit %, branches, dTLB and locks | 12/12 slots, 2-Mux, 128 ms (7.8 Hz) | Routine monitoring with half the multiplexing overhead. |
 | `tlb-only` | iTLB, dTLB and exact retiring | 6/6 slots, 0-Mux, 125 ms (8.0 Hz) | Address translation and page-size experiments. |
@@ -179,7 +188,7 @@ zen2top turns raw counter deltas into normalized metrics such as IPC, CPI and MP
 - `CPI = active cycles / retired instructions` describes the average cycles per instruction.
 - `MPKI = event count × 1000 / retired instructions` describes the frequency of misses or other selected events, independently of instruction volume.
 
-The CPI stack combines counter observations with calibrated or configured latency assumptions and separates overlapping cache tiers where evidence allows. Its categories estimate how much different events contribute to execution cost. The stack is visually divided into BR (branch mispredictions), TLB (instruction/data walks), FETCH (estimated L2i hits and L2i misses priced at L3 latency), and DATA (estimated L2d hits, LLC/peer cache refills, DRAM). Overview's colored Model bound label reports the largest summed group and its share of the known modeled CPI, not a measured exclusive bottleneck. Partial coverage is labeled; ties show MIXED, and missing evidence never implies a bottleneck. Family 17h does not expose an independent cross-CCX fill counter, so its unsupported row is hidden while serialized-lock measurements remain available. L2 and L3 are unified caches; these labels describe request paths, not separate instruction/data caches. The hatched aggregate model excess (Exc) is max(0, modeled CPI minus actual CPI), displayed as a percentage of known modeled CPI; it may reflect OoO/MLP overlap, speculative traffic or latency/model error. The stack colors encode cache level (blue L2, amber L3 or L3-cost estimate, red DRAM), with lighter shades for instruction-side events. L2iM denotes instruction L2 misses priced at an assumed L3 latency, not measured L3 instruction hits. L3d includes demand LLC/peer refills. TLB walks use turquoise (instruction) and lime (data) and branch mispredicts purple. The group rail under the modeled bar marks boundaries and shows each group's share where space permits. It cannot be allocated to individual tiers from the available counters. A partial selection is a partial model, and residual CPI is not proof of a specific execution bottleneck. Retiring can also be estimated when the exact retiring pack is not selected.
+The CPI stack combines counter observations with calibrated or configured latency assumptions and separates overlapping cache tiers where evidence allows. Its categories estimate how much different events contribute to execution cost. The Opposing Bookends bar anchors FETCH (`L3+` outer gold, `L2` inner stepped/hatched cyan) to the left wall and DATA (`DRAM` outer rose, `L3` orange, `L2` inner stepped/hatched mint) to the right wall on a discrete linear CPI scale (`1.0c` / `2.5c` / `4.0c` in TUI with `g` to lock/cycle, `1.0c` / `2.5c` in RTSS and TrafficMonitor, with hysteresis), with a fused control rail underneath (`iTLB` teal + `dTLB` lime growing from the left, `BR` purple growing from the right) and 5-second rolling-average ghost ticks (`┃`). Every stall tier uses unified "served-by" naming (`L1i→L2 fill`, `L1d→L2 fill`, `L3+`, `L3`, `DR`), inline percentages appear inside the bar segments, and a clean cache-hit strip beneath shows `L2i Hit %`, shared `L3 Hit %`, `L2d Hit %`, and `L1d Hit %` so L1→L2 spills and L3→L2 rescues are never confused. Overview's colored Bound label reports the largest summed group and its share of the known modeled CPI, not a measured exclusive bottleneck. Partial coverage is labeled; ties show MIXED, and missing evidence never implies a bottleneck. Family 17h does not expose an independent cross-CCX fill counter, so its unsupported row is hidden while serialized-lock measurements remain available. L2 and L3 are unified caches; these labels describe request paths, not separate instruction/data caches. The aggregate model excess (`Exc`) is max(0, modeled CPI minus actual CPI), displayed as a percentage of known modeled CPI; it may reflect OoO/MLP overlap, speculative traffic or latency/model error. `L3+` denotes instruction L2 misses priced at an assumed L3 latency, not measured L3 instruction hits; `L3` on the Data side includes demand LLC/peer refills. A partial selection is a partial model, and residual CPI is not proof of a specific execution bottleneck. Retiring can also be estimated when the exact retiring pack is not selected.
 
 The Advisor evaluates hardware and OS signals together, requiring sufficient samples and activity before drawing supported conclusions. Findings include observed values, the reasoning behind the diagnosis, confidence, possible actions and, where available, estimated gain. The engine can withhold a verdict when the evidence is incomplete, report healthy observations, or suggest collecting a more focused preset. Its gain estimates are hypotheses for testing, not guaranteed speedups.
 
@@ -232,7 +241,7 @@ Baselines store raw cumulative counters and capture metadata. Comparable metrics
 | Flag | Description |
 |---|---|
 | `--target <NAME_OR_PID>` | Attach to a process. |
-| `--headless` | Capture and emit JSON without interactive UI; with `--rtss`, stream live metrics without the TUI. |
+| `--headless` | Capture and emit JSON without interactive UI; with `--rtss` or `--traffic-monitor`, stream live metrics without the TUI. |
 | `--launch <EXE>` | Start a child for headless capture; child arguments follow `--`. |
 | `--affinity <MASK>` | Pin a launched child before execution. |
 | `--warmup <SEC>` | Wait before sampling a launched child. |
@@ -242,6 +251,7 @@ Baselines store raw cumulative counters and capture metadata. Comparable metrics
 | `--smooth <1..5>` | Counter-weighted rolling smoothing window in samples (default 1; also cycleable via `w` in the TUI). |
 | `--no-pmu` | Collect OS telemetry without hardware PMCs. |
 | `--rtss` | Publish fixed named Windows performance counters for RTSS, supporting late startup and restart (one-time registration required). |
+| `--traffic-monitor` | Publish live PMU and host metrics over shared memory for the [TrafficMonitor taskbar plugin](scripts/traffic_monitor/README.md) (combinable with `--rtss`). |
 | `--rtss-export-sources <FILE>` | Export a source-only `.ovl` file with the names, units, and formulas for merging into an existing RTSS layout. |
 | `--baseline <PATH>`, `--save-baseline <PATH>` | Load or save a baseline. |
 | `--json-report <PATH>` | Write headless JSON to a file (omit or use `-` for stdout). |
