@@ -262,7 +262,7 @@ def verify_launch_aliases(headless: list[str], scratch: Path, env: dict[str, str
 def main() -> int:
     binary = build_zen2top()
 
-    # 1. Verify --print-presets outputs the 6 canonical Zen 2 presets as JSON.
+    # 1. Verify --print-presets outputs the 8 canonical Zen 2 presets as JSON.
     rc, out, err = run_and_capture([str(binary), "--print-presets"])
     if rc != 0:
         print(f"headless_e2e: --print-presets failed (rc={rc}): {err}", file=sys.stderr)
@@ -276,6 +276,8 @@ def main() -> int:
         "tlb-only",
         "mem-ccx-lab",
         "micro-arch",
+        "pipeline",
+        "backend-6q",
     ]
     if slugs != expected_slugs:
         print(f"headless_e2e: unexpected preset slugs: {slugs}", file=sys.stderr)
@@ -312,6 +314,14 @@ def main() -> int:
     for field in ("core_pmc_slots", "mux_groups"):
         if kitchen_meta[field] != kitchen_sink[field]:
             raise SystemExit(f"headless_e2e: kitchen-sink plan differs from --print-presets: {field}")
+    for slug in ("pipeline", "backend-6q"):
+        plan = next(p for p in presets if p["slug"] == slug)
+        if plan["core_pmc_slots"] != 6 or plan["mux_groups"] != 1:
+            raise SystemExit(f"headless_e2e: {slug} is not a single-group six-counter plan: {plan}")
+    kitchen_summary = json.loads(out)["summary"]
+    for section in ("pipeline_stalls", "backend_queues6"):
+        if not kitchen_summary.get(section) or any(v is not None for v in kitchen_summary[section].values()):
+            raise SystemExit(f"headless_e2e: no-PMU capture fabricated {section} observations")
     if report["summary"]["measurement_elapsed_sec"] != 0:
         raise SystemExit("headless_e2e: no-PMU capture fabricated PMU measurement elapsed time")
     if os.name == "nt":
