@@ -142,13 +142,13 @@ impl PmuBackend for MockPmuBackend {
         if !self.running {
             return Ok(None);
         }
-        Ok(Some(PmuSample {
-            timestamp_ms: 1_000,
-            raw_csv_core: Some("core,0,1.25".to_string()),
-            raw_csv_l3: None,
-            interval_sec: 1,
-            interval_ms: None,
-        }))
+        Ok(Some(PmuSample::new(
+            1_000,
+            Some("core,0,1.25".to_string()),
+            None,
+            1,
+            None,
+        )))
     }
 }
 

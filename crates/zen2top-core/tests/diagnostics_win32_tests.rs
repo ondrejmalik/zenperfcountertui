@@ -25,7 +25,7 @@ fn set_cpu_activity(input: &mut DiagnosticInput, activity: &[f64]) {
 fn base_win32_input() -> DiagnosticInput {
     DiagnosticInput {
         enabled_packs: PresetId::Balanced.packs().to_vec(),
-        available_metrics: ["avg_c0_pct"].into_iter().map(str::to_owned).collect(),
+        available_metrics: vec!["avg_c0_pct".into()],
         no_pmu: true,
         sample_count: 12,
         avg_c0_pct: 55.0,

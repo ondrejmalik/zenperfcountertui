@@ -341,13 +341,13 @@ impl UprofBackend {
                 .checked_add(offset_ms)
                 .context("PCM clock overflow")?;
             self.last_emitted_end_ms = Some(timestamp_ms);
-            self.pending.push_back(PmuSample {
+            self.pending.push_back(PmuSample::new(
                 timestamp_ms,
-                raw_csv_core: Some(item.core_csv),
-                raw_csv_l3: Some(item.l3_csv),
-                interval_sec: self.interval_sec,
-                interval_ms: Some(interval_ms),
-            });
+                Some(item.core_csv),
+                Some(item.l3_csv),
+                self.interval_sec,
+                Some(interval_ms),
+            ));
         }
         if self.requested_duration_sec.is_some() {
             self.completed_bounded = true;
@@ -851,9 +851,9 @@ impl SentinelProcess {
 
 struct TopHeaderMapping {
     expected_columns: usize,
-    core_counters: Vec<String>,
+    core_header: String,
     core_rows: Vec<(usize, Vec<usize>)>,
-    l3_counters: Vec<String>,
+    l3_header: String,
     l3_rows: Vec<(usize, Vec<usize>)>,
 }
 
@@ -951,15 +951,16 @@ impl TopHeaderMapping {
         }
         Ok(Self {
             expected_columns: cols.len(),
-            core_counters,
+            core_header: format!("cpu,{}\n", core_counters.join(",")),
             core_rows,
-            l3_counters,
+            l3_header: format!("ccx,{}\n", l3_counters.join(",")),
             l3_rows,
         })
     }
 
     fn format_row(&self, line: &str) -> Result<(u64, String, String)> {
-        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        let mut cols = Vec::with_capacity(self.expected_columns);
+        cols.extend(line.split(',').map(str::trim));
         ensure!(
             cols.len() == self.expected_columns,
             "PCM top row width {} differs from header width {}",
@@ -969,24 +970,33 @@ impl TopHeaderMapping {
         let rel_ms: u64 = cols[0]
             .parse()
             .with_context(|| format!("invalid PCM top relative timestamp: {}", cols[0]))?;
-        let mut core_csv = format!("cpu,{}\n", self.core_counters.join(","));
-        for (cpu_id, indices) in &self.core_rows {
-            let _ = write!(core_csv, "{cpu_id}");
-            for &idx in indices {
-                core_csv.push(',');
-                core_csv.push_str(cols[idx]);
+        let format = |header: &str, rows: &[(usize, Vec<usize>)]| {
+            // Reserve enough for the values, separators and a decimal usize
+            // identity. The header is invariant for the life of this report.
+            let capacity = header.len()
+                + rows
+                    .iter()
+                    .map(|(_, indices)| {
+                        21 + indices
+                            .iter()
+                            .map(|&idx| 1 + cols[idx].len())
+                            .sum::<usize>()
+                    })
+                    .sum::<usize>();
+            let mut csv = String::with_capacity(capacity);
+            csv.push_str(header);
+            for (id, indices) in rows {
+                let _ = write!(csv, "{id}");
+                for &idx in indices {
+                    csv.push(',');
+                    csv.push_str(cols[idx]);
+                }
+                csv.push('\n');
             }
-            core_csv.push('\n');
-        }
-        let mut l3_csv = format!("ccx,{}\n", self.l3_counters.join(","));
-        for (ccx_id, indices) in &self.l3_rows {
-            let _ = write!(l3_csv, "{ccx_id}");
-            for &idx in indices {
-                l3_csv.push(',');
-                l3_csv.push_str(cols[idx]);
-            }
-            l3_csv.push('\n');
-        }
+            csv
+        };
+        let core_csv = format(&self.core_header, &self.core_rows);
+        let l3_csv = format(&self.l3_header, &self.l3_rows);
         Ok((rel_ms, core_csv, l3_csv))
     }
 }
@@ -1053,16 +1063,21 @@ fn drain_live_top_csv(
         Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
     };
     file.seek(SeekFrom::Start(top.file_offset))?;
-    let mut chunk = Vec::new();
-    file.take(REPORT_LIMIT).read_to_end(&mut chunk)?;
-    if chunk.is_empty() {
+    let old_len = top.line_buf.len();
+    let read = match file.take(REPORT_LIMIT).read_to_end(&mut top.line_buf) {
+        Ok(read) => read,
+        Err(error) => {
+            top.line_buf.truncate(old_len);
+            return Err(error.into());
+        }
+    };
+    if read == 0 {
         return Ok(Vec::new());
     }
     top.file_offset = top
         .file_offset
-        .checked_add(chunk.len() as u64)
+        .checked_add(read as u64)
         .context("PCM live report offset overflow")?;
-    top.line_buf.extend_from_slice(&chunk);
     ensure!(
         top.line_buf.len() <= TOP_LINE_LIMIT * 4,
         "PCM live report line buffer exceeded limit"
@@ -1076,53 +1091,66 @@ fn drain_live_top_csv(
         .checked_add(now_elapsed)
         .context("PCM clock overflow")?;
 
-    while let Some(pos) = top.line_buf.iter().position(|&b| b == b'\n') {
-        let raw_line: Vec<u8> = top.line_buf.drain(..=pos).collect();
-        let line = std::str::from_utf8(&raw_line)
-            .context("invalid UTF-8 in PCM top CSV")?
-            .trim();
-        if line.is_empty() {
-            continue;
-        }
-        if top.header.is_none() {
-            if !line.starts_with("Relative Time(ms),") {
+    let mut consumed = 0;
+    let result = (|| -> Result<()> {
+        while let Some(pos) = top.line_buf[consumed..].iter().position(|&b| b == b'\n') {
+            let start = consumed;
+            consumed += pos + 1;
+            let line = std::str::from_utf8(&top.line_buf[start..consumed])
+                .context("invalid UTF-8 in PCM top CSV")?
+                .trim();
+            if line.is_empty() {
                 continue;
             }
-            top.header = Some(TopHeaderMapping::parse(line, ctx.options, ctx.config)?);
-            continue;
-        }
-        let header = top.header.as_ref().expect("header parsed");
-        let (rel_ms, core_csv, l3_csv) = header.format_row(line)?;
-        let Some(prev_ms) = top.last_rel_ms else {
-            // Row 0 establishes the time origin; its window duration is unknown.
+            if top.header.is_none() {
+                if !line.starts_with("Relative Time(ms),") {
+                    continue;
+                }
+                top.header = Some(TopHeaderMapping::parse(line, ctx.options, ctx.config)?);
+                continue;
+            }
+            let header = top.header.as_ref().expect("header parsed");
+            let (rel_ms, core_csv, l3_csv) = header.format_row(line)?;
+            let Some(prev_ms) = top.last_rel_ms else {
+                // Row 0 establishes the time origin; its window duration is unknown.
+                top.last_rel_ms = Some(rel_ms);
+                continue;
+            };
+            if rel_ms == prev_ms {
+                continue;
+            }
+            let dt_ms = rel_ms
+                .checked_sub(prev_ms)
+                .context("PCM live timestamps run backwards")?;
             top.last_rel_ms = Some(rel_ms);
-            continue;
-        };
-        if rel_ms == prev_ms {
-            continue;
+
+            let mut sample_opts = ctx.options.clone();
+            sample_opts.interval_sec = dt_ms as f64 / 1000.0;
+            let parsed = parse_report_core_csv(&core_csv, &sample_opts)
+                .context("validate PCM live core CSV")?;
+            let parsed_l3 = parse_report_l3_csv(&l3_csv, parsed.total.eff_ghz)
+                .context("validate PCM live L3 CSV")?;
+
+            let min_end_ms = last_emitted_end_ms.map_or(dt_ms, |prev| prev.saturating_add(dt_ms));
+            let timestamp_ms = now_epoch_ms.max(min_end_ms);
+            *last_emitted_end_ms = Some(timestamp_ms);
+            samples.push(
+                PmuSample::new(
+                    timestamp_ms,
+                    Some(core_csv),
+                    Some(l3_csv),
+                    ctx.interval_sec,
+                    Some(dt_ms),
+                )
+                .with_validated(sample_opts, parsed, parsed_l3),
+            );
         }
-        let dt_ms = rel_ms
-            .checked_sub(prev_ms)
-            .context("PCM live timestamps run backwards")?;
-        top.last_rel_ms = Some(rel_ms);
-
-        let mut sample_opts = ctx.options.clone();
-        sample_opts.interval_sec = dt_ms as f64 / 1000.0;
-        let parsed =
-            parse_report_core_csv(&core_csv, &sample_opts).context("validate PCM live core CSV")?;
-        parse_report_l3_csv(&l3_csv, parsed.total.eff_ghz).context("validate PCM live L3 CSV")?;
-
-        let min_end_ms = last_emitted_end_ms.map_or(dt_ms, |prev| prev.saturating_add(dt_ms));
-        let timestamp_ms = now_epoch_ms.max(min_end_ms);
-        *last_emitted_end_ms = Some(timestamp_ms);
-        samples.push(PmuSample {
-            timestamp_ms,
-            raw_csv_core: Some(core_csv),
-            raw_csv_l3: Some(l3_csv),
-            interval_sec: ctx.interval_sec,
-            interval_ms: Some(dt_ms),
-        });
-    }
+        Ok(())
+    })();
+    // Compact once even on a malformed row: previously each visited line was
+    // removed before parsing, so preserve the same error/consumption semantics.
+    top.line_buf.drain(..consumed);
+    result?;
     Ok(samples)
 }
 
@@ -2478,8 +2506,11 @@ mod tests {
         assert!(backend.is_running());
         let sample = poll_until_done(&mut backend).unwrap().unwrap();
         assert_eq!(sample.interval_sec, 1);
-        assert!(sample.raw_csv_core.unwrap().contains("0,101,201,301,401,1"));
-        assert!(sample.raw_csv_l3.unwrap().contains("7,51,2,300,10"));
+        assert!(sample
+            .raw_csv_core()
+            .unwrap()
+            .contains("0,101,201,301,401,1"));
+        assert!(sample.raw_csv_l3().unwrap().contains("7,51,2,300,10"));
         assert!(backend.is_running());
         assert!(backend.run.is_none());
         assert!(!dir.exists());
@@ -2649,14 +2680,11 @@ mod tests {
         let second = drain_live_top_csv(&csv_path, &mut state, &ctx, &mut last_end).unwrap();
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].interval_ms, Some(224));
-        let parsed_core =
-            parse_report_core_csv(second[0].raw_csv_core.as_deref().unwrap(), &opts).unwrap();
+        let parsed_core = parse_report_core_csv(second[0].raw_csv_core().unwrap(), &opts).unwrap();
         assert_eq!(parsed_core.total.counters.inst, 110.0 + 111.0 + 112.0);
-        let parsed_l3 = parse_report_l3_csv(
-            second[0].raw_csv_l3.as_deref().unwrap(),
-            parsed_core.total.eff_ghz,
-        )
-        .unwrap();
+        let parsed_l3 =
+            parse_report_l3_csv(second[0].raw_csv_l3().unwrap(), parsed_core.total.eff_ghz)
+                .unwrap();
         assert_eq!(parsed_l3.total.l3_access, 150.0);
 
         // Complete row 2 and append a duplicate zero-delta flush row; only row 2 emits.

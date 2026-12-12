@@ -121,12 +121,14 @@ ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=
 1,100000,20000,300000,20000\n";
 
     let samples: VecDeque<_> = (0..10)
-        .map(|i| PmuSample {
-            timestamp_ms: (i + 1) * 1000,
-            raw_csv_core: Some(core_csv.to_string()),
-            raw_csv_l3: Some(l3_csv.to_string()),
-            interval_sec: 1,
-            interval_ms: None,
+        .map(|i| {
+            PmuSample::new(
+                (i + 1) * 1000,
+                Some(core_csv.to_string()),
+                Some(l3_csv.to_string()),
+                1,
+                None,
+            )
         })
         .collect();
     let mut coord = PmuCoordinator::new(QueuePmuBackend {
@@ -157,7 +159,7 @@ ccx,l3/l3_access=(0xFF0F00000040FF04),l3/l3_miss=(0xFF0F000000400104),l3/l3_lat=
             cpu_ids: [0, 6].into_iter().collect(),
             present: ["inst", "aperf", "mperf", "dc_dem_dram"]
                 .into_iter()
-                .map(str::to_owned)
+                .map(|name| zen2top_platform::core::csv_parser::CounterId::from_name(name).unwrap())
                 .collect(),
             inst: 40_000_000_000,
             aperf: 25_000_000_000,
@@ -207,13 +209,13 @@ const ALL_LEGACY: &str =
     "cpu,inst,aperf,mperf,dec_uops,oc_uops\n0,4000000000,2000000000,1900000000,5000000000,0\n";
 
 fn sample(t: u64, interval: u64, core: Option<&str>, l3: Option<&str>) -> PmuSample {
-    PmuSample {
-        timestamp_ms: t,
-        interval_sec: interval,
-        interval_ms: None,
-        raw_csv_core: core.map(str::to_owned),
-        raw_csv_l3: l3.map(str::to_owned),
-    }
+    PmuSample::new(
+        t,
+        core.map(str::to_owned),
+        l3.map(str::to_owned),
+        interval,
+        None,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -479,7 +481,7 @@ fn headless_advisor_and_baseline_share_non_ipc_mux_warning() {
             cpu_ids: [0].into_iter().collect(),
             present: ["inst", "aperf", "branch_miss"]
                 .into_iter()
-                .map(str::to_owned)
+                .map(|name| zen2top_platform::core::csv_parser::CounterId::from_name(name).unwrap())
                 .collect(),
             inst: 40_000_000_000,
             aperf: 40_000_000_000,
@@ -724,10 +726,7 @@ fn subsecond_pmu_capture_uses_exact_measurement_time_and_rejects_rounded_interva
         topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
         ..Default::default()
     };
-    let at = |t, core| PmuSample {
-        interval_ms: Some(10),
-        ..sample(t, 1, core, None)
-    };
+    let at = |t, core| sample(t, 1, core, None).with_interval_ms(10);
     let report = capture(
         &req,
         [at(10, Some(FIXED)), at(20, None), at(30, Some(FIXED))],
@@ -746,12 +745,9 @@ fn subsecond_pmu_capture_uses_exact_measurement_time_and_rejects_rounded_interva
     assert!(report.meta.evidence_gate_reason.contains("1.000/10.000 s"));
     let mut coordinator = PmuCoordinator::new(QueuePmuBackend {
         running: false,
-        samples: [PmuSample {
-            interval_ms: Some(16),
-            ..sample(16, 1, Some(FIXED), None)
-        }]
-        .into_iter()
-        .collect(),
+        samples: [sample(16, 1, Some(FIXED), None).with_interval_ms(16)]
+            .into_iter()
+            .collect(),
     });
     let error = run_headless_capture(&req, Some(&mut coordinator), None, None).unwrap_err();
     assert!(error
@@ -792,12 +788,8 @@ fn fast_headless_advisor_requires_ten_seconds_of_evidence() {
         topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0)])),
         ..Default::default()
     };
-    let samples = |count| {
-        (1..=count).map(|i| PmuSample {
-            interval_ms: Some(100),
-            ..sample(i * 100, 1, Some(FIXED), None)
-        })
-    };
+    let samples =
+        |count| (1..=count).map(|i| sample(i * 100, 1, Some(FIXED), None).with_interval_ms(100));
     let short = capture(&req, samples(99));
     assert_eq!(short.meta.sample_count, 99);
     assert!(!short.meta.evidence_gate_passed);
@@ -856,7 +848,8 @@ fn counters_and_l3_availability_are_intersections_of_aligned_windows() {
     assert!(!report
         .summary
         .available_metrics
-        .contains(&"l3_lat_ns".to_owned()));
+        .iter()
+        .any(|name| name == "l3_lat_ns"));
     assert_eq!(report.summary.ccx_summary[0].l3_lat_ns, None);
     assert!(!report.summary.cpi_stack.dram_latency_live);
     assert_eq!(report.summary.l3_hit_pct, None);
@@ -885,7 +878,8 @@ fn observed_zero_l3_values_are_distinct_from_missing_values() {
         assert!(report
             .summary
             .available_metrics
-            .contains(&metric.to_owned()));
+            .iter()
+            .any(|name| name == metric));
         assert_eq!(json["summary"][metric].as_f64(), Some(0.0));
     }
 }
@@ -935,7 +929,12 @@ fn no_pmu_uses_config_defaults_and_does_not_create_false_baseline_or_healthy_che
             sample_count: 10,
             counters: RawCumulativeCounters {
                 cpu_ids: [0].into_iter().collect(),
-                present: ["inst", "aperf"].into_iter().map(str::to_owned).collect(),
+                present: ["inst", "aperf"]
+                    .into_iter()
+                    .map(|name| {
+                        zen2top_platform::core::csv_parser::CounterId::from_name(name).unwrap()
+                    })
+                    .collect(),
                 inst: 1000,
                 aperf: 1000,
                 ..Default::default()

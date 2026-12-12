@@ -16,10 +16,13 @@ use zen2top_platform::core::{
     packs::MetricPack,
 };
 
+use super::text_arena::{rate, repeat, text, with_text_arena};
+use bumpalo::Bump;
+
 use super::{
     app::{App, LiveSnapshot, WorkerCommand},
     braille::{render_braille_plot, split_two_graphs, BraillePlot},
-    chrome::{format_delta_span, format_rate, render_h_rule, severity_style, Theme},
+    chrome::{format_delta_span, render_h_rule, severity_style, Theme},
 };
 
 // Palette aligned with Tab 1 Overview's Opposing Bookends stall stack & Cache target design.
@@ -148,20 +151,25 @@ fn sum_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     }
 }
 
-fn fmt_mpki(v: Option<f64>) -> String {
-    observed(v).map_or_else(|| "N/A".to_string(), |x| format!("{x:.2}"))
+fn fmt_mpki(arena: &Bump, v: Option<f64>) -> &str {
+    observed(v).map_or("N/A", |x| text!(arena, "{x:.2}"))
 }
 
-fn fmt_pct(v: Option<f64>) -> String {
-    observed(v).map_or_else(|| "N/A".to_string(), |x| format!("{x:.1}%"))
+fn fmt_pct(arena: &Bump, v: Option<f64>) -> &str {
+    observed(v).map_or("N/A", |x| text!(arena, "{x:.1}%"))
 }
 
-fn fmt_rate_opt(v: Option<f64>) -> String {
-    observed(v).map_or_else(|| "N/A".to_string(), format_rate)
+fn fmt_rate_opt(arena: &Bump, v: Option<f64>) -> &str {
+    observed(v).map_or("N/A", |v| rate(arena, v))
 }
 
 /// Inline green/red MPKI delta `(+0.00 / -0.00)` shown only when a measured baseline is active.
-fn mpki_delta_spans(live: Option<f64>, base: Option<f64>, bg: Color) -> Vec<Span<'static>> {
+fn mpki_delta_spans(
+    arena: &Bump,
+    live: Option<f64>,
+    base: Option<f64>,
+    bg: Color,
+) -> Vec<Span<'_>> {
     let (Some(live), Some(base)) = (observed(live), observed(base)) else {
         return Vec::new();
     };
@@ -170,11 +178,11 @@ fn mpki_delta_spans(live: Option<f64>, base: Option<f64>, bg: Color) -> Vec<Span
         return Vec::new();
     }
     let (text, style) = if diff.abs() < 0.005 {
-        ("0.00".to_string(), Theme::dim().bg(bg))
+        ("0.00", Theme::dim().bg(bg))
     } else if diff > 0.0 {
-        (format!("+{diff:.2}"), Theme::red().bg(bg))
+        (text!(arena, "+{diff:.2}"), Theme::red().bg(bg))
     } else {
-        (format!("{diff:.2}"), Theme::green().bg(bg))
+        (text!(arena, "{diff:.2}"), Theme::green().bg(bg))
     };
     vec![
         Span::styled(" (", Theme::dim().bg(bg)),
@@ -187,17 +195,18 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| s.content.chars().count()).sum()
 }
 
-fn compose_lr_line(
+fn compose_lr_line<'a>(
+    arena: &'a Bump,
     width: usize,
-    mut left: Vec<Span<'static>>,
-    right: Vec<Span<'static>>,
+    mut left: Vec<Span<'a>>,
+    right: Vec<Span<'a>>,
     bg: Color,
-) -> Line<'static> {
+) -> Line<'a> {
     let lw = spans_width(&left);
     let rw = spans_width(&right);
     let bg_style = Style::default().bg(bg);
     if width > lw + rw {
-        left.push(Span::styled(" ".repeat(width - lw - rw), bg_style));
+        left.push(Span::styled(repeat(arena, ' ', width - lw - rw), bg_style));
     } else if !left.is_empty() && !right.is_empty() && lw + rw < width.saturating_add(1) {
         left.push(Span::styled(" ", bg_style));
     }
@@ -205,25 +214,26 @@ fn compose_lr_line(
     Line::from(left).style(bg_style)
 }
 
-fn divider_line(width: usize, fg: Color, bg: Color) -> Line<'static> {
+fn divider_line(arena: &Bump, width: usize, fg: Color, bg: Color) -> Line<'_> {
     Line::from(Span::styled(
-        "─".repeat(width),
+        repeat(arena, '─', width),
         Style::default().fg(fg).bg(bg),
     ))
 }
 
 fn single_bar_spans(
+    arena: &Bump,
     pct: Option<f64>,
     width: usize,
     fill_ch: char,
     fill_style: Style,
-) -> Vec<Span<'static>> {
+) -> Vec<Span<'_>> {
     if width == 0 {
         return Vec::new();
     }
     let track = Style::default().fg(TRACK_FG).bg(TRACK_BG);
     let Some(pct) = observed(pct) else {
-        return vec![Span::styled("░".repeat(width), track)];
+        return vec![Span::styled(repeat(arena, '░', width), track)];
     };
     let clamped = pct.clamp(0.0, 100.0);
     let mut filled = ((clamped / 100.0) * width as f64).round() as usize;
@@ -234,19 +244,20 @@ fn single_bar_spans(
     let rest = width - filled;
     let mut out = Vec::with_capacity(2);
     if filled > 0 {
-        out.push(Span::styled(fill_ch.to_string().repeat(filled), fill_style));
+        out.push(Span::styled(repeat(arena, fill_ch, filled), fill_style));
     }
     if rest > 0 {
-        out.push(Span::styled("░".repeat(rest), track));
+        out.push(Span::styled(repeat(arena, '░', rest), track));
     }
     out
 }
 
 fn split_bar_spans(
+    arena: &Bump,
     width: usize,
     (first_val, first_ch, first_style): (Option<f64>, char, Style),
     (second_val, second_ch, second_style): (Option<f64>, char, Style),
-) -> Vec<Span<'static>> {
+) -> Vec<Span<'_>> {
     if width == 0 {
         return Vec::new();
     }
@@ -255,7 +266,7 @@ fn split_bar_spans(
     let b = observed(second_val).unwrap_or(0.0);
     let total = a + b;
     if total <= 0.0 {
-        return vec![Span::styled("░".repeat(width), track)];
+        return vec![Span::styled(repeat(arena, '░', width), track)];
     }
     let mut first_w = ((a / total) * width as f64).round() as usize;
     if a > 0.0 && b > 0.0 && width >= 2 {
@@ -266,21 +277,18 @@ fn split_bar_spans(
     let second_w = width - first_w;
     let mut out = Vec::with_capacity(2);
     if first_w > 0 {
-        out.push(Span::styled(
-            first_ch.to_string().repeat(first_w),
-            first_style,
-        ));
+        out.push(Span::styled(repeat(arena, first_ch, first_w), first_style));
     }
     if second_w > 0 {
         out.push(Span::styled(
-            second_ch.to_string().repeat(second_w),
+            repeat(arena, second_ch, second_w),
             second_style,
         ));
     }
     out
 }
 
-fn padded_bar_line(width: usize, bar: Vec<Span<'static>>, bg: Color) -> Line<'static> {
+fn padded_bar_line(width: usize, bar: Vec<Span<'_>>, bg: Color) -> Line<'_> {
     let mut spans = Vec::with_capacity(bar.len() + 2);
     let pad = Style::default().bg(bg);
     if width >= 3 {
@@ -653,7 +661,7 @@ impl CacheFlowData {
     }
 }
 
-fn render_header_strip(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+fn render_header_strip(arena: &Bump, frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -730,11 +738,11 @@ fn render_header_strip(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         (left_short, Vec::new())
     };
 
-    let line = compose_lr_line(w, left, right, Theme::BG);
+    let line = compose_lr_line(arena, w, left, right, Theme::BG);
     frame.render_widget(Paragraph::new(line).style(Theme::bg()), area);
 }
 
-fn render_col1(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+fn render_col1(arena: &Bump, frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -777,15 +785,15 @@ fn render_col1(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     let chunks = Layout::vertical(constraints).split(area);
     for (idx, kind) in cards.into_iter().enumerate() {
         match kind {
-            1 => render_fetch_card(frame, chunks[idx], d),
-            2 => render_data_card(frame, chunks[idx], d),
-            3 => render_l2pf_card(frame, chunks[idx], d),
+            1 => render_fetch_card(arena, frame, chunks[idx], d),
+            2 => render_data_card(arena, frame, chunks[idx], d),
+            3 => render_l2pf_card(arena, frame, chunks[idx], d),
             _ => {}
         }
     }
 }
 
-fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+fn render_fetch_card(arena: &Bump, frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     if area.height < 2 || area.width < 4 {
         return;
     }
@@ -804,7 +812,7 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         if let Some(cpi) = observed(d.cpi_fetch) {
             block = block.title_top(
                 Line::from(Span::styled(
-                    format!(" {cpi:.2}c "),
+                    text!(arena, " {cpi:.2}c "),
                     Style::default()
                         .fg(FETCH_AMBER)
                         .bg(CARD_BG)
@@ -823,18 +831,18 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
 
     // Row 1: L1i Miss ──▶ {mpki} MPKI (+delta)     {rate}
     let delta = if d.has_base {
-        mpki_delta_spans(d.l1i_mpki, d.base_l1i, CARD_BG)
+        mpki_delta_spans(arena, d.l1i_mpki, d.base_l1i, CARD_BG)
     } else {
         Vec::new()
     };
     let rate_right = vec![Span::styled(
-        format!("{} ", fmt_rate_opt(d.l1i_rate)),
+        text!(arena, "{} ", fmt_rate_opt(arena, d.l1i_rate)),
         Theme::dim().bg(CARD_BG),
     )];
     let mut row1_left = vec![
         Span::styled(" L1i Miss ", Theme::dim().bg(CARD_BG)),
         Span::styled("──▶ ", Theme::muted().bg(CARD_BG)),
-        Span::styled(fmt_mpki(d.l1i_mpki), Theme::bright().bg(CARD_BG)),
+        Span::styled(fmt_mpki(arena, d.l1i_mpki), Theme::bright().bg(CARD_BG)),
     ];
     let want_unit =
         spans_width(&row1_left) + 5 + spans_width(&delta) + spans_width(&rate_right) < w;
@@ -842,23 +850,22 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         row1_left.push(Span::styled(" MPKI", Theme::dim().bg(CARD_BG)));
     }
     row1_left.extend(delta);
-    let line1 = compose_lr_line(w, row1_left, rate_right, CARD_BG);
+    let line1 = compose_lr_line(arena, w, row1_left, rate_right, CARD_BG);
 
     // Compute aligned inline bar width for rows 2 & 3
     let cpi_hit_str = if d.show_cpi {
-        observed(d.cpi_l2i_hit).map(|c| format!(" ({c:.2}c)"))
+        observed(d.cpi_l2i_hit).map(|c| text!(arena, " ({c:.2}c)"))
     } else {
         None
     };
     let cpi_miss_str = if d.show_cpi {
-        observed(d.cpi_l2i_miss).map(|c| format!(" ({c:.2}c)"))
+        observed(d.cpi_l2i_miss).map(|c| text!(arena, " ({c:.2}c)"))
     } else {
         None
     };
     let extra_cpi_w = cpi_hit_str
-        .as_deref()
         .map_or(0, str::len)
-        .max(cpi_miss_str.as_deref().map_or(0, str::len));
+        .max(cpi_miss_str.map_or(0, str::len));
     // Fixed prefix " ├─ L2i Hit  100.0% " (~20) + " 123.45" (7) + " in L2 " (7) = 34
     let bar_w = w.saturating_sub(34 + extra_cpi_w).clamp(4, 14);
 
@@ -873,7 +880,7 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{:>5} ", fmt_pct(d.l2i_hit_pct)),
+            text!(arena, "{:>5} ", fmt_pct(arena, d.l2i_hit_pct)),
             Style::default()
                 .fg(HIT_EMERALD)
                 .bg(CARD_BG)
@@ -881,13 +888,14 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         ),
     ];
     row2_left.extend(single_bar_spans(
+        arena,
         d.l2i_hit_pct,
         bar_w,
         '█',
         Style::default().fg(FETCH_CYAN).bg(TRACK_BG),
     ));
     row2_left.push(Span::styled(
-        format!(" {:>5}", fmt_mpki(d.l2i_hit_mpki)),
+        text!(arena, " {:>5}", fmt_mpki(arena, d.l2i_hit_mpki)),
         Theme::fg_style().bg(CARD_BG),
     ));
     if let Some(cpi_s) = cpi_hit_str {
@@ -899,6 +907,7 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         }
     }
     let line2 = compose_lr_line(
+        arena,
         w,
         row2_left,
         vec![Span::styled("in L2 ", Theme::muted().bg(CARD_BG))],
@@ -916,12 +925,12 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{:>5} ", fmt_pct(d.l2i_miss_pct)),
+            text!(arena, "{:>5} ", fmt_pct(arena, d.l2i_miss_pct)),
             Style::default().fg(FETCH_AMBER).bg(CARD_BG),
         ),
-        Span::styled("─".repeat(bar_w), Theme::muted().bg(CARD_BG)),
+        Span::styled(repeat(arena, '─', bar_w), Theme::muted().bg(CARD_BG)),
         Span::styled(
-            format!(" {:>5}", fmt_mpki(d.l2i_to_l3)),
+            text!(arena, " {:>5}", fmt_mpki(arena, d.l2i_to_l3)),
             Style::default()
                 .fg(FETCH_AMBER)
                 .bg(CARD_BG)
@@ -937,6 +946,7 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         }
     }
     let line3 = compose_lr_line(
+        arena,
         w,
         row3_left,
         vec![Span::styled(
@@ -955,7 +965,7 @@ fn render_fetch_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     );
 }
 
-fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+fn render_data_card(arena: &Bump, frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     if area.height < 2 || area.width < 4 {
         return;
     }
@@ -974,7 +984,7 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         if let Some(cpi) = observed(d.cpi_data) {
             block = block.title_top(
                 Line::from(Span::styled(
-                    format!(" {cpi:.2}c "),
+                    text!(arena, " {cpi:.2}c "),
                     Style::default()
                         .fg(DATA_ROSE)
                         .bg(CARD_BG)
@@ -993,25 +1003,25 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
 
     // Row 1: L1d Hit {pct}% ─▶ {l1d_mpki} MPKI (+delta)   {rate}
     let delta = if d.has_base {
-        mpki_delta_spans(d.l1d_mpki, d.base_l1d, CARD_BG)
+        mpki_delta_spans(arena, d.l1d_mpki, d.base_l1d, CARD_BG)
     } else {
         Vec::new()
     };
     let rate_right = vec![Span::styled(
-        format!("{} ", fmt_rate_opt(d.l1d_rate)),
+        text!(arena, "{} ", fmt_rate_opt(arena, d.l1d_rate)),
         Theme::dim().bg(CARD_BG),
     )];
     let mut row1_left = vec![
         Span::styled(" L1d Hit ", Theme::dim().bg(CARD_BG)),
         Span::styled(
-            fmt_pct(d.l1d_hit_pct),
+            fmt_pct(arena, d.l1d_hit_pct),
             Style::default()
                 .fg(HIT_EMERALD)
                 .bg(CARD_BG)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(" ─▶ ", Theme::muted().bg(CARD_BG)),
-        Span::styled(fmt_mpki(d.l1d_mpki), Theme::bright().bg(CARD_BG)),
+        Span::styled(fmt_mpki(arena, d.l1d_mpki), Theme::bright().bg(CARD_BG)),
     ];
     let want_unit =
         spans_width(&row1_left) + 5 + spans_width(&delta) + spans_width(&rate_right) < w;
@@ -1019,14 +1029,14 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         row1_left.push(Span::styled(" MPKI", Theme::dim().bg(CARD_BG)));
     }
     row1_left.extend(delta);
-    let line1 = compose_lr_line(w, row1_left, rate_right, CARD_BG);
+    let line1 = compose_lr_line(arena, w, row1_left, rate_right, CARD_BG);
 
     let cpi_hit_str = if d.show_cpi {
-        observed(d.cpi_l2d_hit).map(|c| format!(" ({c:.2}c)"))
+        observed(d.cpi_l2d_hit).map(|c| text!(arena, " ({c:.2}c)"))
     } else {
         None
     };
-    let extra_cpi_w = cpi_hit_str.as_deref().map_or(0, str::len);
+    let extra_cpi_w = cpi_hit_str.map_or(0, str::len);
     let bar_w = w.saturating_sub(34 + extra_cpi_w).clamp(4, 14);
 
     // Row 2: ├─ L2d Hit  {pct}% [bar] {hit_mpki}  in L2
@@ -1040,7 +1050,7 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{:>5} ", fmt_pct(d.l2d_hit_pct)),
+            text!(arena, "{:>5} ", fmt_pct(arena, d.l2d_hit_pct)),
             Style::default()
                 .fg(HIT_EMERALD)
                 .bg(CARD_BG)
@@ -1048,13 +1058,14 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         ),
     ];
     row2_left.extend(single_bar_spans(
+        arena,
         d.l2d_hit_pct,
         bar_w,
         '█',
         Style::default().fg(DATA_PEACH).bg(TRACK_BG),
     ));
     row2_left.push(Span::styled(
-        format!(" {:>5}", fmt_mpki(d.l2d_hit_mpki)),
+        text!(arena, " {:>5}", fmt_mpki(arena, d.l2d_hit_mpki)),
         Theme::fg_style().bg(CARD_BG),
     ));
     if let Some(cpi_s) = cpi_hit_str {
@@ -1066,6 +1077,7 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         }
     }
     let line2 = compose_lr_line(
+        arena,
         w,
         row2_left,
         vec![Span::styled("in L2 ", Theme::muted().bg(CARD_BG))],
@@ -1083,12 +1095,12 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{:>5} ", fmt_pct(d.l2d_miss_pct)),
+            text!(arena, "{:>5} ", fmt_pct(arena, d.l2d_miss_pct)),
             Style::default().fg(DATA_PEACH).bg(CARD_BG),
         ),
-        Span::styled("─".repeat(bar_w), Theme::muted().bg(CARD_BG)),
+        Span::styled(repeat(arena, '─', bar_w), Theme::muted().bg(CARD_BG)),
         Span::styled(
-            format!(" {:>5}", fmt_mpki(d.l2d_to_l3)),
+            text!(arena, " {:>5}", fmt_mpki(arena, d.l2d_to_l3)),
             Style::default()
                 .fg(DATA_ORANGE)
                 .bg(CARD_BG)
@@ -1096,6 +1108,7 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         ),
     ];
     let line3 = compose_lr_line(
+        arena,
         w,
         row3_left,
         vec![Span::styled(
@@ -1114,7 +1127,7 @@ fn render_data_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     );
 }
 
-fn render_l2pf_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+fn render_l2pf_card(arena: &Bump, frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     if area.height < 2 || area.width < 4 {
         return;
     }
@@ -1139,11 +1152,11 @@ fn render_l2pf_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     }
     let w = usize::from(inner.width);
 
-    let rate_str = format!("({})", fmt_rate_opt(d.l2pf_tot_rate));
+    let rate_str = text!(arena, "({})", fmt_rate_opt(arena, d.l2pf_tot_rate));
     let right_full = vec![
         Span::styled("L3 Hit ", Theme::dim().bg(HWPF_BG)),
         Span::styled(
-            fmt_pct(d.l2pf_l3_hit_pct),
+            fmt_pct(arena, d.l2pf_l3_hit_pct),
             Style::default()
                 .fg(HIT_EMERALD)
                 .bg(HWPF_BG)
@@ -1160,7 +1173,7 @@ fn render_l2pf_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     let right_compact = vec![
         Span::styled("L3 ", Theme::dim().bg(HWPF_BG)),
         Span::styled(
-            fmt_pct(d.l2pf_l3_hit_pct),
+            fmt_pct(arena, d.l2pf_l3_hit_pct),
             Style::default()
                 .fg(HIT_EMERALD)
                 .bg(HWPF_BG)
@@ -1178,7 +1191,7 @@ fn render_l2pf_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     let mut left = vec![
         Span::styled(" Issued ", Theme::dim().bg(HWPF_BG)),
         Span::styled(
-            fmt_mpki(d.l2pf_tot_mpki),
+            fmt_mpki(arena, d.l2pf_tot_mpki),
             Style::default()
                 .fg(HWPF_SKY)
                 .bg(HWPF_BG)
@@ -1194,18 +1207,18 @@ fn render_l2pf_card(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         left.push(Span::styled(" MPKI", Theme::dim().bg(HWPF_BG)));
     }
     left.push(Span::styled(
-        format!(" {rate_str}"),
+        text!(arena, " {rate_str}"),
         Theme::dim().bg(HWPF_BG),
     ));
 
-    let line = compose_lr_line(w, left, right, HWPF_BG);
+    let line = compose_lr_line(arena, w, left, right, HWPF_BG);
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(HWPF_BG)),
         inner,
     );
 }
 
-fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+fn render_col2_l3(arena: &Bump, frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     if area.height < 2 || area.width < 4 {
         return;
     }
@@ -1238,19 +1251,23 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     }
     let w = usize::from(inner.width);
     let bar_w = w.saturating_sub(2);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(usize::from(inner.height));
 
     // Band 1: Unified CCX L3 Overview (0-Mux Free)
     lines.push(compose_lr_line(
+        arena,
         w,
         vec![
             Span::styled(" Access ", Theme::dim().bg(CARD_BG)),
-            Span::styled(fmt_rate_opt(d.l3_acc_rate), Theme::bright().bg(CARD_BG)),
+            Span::styled(
+                fmt_rate_opt(arena, d.l3_acc_rate),
+                Theme::bright().bg(CARD_BG),
+            ),
         ],
         vec![
             Span::styled("Hit ", Theme::dim().bg(CARD_BG)),
             Span::styled(
-                format!("{} ", fmt_pct(d.l3_hit_pct)),
+                text!(arena, "{} ", fmt_pct(arena, d.l3_hit_pct)),
                 Style::default()
                     .fg(HIT_EMERALD)
                     .bg(CARD_BG)
@@ -1260,6 +1277,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         CARD_BG,
     ));
     let l3_bar = split_bar_spans(
+        arena,
         bar_w,
         (
             d.l3_hit_pct,
@@ -1274,7 +1292,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     );
     lines.push(padded_bar_line(w, l3_bar, CARD_BG));
     let miss_lbl = vec![Span::styled(
-        format!("{} miss ──▶ ", fmt_pct(d.l3_miss_pct)),
+        text!(arena, "{} miss ──▶ ", fmt_pct(arena, d.l3_miss_pct)),
         Style::default()
             .fg(DATA_ROSE)
             .bg(CARD_BG)
@@ -1288,6 +1306,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         " I+D+HWPF"
     };
     lines.push(compose_lr_line(
+        arena,
         w,
         vec![Span::styled(unified_lbl, Theme::dim().bg(CARD_BG))],
         miss_lbl,
@@ -1296,8 +1315,9 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
 
     // Band 2: D-Cache -> L3 Hit (Demand vs HWPF)
     if d.has_dc_fills() {
-        lines.push(divider_line(w, CARD_BORDER, CARD_BG));
+        lines.push(divider_line(arena, w, CARD_BORDER, CARD_BG));
         lines.push(compose_lr_line(
+            arena,
             w,
             vec![Span::styled(
                 " DC → L3 Hit",
@@ -1307,15 +1327,16 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                     .add_modifier(Modifier::BOLD),
             )],
             vec![
-                Span::styled(fmt_mpki(d.dc_l3_tot), Theme::bright().bg(CARD_BG)),
+                Span::styled(fmt_mpki(arena, d.dc_l3_tot), Theme::bright().bg(CARD_BG)),
                 Span::styled(
-                    format!(" {} ", fmt_rate_opt(d.dc_l3_rate)),
+                    text!(arena, " {} ", fmt_rate_opt(arena, d.dc_l3_rate)),
                     Theme::dim().bg(CARD_BG),
                 ),
             ],
             CARD_BG,
         ));
         let dc_l3_bar = split_bar_spans(
+            arena,
             bar_w,
             (
                 d.dc_l3_dem,
@@ -1332,10 +1353,11 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
 
         let share_right = if d.has_dc_dem {
             vec![Span::styled(
-                format!(
+                text!(
+                    arena,
                     "{} ",
                     d.dc_l3_share_pct
-                        .map_or_else(|| "N/A".to_string(), |p| format!("{p:.1}% DC"))
+                        .map_or("N/A", |p| text!(arena, "{p:.1}% DC"))
                 ),
                 Style::default()
                     .fg(HIT_EMERALD)
@@ -1352,7 +1374,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         let left_full = match (d.has_dc_dem, d.has_dc_hwpf) {
             (true, true) => vec![
                 Span::styled(
-                    format!(" {}", fmt_mpki(d.dc_l3_dem)),
+                    text!(arena, " {}", fmt_mpki(arena, d.dc_l3_dem)),
                     Style::default()
                         .fg(DATA_PEACH)
                         .bg(CARD_BG)
@@ -1361,7 +1383,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 Span::styled(" Dem", Theme::dim().bg(CARD_BG)),
                 Span::styled(" + ", Theme::muted().bg(CARD_BG)),
                 Span::styled(
-                    fmt_mpki(d.dc_l3_pf),
+                    fmt_mpki(arena, d.dc_l3_pf),
                     Style::default()
                         .fg(HWPF_SKY)
                         .bg(CARD_BG)
@@ -1371,7 +1393,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             ],
             (true, false) => vec![
                 Span::styled(
-                    format!(" {}", fmt_mpki(d.dc_l3_dem)),
+                    text!(arena, " {}", fmt_mpki(arena, d.dc_l3_dem)),
                     Style::default()
                         .fg(DATA_PEACH)
                         .bg(CARD_BG)
@@ -1381,7 +1403,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             ],
             (false, true) => vec![
                 Span::styled(
-                    format!(" {}", fmt_mpki(d.dc_l3_pf)),
+                    text!(arena, " {}", fmt_mpki(arena, d.dc_l3_pf)),
                     Style::default()
                         .fg(HWPF_SKY)
                         .bg(CARD_BG)
@@ -1394,7 +1416,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         let left_compact = if d.has_dc_dem && d.has_dc_hwpf {
             vec![
                 Span::styled(
-                    format!(" {}", fmt_mpki(d.dc_l3_dem)),
+                    text!(arena, " {}", fmt_mpki(arena, d.dc_l3_dem)),
                     Style::default()
                         .fg(DATA_PEACH)
                         .bg(CARD_BG)
@@ -1402,7 +1424,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 ),
                 Span::styled("d+", Theme::muted().bg(CARD_BG)),
                 Span::styled(
-                    fmt_mpki(d.dc_l3_pf),
+                    fmt_mpki(arena, d.dc_l3_pf),
                     Style::default()
                         .fg(HWPF_SKY)
                         .bg(CARD_BG)
@@ -1418,7 +1440,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         } else {
             left_compact
         };
-        lines.push(compose_lr_line(w, left, share_right, CARD_BG));
+        lines.push(compose_lr_line(arena, w, left, share_right, CARD_BG));
 
         // Optional 4th row for +CPI stall / baseline delta / alignment spacer
         let band3_need = if d.has_l2_hwpf { 3 } else { 0 };
@@ -1427,7 +1449,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 observed(d.cpi_dc_l3_dem)
                     .map(|c| {
                         vec![Span::styled(
-                            format!(" Dem stall: {c:.2}c"),
+                            text!(arena, " Dem stall: {c:.2}c"),
                             Style::default().fg(DATA_ORANGE).bg(CARD_BG),
                         )]
                     })
@@ -1436,21 +1458,22 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 Vec::new()
             };
             let mut base_right = if d.has_base {
-                mpki_delta_spans(d.dc_l3_tot, d.base_dc_l3, CARD_BG)
+                mpki_delta_spans(arena, d.dc_l3_tot, d.base_dc_l3, CARD_BG)
             } else {
                 Vec::new()
             };
             if !base_right.is_empty() {
                 base_right.push(Span::styled(" ", Style::default().bg(CARD_BG)));
             }
-            lines.push(compose_lr_line(w, cpi_left, base_right, CARD_BG));
+            lines.push(compose_lr_line(arena, w, cpi_left, base_right, CARD_BG));
         }
     }
 
     // Band 3: L2 HWPF -> L3 Hit (only when L2Hwpf pack active)
     if d.has_l2_hwpf {
-        lines.push(divider_line(w, CARD_BORDER, CARD_BG));
+        lines.push(divider_line(arena, w, CARD_BORDER, CARD_BG));
         lines.push(compose_lr_line(
+            arena,
             w,
             vec![Span::styled(
                 " L2 HWPF → L3",
@@ -1461,23 +1484,24 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             )],
             vec![
                 Span::styled(
-                    fmt_mpki(d.l2pf_l3_mpki),
+                    fmt_mpki(arena, d.l2pf_l3_mpki),
                     Style::default()
                         .fg(HWPF_SKY)
                         .bg(CARD_BG)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!(" {} ", fmt_rate_opt(d.l2pf_l3_rate)),
+                    text!(arena, " {} ", fmt_rate_opt(arena, d.l2pf_l3_rate)),
                     Theme::dim().bg(CARD_BG),
                 ),
             ],
             CARD_BG,
         ));
-        let hit_lbl = format!(" {} hit ", fmt_pct(d.l2pf_l3_hit_pct));
+        let hit_lbl = text!(arena, " {} hit ", fmt_pct(arena, d.l2pf_l3_hit_pct));
         let pf_bar_w = w.saturating_sub(hit_lbl.chars().count() + 2).max(3);
         let mut row = vec![Span::styled(" ", Style::default().bg(CARD_BG))];
         row.extend(single_bar_spans(
+            arena,
             d.l2pf_l3_hit_pct,
             pf_bar_w,
             '▒',
@@ -1490,7 +1514,7 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 .bg(CARD_BG)
                 .add_modifier(Modifier::BOLD),
         )];
-        lines.push(compose_lr_line(w, row, right, CARD_BG));
+        lines.push(compose_lr_line(arena, w, row, right, CARD_BG));
     }
 
     frame.render_widget(
@@ -1499,14 +1523,14 @@ fn render_col2_l3(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     );
 }
 
-fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
+fn render_col3_dram(arena: &Bump, frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     if area.height < 2 || area.width < 4 {
         return;
     }
     let lat_pill = match (d.lat_ns, d.lat_cyc) {
-        (Some(ns), _) => format!(" {ns:.1}ns "),
-        (None, Some(cyc)) => format!(" {cyc:.0}c "),
-        (None, None) => " N/A ".to_string(),
+        (Some(ns), _) => text!(arena, " {ns:.1}ns "),
+        (None, Some(cyc)) => text!(arena, " {cyc:.0}c "),
+        (None, None) => " N/A ",
     };
     let title_left = if usize::from(area.width) >= 18 + lat_pill.len() {
         " DRAM · Off-Chip "
@@ -1541,10 +1565,10 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     }
     let w = usize::from(inner.width);
     let bar_w = w.saturating_sub(2);
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(usize::from(inner.height));
 
     // Band 1: Unified CCX L3 Miss + Latency
-    let ccx_mpki_str = fmt_mpki(d.ccx_miss_mpki);
+    let ccx_mpki_str = fmt_mpki(arena, d.ccx_miss_mpki);
     let ccx_right = if w >= 10 + ccx_mpki_str.len() + 6 {
         vec![
             Span::styled(
@@ -1558,7 +1582,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         ]
     } else {
         vec![Span::styled(
-            format!("{ccx_mpki_str} "),
+            text!(arena, "{ccx_mpki_str} "),
             Style::default()
                 .fg(DATA_ROSE)
                 .bg(DRAM_BG)
@@ -1566,6 +1590,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         )]
     };
     lines.push(compose_lr_line(
+        arena,
         w,
         vec![Span::styled(
             " CCX Miss",
@@ -1577,17 +1602,16 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         ccx_right,
         DRAM_BG,
     ));
-    let cyc_str = d
-        .lat_cyc
-        .map_or_else(|| "N/A".to_string(), |c| format!("{c:.0} cyc"));
+    let cyc_str = d.lat_cyc.map_or("N/A", |c| text!(arena, "{c:.0} cyc"));
     lines.push(compose_lr_line(
+        arena,
         w,
         vec![Span::styled(
-            format!(" {}", fmt_rate_opt(d.ccx_miss_rate)),
+            text!(arena, " {}", fmt_rate_opt(arena, d.ccx_miss_rate)),
             Theme::dim().bg(DRAM_BG),
         )],
         vec![Span::styled(
-            format!("{cyc_str} "),
+            text!(arena, "{cyc_str} "),
             Style::default()
                 .fg(FETCH_AMBER)
                 .bg(DRAM_BG)
@@ -1596,22 +1620,28 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         DRAM_BG,
     ));
     let mut ccx_base_right = if d.has_base {
-        mpki_delta_spans(d.ccx_miss_mpki, d.base_ccx_miss, DRAM_BG)
+        mpki_delta_spans(arena, d.ccx_miss_mpki, d.base_ccx_miss, DRAM_BG)
     } else {
         Vec::new()
     };
     if !ccx_base_right.is_empty() {
         ccx_base_right.push(Span::styled(" ", Style::default().bg(DRAM_BG)));
     }
-    lines.push(compose_lr_line(w, Vec::new(), ccx_base_right, DRAM_BG));
+    lines.push(compose_lr_line(
+        arena,
+        w,
+        Vec::new(),
+        ccx_base_right,
+        DRAM_BG,
+    ));
 
     // Band 2: D-Cache -> DRAM (Demand Stall vs HWPF)
     if d.has_dc_fills() {
-        lines.push(divider_line(w, DRAM_DIVIDER, DRAM_BG));
+        lines.push(divider_line(arena, w, DRAM_DIVIDER, DRAM_BG));
         let dram_right = vec![
-            Span::styled(fmt_mpki(d.dc_dram_tot), Theme::bright().bg(DRAM_BG)),
+            Span::styled(fmt_mpki(arena, d.dc_dram_tot), Theme::bright().bg(DRAM_BG)),
             Span::styled(
-                format!(" {} ", fmt_rate_opt(d.dc_dram_rate)),
+                text!(arena, " {} ", fmt_rate_opt(arena, d.dc_dram_rate)),
                 Theme::dim().bg(DRAM_BG),
             ),
         ];
@@ -1623,6 +1653,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             " DC→DR"
         };
         lines.push(compose_lr_line(
+            arena,
             w,
             vec![Span::styled(
                 dram_lbl,
@@ -1635,6 +1666,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             DRAM_BG,
         ));
         let dc_dram_bar = split_bar_spans(
+            arena,
             bar_w,
             (
                 d.dc_dram_dem,
@@ -1652,7 +1684,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         let badge_span = match (d.has_dc_dem, d.has_dc_hwpf) {
             (true, true) => {
                 let dem_pct = d.dc_dram_dem_pct;
-                let text = dem_pct.map_or_else(|| " N/A ".into(), |p| format!(" {p:.0}% Dem "));
+                let text = dem_pct.map_or(" N/A ", |p| text!(arena, " {p:.0}% Dem "));
                 let rounded = dem_pct.map_or(0.0, f64::round);
                 let dem_mpki = d.dc_dram_dem.unwrap_or(0.0);
                 let style = if rounded >= 70.0 && dem_mpki >= 1.0 {
@@ -1694,7 +1726,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
         let left_full = match (d.has_dc_dem, d.has_dc_hwpf) {
             (true, true) => vec![
                 Span::styled(
-                    format!(" {}", fmt_mpki(d.dc_dram_dem)),
+                    text!(arena, " {}", fmt_mpki(arena, d.dc_dram_dem)),
                     Style::default()
                         .fg(DATA_ROSE)
                         .bg(DRAM_BG)
@@ -1703,7 +1735,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 Span::styled("d", Style::default().fg(BADGE_DEM_FG).bg(DRAM_BG)),
                 Span::styled("+", Theme::muted().bg(DRAM_BG)),
                 Span::styled(
-                    fmt_mpki(d.dc_dram_pf),
+                    fmt_mpki(arena, d.dc_dram_pf),
                     Style::default()
                         .fg(HWPF_SKY)
                         .bg(DRAM_BG)
@@ -1713,7 +1745,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             ],
             (true, false) => vec![
                 Span::styled(
-                    format!(" {}", fmt_mpki(d.dc_dram_dem)),
+                    text!(arena, " {}", fmt_mpki(arena, d.dc_dram_dem)),
                     Style::default()
                         .fg(DATA_ROSE)
                         .bg(DRAM_BG)
@@ -1723,7 +1755,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             ],
             (false, true) => vec![
                 Span::styled(
-                    format!(" {}", fmt_mpki(d.dc_dram_pf)),
+                    text!(arena, " {}", fmt_mpki(arena, d.dc_dram_pf)),
                     Style::default()
                         .fg(HWPF_SKY)
                         .bg(DRAM_BG)
@@ -1733,7 +1765,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             ],
             (false, false) => Vec::new(),
         };
-        lines.push(compose_lr_line(w, left_full, badge_right, DRAM_BG));
+        lines.push(compose_lr_line(arena, w, left_full, badge_right, DRAM_BG));
 
         let band3_need = if d.has_l2_hwpf { 3 } else { 0 };
         if lines.len() + 1 + band3_need <= usize::from(inner.height) {
@@ -1741,9 +1773,9 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 observed(d.cpi_dc_dram_dem)
                     .map(|c| {
                         let txt = if w >= 22 {
-                            format!(" Dem stall: {c:.2}c")
+                            text!(arena, " Dem stall: {c:.2}c")
                         } else {
-                            format!(" Dem: {c:.2}c")
+                            text!(arena, " Dem: {c:.2}c")
                         };
                         vec![Span::styled(
                             txt,
@@ -1755,30 +1787,30 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 Vec::new()
             };
             let mut base_right = if d.has_base {
-                mpki_delta_spans(d.dc_dram_tot, d.base_dc_dram, DRAM_BG)
+                mpki_delta_spans(arena, d.dc_dram_tot, d.base_dc_dram, DRAM_BG)
             } else {
                 Vec::new()
             };
             if !base_right.is_empty() {
                 base_right.push(Span::styled(" ", Style::default().bg(DRAM_BG)));
             }
-            lines.push(compose_lr_line(w, cpi_left, base_right, DRAM_BG));
+            lines.push(compose_lr_line(arena, w, cpi_left, base_right, DRAM_BG));
         }
     }
 
     // Band 3: L2 HWPF -> DRAM (only when L2Hwpf pack active)
     if d.has_l2_hwpf {
-        lines.push(divider_line(w, DRAM_DIVIDER, DRAM_BG));
+        lines.push(divider_line(arena, w, DRAM_DIVIDER, DRAM_BG));
         let l2pf_dr_right = vec![
             Span::styled(
-                fmt_mpki(d.l2pf_dram_mpki),
+                fmt_mpki(arena, d.l2pf_dram_mpki),
                 Style::default()
                     .fg(HWPF_SKY)
                     .bg(DRAM_BG)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!(" {} ", fmt_rate_opt(d.l2pf_dram_rate)),
+                text!(arena, " {} ", fmt_rate_opt(arena, d.l2pf_dram_rate)),
                 Theme::dim().bg(DRAM_BG),
             ),
         ];
@@ -1788,6 +1820,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             " L2PF→DR"
         };
         lines.push(compose_lr_line(
+            arena,
             w,
             vec![Span::styled(
                 l2pf_dr_lbl,
@@ -1799,7 +1832,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             l2pf_dr_right,
             DRAM_BG,
         ));
-        let dram_pct_str = format!("{} DRAM ", fmt_pct(d.l2pf_dram_pct));
+        let dram_pct_str = text!(arena, "{} DRAM ", fmt_pct(arena, d.l2pf_dram_pct));
         let pf_lbl = if w >= 13 + dram_pct_str.len() {
             " Prefetch BW"
         } else {
@@ -1813,7 +1846,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
                 .add_modifier(Modifier::BOLD),
         )];
         if d.has_base {
-            let delta = mpki_delta_spans(d.l2pf_dram_mpki, d.base_l2pf_dram, DRAM_BG);
+            let delta = mpki_delta_spans(arena, d.l2pf_dram_mpki, d.base_l2pf_dram, DRAM_BG);
             if !delta.is_empty() && pf_lbl.len() + spans_width(&right) + spans_width(&delta) < w {
                 let mut combined = delta;
                 combined.push(Span::styled(" ", Style::default().bg(DRAM_BG)));
@@ -1822,6 +1855,7 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
             }
         }
         lines.push(compose_lr_line(
+            arena,
             w,
             vec![Span::styled(pf_lbl, Theme::dim().bg(DRAM_BG))],
             right,
@@ -1835,7 +1869,11 @@ fn render_col3_dram(frame: &mut Frame, area: Rect, d: &CacheFlowData) {
     );
 }
 
-pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    with_text_arena(|arena| render_inner(arena, frame, area, app));
+}
+
+fn render_inner(arena: &Bump, frame: &mut Frame, mut area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -1865,7 +1903,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     let flow = CacheFlowData::from_app(app, base.as_ref());
 
     // 1. Top stage flow header & Demand/HWPF legend (1 row)
-    render_header_strip(frame, take(&mut area, 1), &flow);
+    render_header_strip(arena, frame, take(&mut area, 1), &flow);
 
     // 2. Main 3-column hardware flowchart (horizontal >= 100 cols, stacked vertically < 100 cols)
     if area.width >= 100 {
@@ -1883,9 +1921,9 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             ])
             .spacing(1)
             .split(flow_area);
-            render_col1(frame, cols[0], &flow);
-            render_col2_l3(frame, cols[1], &flow);
-            render_col3_dram(frame, cols[2], &flow);
+            render_col1(arena, frame, cols[0], &flow);
+            render_col2_l3(arena, frame, cols[1], &flow);
+            render_col3_dram(arena, frame, cols[2], &flow);
         }
     } else {
         let h1 = flow.col1_desired_height();
@@ -1905,9 +1943,9 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
                 Constraint::Length(h23),
             ])
             .split(flow_area);
-            render_col1(frame, rows[0], &flow);
-            render_col2_l3(frame, rows[1], &flow);
-            render_col3_dram(frame, rows[2], &flow);
+            render_col1(arena, frame, rows[0], &flow);
+            render_col2_l3(arena, frame, rows[1], &flow);
+            render_col3_dram(arena, frame, rows[2], &flow);
         }
     }
 
@@ -1928,7 +1966,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     let base_dram = base.as_ref().and_then(|b| b.dem_dram_mpki);
     let dram_stats = if has_dc_dem {
         let mut s = vec![Span::styled(
-            dram_val.map_or_else(|| "N/A".into(), |v| format!("{v:.2}")),
+            dram_val.map_or("N/A", |v| text!(arena, "{v:.2}")),
             dram_val
                 .map_or_else(Theme::dim, |v| severity_style(v, 1.5, 3.0, false))
                 .add_modifier(Modifier::BOLD),
@@ -1939,7 +1977,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         }
         if let Some(avg) = avg_dram {
             s.push(Span::styled(" │ ", Theme::muted()));
-            s.push(Span::styled(format!("avg {avg:.2}"), Theme::dim()));
+            s.push(Span::styled(text!(arena, "avg {avg:.2}"), Theme::dim()));
         }
         s
     } else {
@@ -1973,7 +2011,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         .as_ref()
         .and_then(|b| b.available.contains("l3_lat_ns").then_some(b.l3_lat_ns));
     let mut lat_stats = vec![Span::styled(
-        lat_ns.map_or_else(|| "N/A".into(), |v| format!("{v:.1} ns")),
+        lat_ns.map_or("N/A", |v| text!(arena, "{v:.1} ns")),
         lat_ns
             .map_or_else(Theme::dim, |v| severity_style(v, 55.0, 70.0, false))
             .add_modifier(Modifier::BOLD),
@@ -1984,7 +2022,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     }
     if let Some(avg) = avg_lat {
         lat_stats.push(Span::styled(" │ ", Theme::muted()));
-        lat_stats.push(Span::styled(format!("avg {avg:.1} ns"), Theme::dim()));
+        lat_stats.push(Span::styled(text!(arena, "avg {avg:.1} ns"), Theme::dim()));
     }
     render_braille_plot(
         frame,
@@ -2009,7 +2047,6 @@ mod tests {
     use crate::ui::app::{AppInit, TargetState};
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
-    use std::collections::BTreeSet;
     use zen2top_platform::core::{
         baseline::RawCumulativeCounters, config::Zen2Config, csv_parser::CoreCounters,
         metrics::compute_core_metrics,
@@ -2205,7 +2242,7 @@ mod tests {
         assert!(cpi_view.contains("Dem stall:"));
 
         // Attach a measured baseline and verify inline MPKI deltas appear
-        let present: BTreeSet<String> = [
+        let present: zen2top_platform::core::csv_parser::CounterSet = [
             "inst",
             "aperf",
             "mperf",
@@ -2224,7 +2261,7 @@ mod tests {
             "l3_miss",
         ]
         .into_iter()
-        .map(str::to_string)
+        .map(|name| CounterId::from_name(name).unwrap())
         .collect();
         app.active_baseline = Some(BaselineSnapshot {
             name: "snap #1".into(),

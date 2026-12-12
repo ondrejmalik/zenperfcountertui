@@ -1337,9 +1337,12 @@ mod pack_picker_tests {
             counters: RawCumulativeCounters {
                 inst: 1200,
                 aperf: 2000,
-                present: ["inst".to_string(), "aperf".to_string()]
-                    .into_iter()
-                    .collect(),
+                present: [
+                    zen2top_platform::core::csv_parser::CounterId::Inst,
+                    zen2top_platform::core::csv_parser::CounterId::Aperf,
+                ]
+                .into_iter()
+                .collect(),
                 cpu_ids: [0].into_iter().collect(),
                 ..RawCumulativeCounters::default()
             },

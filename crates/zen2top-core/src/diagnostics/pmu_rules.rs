@@ -279,7 +279,7 @@ struct RuleContext<'a> {
     findings: &'a mut Vec<Finding>,
 }
 
-type Obs<'a> = &'a [(&'a str, String)];
+type Obs<'a> = &'a [(&'static str, String)];
 
 impl RuleContext<'_> {
     fn emit(
