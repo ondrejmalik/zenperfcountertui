@@ -24,7 +24,7 @@ pub struct TargetSummary {
 #[serde(default)]
 pub struct CaptureSummary {
     /// Metrics supported by observations across the measured window, including observed zeros.
-    pub available_metrics: Vec<String>,
+    pub available_metrics: Vec<MetricName>,
     /// Sum of accepted core sample intervals, excluding gaps.
     pub measurement_elapsed_sec: f64,
     pub ipc: f64,
@@ -74,7 +74,7 @@ pub struct PresentEtwSummary {
 #[serde(default)]
 pub struct Win32EtwSummary {
     /// Names of measured OS metrics, including measured zero values.
-    pub available_metrics: Vec<String>,
+    pub available_metrics: Vec<MetricName>,
     /// Identity-bearing CPU measurements covering the same capture window.
     pub cpu_topology: Vec<DiagnosticCpu>,
     /// Host-wide logical CPU count from an observed OS topology.
@@ -491,9 +491,9 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         // OS fields require explicit measurement provenance. Optional fields carry their
         // own provenance, but only a complete identified topology can justify per-CPU rules.
         for name in win32.available_metrics.iter().filter(|_| os_window_aligned) {
-            let diagnostic_name = match name.as_str() {
-                "free_ram_pct" => "avail_phys_pct",
-                "image_large_2m_pct" if image_mib > 0.0 => "image_large_2m_pct",
+            let diagnostic_name = match name.as_ref() {
+                "free_ram_pct" => "avail_phys_pct".into(),
+                "image_large_2m_pct" if image_mib > 0.0 => "image_large_2m_pct".into(),
                 "hard_page_faults_per_sec"
                 | "soft_page_faults_per_sec"
                 | "ctx_sw_per_sec"
@@ -507,10 +507,10 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
                 | "cpu_usr_pct"
                 | "cpu_sys_pct"
                 | "commit_pct"
-                | "frametime_spikes" => name.as_str(),
+                | "frametime_spikes" => name.clone(),
                 _ => continue,
             };
-            d.available_metrics.push(diagnostic_name.into());
+            d.available_metrics.push(diagnostic_name);
         }
         if req.no_pmu {
             d.cpu_topology = win32.cpu_topology.clone();
@@ -630,7 +630,7 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
     Result::Ok((code, report))
 }
 
-fn counter_total(present: &BTreeSet<String>, key: &str, value: f64) -> anyhow::Result<u64> {
+fn counter_total(present: &CounterSet, key: &str, value: f64) -> anyhow::Result<u64> {
     if present.contains(key) {
         checked_raw_count(value).with_context(|| format!("cumulative {key}"))
     } else {
@@ -993,7 +993,7 @@ fn collect_pmu<B: PmuBackend>(
             last_timestamp = Some(sample.timestamp_ms);
             elapsed_ms = span;
             options.interval_sec = sample.effective_interval_sec();
-            let Some(csv) = &sample.raw_csv_core else {
+            let Some(csv) = sample.raw_csv_core() else {
                 continue;
             };
             let core = parse_report_core_csv(csv, &options)?;
@@ -1023,8 +1023,7 @@ fn collect_pmu<B: PmuBackend>(
                 })
                 .collect();
             let l3 = sample
-                .raw_csv_l3
-                .as_ref()
+                .raw_csv_l3()
                 .map(|csv| parse_report_l3_csv(csv, core.total.eff_ghz))
                 .transpose()?;
             let rows: BTreeMap<_, _> = l3
@@ -1122,7 +1121,7 @@ fn collect_pmu<B: PmuBackend>(
     observed.union_assign(l3.present);
     // Keep baseline/report provenance in its existing serialized string form.
     // Expand names only at the persistence boundary, not per counter/sample.
-    let present: BTreeSet<String> = observed.names().map(str::to_owned).collect();
+    let present = observed;
     let raw = RawCumulativeCounters {
         cpu_ids: core.per_cpu.iter().map(|row| row.cpu_id).collect(),
         base_mhz,
@@ -1200,7 +1199,7 @@ fn collect_pmu<B: PmuBackend>(
     ]
     .into_iter()
     .filter(|(_, valid)| *valid)
-    .map(|(name, _)| name.to_owned())
+    .map(|(name, _)| MetricName::Borrowed(name))
     .collect();
     let summary = CaptureSummary {
         available_metrics,

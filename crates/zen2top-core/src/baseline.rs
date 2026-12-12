@@ -1,4 +1,5 @@
-use crate::csv_parser::{checked_ratio, checked_raw_count};
+use crate::csv_parser::{checked_ratio, checked_raw_count, CounterSet};
+use crate::diagnostics::MetricName;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -17,7 +18,7 @@ pub const DEFAULT_BASE_MHZ: f64 = 3800.0;
 pub struct RawCumulativeCounters {
     /// Counters actually observed throughout this measurement window. Legacy payloads without
     /// provenance deliberately leave this empty: a serialized zero cannot prove observation.
-    pub present: BTreeSet<String>,
+    pub present: CounterSet,
     /// Exact logical CPUs included in every constituent core sample.
     /// Older snapshots without identity provenance are not comparable.
     pub cpu_ids: BTreeSet<usize>,
@@ -60,7 +61,7 @@ pub struct RawCumulativeCounters {
 impl Default for RawCumulativeCounters {
     fn default() -> Self {
         Self {
-            present: BTreeSet::new(),
+            present: CounterSet::default(),
             cpu_ids: BTreeSet::new(),
             inst: 0,
             aperf: 0,
@@ -103,7 +104,7 @@ impl Default for RawCumulativeCounters {
 /// Rates derived strictly from cumulative raw counter totals.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DerivedBaselineRates {
-    pub available: BTreeSet<String>,
+    pub available: BTreeSet<MetricName>,
     pub ipc: f64,
     pub actual_cpi: f64,
     pub eff_ghz: f64,
@@ -205,8 +206,8 @@ impl RawCumulativeCounters {
             ("misal_access", self.misal_access),
         ];
 
-        for name in &self.present {
-            let Some((_, value)) = values.iter().find(|(field, _)| *field == name.as_str()) else {
+        for name in self.present.names() {
+            let Some((_, value)) = values.iter().find(|(field, _)| *field == name) else {
                 return Err(anyhow::anyhow!("Unknown present raw counter: {name}"));
             };
             // The 2^53 boundary is exactly representable; every u64 at or above it remains
@@ -293,7 +294,7 @@ impl RawCumulativeCounters {
             ("l3_lat_ns", l3_lat_ns),
         ] {
             if value.is_some() {
-                available.insert(name.to_owned());
+                available.insert(name.into());
             }
         }
         let mut rates = DerivedBaselineRates {
@@ -482,7 +483,7 @@ pub fn deserialize_baseline_json(input: &str) -> Result<BaselineSnapshot> {
     let payload: serde_json::Value = serde_json::from_str(input)?;
     if !snapshot.counters.present.is_empty() {
         let fields = serde_json::to_value(&snapshot.counters)?;
-        for name in &snapshot.counters.present {
+        for name in snapshot.counters.present.names() {
             anyhow::ensure!(
                 fields
                     .get(name)

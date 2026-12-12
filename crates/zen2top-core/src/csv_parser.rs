@@ -260,6 +260,10 @@ impl CounterSet {
         self.0 == 0
     }
 
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
     pub fn names(self) -> impl Iterator<Item = &'static str> {
         CounterId::ALL
             .into_iter()
@@ -1192,12 +1196,27 @@ pub fn merge_core_samples(
     samples: &[(&ParsedCoreCsv, f64)],
     base_mhz: f64,
 ) -> Option<(ParsedCoreCsv, f64)> {
+    let mut output = ParsedCoreCsv::default();
+    let elapsed = merge_core_samples_into(samples, base_mhz, &mut output)?;
+    Some((output, elapsed))
+}
+
+/// Reuse the output vectors across smoothing passes. On failure the output
+/// is scratch only and must not be published.
+pub fn merge_core_samples_into(
+    samples: &[(&ParsedCoreCsv, f64)],
+    base_mhz: f64,
+    output: &mut ParsedCoreCsv,
+) -> Option<f64> {
     let (latest, latest_sec) = *samples.last()?;
     if !base_mhz.is_finite() || base_mhz <= 0.0 || !latest_sec.is_finite() || latest_sec <= 0.0 {
         return None;
     }
     if samples.len() == 1 {
-        return Some((latest.clone(), latest_sec));
+        output.per_cpu.clone_from(&latest.per_cpu);
+        output.ccx_totals.clone_from(&latest.ccx_totals);
+        output.total.clone_from(&latest.total);
+        return Some(latest_sec);
     }
 
     let latest_ids: BTreeSet<(usize, usize)> = latest
@@ -1224,7 +1243,10 @@ pub fn merge_core_samples(
 
     let window = &samples[start_idx..];
     if window.len() == 1 {
-        return Some((latest.clone(), latest_sec));
+        output.per_cpu.clone_from(&latest.per_cpu);
+        output.ccx_totals.clone_from(&latest.ccx_totals);
+        output.total.clone_from(&latest.total);
+        return Some(latest_sec);
     }
 
     let total_interval_sec: f64 = window.iter().map(|(_, sec)| *sec).sum();
@@ -1232,52 +1254,61 @@ pub fn merge_core_samples(
         return None;
     }
 
-    let mut per_cpu = latest.per_cpu.clone();
+    output.per_cpu.clone_from(&latest.per_cpu);
+    let per_cpu = &mut output.per_cpu;
     for (sample, _) in &window[..window.len() - 1] {
-        for dst in &mut per_cpu {
+        for dst in per_cpu.iter_mut() {
             if let Some(src) = sample.per_cpu.iter().find(|r| r.cpu_id == dst.cpu_id) {
                 dst.counters.add_assign(&src.counters);
             }
         }
     }
-    for row in &mut per_cpu {
+    for row in per_cpu.iter_mut() {
         (row.ipc, row.actual_cpi, row.eff_ghz, row.c0_pct, row.valid) =
             derive_core_metrics(&row.counters, base_mhz, total_interval_sec);
     }
 
     let mut by_ccx: BTreeMap<usize, Vec<&CoreCsvRow>> = BTreeMap::new();
-    for r in &per_cpu {
+    for r in per_cpu.iter() {
         by_ccx.entry(r.ccx_id).or_default().push(r);
     }
-    let ccx_totals = by_ccx
-        .into_iter()
-        .map(|(id, rows)| aggregate_rows(Some(id), &rows, base_mhz))
-        .collect();
+    output.ccx_totals.clear();
+    output.ccx_totals.extend(
+        by_ccx
+            .into_iter()
+            .map(|(id, rows)| aggregate_rows(Some(id), &rows, base_mhz)),
+    );
     let all_refs: Vec<&CoreCsvRow> = per_cpu.iter().collect();
     let total = aggregate_rows(None, &all_refs, base_mhz);
     total.counters.validate_raw_counts().ok()?;
-    Some((
-        ParsedCoreCsv {
-            per_cpu,
-            ccx_totals,
-            total,
-        },
-        total_interval_sec,
-    ))
+    output.total = total;
+    Some(total_interval_sec)
 }
 
 /// Aggregates a non-empty chronological slice of `ParsedL3Csv` windows by summing raw
 /// per-CCX counters over the contiguous suffix matching the newest sample's CCX coverage,
 /// then re-deriving hit % and cycle/nanosecond latencies from the summed counts.
 pub fn merge_l3_samples(samples: &[&ParsedL3Csv], eff_ghz: f64) -> Option<ParsedL3Csv> {
+    let mut output = ParsedL3Csv::default();
+    merge_l3_samples_into(samples, eff_ghz, &mut output)?;
+    Some(output)
+}
+
+/// Reuse the output buffer; callers publish it only on success.
+pub fn merge_l3_samples_into(
+    samples: &[&ParsedL3Csv],
+    eff_ghz: f64,
+    output: &mut ParsedL3Csv,
+) -> Option<()> {
     let latest = *samples.last()?;
     if samples.len() == 1 {
-        let mut single = latest.clone();
-        for row in &mut single.per_ccx {
+        output.per_ccx.clone_from(&latest.per_ccx);
+        output.total.clone_from(&latest.total);
+        for row in &mut output.per_ccx {
             finalize_l3_row(row, eff_ghz);
         }
-        finalize_l3_row(&mut single.total, eff_ghz);
-        return Some(single);
+        finalize_l3_row(&mut output.total, eff_ghz);
+        return Some(());
     }
 
     let latest_ccxs: BTreeSet<usize> = latest.per_ccx.iter().map(|r| r.ccx_id).collect();
@@ -1293,9 +1324,10 @@ pub fn merge_l3_samples(samples: &[&ParsedL3Csv], eff_ghz: f64) -> Option<Parsed
     }
 
     let window = &samples[start_idx..];
-    let mut per_ccx = latest.per_ccx.clone();
+    output.per_ccx.clone_from(&latest.per_ccx);
+    let per_ccx = &mut output.per_ccx;
     for sample in &window[..window.len() - 1] {
-        for dst in &mut per_ccx {
+        for dst in per_ccx.iter_mut() {
             if let Some(src) = sample.per_ccx.iter().find(|r| r.ccx_id == dst.ccx_id) {
                 dst.add_assign(src);
             }
@@ -1313,7 +1345,8 @@ pub fn merge_l3_samples(samples: &[&ParsedL3Csv], eff_ghz: f64) -> Option<Parsed
         checked_raw_count(value).ok()?;
     }
     finalize_l3_row(&mut total, eff_ghz);
-    Some(ParsedL3Csv { per_ccx, total })
+    output.total = total;
+    Some(())
 }
 
 #[cfg(test)]
@@ -1342,6 +1375,27 @@ mod merge_tests {
         assert!((merged.total.actual_cpi - 0.4).abs() < 1e-9);
         assert_eq!(merged.total.counters.inst, 10_000_000.0);
         assert_eq!(merged.total.counters.dc_dem_dram, 10_000.0);
+        let mut scratch = ParsedCoreCsv::default();
+        let inputs = [(&s1, 0.25), (&s2, 0.25)];
+        assert_eq!(
+            merge_core_samples_into(&inputs, 4000.0, &mut scratch),
+            Some(total_sec)
+        );
+        assert_eq!(scratch, merged);
+        let cpu_ptr = scratch.per_cpu.as_ptr();
+        let ccx_ptr = scratch.ccx_totals.as_ptr();
+        assert_eq!(
+            merge_core_samples_into(&inputs, 4000.0, &mut scratch),
+            Some(total_sec)
+        );
+        assert_eq!(scratch, merged);
+        assert_eq!(scratch.per_cpu.as_ptr(), cpu_ptr);
+        assert_eq!(scratch.ccx_totals.as_ptr(), ccx_ptr);
+        assert_eq!(
+            merge_core_samples_into(&[(&s2, 0.25)], 4000.0, &mut scratch),
+            Some(0.25)
+        );
+        assert_eq!(scratch, s2);
 
         // L3 Sample 1: 100 access, 50 miss (50% hit), lat=100, mtype=40 (40 cyc)
         // L3 Sample 2: 900 access, 50 miss (94.44% hit), lat=100, mtype=160 (10 cyc)
@@ -1361,5 +1415,13 @@ mod merge_tests {
         // Weighted lat = (200 * 16) / 200 = 16.0 cyc -> 4.0 ns @ 4.0 GHz
         assert!((l3_merged.total.lat_cyc - 16.0).abs() < 1e-9);
         assert!((l3_merged.total.lat_ns - 4.0).abs() < 1e-9);
+        let mut scratch = ParsedL3Csv::default();
+        let inputs = [&l3_1, &l3_2];
+        assert_eq!(merge_l3_samples_into(&inputs, 4.0, &mut scratch), Some(()));
+        assert_eq!(scratch, l3_merged);
+        let ptr = scratch.per_ccx.as_ptr();
+        assert_eq!(merge_l3_samples_into(&inputs, 4.0, &mut scratch), Some(()));
+        assert_eq!(scratch.per_ccx.as_ptr(), ptr);
+        assert_eq!(scratch, l3_merged);
     }
 }

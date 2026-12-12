@@ -355,8 +355,10 @@ pub struct ProcessOsInfo {
 
 /// Queries private working set and cumulative user/kernel/elapsed seconds for `pid`.
 pub fn process_os_info(pid: u32) -> io::Result<ProcessOsInfo> {
-    let buffer = query_system_processes()?;
-    let mut bytes = buffer.as_slice();
+    process_os_info_from_bytes(ProcessSnapshotBuffer::default().query()?, pid)
+}
+
+fn process_os_info_from_bytes(mut bytes: &[u8], pid: u32) -> io::Result<ProcessOsInfo> {
     loop {
         let process = read_process(bytes)?;
         if process.unique_process_id == pid as usize {
@@ -408,15 +410,31 @@ struct Counters {
 #[derive(Default)]
 pub struct ThreadSampler {
     previous: HashMap<ThreadIdentity, Counters>,
+    next: HashMap<ThreadIdentity, Counters>,
+    snapshot: ProcessSnapshotBuffer,
+    threads: Vec<SystemThread>,
 }
 
 impl ThreadSampler {
+    /// Reuse the same native snapshot storage for process-level telemetry.
+    pub fn process_os_info(&mut self, pid: u32) -> io::Result<ProcessOsInfo> {
+        process_os_info_from_bytes(self.snapshot.query()?, pid)
+    }
+
     pub fn sample(&mut self, pid: u32) -> io::Result<Vec<ThreadSample>> {
-        let buffer = query_system_processes()?;
-        let threads = parse_target_threads(&buffer, pid)?;
-        let mut next = HashMap::with_capacity(threads.len());
-        let mut samples = Vec::with_capacity(threads.len());
-        for thread in threads {
+        let mut samples = Vec::new();
+        self.sample_into(pid, &mut samples)?;
+        Ok(samples)
+    }
+
+    /// Replace the caller's samples, retaining the vector allocation.
+    pub fn sample_into(&mut self, pid: u32, samples: &mut Vec<ThreadSample>) -> io::Result<()> {
+        parse_target_threads(self.snapshot.query()?, pid, &mut self.threads)?;
+        self.next.clear();
+        self.next.reserve(self.threads.len());
+        samples.clear();
+        samples.reserve(self.threads.len());
+        for &thread in &self.threads {
             let identity = ThreadIdentity {
                 pid,
                 tid: u32::try_from(thread.unique_thread).map_err(|_| invalid_snapshot())?,
@@ -458,10 +476,10 @@ impl ThreadSampler {
                 affinity,
                 ideal_processor,
             });
-            next.insert(identity, counters);
+            self.next.insert(identity, counters);
         }
-        self.previous = next;
-        Ok(samples)
+        std::mem::swap(&mut self.previous, &mut self.next);
+        Ok(())
     }
 }
 
@@ -472,46 +490,55 @@ fn invalid_snapshot() -> io::Error {
     )
 }
 
-fn query_system_processes() -> io::Result<Vec<u8>> {
-    let mut capacity = 256 * 1024;
-    loop {
-        // Use u64 backing for native alignment; all bytes are initialized.
-        let mut storage = vec![0u64; capacity / size_of::<u64>()];
-        let mut returned = 0u32;
-        // SAFETY: Storage is aligned and writable for capacity bytes, returned
-        // is writable, and the query class requires no embedded pointers.
-        let status = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_PROCESS_INFORMATION,
-                storage.as_mut_ptr().cast(),
-                capacity as u32,
-                &mut returned,
-            )
-        };
-        if status == STATUS_INFO_LENGTH_MISMATCH {
-            capacity = capacity
-                .saturating_mul(2)
-                .max((returned as usize).saturating_add(7) & !7);
-            if capacity > MAX_SNAPSHOT_BYTES {
-                return Err(io::Error::other(
-                    "native process snapshot exceeds size limit",
-                ));
+/// Native output must be aligned; keep its initialized backing allocation at
+/// the high-water mark and borrow only the bytes reported by a successful query.
+#[derive(Default)]
+struct ProcessSnapshotBuffer {
+    storage: Vec<u64>,
+}
+
+impl ProcessSnapshotBuffer {
+    fn query(&mut self) -> io::Result<&[u8]> {
+        let mut capacity = (self.storage.len() * size_of::<u64>()).max(256 * 1024);
+        loop {
+            self.storage.resize(capacity / size_of::<u64>(), 0);
+            let mut returned = 0u32;
+            // SAFETY: Storage is aligned and writable for capacity bytes, returned
+            // is writable, and the query class requires no embedded pointers.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION,
+                    self.storage.as_mut_ptr().cast(),
+                    capacity as u32,
+                    &mut returned,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                capacity = capacity
+                    .saturating_mul(2)
+                    .max((returned as usize).saturating_add(7) & !7);
+                if capacity > MAX_SNAPSHOT_BYTES {
+                    return Err(io::Error::other(
+                        "native process snapshot exceeds size limit",
+                    ));
+                }
+                continue;
             }
-            continue;
+            if status < 0 {
+                // SAFETY: RtlNtStatusToDosError accepts any NTSTATUS scalar.
+                let error = unsafe { RtlNtStatusToDosError(status) };
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            let length = returned as usize;
+            if length == 0 || length > capacity {
+                return Err(invalid_snapshot());
+            }
+            // SAFETY: Storage contains at least length initialized bytes. The
+            // borrow prevents another query (or resize) while the slice is live.
+            return Ok(unsafe {
+                std::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), length)
+            });
         }
-        if status < 0 {
-            // SAFETY: RtlNtStatusToDosError accepts any NTSTATUS scalar.
-            let error = unsafe { RtlNtStatusToDosError(status) };
-            return Err(io::Error::from_raw_os_error(error as i32));
-        }
-        let length = returned as usize;
-        if length == 0 || length > capacity {
-            return Err(invalid_snapshot());
-        }
-        // SAFETY: Storage contains at least length initialized bytes and
-        // remains alive until the resulting slice has been copied.
-        let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), length) };
-        return Ok(bytes.to_vec());
     }
 }
 
@@ -533,7 +560,12 @@ fn read_thread(bytes: &[u8]) -> io::Result<SystemThread> {
     Ok(unsafe { ptr::read_unaligned(bytes.as_ptr().cast()) })
 }
 
-fn parse_target_threads(mut bytes: &[u8], pid: u32) -> io::Result<Vec<SystemThread>> {
+fn parse_target_threads(
+    mut bytes: &[u8],
+    pid: u32,
+    threads: &mut Vec<SystemThread>,
+) -> io::Result<()> {
+    threads.clear();
     loop {
         let process = read_process(bytes)?;
         let end = if process.next_entry_offset == 0 {
@@ -550,7 +582,7 @@ fn parse_target_threads(mut bytes: &[u8], pid: u32) -> io::Result<Vec<SystemThre
             return Err(invalid_snapshot());
         }
         if process.unique_process_id == pid as usize {
-            let mut threads = Vec::with_capacity(count);
+            threads.reserve(count);
             for chunk in thread_bytes
                 .chunks_exact(size_of::<SystemThread>())
                 .take(count)
@@ -561,10 +593,10 @@ fn parse_target_threads(mut bytes: &[u8], pid: u32) -> io::Result<Vec<SystemThre
                 }
                 threads.push(thread);
             }
-            return Ok(threads);
+            return Ok(());
         }
         if process.next_entry_offset == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         bytes = &bytes[end..];
     }
@@ -1208,13 +1240,29 @@ mod tests {
 
     #[test]
     fn malformed_snapshot_rejected() {
-        assert!(parse_target_threads(&[0; 8], 1).is_err());
+        let mut threads = Vec::new();
+        assert!(parse_target_threads(&[0; 8], 1, &mut threads).is_err());
         let mut bytes = vec![0; size_of::<SystemProcess>()];
         bytes[..4].copy_from_slice(&1u32.to_ne_bytes());
-        assert!(parse_target_threads(&bytes, 1).is_err());
+        assert!(parse_target_threads(&bytes, 1, &mut threads).is_err());
         bytes[..4].fill(0);
         bytes[4..8].copy_from_slice(&u32::MAX.to_ne_bytes());
-        assert!(parse_target_threads(&bytes, 1).is_err());
+        assert!(parse_target_threads(&bytes, 1, &mut threads).is_err());
+    }
+
+    #[test]
+    fn process_snapshot_retains_aligned_storage() {
+        let mut snapshot = ProcessSnapshotBuffer::default();
+        let pid = std::process::id();
+        assert!(process_os_info_from_bytes(snapshot.query().unwrap(), pid).is_ok());
+        let len = snapshot.storage.len();
+        let ptr = snapshot.storage.as_ptr();
+        assert_eq!(ptr.align_offset(std::mem::align_of::<u64>()), 0);
+        assert!(process_os_info_from_bytes(snapshot.query().unwrap(), pid).is_ok());
+        assert!(snapshot.storage.len() >= len);
+        if snapshot.storage.len() == len {
+            assert_eq!(snapshot.storage.as_ptr(), ptr);
+        }
     }
 
     #[test]
@@ -1245,8 +1293,9 @@ mod tests {
         assert!(sample.cpu_delta.is_none());
         assert!(sample.times.total_100ns() < u64::MAX);
         // Windows can return zero for an unavailable start address.
-        let native_threads = query_system_processes().unwrap();
-        let native = parse_target_threads(&native_threads, pid).unwrap();
+        let mut snapshot = ProcessSnapshotBuffer::default();
+        let mut native = Vec::new();
+        parse_target_threads(snapshot.query().unwrap(), pid, &mut native).unwrap();
         let native_thread = native
             .iter()
             .find(|thread| thread.unique_thread == tid as usize)

@@ -1,7 +1,6 @@
 //! Windows PerfLib v2 provider for RTSS OverlayEditor.
 use anyhow::{bail, Context, Result};
 use std::{
-    collections::BTreeSet,
     ffi::c_void,
     ptr::{self, NonNull},
 };
@@ -125,9 +124,10 @@ fn encode(value: Option<f64>) -> u64 {
     }
 }
 
-fn validate(values: &[(&str, Option<f64>)]) -> Result<()> {
-    let mut seen = BTreeSet::new();
-    for (name, _) in values {
+fn stage_values(values: &[(&str, Option<f64>)]) -> Result<[u64; SINGLETON_COUNT]> {
+    let mut desired = [UNAVAILABLE_RAW; SINGLETON_COUNT];
+    let mut seen = [false; SINGLETON_COUNT];
+    for &(name, value) in values {
         anyhow::ensure!(
             !name.is_empty()
                 && name.len() < 1024
@@ -136,12 +136,17 @@ fn validate(values: &[(&str, Option<f64>)]) -> Result<()> {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' ')),
             "invalid RTSS metric name: {name:?}"
         );
-        anyhow::ensure!(
-            seen.insert(name.to_ascii_lowercase()),
-            "duplicate RTSS metric name: {name}"
-        );
+        // The singleton schema accepts only exact catalog names. Each has a
+        // unique index, so duplicate validation needs no heap-backed set.
+        let i = SINGLETON_METRICS
+            .iter()
+            .position(|&n| n == name)
+            .with_context(|| format!("unknown singleton metric {name}"))?;
+        anyhow::ensure!(!seen[i], "duplicate RTSS metric name: {name}");
+        seen[i] = true;
+        desired[i] = encode(value);
     }
-    Ok(())
+    Ok(desired)
 }
 
 const SINGLETON_COUNT: usize = SINGLETON_METRICS.len();
@@ -281,15 +286,7 @@ impl Publisher {
     }
 
     pub fn publish(&mut self, values: &[(&str, Option<f64>)]) -> Result<()> {
-        validate(values)?;
-        let mut desired = [UNAVAILABLE_RAW; SINGLETON_COUNT];
-        for &(name, value) in values {
-            let i = SINGLETON_METRICS
-                .iter()
-                .position(|&n| n == name)
-                .with_context(|| format!("unknown singleton metric {name}"))?;
-            desired[i] = encode(value);
-        }
+        let desired = stage_values(values)?;
         let instance = self.instance.context("singleton RTSS instance absent")?;
         for (i, value) in desired.into_iter().enumerate() {
             if self.previous[i] == value {
@@ -361,9 +358,17 @@ mod tests {
 
     #[test]
     fn rtss_validates_source_names() {
-        assert!(validate(&[("PMU_IPC", None), ("Host_CPU", Some(0.0))]).is_ok());
-        assert!(validate(&[("foo", None), ("FOO", None)]).is_err());
-        assert!(validate(&[("bad(name)", None)]).is_err());
+        let name = SINGLETON_METRICS[0];
+        let staged = stage_values(&[(name, Some(0.0))]).unwrap();
+        assert_eq!(staged[0], 0);
+        assert!(staged[1..].iter().all(|&v| v == UNAVAILABLE_RAW));
+        assert!(stage_values(&[(name, None), (name, Some(1.0))]).is_err());
+        assert!(stage_values(&[("foo", None)]).is_err());
+        assert!(stage_values(&[("bad(name)", None)]).is_err());
+        assert_eq!(
+            stage_values(&[]).unwrap(),
+            [UNAVAILABLE_RAW; SINGLETON_COUNT]
+        );
     }
 
     use crate::win32::memory::{

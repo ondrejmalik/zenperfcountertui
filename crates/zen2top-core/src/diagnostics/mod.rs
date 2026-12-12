@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::baseline::BaselineDiff;
 use crate::config::Zen2Config;
@@ -6,6 +7,10 @@ use crate::packs::MetricPack;
 
 pub mod pmu_rules;
 pub mod win32_rules;
+
+/// Static metric identifiers borrow their spelling on the live path. Owned names
+/// remain supported for deserialized reports and external callers.
+pub type MetricName = Cow<'static, str>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 pub enum Severity {
@@ -99,7 +104,7 @@ pub struct Finding {
     pub action: String,
     pub cascade: String,
     pub jump_tab: u8,
-    pub observed_metrics: Vec<(String, String)>,
+    pub observed_metrics: Vec<(MetricName, String)>,
     pub profiler_note: Option<String>,
 }
 
@@ -156,7 +161,7 @@ pub struct DiagnosticInput {
     pub config: Zen2Config,
     /// Names of measured fields (including measured zeros); omitted fields are unavailable.
     /// "cpu_topology" means the topology covers the complete relevant CPU set.
-    pub available_metrics: Vec<String>,
+    pub available_metrics: Vec<MetricName>,
     pub cpu_topology: Vec<DiagnosticCpu>,
     pub ccx_latency: Vec<DiagnosticCcxLatency>,
     pub enabled_packs: Vec<MetricPack>,

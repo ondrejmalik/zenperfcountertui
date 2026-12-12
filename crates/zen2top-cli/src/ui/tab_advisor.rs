@@ -12,6 +12,9 @@ use zen2top_platform::core::diagnostics::{
     ActionScope, Confidence, DiagnosticReport, EstGain, Finding, Severity,
 };
 
+use super::text_arena::{text, with_text_arena};
+use bumpalo::{collections::String as BumpString, Bump};
+
 use super::{
     app::{App, Tab, WorkerCommand},
     chrome::{format_plan_top_bar_label, render_h_rule, Theme},
@@ -84,7 +87,7 @@ fn draw_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
 
 // Wrap the few prose lines ourselves so the selected row and the omission
 // markers have exact layout budgets. Preserve complete graphemes in long words.
-fn wrap_line(line: Line<'_>, width: u16) -> Vec<Line<'_>> {
+fn wrap_line<'a>(arena: &'a Bump, line: Line<'a>, width: u16) -> Vec<Line<'a>> {
     let width = usize::from(width);
     if width == 0 {
         return Vec::new();
@@ -93,12 +96,14 @@ fn wrap_line(line: Line<'_>, width: u16) -> Vec<Line<'_>> {
         return vec![line];
     }
     let mut rows = Vec::new();
-    let mut row = String::new();
+    let mut row = BumpString::new_in(arena);
     let mut used = 0;
-    for word in line.to_string().split_whitespace() {
+    for word in text!(arena, "{line}").split_whitespace() {
         let word_width = Span::raw(word).width();
         if used > 0 && used + 1 + word_width > width {
-            rows.push(Line::raw(std::mem::take(&mut row)));
+            rows.push(Line::raw(
+                std::mem::replace(&mut row, BumpString::new_in(arena)).into_bump_str() as &str,
+            ));
             used = 0;
         }
         if word_width <= width {
@@ -112,7 +117,10 @@ fn wrap_line(line: Line<'_>, width: u16) -> Vec<Line<'_>> {
             for grapheme in Span::raw(word).styled_graphemes(Style::default()) {
                 let symbol_width = Span::raw(grapheme.symbol).width();
                 if used + symbol_width > width && used > 0 {
-                    rows.push(Line::raw(std::mem::take(&mut row)));
+                    rows.push(Line::raw(
+                        std::mem::replace(&mut row, BumpString::new_in(arena)).into_bump_str()
+                            as &str,
+                    ));
                     used = 0;
                 }
                 if symbol_width <= width {
@@ -126,12 +134,13 @@ fn wrap_line(line: Line<'_>, width: u16) -> Vec<Line<'_>> {
         }
     }
     if !row.is_empty() {
-        rows.push(Line::raw(row));
+        rows.push(Line::raw(row.into_bump_str() as &str));
     }
     rows
 }
 
 fn fit_rows<'a>(
+    arena: &'a Bump,
     mut lines: Vec<Line<'a>>,
     height: u16,
     width: u16,
@@ -145,7 +154,7 @@ fn fit_rows<'a>(
         return Vec::new();
     }
     if height == 1 {
-        let mut prefix = String::new();
+        let mut prefix = BumpString::new_in(arena);
         let mut used = 0;
         for grapheme in lines[0].styled_graphemes(Style::default()) {
             let size = Span::raw(grapheme.symbol).width();
@@ -156,7 +165,7 @@ fn fit_rows<'a>(
             used += size;
         }
         prefix.push('…');
-        return vec![Line::raw(prefix)];
+        return vec![Line::raw(prefix.into_bump_str() as &str)];
     }
     lines.truncate(height - 1);
     lines.push(Line::styled(hint, Theme::dim()));
@@ -200,27 +209,30 @@ fn verdict_style(report: &DiagnosticReport, available: bool) -> Style {
     }
 }
 
-fn finding_row<'a>(finding: &'a Finding, proof: &str, selected: bool) -> Line<'a> {
+fn finding_row<'a>(arena: &'a Bump, finding: &'a Finding, proof: &str, selected: bool) -> Line<'a> {
     let (level, color) = severity(finding.severity);
     let marker = if selected { " > " } else { "   " };
     let primary = if finding.is_primary_anchor { ">> " } else { "" };
     if selected {
-        let mut text = format!(
-            "{marker}{level:<4} {} {primary}{}",
+        let suffix = if !finding.key_metric.is_empty() && !proof.contains(&finding.key_metric) {
+            text!(arena, " — {}", finding.key_metric)
+        } else {
+            ""
+        };
+        let text = text!(
+            arena,
+            "{marker}{level:<4} {} {primary}{}{suffix}",
             finding.scope.label(),
             finding.title
         );
-        if !finding.key_metric.is_empty() && !proof.contains(&finding.key_metric) {
-            text.push_str(&format!(" — {}", finding.key_metric));
-        }
         return Line::from(Span::styled(text, Theme::selected()));
     }
     let mut spans = vec![
         Span::styled(marker, Theme::dim()),
-        Span::styled(format!("{level:<4} "), color),
+        Span::styled(text!(arena, "{level:<4} "), color),
         Span::styled(finding.scope.label(), scope_style(finding.scope)),
         Span::styled(
-            format!(" {primary}{}", finding.title),
+            text!(arena, " {primary}{}", finding.title),
             if finding.is_primary_anchor {
                 Theme::bright()
             } else {
@@ -231,7 +243,7 @@ fn finding_row<'a>(finding: &'a Finding, proof: &str, selected: bool) -> Line<'a
     // The primary winning evidence is already above the list.
     if !finding.key_metric.is_empty() && !proof.contains(&finding.key_metric) {
         spans.push(Span::styled(
-            format!(" — {}", finding.key_metric),
+            text!(arena, " — {}", finding.key_metric),
             Theme::dim(),
         ));
     }
@@ -243,32 +255,29 @@ fn finding_row<'a>(finding: &'a Finding, proof: &str, selected: bool) -> Line<'a
     Line::from(spans).style(style)
 }
 
-fn finding_details<'a>(finding: &'a Finding, proof: &str) -> Vec<Line<'a>> {
+fn finding_details<'a>(arena: &'a Bump, finding: &'a Finding, proof: &str) -> Vec<Line<'a>> {
     let confidence = match finding.confidence {
         Confidence::High => "High",
         Confidence::Med => "Medium",
         Confidence::Low => "Low",
     };
     let gain = match &finding.est_gain {
-        EstGain::Numeric { detail, .. } | EstGain::Clock { detail, .. } => detail.clone(),
+        EstGain::Numeric { detail, .. } | EstGain::Clock { detail, .. } => detail.as_str(),
         EstGain::Qualitative { label, detail } => {
             if detail.is_empty() || detail == proof {
-                label.clone()
+                label.as_str()
             } else {
-                format!("{label} — {detail}")
+                text!(arena, "{label} — {detail}")
             }
         }
     };
-    let jump = jump_tab(finding).map_or_else(
-        || "No linked tab".to_string(),
-        |tab| {
-            if tab == Tab::Advisor {
-                "Linked tab: 5 Advisor (current)".to_string()
-            } else {
-                format!("Enter → {} {}", tab.number(), tab.label())
-            }
-        },
-    );
+    let jump = jump_tab(finding).map_or("No linked tab", |tab| {
+        if tab == Tab::Advisor {
+            "Linked tab: 5 Advisor (current)"
+        } else {
+            text!(arena, "Enter → {} {}", tab.number(), tab.label())
+        }
+    });
     let mut lines = vec![
         Line::from(vec![
             Span::styled(" Confidence: ", Theme::dim()),
@@ -303,36 +312,37 @@ fn finding_details<'a>(finding: &'a Finding, proof: &str) -> Vec<Line<'a>> {
 /// Builds color-preserving multi-line Verified Healthy rows matching the prototype:
 /// dim header `Verified Healthy (N cleared):`, followed by crisp `✓ Label (metric)`
 /// entries wrapped on whole-item boundaries (never stripping colors or splitting items).
-fn healthy_panel_lines(
-    report: &DiagnosticReport,
+fn healthy_panel_lines<'a>(
+    arena: &'a Bump,
+    report: &'a DiagnosticReport,
     width: u16,
     max_lines: usize,
-) -> Vec<Line<'static>> {
+) -> Vec<Line<'a>> {
     let w = usize::from(width);
     if w == 0 || max_lines == 0 {
         return Vec::new();
     }
     let count = report.verified_healthy.len();
     let header_text = if count == 0 {
-        " Verified Healthy (0): No checks verified".to_string()
+        " Verified Healthy (0): No checks verified"
     } else {
-        format!(" Verified Healthy ({count}) cleared:")
+        text!(arena, " Verified Healthy ({count}) cleared:")
     };
     let mut lines = vec![Line::styled(header_text, Theme::dim())];
     if count == 0 || max_lines == 1 {
         return lines;
     }
 
-    let mut cur_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut cur_spans: Vec<Span<'a>> = vec![Span::raw(" ")];
     let mut cur_w: usize = 1;
     let mut overflowed = false;
 
     for check in &report.verified_healthy {
-        let label = check.label.clone();
+        let label = check.label.as_str();
         let metric = if check.observed_summary.is_empty() {
-            String::new()
+            ""
         } else {
-            format!(" ({})", check.observed_summary)
+            text!(arena, " ({})", check.observed_summary)
         };
         let item_w = 2 + label.chars().count() + metric.chars().count(); // "✓ " + label + metric
         let gap_w = if cur_w > 1 { 3 } else { 0 };
@@ -372,20 +382,20 @@ fn healthy_panel_lines(
     lines
 }
 
-fn finding_short_gain(finding: &Finding) -> String {
+fn finding_short_gain(finding: &Finding) -> &str {
     match &finding.est_gain {
-        EstGain::Numeric { detail, .. } | EstGain::Clock { detail, .. } => detail.clone(),
-        EstGain::Qualitative { label, .. } => label.clone(),
+        EstGain::Numeric { detail, .. } | EstGain::Clock { detail, .. } => detail.as_str(),
+        EstGain::Qualitative { label, .. } => label.as_str(),
     }
 }
 
-fn render_findings_table(
+fn render_findings_table<'a>(
+    arena: &'a Bump,
     frame: &mut Frame,
     area: Rect,
-    findings: &[Finding],
+    findings: &'a [Finding],
     pinned_first: bool,
-    start: usize,
-    list_len: usize,
+    range: std::ops::Range<usize>,
     selected: usize,
 ) {
     if area.height == 0 || area.width == 0 {
@@ -404,7 +414,7 @@ fn render_findings_table(
     .height(1);
 
     let mut rows = Vec::new();
-    let make_row = |finding: &Finding, is_sel: bool| -> Row<'static> {
+    let make_row = |finding: &'a Finding, is_sel: bool| -> Row<'a> {
         let (level, sev_color) = severity(finding.severity);
         let marker = if is_sel { " > " } else { "   " };
         let primary = if finding.is_primary_anchor { ">> " } else { "" };
@@ -426,11 +436,11 @@ fn render_findings_table(
                 Span::styled(level, sev_color.add_modifier(Modifier::BOLD)),
             ])),
             Cell::from(Line::from(Span::styled(
-                finding.scope.label().to_string(),
+                finding.scope.label(),
                 scope_style(finding.scope),
             ))),
             Cell::from(Line::from(Span::styled(
-                format!("{primary}{}", finding.title),
+                text!(arena, "{primary}{}", finding.title),
                 if is_sel || finding.is_primary_anchor {
                     Theme::bright()
                 } else {
@@ -438,7 +448,7 @@ fn render_findings_table(
                 },
             ))),
             Cell::from(
-                Line::from(Span::styled(finding.key_metric.clone(), Theme::fg_style()))
+                Line::from(Span::styled(finding.key_metric.as_str(), Theme::fg_style()))
                     .alignment(Alignment::Right),
             ),
             Cell::from(
@@ -453,7 +463,8 @@ fn render_findings_table(
     if pinned_first && !findings.is_empty() {
         rows.push(make_row(&findings[0], false));
     }
-    for (idx, finding) in findings[start..start + list_len].iter().enumerate() {
+    let start = range.start;
+    for (idx, finding) in findings[range].iter().enumerate() {
         rows.push(make_row(finding, idx + start == selected));
     }
 
@@ -474,27 +485,32 @@ fn render_findings_table(
     frame.render_widget(table, area);
 }
 
-pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    with_text_arena(|arena| render_inner(arena, frame, area, app));
+}
+
+fn render_inner(arena: &Bump, frame: &mut Frame, mut area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
     let report = &app.snapshot.advisor;
     let available = report_available(report);
     let (verdict, proof) = if available {
-        (report.verdict_label.as_str(), report.proof.clone())
+        (report.verdict_label.as_str(), report.proof.as_str())
     } else if !report.evidence_gate_passed && !report.evidence_gate_reason.is_empty() {
         (
             "Insufficient Data",
             if report.proof.is_empty() {
-                report.evidence_gate_reason.clone()
+                report.evidence_gate_reason.as_str()
             } else {
-                report.proof.clone()
+                report.proof.as_str()
             },
         )
     } else {
         (
             "Collecting baseline evidence...",
-            format!(
+            text!(
+                arena,
                 "Evidence gate requires at least {} samples and active load.",
                 app.config.advisor.min_samples.max(10)
             ),
@@ -509,7 +525,11 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     if area.width >= 60 {
         header_spans.push(Span::styled("  │  ", Theme::muted()));
         header_spans.push(Span::styled(
-            format!("{} samples │ {plan_label}", app.snapshot.pmu_sample_count),
+            text!(
+                arena,
+                "{} samples │ {plan_label}",
+                app.snapshot.pmu_sample_count
+            ),
             Theme::dim(),
         ));
     }
@@ -518,7 +538,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         take_rows(&mut area, 1),
         vec![Line::from(header_spans)],
     );
-    let proof_lines = wrap_line(labelled(" Proof: ", proof.as_str()), area.width);
+    let proof_lines = wrap_line(arena, labelled(" Proof: ", proof), area.width);
     // Reserve room for a selected finding even when the proof wraps in a short terminal.
     let proof_limit = if available && !report.findings.is_empty() && area.height > 1 {
         (area.height - 1).min(5)
@@ -529,6 +549,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     };
     let proof_rows = proof_lines.len().min(usize::from(proof_limit)) as u16;
     let proof_lines = fit_rows(
+        arena,
         proof_lines,
         proof_rows,
         area.width,
@@ -564,7 +585,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         0usize
     };
     let healthy_lines = if max_healthy > 0 {
-        healthy_panel_lines(report, area.width, max_healthy)
+        healthy_panel_lines(arena, report, area.width, max_healthy)
     } else {
         Vec::new()
     };
@@ -573,9 +594,9 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
     let finding_height = area.height.saturating_sub(healthy_rows + healthy_rule_h);
     if let Some(selected) = selection(app) {
         if finding_height > 0 {
-            let details: Vec<_> = finding_details(&report.findings[selected], &proof)
+            let details: Vec<_> = finding_details(arena, &report.findings[selected], proof)
                 .into_iter()
-                .flat_map(|line| wrap_line(line, area.width))
+                .flat_map(|line| wrap_line(arena, line, area.width))
                 .collect();
             let detail_rows = details.len();
             let show_header = finding_height >= 8 && area.width >= 50;
@@ -602,12 +623,12 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             if show_header && area.width >= 100 {
                 let table_area = take_rows(&mut area, list_rows + 1);
                 render_findings_table(
+                    arena,
                     frame,
                     table_area,
                     &report.findings,
                     pinned,
-                    start,
-                    list_len,
+                    start..start + list_len,
                     selected,
                 );
             } else {
@@ -623,14 +644,14 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
                 }
                 let mut rows = Vec::new();
                 if pinned {
-                    rows.push(finding_row(&report.findings[0], &proof, false));
+                    rows.push(finding_row(arena, &report.findings[0], proof, false));
                 }
                 rows.extend(
                     report.findings[start..start + list_len]
                         .iter()
                         .enumerate()
                         .map(|(idx, finding)| {
-                            finding_row(finding, &proof, idx + start == selected)
+                            finding_row(arena, finding, proof, idx + start == selected)
                         }),
                 );
                 draw_lines(frame, take_rows(&mut area, list_rows), rows);
@@ -642,6 +663,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
                 detail_height -= 1;
             }
             let details = fit_rows(
+                arena,
                 details,
                 detail_height,
                 area.width,

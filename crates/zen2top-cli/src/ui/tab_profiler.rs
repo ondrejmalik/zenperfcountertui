@@ -8,6 +8,9 @@ use ratatui::{
     Frame,
 };
 
+use super::text_arena::{text, with_text_arena};
+use bumpalo::Bump;
+
 use super::{
     app::{App, TargetState, WorkerCommand},
     chrome::{render_h_rule, Theme},
@@ -27,6 +30,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) 
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    with_text_arena(|arena| render_inner(arena, frame, area, app));
+}
+
+fn render_inner(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -42,9 +49,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         "Unavailable"
     };
     let target = match &app.target {
-        TargetState::Attached { pid, name } => format!(" PID {pid} │ {name}"),
-        TargetState::Waiting { name } => format!(" Waiting: {name}"),
-        TargetState::SystemWide => " No target (p to attach)".into(),
+        TargetState::Attached { pid, name } => text!(arena, " PID {pid} │ {name}"),
+        TargetState::Waiting { name } => text!(arena, " Waiting: {name}"),
+        TargetState::SystemWide => " No target (p to attach)",
     };
     let mut lines = vec![
         Line::styled(header, Theme::bright()),
