@@ -260,6 +260,107 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
     });
 }
 
+/// Two independent cycle-rate traces on one fixed 0..100 scale. Missing
+/// samples break each trace independently; coincident cells are marked purple.
+pub(super) fn render_cycle_pair(
+    frame: &mut Frame,
+    area: Rect,
+    frontend: Option<&RingBuffer>,
+    backend: Option<&RingBuffer>,
+    stats: Vec<Span<'_>>,
+) {
+    if area.is_empty() {
+        return;
+    }
+    render_plot_header(
+        frame,
+        Rect::new(area.x, area.y, area.width, 1),
+        "FE empty / BE partial (cycles %)",
+        stats,
+    );
+    if area.height < 2 || area.width < 5 {
+        return;
+    }
+    let rows = usize::from(area.height - 1);
+    let cols = usize::from(area.width - 4);
+    let pix_w = cols * 2;
+    let pix_h = rows * 4;
+    PLOT_CELLS.with_borrow_mut(|grid| {
+        grid.clear();
+        grid.resize(rows * cols, [0; 2]);
+        for (plane, history) in [frontend, backend].into_iter().enumerate() {
+            let Some(history) = history else { continue };
+            let skip = history.len().saturating_sub(pix_w);
+            let start = pix_w.saturating_sub(history.len() - skip);
+            let mut prev: Option<(usize, usize)> = None;
+            let mut plot = |x: usize, y: usize| {
+                grid[(y / 4) * cols + x / 2][plane] |= BRAILLE_BITS[y & 3][x & 1];
+            };
+            for (i, sample) in history.iter().skip(skip).enumerate() {
+                let Some(v) = sample.filter(|v| v.is_finite() && (0.0..=100.0).contains(v)) else {
+                    prev = None;
+                    continue;
+                };
+                let x = start + i;
+                let y = ((1.0 - v / 100.0) * (pix_h - 1) as f64).round() as usize;
+                if let Some((px, py)) = prev {
+                    let dy = y as isize - py as isize;
+                    let steps = dy.unsigned_abs().max(1);
+                    for step in 1..steps {
+                        let t = step as f64 / steps as f64;
+                        plot(
+                            (px as f64 + (x - px) as f64 * t).round() as usize,
+                            (py as f64 + dy as f64 * t).round() as usize,
+                        );
+                    }
+                }
+                plot(x, y);
+                prev = Some((x, y));
+            }
+        }
+        let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        let buf = frame.buffer_mut();
+        buf.set_style(body, Theme::bg());
+        for row in 0..rows {
+            let y = body.y + row as u16;
+            let axis = if row == 0 {
+                "100 "
+            } else if row == rows - 1 {
+                "  0 "
+            } else if row == rows / 2 {
+                " 50 "
+            } else {
+                "    "
+            };
+            for (x, ch) in axis.chars().enumerate() {
+                buf[(body.x + x as u16, y)]
+                    .set_char(ch)
+                    .set_style(Theme::dim());
+            }
+            for col in 0..cols {
+                let [fe, be] = grid[row * cols + col];
+                let color = match (fe != 0, be != 0) {
+                    (true, true) => Theme::MAGENTA,
+                    (true, false) => Theme::YELLOW,
+                    (false, true) => Theme::RED,
+                    _ => Theme::FG_DIM,
+                };
+                let ch = if fe | be == 0 {
+                    ' '
+                } else {
+                    char::from_u32(0x2800 + u32::from(fe | be)).unwrap_or(' ')
+                };
+                buf[(body.x + 4 + col as u16, y)]
+                    .set_char(ch)
+                    .set_style(Style::default().fg(color).bg(Theme::BG));
+            }
+        }
+        if grid.capacity() > MAX_RETAINED_PLOT_CELLS {
+            *grid = Vec::new();
+        }
+    });
+}
+
 fn render_plot_header(frame: &mut Frame, area: Rect, title: &str, stats: Vec<Span<'_>>) {
     let total_w = usize::from(area.width);
     let left_text = format!(" {title}");

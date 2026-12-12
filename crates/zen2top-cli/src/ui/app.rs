@@ -106,7 +106,7 @@ impl CoreScopeFilter {
     }
 }
 
-/// Canonical 7-tab positions matching `docs/ARCHITECTURE_RULES.md` §6 and the HTML prototype.
+/// Stable numeric IDs; the new pipeline views sit beside Overview in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Overview = 1,
@@ -116,11 +116,15 @@ pub enum Tab {
     Advisor = 5,
     Threads = 6,
     Profiler = 7,
+    UPipe = 8,
+    OldVsNew = 9,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 9] = [
         Self::Overview,
+        Self::UPipe,
+        Self::OldVsNew,
         Self::Cache,
         Self::Tlb,
         Self::Memory,
@@ -142,6 +146,8 @@ impl Tab {
             Self::Advisor => "Advisor",
             Self::Threads => "Threads",
             Self::Profiler => "Profiler",
+            Self::UPipe => "uPipe & 6Q",
+            Self::OldVsNew => "Old vs New",
         }
     }
 
@@ -154,13 +160,17 @@ impl Tab {
             '5' => Some(Self::Advisor),
             '6' => Some(Self::Threads),
             '7' => Some(Self::Profiler),
+            '8' => Some(Self::UPipe),
+            '9' => Some(Self::OldVsNew),
             _ => None,
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Overview => Self::Cache,
+            Self::Overview => Self::UPipe,
+            Self::UPipe => Self::OldVsNew,
+            Self::OldVsNew => Self::Cache,
             Self::Cache => Self::Tlb,
             Self::Tlb => Self::Memory,
             Self::Memory => Self::Advisor,
@@ -173,7 +183,9 @@ impl Tab {
     pub const fn prev(self) -> Self {
         match self {
             Self::Overview => Self::Profiler,
-            Self::Cache => Self::Overview,
+            Self::UPipe => Self::Overview,
+            Self::OldVsNew => Self::UPipe,
+            Self::Cache => Self::OldVsNew,
             Self::Tlb => Self::Cache,
             Self::Memory => Self::Tlb,
             Self::Advisor => Self::Memory,
@@ -401,7 +413,7 @@ pub struct AppInit {
     pub active_baseline: Option<BaselineSnapshot>,
 }
 
-/// Shared TUI state consumed by `chrome`, all 7 `tab_*` modules, and `modals`.
+/// Shared TUI state consumed by chrome, tab modules, and modals.
 #[derive(Debug, Clone)]
 pub struct App {
     pub active_tab: Tab,
@@ -450,8 +462,6 @@ pub struct App {
     /// Keep the overview selection attached to a metric even when CPI sorting changes.
     pub overview_selected: Option<&'static str>,
     pub overview_detail: Option<&'static str>,
-    /// Dedicated pipeline subview; keeps the original seven primary tabs.
-    pub overview_pipeline: bool,
     pub pipeline_selected: usize,
     pub stall_gear_lock: StallGearLock,
     /// Active PMU core/CPU/CCX scope filter (default `All`).
@@ -525,7 +535,6 @@ impl App {
             history: MetricHistory::new(HISTORY_CAPACITY),
             overview_selected: None,
             overview_detail: None,
-            overview_pipeline: false,
             pipeline_selected: 0,
             stall_gear_lock: StallGearLock::Auto,
             core_scope: CoreScopeFilter::All,
@@ -1064,7 +1073,6 @@ impl App {
         let changed = self.active_tab != tab;
         self.active_tab = tab;
         self.overview_detail = None;
-        self.overview_pipeline = false;
         self.selected_row = 0;
         if changed {
             self.status_message = None;
@@ -1125,7 +1133,7 @@ impl App {
                 cmds.push(WorkerCommand::Shutdown);
                 return cmds;
             }
-            KeyCode::Char(ch @ '1'..='7') => {
+            KeyCode::Char(ch @ '1'..='9') => {
                 if let Some(tab) = Tab::from_digit(ch) {
                     self.navigate_tab(tab, &mut cmds);
                 }
@@ -1137,6 +1145,12 @@ impl App {
             }
             KeyCode::BackTab => {
                 self.navigate_tab(self.active_tab.prev(), &mut cmds);
+                return cmds;
+            }
+            KeyCode::Char('v')
+                if self.active_tab == Tab::Overview && self.overview_detail.is_none() =>
+            {
+                self.navigate_tab(Tab::UPipe, &mut cmds);
                 return cmds;
             }
             KeyCode::Char('p') => {
@@ -1247,11 +1261,9 @@ impl App {
                 return cmds;
             }
             KeyCode::Esc => {
-                if self.active_tab == Tab::Overview && self.overview_detail.take().is_some() {
-                    return cmds;
-                }
-                if self.active_tab == Tab::Overview && self.overview_pipeline {
-                    self.overview_pipeline = false;
+                if matches!(self.active_tab, Tab::Overview | Tab::UPipe | Tab::OldVsNew)
+                    && self.overview_detail.take().is_some()
+                {
                     return cmds;
                 }
                 if matches!(self.target, TargetState::Waiting { .. }) {
@@ -1275,6 +1287,8 @@ impl App {
             Tab::Advisor => tab_advisor::handle_key(self, key, &mut cmds),
             Tab::Threads => tab_threads::handle_key(self, key, &mut cmds),
             Tab::Profiler => tab_profiler::handle_key(self, key, &mut cmds),
+            Tab::UPipe => super::tab_pipeline::handle_key(self, key, &mut cmds),
+            Tab::OldVsNew => super::tab_compare::handle_key(self, key, &mut cmds),
         };
         if consumed {
             self.invalidate_for_target_commands(&cmds);
@@ -1403,39 +1417,14 @@ impl App {
             return cmds;
         }
 
-        // 3. Top chrome line 2: click any of the 7 tabs, or open the interval picker.
+        // 3. Top chrome line 2: use the same layout as the renderer for hit testing.
         if row == area.y + 1 {
             let rel_x = col.saturating_sub(area.x) as usize;
-            let hi_count = self.advisor_high_count();
-            let mut cursor = 1usize; // leading space
-            for (idx, tab) in Tab::ALL.iter().enumerate() {
-                if idx > 0 {
-                    cursor += 2; // "  "
-                }
-                let is_active = *tab == self.active_tab;
-                let mut len = if is_active {
-                    format!("[{}] {}", tab.number(), tab.label())
-                        .chars()
-                        .count()
-                } else {
-                    format!("{} {}", tab.number(), tab.label()).chars().count()
-                };
-                if *tab == Tab::Advisor && hi_count > 0 {
-                    len += format!("({hi_count})").chars().count();
-                }
-                if rel_x >= cursor && rel_x < cursor + len {
-                    self.navigate_tab(*tab, &mut cmds);
-                    return cmds;
-                }
-                cursor += len;
+            if let Some(tab) = super::chrome::tab_at_column(self, area.width, rel_x) {
+                self.navigate_tab(tab, &mut cmds);
+                return cmds;
             }
-            let interval_width = format!(
-                "req {}  #{} ",
-                interval_label(self.interval_ms),
-                self.snapshot.sample_count
-            )
-            .len();
-            if rel_x + interval_width >= usize::from(area.width) {
+            if super::chrome::interval_at_column(self, area.width, rel_x) {
                 self.open_interval_picker();
                 return cmds;
             }
@@ -1516,8 +1505,12 @@ impl App {
                                 Some(KeyCode::Char('U'))
                             } else if segment.contains("Sort") {
                                 Some(KeyCode::Char('s'))
-                            } else if segment.contains("Jump") {
+                            } else if segment.contains("Jump") || segment.contains("Enter Detail") {
                                 Some(KeyCode::Enter)
+                            } else if segment.contains("8 uPipe") {
+                                Some(KeyCode::Char('8'))
+                            } else if segment.contains("Esc Back") {
+                                Some(KeyCode::Esc)
                             } else if segment.contains("Affinity") {
                                 Some(KeyCode::Char('a'))
                             } else if segment.contains("Revert") {

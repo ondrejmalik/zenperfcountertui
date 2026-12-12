@@ -10,8 +10,10 @@ pub(crate) mod pgo_training;
 pub(super) mod rtss_metrics;
 pub mod tab_advisor;
 pub mod tab_cache;
+pub mod tab_compare;
 pub mod tab_memory;
 pub mod tab_overview;
+pub mod tab_pipeline;
 pub mod tab_profiler;
 pub mod tab_threads;
 pub mod tab_tlb;
@@ -256,6 +258,8 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
         Tab::Advisor => tab_advisor::render(frame, body_area, app),
         Tab::Threads => tab_threads::render(frame, body_area, app),
         Tab::Profiler => tab_profiler::render(frame, body_area, app),
+        Tab::UPipe => tab_pipeline::render(frame, body_area, app),
+        Tab::OldVsNew => tab_compare::render(frame, body_area, app),
     }
 
     if app.open_modal.is_none() {
@@ -3512,7 +3516,7 @@ mod tests {
             ..Finding::default()
         });
 
-        let lines = render_lines(&app, 128, 24);
+        let lines = render_lines(&app, 180, 24);
         assert_eq!(lines.len(), 24);
 
         // Top chrome line 1: brand, target, pack plan, GHz, baseline, LIVE state
@@ -3525,11 +3529,13 @@ mod tests {
         assert!(lines[0].contains("Base: none"));
         assert!(lines[0].contains("LIVE"));
 
-        // Top chrome line 2: 7 tabs with [1] active, Advisor(1) badge, CPU scope, interval, smoothing, #samples
+        // Top chrome line 2: nine tabs with stable IDs and telemetry status.
         assert!(lines[1].contains("[1] Overview"));
         assert!(lines[1].contains("2 Cache"));
         assert!(lines[1].contains("5 Advisor(1)"));
         assert!(lines[1].contains("7 Profiler"));
+        assert!(lines[1].contains("8 uPipe & 6Q"));
+        assert!(lines[1].contains("9 Old vs New"));
         assert!(lines[1].contains("All 12T"));
         assert!(lines[1].contains("req 1000ms (1Hz)"));
         assert!(lines[1].contains("sm 1x"));
@@ -3547,12 +3553,25 @@ mod tests {
     }
 
     #[test]
-    fn key_navigation_covers_all_7_tabs_modals_pause_detach_ccx_and_quit() {
+    fn key_navigation_covers_all_9_tabs_modals_pause_detach_ccx_and_quit() {
         let mut app = make_test_app();
         assert_eq!(app.active_tab, Tab::Overview);
         assert!(!app.ccx_open, "AG-06: CCX strip must default OFF");
 
-        // Digit keys 1..7 + Tab/BackTab
+        // New views sit next to Overview while the original seven IDs stay stable.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_tab, Tab::UPipe);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_tab, Tab::OldVsNew);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_tab, Tab::Cache);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.active_tab, Tab::OldVsNew);
+        app.handle_key(key(KeyCode::Char('1')));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.active_tab, Tab::UPipe);
+        app.handle_key(key(KeyCode::Char('9')));
+        assert_eq!(app.active_tab, Tab::OldVsNew);
         app.handle_key(key(KeyCode::Char('5')));
         assert_eq!(app.active_tab, Tab::Advisor);
         app.handle_key(key(KeyCode::Tab));
@@ -3610,7 +3629,7 @@ mod tests {
     }
 
     #[test]
-    fn all_7_tabs_render_cleanly_without_raw_pmc_hex_prefixes() {
+    fn all_9_tabs_render_cleanly_without_raw_pmc_hex_prefixes() {
         let mut app = make_test_app();
         for tab in Tab::ALL {
             app.active_tab = tab;
@@ -3631,6 +3650,261 @@ mod tests {
         app.help_tab = 2;
         let help_lines = render_lines(&app, 120, 24).join("\n");
         assert!(help_lines.contains("0x430843"));
+    }
+
+    #[test]
+    fn prototype_tabs_are_visible_and_clickable_at_narrow_and_normal_widths() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        for width in [40, 80, 128] {
+            let mut app = make_test_app();
+            let area = ratatui::layout::Rect::new(0, 0, width, 24);
+            for tab in [Tab::UPipe, Tab::OldVsNew, Tab::Overview] {
+                let column = (0..width)
+                    .find(|&col| chrome::tab_at_column(&app, width, usize::from(col)) == Some(tab))
+                    .expect("tab must fit in viewport");
+                let line = &render_lines(&app, width, 24)[1];
+                assert_eq!(
+                    line.chars().nth(usize::from(column)),
+                    Some(if app.active_tab == tab {
+                        '['
+                    } else {
+                        char::from(b'0' + tab.number())
+                    })
+                );
+                app.handle_mouse(
+                    MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column,
+                        row: 1,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    area,
+                );
+                assert_eq!(app.active_tab, tab);
+            }
+        }
+    }
+
+    /// Opt-in, deterministic capture of real ratatui cells with a synthetic
+    /// counter stream. This is a visual fixture, never a hardware sample.
+    #[test]
+    #[ignore = "set ZEN2TOP_CAPTURE_DIR to save fixture terminal frames"]
+    fn capture_prototype_terminal_frames() {
+        use ratatui::style::{Color, Modifier};
+        use zen2top_platform::core::metrics::StallStackTracker;
+
+        fn rgb(color: Color, fallback: Color) -> [u8; 3] {
+            const PALETTE: [[u8; 3]; 16] = [
+                [0, 0, 0],
+                [128, 0, 0],
+                [0, 128, 0],
+                [128, 128, 0],
+                [0, 0, 128],
+                [128, 0, 128],
+                [0, 128, 128],
+                [192, 192, 192],
+                [128, 128, 128],
+                [255, 0, 0],
+                [0, 255, 0],
+                [255, 255, 0],
+                [0, 0, 255],
+                [255, 0, 255],
+                [0, 255, 255],
+                [255, 255, 255],
+            ];
+            match color {
+                Color::Rgb(r, g, b) => [r, g, b],
+                Color::Reset => match fallback {
+                    Color::Rgb(r, g, b) => [r, g, b],
+                    _ => [0, 0, 0],
+                },
+                Color::Black => PALETTE[0],
+                Color::Red => PALETTE[1],
+                Color::Green => PALETTE[2],
+                Color::Yellow => PALETTE[3],
+                Color::Blue => PALETTE[4],
+                Color::Magenta => PALETTE[5],
+                Color::Cyan => PALETTE[6],
+                Color::Gray => PALETTE[7],
+                Color::DarkGray => PALETTE[8],
+                Color::LightRed => PALETTE[9],
+                Color::LightGreen => PALETTE[10],
+                Color::LightYellow => PALETTE[11],
+                Color::LightBlue => PALETTE[12],
+                Color::LightMagenta => PALETTE[13],
+                Color::LightCyan => PALETTE[14],
+                Color::White => PALETTE[15],
+                Color::Indexed(i @ 0..=15) => PALETTE[usize::from(i)],
+                Color::Indexed(i @ 16..=231) => {
+                    let n = i - 16;
+                    let level = |v| if v == 0 { 0 } else { 55 + 40 * v };
+                    [level(n / 36), level((n / 6) % 6), level(n % 6)]
+                }
+                Color::Indexed(i) => [8 + (i - 232) * 10; 3],
+            }
+        }
+
+        let out = PathBuf::from(
+            std::env::var_os("ZEN2TOP_CAPTURE_DIR").expect("explicit frame output path"),
+        );
+        fs::create_dir_all(&out).unwrap();
+        let mut app = App::new(AppInit {
+            config: Zen2Config::default(),
+            enabled_packs: PresetId::KitchenSink.packs().to_vec(),
+            no_pmu: false,
+            interval_ms: 500,
+            target: TargetState::SystemWide,
+            logical_cpus: Some(12),
+            active_baseline: None,
+        });
+        app.set_cpu_family(Some(0x17));
+        let mut tracker = StallStackTracker::default();
+        for i in 0..140 {
+            let v = f64::from((i * 13 + i / 7 * 9) % 37);
+            let mut counters = CoreCounters {
+                inst: 1_000_000_000.0 + v * 8_000_000.0,
+                aperf: 2_000_000_000.0,
+                mperf: 1_900_000_000.0,
+                ret_uops: 1_800_000_000.0 + v * 4_000_000.0,
+                dec_uops: 720_000_000.0,
+                oc_uops: 1_280_000_000.0 + v * 4_000_000.0,
+                fe_queue_empty: 300_000_000.0 + v * 6_000_000.0,
+                be_stall_ae: 500_000_000.0 + v * 2_000_000.0,
+                be_stall_af: 270_000_000.0 + v * 3_000_000.0,
+                be_alu: 240_000_000.0,
+                be_int_misc: 120_000_000.0,
+                be_load_queue: 460_000_000.0 + v * 1_000_000.0,
+                be_store_queue: 90_000_000.0,
+                be_fp_sched: 80_000_000.0,
+                be_prf: 140_000_000.0,
+                dc_dem_l3: 7_000_000.0,
+                dc_dem_dram: 2_000_000.0,
+                dc_hwpf_l3: 2_000_000.0,
+                dc_hwpf_dram: 400_000.0,
+                l1_dc_access: 600_000_000.0,
+                l1_dc_miss: 30_000_000.0,
+                l2_dc_miss: 9_000_000.0,
+                l2_dc_hit: 21_000_000.0,
+                l1_ic_miss: 30_000_000.0,
+                l2_ic_miss: 11_000_000.0 + v * 40_000.0,
+                l2_ic_hit: 19_000_000.0,
+                branches: 180_000_000.0,
+                branch_miss: 3_000_000.0 + v * 20_000.0,
+                l1_itlb_hit: 20_000_000.0,
+                l1_itlb_miss_l2_hit: 500_000.0,
+                l2_itlb_miss: 300_000.0,
+                l1_dtlb_miss_l2_hit: 800_000.0,
+                l2_dtlb_miss: 250_000.0,
+                stlf_interlock: 180_000.0,
+                misal_access: 270_000.0,
+                locks_serial: 30_000.0,
+                l2_pf_l3: 1_000_000.0,
+                l2_pf_dram: 300_000.0,
+                ..CoreCounters::default()
+            };
+            counters.present = [
+                CounterId::Inst,
+                CounterId::Aperf,
+                CounterId::Mperf,
+                CounterId::RetUops,
+                CounterId::DecUops,
+                CounterId::OcUops,
+                CounterId::FeQueueEmpty,
+                CounterId::BeStallAe,
+                CounterId::BeStallAf,
+                CounterId::BeAlu,
+                CounterId::BeIntMisc,
+                CounterId::BeLoadQueue,
+                CounterId::BeStoreQueue,
+                CounterId::BeFpSched,
+                CounterId::BePrf,
+                CounterId::DcDemL3,
+                CounterId::DcDemDram,
+                CounterId::DcHwpfL3,
+                CounterId::DcHwpfDram,
+                CounterId::L1DcAccess,
+                CounterId::L1DcMiss,
+                CounterId::L2DcMiss,
+                CounterId::L2DcHit,
+                CounterId::L1IcMiss,
+                CounterId::L2IcMiss,
+                CounterId::L2IcHit,
+                CounterId::Branches,
+                CounterId::BranchMiss,
+                CounterId::L1ItlbHit,
+                CounterId::L1ItlbMissL2Hit,
+                CounterId::L2ItlbMiss,
+                CounterId::L1DtlbMissL2Hit,
+                CounterId::L2DtlbMiss,
+                CounterId::StlfInterlock,
+                CounterId::MisalAccess,
+                CounterId::LocksSerial,
+                CounterId::L2PfL3,
+                CounterId::L2PfDram,
+            ]
+            .into_iter()
+            .collect();
+            let metrics =
+                compute_core_metrics(&counters, &app.config, &app.enabled_packs, None, 0.5);
+            let dynamics = tracker.update(&metrics.cpi_stack, 0.5);
+            app.apply_worker_event(WorkerEvent::Snapshot(Box::new(LiveSnapshot {
+                sample_count: i as u64 + 1,
+                elapsed_sec: (f64::from(i) + 1.0) * 0.5,
+                core_metrics: metrics,
+                core_counters: counters,
+                stall_dynamics: dynamics,
+                eff_ghz: Some(4.05),
+                avg_c0_pct: Some(75.0),
+                l3_hit_pct: Some(82.0),
+                l3_lat_cyc: Some(42.0),
+                l3_lat_ns: Some(10.4),
+                ..LiveSnapshot::default()
+            })));
+        }
+
+        for (width, height) in [(140, 43), (100, 30)] {
+            for (tab, name) in [
+                (Tab::Overview, "overview"),
+                (Tab::UPipe, "upipe"),
+                (Tab::OldVsNew, "compare"),
+            ] {
+                app.active_tab = tab;
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw_ui(frame, &app)).unwrap();
+                let buf = terminal.backend().buffer();
+                let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
+                let mut lines = Vec::new();
+                for y in 0..height {
+                    let mut line = String::new();
+                    for x in 0..width {
+                        let cell = &buf[(x, y)];
+                        line.push_str(cell.symbol());
+                        let mut fg = rgb(cell.fg, chrome::Theme::FG);
+                        let mut bg = rgb(cell.bg, chrome::Theme::BG);
+                        if cell.modifier.contains(Modifier::REVERSED) {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        cells.push(serde_json::json!({
+                            "x": x, "y": y, "symbol": cell.symbol(),
+                            "fg": fg, "bg": bg,
+                            "bold": cell.modifier.contains(Modifier::BOLD),
+                        }));
+                    }
+                    lines.push(line);
+                }
+                let stem = format!("{name}-{width}x{height}");
+                fs::write(out.join(format!("{stem}.txt")), lines.join("\n")).unwrap();
+                fs::write(
+                    out.join(format!("{stem}.json")),
+                    serde_json::to_vec(&serde_json::json!({
+                        "width": width, "height": height, "cells": cells,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -3949,12 +4223,14 @@ mod tests {
         assert_eq!(app.open_modal, None);
         let click = crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: 119,
+            column: (0..180)
+                .find(|&col| chrome::interval_at_column(&app, 180, usize::from(col)))
+                .expect("sampling interval visible"),
             row: 1,
             modifiers: KeyModifiers::NONE,
         };
         assert!(app
-            .handle_mouse(click, ratatui::layout::Rect::new(0, 0, 120, 24))
+            .handle_mouse(click, ratatui::layout::Rect::new(0, 0, 180, 24))
             .is_empty());
         assert_eq!(app.open_modal, Some(ModalKind::IntervalPicker));
         assert!(app.handle_key(key(KeyCode::Home)).is_empty());
@@ -4988,12 +5264,14 @@ cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram,l1_dc_miss,l2_dc_miss,l1_ic_miss,l2_i
             let cmds = app.handle_key(key(KeyCode::Char('w')));
             assert_eq!(app.smooth_samples, expected);
             assert_eq!(cmds, vec![WorkerCommand::SetSmoothing(expected)]);
-            let lines = render_lines(&app, 128, 24);
-            assert!(
-                lines[1].contains(&format!("sm {expected}x")),
-                "expected 'sm {expected}x' in top chrome line 2: {}",
-                lines[1]
-            );
+            for width in [40, 80, 128] {
+                let lines = render_lines(&app, width, 24);
+                assert!(
+                    lines[1].contains(&format!("sm {expected}x")),
+                    "expected 'sm {expected}x' at width {width}: {}",
+                    lines[1]
+                );
+            }
         }
 
         // Starting from a custom CLI value advances to the next configured step.

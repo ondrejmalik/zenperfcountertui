@@ -107,7 +107,7 @@ impl Theme {
 
 /// Strictly <= 7 primary bottom bar items (`docs/ARCHITECTURE_RULES.md` §5.1 / `AG-06`).
 pub const PRIMARY_BOTTOM_ITEMS: [(&str, &str); 7] = [
-    ("1-7", "Tabs"),
+    ("1-9", "Tabs"),
     ("p", "Process"),
     ("m", "Packs"),
     ("b", "Baseline"),
@@ -155,7 +155,9 @@ pub fn bottom_hint(app: &App) -> &'static str {
             "o On/Off-CPU │ f HW Burst │ v Flat/Tree │ t Scope │ r Clear │ / Filter"
         }
         Tab::Memory | Tab::Threads | Tab::Profiler => "/ Filter │ s Sort │ Enter Attach",
-        Tab::Overview => "↑/↓ Select │ Enter Detail │ v uPipe │ Esc Back │ Space Pause",
+        Tab::Overview => "↑/↓ Select │ Enter Detail │ 8 uPipe │ Esc Back │ Space Pause",
+        Tab::UPipe => "↑/↓ Select │ Enter Detail │ Esc Back │ Space Pause",
+        Tab::OldVsNew => "1 Overview │ 8 uPipe │ Space Pause",
         Tab::Cache => "v +CPI │ M Fast Preset │ Space Pause │ d Detach",
     }
 }
@@ -296,28 +298,108 @@ fn render_top_line_1(frame: &mut Frame, area: Rect, app: &App) {
     render_left_right_bar(frame, area, left, vec![right_span], Theme::elev());
 }
 
+fn tab_label(tab: Tab, active: Tab, compact: u8) -> &'static str {
+    if compact == 0 || (compact <= 2 && tab == active) {
+        tab.label()
+    } else if compact == 1 {
+        match tab {
+            Tab::Overview => "Ov",
+            Tab::UPipe => "uPipe",
+            Tab::OldVsNew => "Old/New",
+            Tab::Cache => "Ca",
+            Tab::Tlb => "TLB",
+            Tab::Memory => "Mem",
+            Tab::Advisor => "Adv",
+            Tab::Threads => "Thr",
+            Tab::Profiler => "Prof",
+        }
+    } else {
+        ""
+    }
+}
+
+fn tab_text(tab: Tab, active: Tab, compact: u8) -> String {
+    let label = tab_label(tab, active, compact);
+    if tab == active {
+        if label.is_empty() {
+            format!("[{}]", tab.number())
+        } else {
+            format!("[{}] {label}", tab.number())
+        }
+    } else if label.is_empty() {
+        tab.number().to_string()
+    } else {
+        format!("{} {label}", tab.number())
+    }
+}
+
+fn tab_badge_width(tab: Tab, hi_count: usize, compact: u8) -> usize {
+    if tab == Tab::Advisor && hi_count > 0 && compact <= 1 {
+        hi_count.ilog10() as usize + 3
+    } else {
+        0
+    }
+}
+
+fn tab_item_width(tab: Tab, active: Tab, hi_count: usize, compact: u8) -> usize {
+    let label = tab_label(tab, active, compact);
+    let id_width = if tab == active { 3 } else { 1 };
+    id_width
+        + if label.is_empty() { 0 } else { 1 + label.len() }
+        + tab_badge_width(tab, hi_count, compact)
+}
+
+fn tab_layout(app: &App, width: u16) -> (u8, usize) {
+    let hi_count = app.advisor_high_count();
+    // Reserve room for the largest supported smoothing label ("sm 20x")
+    // and the gap so switching smoothing never hides the indicator.
+    const SMOOTHING_RESERVE: usize = 7;
+    for compact in 0..=3 {
+        let total_width = 1
+            + 2 * (Tab::ALL.len() - 1)
+            + Tab::ALL
+                .into_iter()
+                .map(|tab| tab_item_width(tab, app.active_tab, hi_count, compact))
+                .sum::<usize>();
+        if compact == 3 || total_width + SMOOTHING_RESERVE <= usize::from(width) {
+            return (compact, total_width);
+        }
+    }
+    unreachable!()
+}
+
+pub(super) fn tab_at_column(app: &App, width: u16, column: usize) -> Option<Tab> {
+    let (compact, _) = tab_layout(app, width);
+    let hi_count = app.advisor_high_count();
+    let mut cursor = 1;
+    for tab in Tab::ALL {
+        let end = cursor + tab_item_width(tab, app.active_tab, hi_count, compact);
+        if (cursor..end).contains(&column) {
+            return Some(tab);
+        }
+        cursor = end + 2;
+    }
+    None
+}
+
 fn render_top_line_2(frame: &mut Frame, area: Rect, app: &App) {
     let mut left: Vec<Span<'static>> = vec![Span::styled(" ", Theme::elev())];
+    let (compact, left_width) = tab_layout(app, area.width);
     let hi_count = app.advisor_high_count();
 
-    for (idx, tab) in Tab::ALL.iter().enumerate() {
+    for (idx, tab) in Tab::ALL.into_iter().enumerate() {
         if idx > 0 {
             left.push(Span::styled("  ", Theme::elev()));
         }
-        let is_active = *tab == app.active_tab;
-        let text = if is_active {
-            format!("[{}] {}", tab.number(), tab.label())
-        } else {
-            format!("{} {}", tab.number(), tab.label())
-        };
+        let is_active = tab == app.active_tab;
         let style = if is_active {
             Theme::bright().bg(Theme::BG_ELEV)
         } else {
             Theme::dim().bg(Theme::BG_ELEV)
         };
-        left.push(Span::styled(text, style));
+        left.push(Span::styled(tab_text(tab, app.active_tab, compact), style));
 
-        if *tab == Tab::Advisor && hi_count > 0 {
+        if tab_badge_width(tab, hi_count, compact) > 0 {
             left.push(Span::styled(
                 format!("({hi_count})"),
                 Theme::red().bg(Theme::BG_ELEV).add_modifier(Modifier::BOLD),
@@ -325,6 +407,16 @@ fn render_top_line_2(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
+    let right = top_line_2_status(app, usize::from(area.width).saturating_sub(left_width));
+    render_left_right_bar(frame, area, left, right, Theme::elev());
+}
+
+fn top_line_2_status(app: &App, available: usize) -> Vec<Span<'static>> {
+    let smooth_digits = app.smooth_samples.checked_ilog10().unwrap_or(0) as usize + 1;
+    let smooth_width = 4 + smooth_digits;
+    if available <= smooth_width {
+        return Vec::new();
+    }
     let thread_count = match (
         app.target.is_attached(),
         app.affinity_mask,
@@ -342,37 +434,64 @@ fn render_top_line_2(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         Theme::dim().bg(Theme::BG_ELEV)
     };
-    let right = if area.width >= 102 {
-        vec![
-            Span::styled(
-                format!(
-                    "{thread_count} │ {}  req {}  ",
-                    app.cpu_label,
-                    super::app::interval_label(app.interval_ms),
-                ),
-                Theme::dim().bg(Theme::BG_ELEV),
-            ),
-            Span::styled(format!("sm {}x", app.smooth_samples), smooth_style),
-            Span::styled(
-                format!("  #{} ", app.snapshot.sample_count),
-                Theme::dim().bg(Theme::BG_ELEV),
-            ),
-        ]
-    } else {
-        vec![
-            Span::styled(
-                format!("req {}  ", super::app::interval_label(app.interval_ms)),
-                Theme::dim().bg(Theme::BG_ELEV),
-            ),
-            Span::styled(format!("sm {}x", app.smooth_samples), smooth_style),
-            Span::styled(
-                format!("  #{} ", app.snapshot.sample_count),
-                Theme::dim().bg(Theme::BG_ELEV),
-            ),
-        ]
-    };
+    let interval = super::app::interval_label(app.interval_ms);
+    let interval_width = 4 + interval.len() + 1;
+    let thread_width = thread_count.len() + 3;
+    let cpu_width = app.cpu_label.chars().count() + 2;
+    let sample_digits = app.snapshot.sample_count.checked_ilog10().unwrap_or(0) as usize + 1;
+    let detail_width = 1 + smooth_width + 4 + sample_digits;
+    let dim_style = Theme::dim().bg(Theme::BG_ELEV);
+    let (leading, with_sample_count) =
+        if thread_width + cpu_width + interval_width + detail_width < available {
+            (
+                format!("{thread_count} │ {}  req {interval}  ", app.cpu_label),
+                true,
+            )
+        } else if thread_width + interval_width + detail_width < available {
+            (format!("{thread_count} │ req {interval}  "), true)
+        } else if thread_width + interval_width + 1 + smooth_width < available {
+            (format!("{thread_count} │ req {interval}  "), false)
+        } else if interval_width + detail_width < available {
+            (format!("req {interval}  "), true)
+        } else if interval_width + 1 + smooth_width < available {
+            (format!("req {interval}  "), false)
+        } else {
+            (String::new(), false)
+        };
+    let mut spans = Vec::with_capacity(3);
+    if !leading.is_empty() {
+        spans.push(Span::styled(leading, dim_style));
+    }
+    spans.push(Span::styled(
+        format!("sm {}x", app.smooth_samples),
+        smooth_style,
+    ));
+    if with_sample_count {
+        spans.push(Span::styled(
+            format!("  #{} ", app.snapshot.sample_count),
+            dim_style,
+        ));
+    }
+    spans
+}
 
-    render_left_right_bar(frame, area, left, right, Theme::elev());
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| span.content.chars().count()).sum()
+}
+
+pub(super) fn interval_at_column(app: &App, width: u16, column: usize) -> bool {
+    let width = usize::from(width);
+    let (_, left_width) = tab_layout(app, width as u16);
+    let status = top_line_2_status(app, width.saturating_sub(left_width));
+    let mut start = width.saturating_sub(spans_width(&status));
+    for span in status {
+        if let Some(req) = span.content.find("req ") {
+            let req_start = start + span.content[..req].chars().count();
+            return (req_start..start + span.content.chars().count()).contains(&column);
+        }
+        start += span.content.chars().count();
+    }
+    false
 }
 
 /// Renders the optional 1-line non-blocking status banner inside the main pane.

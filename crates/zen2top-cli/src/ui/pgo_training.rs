@@ -27,6 +27,8 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
             PresetId::KitchenSink,
             &[
                 ('1', 42),
+                ('8', 16),
+                ('9', 12),
                 ('2', 16),
                 ('5', 8),
                 ('3', 4),
@@ -93,6 +95,9 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
     for &(tab, count) in frames {
         if terminal.is_some() {
             let _ = app.handle_key(KeyEvent::new(KeyCode::Char(tab), KeyModifiers::NONE));
+            if app.open_modal.is_some() {
+                let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
         }
         for frame_idx in 0..count {
             let (core, l3) = &rows[state.sample_count as usize % rows.len()];
@@ -113,14 +118,12 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
             saw_advisor |= snapshot.advisor.evidence_gate_passed;
             app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snapshot)));
             if let Some(terminal) = terminal.as_mut() {
-                // Exercise the new selectable pipeline view and its detail renderer
-                // during the dominant Overview portion of the training trace.
-                if tab == '1' && count >= 40 {
+                // Train selection and detail rendering in each primary metric view.
+                if matches!(tab, '1' | '8' | '9') && count >= 12 {
                     let key = match frame_idx {
-                        20 => Some(KeyCode::Char('v')),
-                        23 => Some(KeyCode::Down),
-                        24 => Some(KeyCode::Enter),
-                        28 | 30 => Some(KeyCode::Esc),
+                        3 => Some(KeyCode::Down),
+                        4 => Some(KeyCode::Enter),
+                        8 => Some(KeyCode::Esc),
                         _ => None,
                     };
                     if let Some(key) = key {

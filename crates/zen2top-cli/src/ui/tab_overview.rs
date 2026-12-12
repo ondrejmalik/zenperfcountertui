@@ -1,6 +1,5 @@
-//! Tab 1: Overview matching `prototype/js/render-overview.js` — Split-2 Braille graphs,
-//! Two-Line Modeled CPI Stack (+ optional uArch/Decode bars), unified Stall Source table,
-//! Micro-Arch sub-table, and 1-line OS summary footer.
+//! Tab 1: Overview — measured pipeline stalls alongside modeled miss pressure,
+//! independent resource gauges, and selectable per-metric histories.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -12,14 +11,14 @@ use ratatui::{
 };
 use zen2top_platform::core::{
     baseline::DerivedBaselineRates,
-    csv_parser::{checked_ratio, CoreCounters, CounterId},
+    csv_parser::{checked_ratio, checked_raw_count, CoreCounters, CounterId},
     metrics::{CpiStack, RingBuffer, StallGearLock, TierStall},
     packs::MetricPack,
 };
 
 use super::{
     app::{App, TargetState, WorkerCommand},
-    braille::{render_braille_plot, split_two_graphs, BraillePlot},
+    braille::{render_braille_plot, render_cycle_pair, split_two_graphs, BraillePlot},
     chrome::{
         delta_pct_style, format_delta_span, format_mib, format_rate, render_h_rule, severity_style,
         Theme,
@@ -31,12 +30,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
     if key.code == KeyCode::Esc && app.overview_detail.take().is_some() {
         return true;
     }
-    if key.code == KeyCode::Char('v') && app.overview_detail.is_none() {
-        app.overview_pipeline = !app.overview_pipeline;
-        app.overview_detail = None;
-        return true;
-    }
-    if key.code == KeyCode::Char('g') && app.overview_detail.is_none() && !app.overview_pipeline {
+    if key.code == KeyCode::Char('g') && app.overview_detail.is_none() {
         app.stall_gear_lock = app.stall_gear_lock.cycle_tui();
         cmds.push(WorkerCommand::SetStallGearLock(app.stall_gear_lock));
         app.set_status(format!("Stall scale: {}", app.stall_gear_lock.label()));
@@ -57,36 +51,19 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
         return true;
     }
     let pipeline = pipeline_rows(app);
-    if app.overview_pipeline {
-        let mut enabled = pipeline.iter().filter(|row| row.enabled);
-        let count = enabled.clone().count();
-        if count == 0 {
-            return true;
-        }
-        let last = count - 1;
-        app.pipeline_selected = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => app.pipeline_selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => (app.pipeline_selected + 1).min(last),
-            KeyCode::Home => 0,
-            KeyCode::End => last,
-            _ => app.pipeline_selected.min(last),
-        };
-        if key.code == KeyCode::Enter {
-            app.overview_detail = enabled.nth(app.pipeline_selected).map(|row| row.name);
-        }
-        return true;
-    }
+    let extra = overview_extra_rows(app);
     let stalls = build_stall_rows(app, None);
     let uarch = build_uarch_rows(app, None);
     let names: Vec<_> = stalls
         .iter()
         .map(|r| r.name)
         .chain(
-            pipeline[..PIPELINE_SUMMARY_LEN]
+            pipeline
                 .iter()
                 .filter(|row| row.enabled)
                 .map(|row| row.name),
         )
+        .chain(extra.iter().filter(|row| row.enabled).map(|row| row.name))
         .chain(uarch.iter().map(|r| r.name))
         .collect();
     if names.is_empty() {
@@ -198,20 +175,20 @@ struct UarchRow {
 
 // All of these observations are separate event rates. In particular, the
 // backend union is bounded, not a sum of the AE and AF stall counters.
-const PIPELINE_SUMMARY_LEN: usize = 4;
-const PIPELINE_METRIC_COUNT: usize = PIPELINE_SUMMARY_LEN + 6;
+pub(super) const PIPELINE_SUMMARY_LEN: usize = 4;
+pub(super) const PIPELINE_METRIC_COUNT: usize = PIPELINE_SUMMARY_LEN + 6;
 
 #[derive(Clone, Copy)]
-struct PipelineRow {
-    name: &'static str,
-    short: &'static str,
-    live: Option<f64>,
-    enabled: bool,
-    prefix: &'static str,
-    note: &'static str,
+pub(super) struct PipelineRow {
+    pub(super) name: &'static str,
+    pub(super) short: &'static str,
+    pub(super) live: Option<f64>,
+    pub(super) enabled: bool,
+    pub(super) prefix: &'static str,
+    pub(super) note: &'static str,
 }
 
-fn pipeline_rows(app: &App) -> [PipelineRow; PIPELINE_METRIC_COUNT] {
+pub(super) fn pipeline_rows(app: &App) -> [PipelineRow; PIPELINE_METRIC_COUNT] {
     let pipeline = &app.snapshot.core_metrics.pipeline_stalls;
     let queues = &app.snapshot.core_metrics.backend_queues6;
     let stalls_enabled = !app.no_pmu && app.has_pack(MetricPack::PipelineStalls);
@@ -473,6 +450,13 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
         base.and_then(|r| r.l2_itlb_mpki),
     );
 
+    if app.snapshot.pmu_unavailable_reason.is_some() {
+        for row in &mut rows {
+            row.mpki = None;
+            row.cpi = None;
+            row.latency_cyc = None;
+        }
+    }
     rows.sort_by(|a, b| {
         b.cpi
             .unwrap_or(-1.0)
@@ -603,6 +587,12 @@ fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Uarch
             },
         });
     }
+    if app.snapshot.pmu_unavailable_reason.is_some() {
+        for row in &mut rows {
+            row.live = None;
+            row.bound_cpi = None;
+        }
+    }
     rows
 }
 
@@ -630,6 +620,7 @@ pub(super) fn record_history(app: &mut App) {
     let stalls = build_stall_rows(app, None);
     let uarch = build_uarch_rows(app, None);
     let pipeline = pipeline_rows(app);
+    let extra = overview_extra_rows(app);
     OBSERVATIONS.with_borrow_mut(|observations| {
         observations.clear();
         observations.extend(stalls.iter().map(|r| (r.name, r.mpki)));
@@ -640,6 +631,7 @@ pub(super) fn record_history(app: &mut App) {
                 .filter(|r| r.enabled)
                 .map(|r| (r.name, r.live)),
         );
+        observations.extend(extra.iter().filter(|r| r.enabled).map(|r| (r.name, r.live)));
         app.history.push_overview(observations);
     });
 }
@@ -793,230 +785,548 @@ fn render_detail(frame: &mut Frame, mut area: Rect, app: &App, metric: RowMetric
     render_metric_plot(frame, area, app, &metric, &title);
 }
 
-fn pipeline_value(arena: &bumpalo::Bump, row: PipelineRow) -> &str {
+pub(super) fn pipeline_value(arena: &bumpalo::Bump, row: PipelineRow) -> &str {
     match row.live {
         Some(value) => text!(arena, "{}{value:.1}%", row.prefix),
         None => "N/A",
     }
 }
 
-fn pipeline_items_per_line(width: u16) -> usize {
-    match width {
-        80.. => 4,
-        42.. => 2,
-        _ => 1,
+#[derive(Clone, Copy)]
+struct ExtraRow {
+    name: &'static str,
+    unit: &'static str,
+    live: Option<f64>,
+    enabled: bool,
+    prefix: &'static str,
+    note: &'static str,
+}
+
+impl ExtraRow {
+    fn metric(self, app: &App) -> RowMetric {
+        RowMetric {
+            name: self.name,
+            unit: self.unit,
+            live: self.live,
+            avg: app.history.overview(self.name).and_then(RingBuffer::mean),
+            base: None,
+            color: Theme::CYAN,
+            higher_is_better: false,
+            note: Some(self.note),
+            prefix: self.prefix,
+            average_label: "Window avg",
+        }
     }
 }
 
-fn pipeline_summary_height(area: Rect, rows: &[PipelineRow]) -> u16 {
-    let count = rows.iter().filter(|row| row.enabled).count();
-    if count == 0 {
-        return 0;
-    }
-    1 + count.div_ceil(pipeline_items_per_line(area.width)) as u16
+fn overview_extra_rows(app: &App) -> [ExtraRow; 11] {
+    let snap = &app.snapshot;
+    let c = &snap.core_counters;
+    let m = &snap.core_metrics;
+    let pmu = !app.no_pmu && snap.pmu_unavailable_reason.is_none();
+    let row = |name, unit, value, enabled, prefix, note| ExtraRow {
+        name,
+        unit,
+        live: if enabled && pmu {
+            observed(value)
+        } else {
+            None
+        },
+        enabled,
+        prefix,
+        note,
+    };
+    let count =
+        |id, value| (c.has_counter(id) && checked_raw_count(value).is_ok()).then_some(value);
+    let demand = count(CounterId::DcDemDram, c.dc_dem_dram);
+    let hwpf = count(CounterId::DcHwpfDram, c.dc_hwpf_dram);
+    let l2_hwpf = count(CounterId::L2PfDram, c.l2_pf_dram);
+    let demand_pct = demand
+        .zip(hwpf)
+        .zip(l2_hwpf)
+        .and_then(|((d, h), l2)| checked_ratio(d * 100.0, d + h + l2));
+    let pf_enabled = app.has_pack(MetricPack::DcDemand)
+        && app.has_pack(MetricPack::DcHwpf)
+        && app.has_pack(MetricPack::L2Hwpf);
+    [
+        row(
+            "Actual CPI",
+            "cycles/inst",
+            m.cpi_stack
+                .actual_cpi_valid
+                .then_some(m.cpi_stack.actual_cpi),
+            !app.no_pmu,
+            "",
+            "Measured cycles per retired instruction.",
+        ),
+        row(
+            "IPC",
+            "inst/cycle",
+            m.throughput.ipc_valid.then_some(m.throughput.ipc),
+            !app.no_pmu,
+            "",
+            "Measured retired instructions per active cycle.",
+        ),
+        row(
+            "Retiring",
+            "%",
+            m.retiring.valid.then_some(m.retiring.pct),
+            !app.no_pmu,
+            if m.retiring.exact { "" } else { "~" },
+            "Macro-op retirement rate; estimated when the exact event is unavailable.",
+        ),
+        row(
+            "Effective frequency",
+            "GHz",
+            snap.eff_ghz,
+            !app.no_pmu,
+            "",
+            "Observed effective frequency.",
+        ),
+        row(
+            "Sampled active",
+            "%",
+            snap.avg_c0_pct,
+            !app.no_pmu,
+            "",
+            "Sampled-scope active percentage; not a physical core count.",
+        ),
+        row(
+            "L2i Hit",
+            "%",
+            cache_hit_pct(
+                c,
+                CounterId::L1IcMiss,
+                c.l1_ic_miss,
+                CounterId::L2IcMiss,
+                c.l2_ic_miss,
+            ),
+            app.has_pack(MetricPack::L1L2Ic),
+            "",
+            "Instruction fills served by L2 relative to L1i misses.",
+        ),
+        row(
+            "L3 Hit",
+            "%",
+            snap.l3_hit_pct,
+            !app.no_pmu,
+            "",
+            "Observed shared L3 hit rate.",
+        ),
+        row(
+            "L2d Hit",
+            "%",
+            cache_hit_pct(
+                c,
+                CounterId::L1DcMiss,
+                c.l1_dc_miss,
+                CounterId::L2DcMiss,
+                c.l2_dc_miss,
+            ),
+            app.has_pack(MetricPack::L1L2Dc),
+            "",
+            "Data fills served by L2 relative to L1d misses.",
+        ),
+        row(
+            "L1d Hit",
+            "%",
+            cache_hit_pct(
+                c,
+                CounterId::L1DcAccess,
+                c.l1_dc_access,
+                CounterId::L1DcMiss,
+                c.l1_dc_miss,
+            ),
+            app.has_pack(MetricPack::L1L2Dc),
+            "",
+            "Observed L1 data cache hit rate.",
+        ),
+        row(
+            "DRAM Demand share",
+            "%",
+            demand_pct,
+            pf_enabled,
+            "",
+            "Demand share of counted DRAM demand, L1 HWPF and L2 HWPF fill events; not stall cycles or bandwidth.",
+        ),
+        row(
+            "DRAM HWPF share",
+            "%",
+            demand_pct.map(|v| 100.0 - v),
+            pf_enabled,
+            "",
+            "L1 and L2 hardware-prefetch share of counted DRAM fill events; not prefetch accuracy.",
+        ),
+    ]
 }
 
-fn render_pipeline_summary(frame: &mut Frame, mut area: Rect, app: &App, rows: &[PipelineRow]) {
-    if area.height == 0 || area.width == 0 {
+pub(super) fn render_pipeline_detail(frame: &mut Frame, area: Rect, app: &App, name: &str) -> bool {
+    if let Some(row) = pipeline_rows(app)
+        .into_iter()
+        .find(|row| row.enabled && row.name == name)
+    {
+        render_detail(frame, area, app, row.metric(app));
+        true
+    } else {
+        false
+    }
+}
+
+fn selected_style(selected: bool, color: Color) -> Style {
+    let style = Style::default().fg(color);
+    if selected {
+        style.bg(Theme::BG_ROW_HI).add_modifier(Modifier::BOLD)
+    } else {
+        style
+    }
+}
+
+fn render_kpis(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    extra: &[ExtraRow],
+    pipeline: &[PipelineRow],
+) {
+    text_arena::with_text_arena(|arena| {
+        let fmt = |row: ExtraRow, precision: usize| {
+            row.live
+                .map_or("N/A", |v| text!(arena, "{}{v:.precision$}", row.prefix))
+        };
+        let fe = pipeline[0];
+        let be = pipeline[1];
+        let spec = pipeline[3];
+        let mut spans = vec![
+            Span::styled(" CPI ", Theme::dim()),
+            Span::styled(
+                fmt(extra[0], 2),
+                selected_style(app.overview_selected == Some(extra[0].name), Theme::CYAN),
+            ),
+            Span::styled("  IPC ", Theme::dim()),
+            Span::styled(
+                fmt(extra[1], 2),
+                selected_style(app.overview_selected == Some(extra[1].name), Theme::FG),
+            ),
+            Span::styled("  Ret ", Theme::dim()),
+            Span::styled(
+                text!(
+                    arena,
+                    "{}{}",
+                    fmt(extra[2], 1),
+                    if extra[2].live.is_some() { "%" } else { "" }
+                ),
+                selected_style(app.overview_selected == Some(extra[2].name), Theme::GREEN),
+            ),
+            Span::styled(
+                text!(arena, "  {} GHz", fmt(extra[3], 2)),
+                Theme::fg_style(),
+            ),
+            Span::styled(
+                text!(
+                    arena,
+                    "  Active {}{}",
+                    fmt(extra[4], 0),
+                    if extra[4].live.is_some() { "%" } else { "" }
+                ),
+                Theme::dim(),
+            ),
+        ];
+        if area.width >= 85 {
+            spans.extend([
+                Span::styled(
+                    text!(arena, "   FE {}", pipeline_value(arena, fe)),
+                    Theme::yellow(),
+                ),
+                Span::styled(
+                    text!(arena, "  BE partial {}", pipeline_value(arena, be)),
+                    Style::default().fg(Theme::RED),
+                ),
+                Span::styled(
+                    text!(arena, "  SPEC ops {}", pipeline_value(arena, spec)),
+                    Style::default().fg(Theme::MAGENTA),
+                ),
+            ]);
+        }
+        text_line(frame, area, Line::from(spans));
+    });
+}
+
+/// Paint an independent percentage track. The backend can carry both a solid
+/// lower bound and a hatched additional range up to the observed union upper bound.
+fn rate_track(
+    frame: &mut Frame,
+    area: Rect,
+    lower: Option<f64>,
+    upper: Option<f64>,
+    color: Color,
+    reverse: bool,
+) {
+    if area.is_empty() {
         return;
     }
-    let enabled = rows.iter().filter(|row| row.enabled);
-    let count = enabled.clone().count();
-    if count == 0 {
-        return;
+    let count = usize::from(area.width);
+    let filled = |value: f64| (value.clamp(0.0, 100.0) * count as f64 / 100.0).round() as usize;
+    let lo = lower.map(filled).unwrap_or(0);
+    let hi = upper.map(filled).unwrap_or(lo).max(lo);
+    let buf = frame.buffer_mut();
+    for x in 0..count {
+        let from_edge = if reverse { count - x - 1 } else { x };
+        let cell = &mut buf[(area.x + x as u16, area.y)];
+        if from_edge < lo {
+            cell.set_char(' ')
+                .set_style(Style::default().fg(Theme::BG).bg(color));
+        } else if from_edge < hi {
+            cell.set_char('▒')
+                .set_style(Style::default().fg(color).bg(STALL_TRACK_BG));
+        } else {
+            cell.set_char(if lower.is_none() && upper.is_none() {
+                ' '
+            } else {
+                '·'
+            })
+            .set_style(Style::default().fg(Theme::FG_DIM).bg(STALL_TRACK_BG));
+        }
     }
-    if area.height > 1 {
+}
+
+fn render_measured(frame: &mut Frame, mut area: Rect, app: &App, p: &[PipelineRow]) {
+    text_arena::with_text_arena(|arena| {
+        let title = if area.width >= 95 {
+            " MEASURED STALLS │ overlapping cycles; BE partial observed AE/AF union │ 0..100%"
+        } else {
+            " MEASURED STALLS │ BE partial; independent cycles"
+        };
         text_line(
             frame,
             take(&mut area, 1),
+            Line::styled(title, Theme::bright()),
+        );
+        let mut labels = vec![
+            Span::styled(
+                text!(arena, " FE empty {}", pipeline_value(arena, p[0])),
+                selected_style(app.overview_selected == Some(p[0].name), Theme::YELLOW),
+            ),
+            Span::styled("   │   ", Theme::dim()),
+            Span::styled(
+                text!(arena, "BE lo {} ", pipeline_value(arena, p[1])),
+                selected_style(app.overview_selected == Some(p[1].name), Theme::RED),
+            ),
+            Span::styled(
+                text!(arena, "BE hi {}", pipeline_value(arena, p[2])),
+                selected_style(app.overview_selected == Some(p[2].name), Theme::RED),
+            ),
+        ];
+        if !p[0].enabled && area.width >= 75 {
+            labels.push(Span::styled("   m: enable PipelineStalls", Theme::dim()));
+        }
+        text_line(frame, take(&mut area, 1), Line::from(labels));
+        let bar = take(&mut area, 1);
+        let half = bar.width.saturating_sub(1) / 2;
+        rate_track(
+            frame,
+            Rect::new(bar.x, bar.y, half, bar.height),
+            p[0].live,
+            None,
+            Theme::YELLOW,
+            false,
+        );
+        rate_track(
+            frame,
+            Rect::new(
+                bar.x + half + 1,
+                bar.y,
+                bar.width.saturating_sub(half + 1),
+                bar.height,
+            ),
+            p[1].live,
+            p[2].live,
+            Theme::RED,
+            true,
+        );
+        let spec = take(&mut area, 1);
+        let label_width = spec.width.min(20);
+        text_line(
+            frame,
+            Rect::new(spec.x, spec.y, label_width, spec.height),
             Line::styled(
-                " PIPELINE EVIDENCE │ FE/BE overlapping cycles, SPEC ops │ v uPipe",
-                Theme::dim(),
+                text!(arena, " SPEC ops {}", pipeline_value(arena, p[3])),
+                selected_style(app.overview_selected == Some(p[3].name), Theme::MAGENTA),
             ),
         );
-    }
-    let per_line = pipeline_items_per_line(area.width);
-    let capacity = per_line * usize::from(area.height);
-    let selected = enabled
-        .clone()
-        .position(|row| Some(row.name) == app.overview_selected);
-    let offset = selected.map_or(0, |index| {
-        if index < capacity {
-            0
-        } else {
-            (index / per_line) * per_line
-        }
-    });
-    let mut enabled = enabled.skip(offset).peekable();
-    text_arena::with_text_arena(|arena| {
-        while area.height > 0 && enabled.peek().is_some() {
-            let mut spans = Vec::with_capacity(per_line * 3);
-            for row in enabled.by_ref().take(per_line) {
-                let selected = app.overview_selected == Some(row.name);
-                let style = if selected {
-                    Theme::bright().bg(Theme::BG_ROW_HI)
-                } else {
-                    Theme::fg_style()
-                };
-                let prefix = if selected { "›" } else { " " };
-                spans.push(Span::styled(prefix, style));
-                spans.push(Span::styled(
-                    text!(arena, "{} {}", row.short, pipeline_value(arena, *row)),
-                    style,
-                ));
-                spans.push(Span::styled("  ", Theme::dim()));
-            }
-            text_line(frame, take(&mut area, 1), Line::from(spans));
-        }
+        rate_track(
+            frame,
+            Rect::new(
+                spec.x + label_width,
+                spec.y,
+                spec.width - label_width,
+                spec.height,
+            ),
+            p[3].live,
+            None,
+            Theme::MAGENTA,
+            true,
+        );
     });
 }
 
-fn render_pipeline_row(
+/// Label and colored halves use the same observed ratio; unavailable ratios
+/// retain a blank track and explicit N/A instead of looking like zero.
+fn render_ratio(
     frame: &mut Frame,
-    area: Rect,
-    row: PipelineRow,
-    selected: bool,
-    arena: &bumpalo::Bump,
+    mut area: Rect,
+    labels: (&str, &str),
+    value: Option<f64>,
+    colors: (Color, Color),
+    mpki: Option<(Option<f64>, Option<f64>)>,
 ) {
-    let width = usize::from(area.width);
-    let (label, label_width) = if width >= 60 {
-        (row.name, 32)
-    } else {
-        (row.short, 12)
-    };
-    let style = if selected {
-        Theme::bright().bg(Theme::BG_ROW_HI)
-    } else {
-        Theme::fg_style()
-    };
-    let prefix = if selected { "› " } else { "  " };
-    let value = pipeline_value(arena, row);
-    let mut spans = vec![
-        Span::styled(prefix, style),
-        Span::styled(text!(arena, "{label:label_width$}"), style),
-        Span::styled(text!(arena, "{value:>8}"), style),
-    ];
-    let bar_width = width.saturating_sub(label_width + 13).min(34);
-    // Missing rates have no bar. A measured zero still has an empty track.
-    if let Some(value) = row.live.filter(|v| *v <= 100.0) {
-        if bar_width > 0 {
-            let filled = (value / 100.0 * bar_width as f64).round() as usize;
-            spans.push(Span::raw("   "));
-            spans.push(Span::styled(bar_text("█", filled), Theme::fg_style()));
-            spans.push(Span::styled(
-                bar_text("·", bar_width - filled),
-                Theme::dim(),
-            ));
+    text_arena::with_text_arena(|arena| {
+        let left = value.map_or("N/A", |v| text!(arena, "{v:.0}%"));
+        let right = value.map_or("N/A", |v| text!(arena, "{:.0}%", 100.0 - v));
+        let mpki = mpki.filter(|_| area.width >= 48);
+        let left = mpki
+            .and_then(|m| m.0)
+            .map_or(left, |m| text!(arena, "{left} ({m:.1}/k)"));
+        let right = mpki
+            .and_then(|m| m.1)
+            .map_or(right, |m| text!(arena, "{right} ({m:.1}/k)"));
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::from(vec![
+                Span::styled(
+                    text!(arena, " {} {left}", labels.0),
+                    Style::default().fg(colors.0),
+                ),
+                Span::styled("  /  ", Theme::dim()),
+                Span::styled(
+                    text!(arena, "{} {right}", labels.1),
+                    Style::default().fg(if colors.1 == Theme::BG_ROW_HI {
+                        Theme::FG
+                    } else {
+                        colors.1
+                    }),
+                ),
+            ]),
+        );
+        let bar = take(&mut area, 1);
+        if bar.is_empty() {
+            return;
         }
-    }
-    text_line(frame, area, Line::from(spans));
+        let split = value.map(|v| (v / 100.0 * f64::from(bar.width)).round() as u16);
+        let buf = frame.buffer_mut();
+        for x in 0..bar.width {
+            let style = split.map_or(Style::default().fg(Theme::FG_DIM).bg(STALL_TRACK_BG), |n| {
+                Style::default().bg(if x < n { colors.0 } else { colors.1 })
+            });
+            buf[(bar.x + x, bar.y)]
+                .set_char(if split.is_some() { ' ' } else { '·' })
+                .set_style(style);
+        }
+    });
 }
 
-fn render_pipeline(frame: &mut Frame, mut area: Rect, app: &App, rows: &[PipelineRow]) {
-    if area.height == 0 || area.width == 0 {
+fn render_resources(frame: &mut Frame, mut area: Rect, app: &App, p: &[PipelineRow]) {
+    if area.is_empty() {
         return;
     }
     text_line(
         frame,
         take(&mut area, 1),
         Line::styled(
-            " uPipe │ Zen 2 event proxies │ Esc Overview",
+            if area.width >= 80 {
+                " BACKEND RESOURCE PRESSURE │ % dispatch-stall cycles, independent/overlap; ROB N/A"
+            } else {
+                " BACKEND RESOURCE PRESSURE │ ROB N/A"
+            },
             Theme::bright(),
         ),
     );
-    let enabled = rows.iter().filter(|row| row.enabled);
-    let count = enabled.clone().count();
-    if count == 0 {
+    if !p.iter().any(|r| r.enabled) {
         text_line(
             frame,
             take(&mut area, 1),
             Line::styled(
-                if app.no_pmu {
-                    " Hardware PMCs disabled."
-                } else {
-                    " Press m to enable Pipeline or Backend 6Q packs."
-                },
+                " m: enable Backend 6Q for per-resource stall histories",
                 Theme::dim(),
             ),
         );
         return;
     }
-    if area.height > 2 {
-        text_line(
-            frame,
-            take(&mut area, 1),
-            Line::styled(
-                " Fetch → Decode / OpCache → Dispatch → Execute → Retire",
-                Theme::dim(),
-            ),
-        );
-    }
-    if area.height > 2 {
-        text_line(
-            frame,
-            take(&mut area, 1),
-            Line::styled(
-                " Independent rates; queue bars show stall cycles, never queue occupancy.",
-                Theme::dim(),
-            ),
-        );
-    }
-    if area.height > count as u16 + 1 {
-        render_h_rule(frame, take(&mut area, 1));
-    }
-    let selected = app.pipeline_selected.min(count - 1);
-    let visible = usize::from(area.height).min(count);
-    let offset = (selected + 1).saturating_sub(visible);
+    let columns = if area.width >= 62 { 2 } else { 1 };
+    let visible = usize::from(area.height) * columns;
+    // Mirror load/store queues against ALU/FP resources; INT misc replaces
+    // the prototype's unsupported ROB occupancy.
+    let ordered = [3, 1, 4, 2, 0, 5];
+    let selected = ordered
+        .iter()
+        .position(|&i| app.overview_selected == Some(p[i].name));
+    let start = selected.map_or(0, |i| {
+        (i + 1).saturating_sub(visible).div_ceil(columns) * columns
+    });
     text_arena::with_text_arena(|arena| {
-        for (index, row) in enabled.enumerate().skip(offset).take(visible) {
-            render_pipeline_row(frame, take(&mut area, 1), *row, index == selected, arena);
+        for (i, &source) in ordered.iter().skip(start).take(visible).enumerate() {
+            let row = &p[source];
+            let w = area.width / columns as u16;
+            let x = area.x + (i % columns) as u16 * w;
+            let y = area.y + (i / columns) as u16;
+            let color = match row.live {
+                Some(v) if v >= 40.0 => Theme::RED,
+                Some(v) if v >= 20.0 => Theme::YELLOW,
+                _ => Theme::CYAN,
+            };
+            let value = pipeline_value(arena, *row);
+            let track = Rect::new(x, y, w.saturating_sub(1), 1);
+            if track.is_empty() {
+                continue;
+            }
+            rate_track(frame, track, row.live, None, color, false);
+            let selected = app.overview_selected == Some(row.name);
+            let buf = frame.buffer_mut();
+            // The gauge fill runs underneath both labels, with contrast based
+            // on each cell's background. Keep the two labels from colliding.
+            let value_width = value.chars().count().min(usize::from(track.width));
+            let value_start = usize::from(track.width).saturating_sub(value_width + 1);
+            let label = text!(arena, "{}{}", if selected { "› " } else { "  " }, row.short);
+            for (offset, ch) in label
+                .chars()
+                .take(value_start.saturating_sub(1))
+                .enumerate()
+                .chain(
+                    value
+                        .chars()
+                        .take(value_width)
+                        .enumerate()
+                        .map(|(i, ch)| (value_start + i, ch)),
+                )
+            {
+                let cell = &mut buf[(x + offset as u16, y)];
+                let fg = if cell.bg == color {
+                    Theme::BG
+                } else {
+                    Theme::FG_BRIGHT
+                };
+                cell.set_char(ch)
+                    .set_style(Style::default().fg(fg).add_modifier(Modifier::BOLD));
+            }
         }
     });
-    if area.height > 0 && !rows[PIPELINE_SUMMARY_LEN..].iter().any(|row| row.enabled) {
-        text_line(
-            frame,
-            take(&mut area, 1),
-            Line::styled(
-                " Enable Backend 6Q in m for the six resource stall histories.",
-                Theme::dim(),
-            ),
-        );
-    } else if area.height > 0 {
-        text_line(
-            frame,
-            take(&mut area, 1),
-            Line::styled(
-                " ROB occupancy unavailable; no validated retire-token event.",
-                Theme::dim(),
-            ),
-        );
-    }
 }
 
 pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
-    if area.height == 0 || area.width == 0 {
+    if area.is_empty() {
         return;
     }
 
     let pipeline = pipeline_rows(app);
-    let summary = &pipeline[..PIPELINE_SUMMARY_LEN];
-    if let Some(row) = pipeline
-        .iter()
-        .find(|row| row.enabled && Some(row.name) == app.overview_detail)
-    {
-        render_detail(frame, area, app, row.metric(app));
-        return;
-    }
-    if app.overview_pipeline {
-        render_pipeline(frame, area, app, &pipeline);
-        return;
-    }
-
+    let extra = overview_extra_rows(app);
     let base_rates = active_baseline_rates(app);
     let stall_rows = build_stall_rows(app, base_rates.as_ref());
     let uarch_rows = build_uarch_rows(app, base_rates.as_ref());
 
     if let Some(name) = app.overview_detail {
+        if render_pipeline_detail(frame, area, app, name) {
+            return;
+        }
         let metric = stall_rows
             .iter()
             .find(|r| r.name == name)
@@ -1026,108 +1336,182 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
                     .iter()
                     .find(|r| r.name == name)
                     .map(RowMetric::from)
+            })
+            .or_else(|| {
+                extra
+                    .iter()
+                    .find(|r| r.enabled && r.name == name)
+                    .map(|r| r.metric(app))
             });
         if let Some(metric) = metric {
             render_detail(frame, area, app, metric);
             return;
         }
     }
-    // At very small heights, make the explicitly selected list row reachable.
-    if app.overview_selected.is_some() && area.height < 16 {
-        if summary
+    // A selected metric remains reachable even when its visual panel is cropped.
+    let selected = app.overview_selected.and_then(|name| {
+        stall_rows
             .iter()
-            .any(|row| row.enabled && Some(row.name) == app.overview_selected)
-        {
-            render_pipeline_summary(frame, area, app, summary);
+            .find(|r| r.name == name)
+            .map(RowMetric::from)
+            .or_else(|| {
+                pipeline
+                    .iter()
+                    .find(|r| r.enabled && r.name == name)
+                    .map(|r| r.metric(app))
+            })
+            .or_else(|| {
+                uarch_rows
+                    .iter()
+                    .find(|r| r.name == name)
+                    .map(RowMetric::from)
+            })
+            .or_else(|| {
+                extra
+                    .iter()
+                    .find(|r| r.enabled && r.name == name)
+                    .map(|r| r.metric(app))
+            })
+    });
+    let selected_height = u16::from(selected.is_some());
+    let total_height = area.height;
+    let has_tiers = stall_rows
+        .iter()
+        .any(|r| stack_order(r).is_some() && r.cpi.is_some());
+    let two_row_bar = has_tiers && area.height >= 23;
+    let pressure_height = if app.no_pmu {
+        3
+    } else if has_tiers {
+        4 + u16::from(two_row_bar)
+    } else {
+        2
+    };
+    let resource_height = if pipeline[PIPELINE_SUMMARY_LEN..].iter().any(|r| r.enabled) {
+        if area.width >= 62 {
+            4
         } else {
-            render_tables(frame, area, app, &stall_rows, &uarch_rows);
+            7
         }
-        return;
-    }
-
-    let pmu = !app.no_pmu;
-    let has_decode = pmu
-        && app.has_pack(MetricPack::OpCacheDecode)
-        && uarch_rows
-            .iter()
-            .any(|r| r.name == "Op-Cache Hit %" && r.live.is_some());
-    let has_uarch_bar = pmu
-        && uarch_rows
-            .iter()
-            .any(|r| r.bound_cpi.is_some_and(|v| v > 0.0005));
-
-    let has_stall_tiers = pmu
-        && stall_rows
-            .iter()
-            .any(|r| stack_order(r).is_some() && r.cpi.is_some());
-    let two_row_bar = has_stall_tiers && area.height >= 28;
-    let has_summary_strip = has_stall_tiers && area.height >= 20;
-    // Header + Main bar (1 or 2 rows) + Fused TLB/BR rail (when stall tiers active) + summary strip.
-    let base_stack_h = if !pmu {
-        3u16
-    } else if has_stall_tiers {
-        1u16 + if two_row_bar { 2 } else { 1 } + 1 + u16::from(has_summary_strip)
     } else {
-        2u16 // Header + Free-Base L3 Hit fallback bar
+        2
     };
-    let has_lower_divider = pmu && (has_uarch_bar || has_decode) && area.height >= 20;
-    let stack_height = base_stack_h
-        + u16::from(has_lower_divider)
-        + u16::from(has_uarch_bar)
-        + u16::from(has_decode);
-    let footer_height = u16::from(area.height >= 8) * 2;
-    let table_min = if area.height >= 16 { 5u16 } else { 0u16 };
-    let summary_height = pipeline_summary_height(area, summary).min(
-        area.height
-            .saturating_sub(stack_height + table_min + footer_height),
+    let pair_height = if area.width >= 62 { 2 } else { 4 };
+    let verdict_height = if app.snapshot.advisor.evidence_gate_passed {
+        2
+    } else {
+        1
+    };
+    let footer_height = u16::from(total_height >= 24);
+    let divider_height = u16::from(total_height >= 23);
+    let table_reserve = if total_height >= 24 { 4 } else { 0 };
+    let available_graph = total_height.saturating_sub(
+        1 + 4
+            + pressure_height
+            + pair_height
+            + resource_height
+            + verdict_height
+            + selected_height
+            + footer_height
+            + divider_height,
     );
-    let desired_graph_h = ((usize::from(area.height) * 30) / 100).clamp(5, 10) as u16;
-    let avail_for_graphs = area
-        .height
-        .saturating_sub(stack_height + footer_height + table_min + summary_height + 2);
-    let graph_height = if avail_for_graphs >= 3 {
-        desired_graph_h.min(avail_for_graphs)
-    } else {
-        0
-    };
-
-    if graph_height > 0 {
+    let graph_height = available_graph
+        .saturating_sub(table_reserve)
+        .clamp(3, 7)
+        .min(available_graph);
+    render_kpis(frame, take(&mut area, 1), app, &extra, &pipeline);
+    if graph_height >= 2 {
         render_graphs(
             frame,
             take(&mut area, graph_height),
             app,
-            &stall_rows,
-            &uarch_rows,
+            &pipeline,
             base_rates.as_ref(),
         );
+    }
+    if total_height >= 23 {
         render_h_rule(frame, take(&mut area, 1));
     }
+    let keep = selected_height + verdict_height + footer_height;
+    let measured_h = area.height.saturating_sub(keep).min(4);
+    render_measured(frame, take(&mut area, measured_h), app, &pipeline);
 
-    if summary_height > 0 {
-        render_pipeline_summary(frame, take(&mut area, summary_height), app, summary);
-    }
-
-    let cpi_h = stack_height.min(area.height);
-    let cpi_area = take(&mut area, cpi_h);
+    let pheight = area.height.saturating_sub(keep).min(pressure_height);
     render_cpi_stack(
         frame,
-        cpi_area,
+        take(&mut area, pheight),
         app,
         &stall_rows,
         &uarch_rows,
         StackTracks {
-            decode: has_decode,
+            decode: false,
             two_row_bar,
-            summary_strip: has_summary_strip,
-            lower_divider: has_lower_divider,
+            summary_strip: has_tiers,
+            lower_divider: false,
         },
     );
-
-    if area.height >= 2 {
-        render_h_rule(frame, take(&mut area, 1));
+    let pairs = area.height.saturating_sub(keep).min(pair_height);
+    let mut pair_area = take(&mut area, pairs);
+    let op = uarch_rows
+        .iter()
+        .find(|r| r.name == "Op-Cache Hit %")
+        .and_then(|r| r.live);
+    let counters = &app.snapshot.core_counters;
+    let dram_mpki = extra[9].live.map(|_| {
+        (
+            mpki_of(counters, CounterId::DcDemDram, counters.dc_dem_dram),
+            mpki_of(counters, CounterId::DcHwpfDram, counters.dc_hwpf_dram)
+                .zip(mpki_of(counters, CounterId::L2PfDram, counters.l2_pf_dram))
+                .map(|(a, b)| a + b),
+        )
+    });
+    if pair_area.width >= 62 {
+        let (left, right) = split_two_graphs(frame, pair_area);
+        render_ratio(
+            frame,
+            left,
+            ("OpCache", "Legacy"),
+            op,
+            (Theme::CYAN, Theme::BG_ROW_HI),
+            None,
+        );
+        render_ratio(
+            frame,
+            right,
+            ("DRAM Demand", "HWPF"),
+            extra[9].live,
+            (Theme::RED, Theme::BLUE),
+            dram_mpki,
+        );
+    } else {
+        render_ratio(
+            frame,
+            take(&mut pair_area, 2),
+            ("OpCache", "Legacy"),
+            op,
+            (Theme::CYAN, Theme::BG_ROW_HI),
+            None,
+        );
+        render_ratio(
+            frame,
+            take(&mut pair_area, 2),
+            ("DRAM Demand", "HWPF"),
+            extra[9].live,
+            (Theme::RED, Theme::BLUE),
+            dram_mpki,
+        );
     }
 
-    let table_height = area.height.saturating_sub(footer_height);
+    let rh = area.height.saturating_sub(keep).min(resource_height);
+    render_resources(
+        frame,
+        take(&mut area, rh),
+        app,
+        &pipeline[PIPELINE_SUMMARY_LEN..],
+    );
+
+    // The full legacy MPKI/latency/average/baseline table remains available in
+    // the space after the prototype panels, and each metric is selectable.
+    let table_height = area.height.saturating_sub(keep);
     if table_height > 0 {
         render_tables(
             frame,
@@ -1137,10 +1521,55 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             &uarch_rows,
         );
     }
-
-    if area.height >= 2 {
-        render_h_rule(frame, take(&mut area, 1));
+    if let Some(metric) = selected {
+        text_arena::with_text_arena(|arena| {
+            let value = metric.live.map_or("N/A", |v| {
+                text!(arena, "{}{v:.2} {}", metric.prefix, metric.unit)
+            });
+            text_line(
+                frame,
+                take(&mut area, 1),
+                Line::styled(
+                    text!(
+                        arena,
+                        " › {}  {}  │ ↑↓ select · Enter history",
+                        metric.name,
+                        value
+                    ),
+                    Theme::bright().bg(Theme::BG_ROW_HI),
+                ),
+            );
+        });
     }
+    let advisor = &app.snapshot.advisor;
+    text_arena::with_text_arena(|arena| {
+        if advisor.evidence_gate_passed && area.height >= 2 {
+            text_line(
+                frame,
+                take(&mut area, 1),
+                Line::styled(
+                    text!(arena, " Verdict: {}", advisor.verdict_label),
+                    Theme::bright(),
+                ),
+            );
+            if area.height > 0 {
+                text_line(
+                    frame,
+                    take(&mut area, 1),
+                    Line::styled(text!(arena, " Proof: {}", advisor.proof), Theme::dim()),
+                );
+            }
+        } else {
+            text_line(
+                frame,
+                take(&mut area, 1),
+                Line::styled(
+                    " Verdict: awaiting sufficient measured evidence",
+                    Theme::dim(),
+                ),
+            );
+        }
+    });
     if area.height > 0 {
         render_footer(frame, take(&mut area, 1), app);
     }
@@ -1150,24 +1579,21 @@ fn render_graphs(
     frame: &mut Frame,
     area: Rect,
     app: &App,
-    stall_rows: &[StallRow],
-    uarch_rows: &[UarchRow],
+    pipeline: &[PipelineRow],
     base: Option<&DerivedBaselineRates>,
 ) {
     let (left, right) = split_two_graphs(frame, area);
-    let pmu = !app.no_pmu;
+    let pmu = !app.no_pmu && app.snapshot.pmu_unavailable_reason.is_none();
     let snap = &app.snapshot;
     let tp = &snap.core_metrics.throughput;
-    let ret = &snap.core_metrics.retiring;
     let cum = snap.cumulative_rates.as_ref();
 
     // Left Graph: IPC + Retiring % + avg + Inst/s + Cyc/s
     let ipc_val = observed((pmu && tp.ipc_valid).then_some(tp.ipc));
-    let ipc_color = match ipc_val {
-        Some(v) if v >= 1.20 => Theme::GREEN,
-        Some(v) if v >= 0.85 => Theme::CYAN,
-        Some(_) => Theme::YELLOW,
-        None => Theme::FG_DIM,
+    let ipc_color = if ipc_val.is_some() {
+        Theme::GREEN
+    } else {
+        Theme::FG_DIM
     };
     let mut ipc_stats = Vec::new();
     if pmu {
@@ -1181,13 +1607,6 @@ fn render_graphs(
             ipc_stats.push(Span::raw(" "));
             ipc_stats.push(format_delta_span(ipc_val, Some(base_ipc), true));
         }
-        let ret_str = observed(ret.valid.then_some(ret.pct)).map_or_else(
-            || "N/A".to_string(),
-            |v| format!("{}{v:.1}%", if ret.exact { "" } else { "~" }),
-        );
-        ipc_stats.push(Span::styled(" │ ", Theme::muted()));
-        ipc_stats.push(Span::styled("Ret ", Theme::dim()));
-        ipc_stats.push(Span::styled(ret_str, Theme::bright()));
         if let Some(avg) = cum
             .and_then(|r| r.available.contains("ipc").then_some(r.ipc))
             .or(ipc_val)
@@ -1231,76 +1650,34 @@ fn render_graphs(
         },
     );
 
-    // Right graph follows the marked stall; fall back to a measured micro-arch row
-    // or L3 miss latency when no positive stall estimate exists.
-    let top_row = top_stall_row(stall_rows);
-    if pmu {
-        if let Some(top) = top_row {
-            let title = format!("Top Stall: {} MPKI", top.name);
-            render_metric_plot(frame, right, app, &RowMetric::from(top), &title);
-        } else if let Some(row) = uarch_rows
-            .iter()
-            .filter(|r| observed(r.live).is_some())
-            .max_by(|a, b| {
-                a.bound_cpi
-                    .unwrap_or(-1.0)
-                    .total_cmp(&b.bound_cpi.unwrap_or(-1.0))
-            })
-        {
-            let title = format!("Micro-Arch: {} ({})", row.name, row.unit);
-            render_metric_plot(frame, right, app, &RowMetric::from(row), &title);
-        } else {
-            let lat = observed(snap.l3_lat_ns);
-            let avg = cum
-                .and_then(|r| r.available.contains("l3_lat_ns").then_some(r.l3_lat_ns))
-                .or(lat);
-            let base_lat =
-                base.and_then(|r| r.available.contains("l3_lat_ns").then_some(r.l3_lat_ns));
-            let mut stats = Vec::new();
-            let lat_s = lat.map_or_else(|| "N/A".to_string(), |v| format!("{v:.1} ns"));
-            let lat_style = lat.map_or_else(Theme::dim, |v| severity_style(v, 55.0, 70.0, false));
-            stats.push(Span::styled(lat_s, lat_style.add_modifier(Modifier::BOLD)));
-            if base_lat.is_some() {
-                stats.push(Span::raw(" "));
-                stats.push(format_delta_span(lat, base_lat, false));
+    text_arena::with_text_arena(|arena| {
+        let history = |row: PipelineRow| {
+            if row.enabled {
+                app.history.overview(row.name)
+            } else {
+                None
             }
-            if let Some(a) = avg {
-                stats.push(Span::styled(" │ ", Theme::muted()));
-                stats.push(Span::styled(format!("avg {a:.1} ns"), Theme::dim()));
-            }
-            render_braille_plot(
-                frame,
-                right,
-                BraillePlot {
-                    title: "L3 Miss Latency (ns)",
-                    stats,
-                    history: &app.history.l3_lat_ns,
-                    enabled: true,
-                    color: Theme::YELLOW,
-                    min_val: Some(25.0),
-                    min_span: 5.0,
-                    baseline: base_lat,
-                    axis_decimals: Some(0),
-                },
-            );
-        }
-    } else {
-        render_braille_plot(
+        };
+        let fe = pipeline[0];
+        let be = pipeline[1];
+        render_cycle_pair(
             frame,
             right,
-            BraillePlot {
-                title: "Top Stall MPKI",
-                stats: vec![Span::styled("N/A (No-PMU)", Theme::dim())],
-                history: &RingBuffer::new(1),
-                enabled: false,
-                color: Theme::FG_MUTED,
-                min_val: Some(0.0),
-                min_span: 0.15,
-                baseline: None,
-                axis_decimals: None,
-            },
+            history(fe),
+            history(be),
+            vec![
+                Span::styled(
+                    text!(arena, "FE {}", pipeline_value(arena, fe)),
+                    Theme::yellow(),
+                ),
+                Span::styled("  ", Theme::dim()),
+                Span::styled(
+                    text!(arena, "BE lo {}", pipeline_value(arena, be)),
+                    Style::default().fg(Theme::RED),
+                ),
+            ],
         );
-    }
+    });
 }
 
 fn bar_segment(width: usize, label: &str, bg: Color, fg: Color) -> Span<'static> {
@@ -1540,7 +1917,10 @@ fn render_cpi_stack(
     }
     let pmu = !app.no_pmu;
     let stack: &CpiStack = &app.snapshot.core_metrics.cpi_stack;
-    let actual = observed((pmu && stack.actual_cpi_valid).then_some(stack.actual_cpi));
+    let actual = observed(
+        (pmu && app.snapshot.pmu_unavailable_reason.is_none() && stack.actual_cpi_valid)
+            .then_some(stack.actual_cpi),
+    );
 
     if !pmu {
         text_line(
@@ -1627,7 +2007,7 @@ fn render_cpi_stack(
     ];
 
     // Row 1: Header Summary + Gear Badge + Actual/Exc + Bound + Served-By Legend
-    let mut left_hdr = vec![Span::styled(" Stalls ", Theme::bright())];
+    let mut left_hdr = vec![Span::styled(" MISS PRESSURE · Stalls ", Theme::bright())];
     let modeled_str = modeled.map_or_else(|| "N/A".into(), |v| format!("~{v:.2}c"));
     left_hdr.push(Span::styled(modeled_str, Theme::bright()));
     if has_any_tier {
@@ -1780,7 +2160,14 @@ fn render_cpi_stack(
         text_line(
             frame,
             take(&mut area, 1),
-            l3_hit_bar_line(bar_w, observed(app.snapshot.l3_hit_pct)),
+            l3_hit_bar_line(
+                bar_w,
+                observed(
+                    app.snapshot
+                        .l3_hit_pct
+                        .filter(|_| app.snapshot.pmu_unavailable_reason.is_none()),
+                ),
+            ),
         );
     } else {
         // Allocate non-overlapping opposing widths on the shared absolute-CPI span.
@@ -2167,7 +2554,11 @@ fn render_cpi_stack(
                 CounterId::L2IcMiss,
                 c.l2_ic_miss,
             );
-            let l3_hit = observed(app.snapshot.l3_hit_pct);
+            let l3_hit = observed(
+                app.snapshot
+                    .l3_hit_pct
+                    .filter(|_| app.snapshot.pmu_unavailable_reason.is_none()),
+            );
             let l2d_hit = cache_hit_pct(
                 c,
                 CounterId::L1DcMiss,
@@ -3071,7 +3462,7 @@ mod tests {
         record_history(&mut app);
 
         let text = rows(&render_buf(&app, 140, 38)).join("\n");
-        assert!(text.contains("PIPELINE EVIDENCE"), "{text}");
+        assert!(text.contains("MEASURED STALLS"), "{text}");
         assert!(text.contains("FE empty 0.0%"), "{text}");
         assert!(text.contains("BE lo ≥21.0%"), "{text}");
         assert!(text.contains("BE hi ≤35.0%"), "{text}");
@@ -3116,7 +3507,58 @@ mod tests {
     }
 
     #[test]
-    fn upipe_exposes_six_documented_resource_stalls_and_scrollable_details() {
+    fn overview_prototype_panels_have_colored_tracks_and_fixed_scale_history() {
+        let mut app = app();
+        app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
+        app.set_cpu_family(None);
+        let m = &mut app.snapshot.core_metrics;
+        m.pipeline_stalls.frontend_pct = Some(44.0);
+        m.pipeline_stalls.backend_lower_pct = Some(29.0);
+        m.pipeline_stalls.backend_upper_pct = Some(54.0);
+        m.pipeline_stalls.speculation_ops_pct = Some(6.0);
+        m.backend_queues6.int_misc_pct = Some(20.0);
+        m.backend_queues6.alu_pct = Some(30.0);
+        m.backend_queues6.fp_sched_pct = Some(40.0);
+        m.backend_queues6.load_queue_pct = Some(50.0);
+        m.backend_queues6.store_queue_pct = Some(60.0);
+        m.backend_queues6.prf_pct = Some(70.0);
+        m.cpi_stack.l2_ic_l3 = tier(12.0, 1.31);
+        m.cpi_stack.dram = tier(3.0, 0.6);
+        for _ in 0..5 {
+            record_history(&mut app);
+        }
+        let buf = render_buf(&app, 140, 38);
+        let text = rows(&buf);
+        let row = |needle: &str| {
+            text.iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {}", text.join("\n")))
+        };
+        let measured = row("MEASURED STALLS");
+        let pressure = row("MISS PRESSURE");
+        let resource = row("BACKEND RESOURCE PRESSURE");
+        assert!(row("FE empty / BE partial") < measured);
+        assert!(measured < pressure && pressure < row("OpCache") && row("OpCache") < resource);
+        let bar_y = (measured + 2) as u16;
+        let half = buf.area.width / 2;
+        assert!((0..half).any(|x| buf[(x, bar_y)].bg == Theme::YELLOW));
+        assert!((half..buf.area.width).any(|x| buf[(x, bar_y)].bg == Theme::RED));
+        assert!((half..buf.area.width).any(|x| buf[(x, bar_y)].symbol() == "▒"));
+        // The left load gauge is 50% red and the right ALU gauge 30% yellow.
+        let gauge_y = (resource + 1) as u16;
+        assert!(text[resource + 1].contains("Load queue"));
+        assert!(text[resource + 1].contains("ALU tokens"));
+        assert!((0..half).any(|x| buf[(x, gauge_y)].bg == Theme::RED));
+        assert!((half..buf.area.width).any(|x| buf[(x, gauge_y)].bg == Theme::YELLOW));
+        // Even a compressed viewport preserves the selected metric identity.
+        app.overview_selected = Some("Store queue stall");
+        assert!(rows(&render_buf(&app, 48, 12))
+            .join("\n")
+            .contains("Store queue stall"));
+    }
+
+    #[test]
+    fn overview_resource_gauges_are_independent_and_selectable() {
         let mut app = app();
         app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
         app.set_cpu_family(None);
@@ -3128,65 +3570,34 @@ mod tests {
         queues.store_queue_pct = None;
         queues.prf_pct = Some(55.0);
         record_history(&mut app);
-        let press = |app: &mut App, code| {
-            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-        };
-        press(&mut app, KeyCode::Char('v'));
-        assert!(app.overview_pipeline);
-        let view = rows(&render_buf(&app, 100, 30)).join("\n");
+        let buffer = render_buf(&app, 120, 35);
+        let view = rows(&buffer).join("\n");
+        assert!(view.contains("BACKEND RESOURCE PRESSURE"), "{view}");
         for label in [
-            "uPipe",
-            "Fetch → Decode / OpCache → Dispatch",
-            "Integer misc token stall",
-            "ALU token stall",
-            "FP scheduler stall",
-            "Load queue stall",
-            "Store queue stall",
-            "Physical register stall",
-            "ROB occupancy unavailable",
+            "INT misc",
+            "ALU tokens",
+            "FP sched",
+            "Load queue",
+            "Store queue",
+            "PRF",
         ] {
-            assert!(view.contains(label), "missing {label}: {view}");
+            assert!(view.contains(label), "{view}");
         }
-        let store = view
-            .lines()
-            .find(|line| line.contains("Store queue stall"))
-            .unwrap();
-        assert!(store.contains("N/A") && !store.contains('█'), "{store}");
-        let int = view
-            .lines()
-            .find(|line| line.contains("Integer misc token stall"))
-            .unwrap();
-        assert!(int.contains("0.0%") && int.contains('·'), "{int}");
-
-        press(&mut app, KeyCode::End);
-        let small_view = rows(&render_buf(&app, 48, 12)).join("\n");
-        assert!(small_view.contains("PRF"), "{small_view}");
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(app.overview_detail, Some("Physical register stall"));
+        assert!(view.contains("ROB N/A"), "{view}");
+        app.overview_selected = Some("Physical register stall");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let detail = rows(&render_buf(&app, 100, 24)).join("\n");
         assert!(detail.contains("Live 55.000 %"), "{detail}");
         assert!(
             detail.contains("Physical register stall history (%)"),
             "{detail}"
         );
-        press(&mut app, KeyCode::Esc);
-        assert!(app.overview_pipeline && app.overview_detail.is_none());
-        press(&mut app, KeyCode::Esc);
-        assert!(!app.overview_pipeline);
-    }
-
-    #[test]
-    fn upipe_disabled_packs_show_hint_instead_of_missing_rows() {
-        let mut app = app();
-        app.enabled_packs = vec![MetricPack::DcDemand];
+        app.overview_detail = None;
+        app.enabled_packs = PresetId::Rtss.packs().to_vec();
         app.set_cpu_family(None);
-        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
-        let view = rows(&render_buf(&app, 100, 24)).join("\n");
-        assert!(
-            view.contains("Press m to enable Pipeline or Backend 6Q"),
-            "{view}"
-        );
-        assert!(!view.contains("ALU token stall"), "{view}");
+        let disabled = rows(&render_buf(&app, 120, 35)).join("\n");
+        assert!(disabled.contains("m: enable Backend 6Q"), "{disabled}");
+        assert!(!disabled.contains("Load queue"), "{disabled}");
     }
 
     #[test]

@@ -7,18 +7,26 @@ for counter-weighted rolling smoothing) and configure
 the Windows performance counter provider as described in
 [the RTSS setup guide](../README.md).
 
-- `zen2top_boxed_overlay.ovl`: edge panels (`116x152` hardware left, `184x190` stalls right).
-- `minimal_centered_overlay_side_by_side.ovl`: top-centered (`434x178`) side-by-side hardware and stalls.
-- `minimal_centered_overlay_cache_levels.ovl`: top-centered (`232x270`) stacked hardware, stalls, decode and frametime.
-- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`232x321`) with an additional 2x3 independent resource-pressure grid (LQ, ALU, SQ, FP, INT misc, PRF).
+- `zen2top_boxed_overlay.ovl`: edge panels (`116x152` hardware left, `184x194` pipeline right).
+- `minimal_centered_overlay_side_by_side.ovl`: top-centered (`434x194`) side-by-side hardware and pipeline.
+- `minimal_centered_overlay_cache_levels.ovl`: top-centered (`232x280`) stacked hardware, pipeline, decode and frametime.
+- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`232x332`) with an additional 2x3 independent resource-pressure grid (LQ, ALU, SQ, FP, INT misc, PRF).
 
-All layouts preserve the Opposing Bookends demand stack and separate iTLB/dTLB
-readings. The STALLS header shows M (modeled demand CPI, the larger of FETCH +
-DATA and TLB + BR) and R (real measured CPI) side by side. Both are in cycles
-per retired instruction; the * indicates partial model coverage. The new
-independent bars show FE (% cycles), BE* lower/upper bounds for the monitored
-subset of backend stalls (% cycles),
-SPEC (% ops), and the DRAM demand/HWPF share. Missing values display as --.
+All layouts follow the prototype's Updated layout: real CPI, IPC and retiring
+in the header, STALLS above PRESSURE, a separate SPEC rail, and two numeric
+columns for FETCH and DATA with separate iTLB/dTLB and BR rows. The STALLS
+bar has two independent half-width tracks, each spanning 0–100% of cycles.
+FE grows from the left; BE* grows from the right with its observed lower bound
+in bright red and upper bound in dark red. BE* refers only to the monitored
+subset of backend resource stalls, and the two tracks can overlap in time.
+SPEC is an independent percentage of ops, not cycles. No stall percentage is
+normalized by the sum of FE and BE.
+
+PRESSURE retains the Opposing Bookends model, M (modeled demand CPI, the larger
+of FETCH + DATA and TLB + BR), gear and separate TLB/BR rail. CPI and M are
+cycles per retired instruction; the pressure * indicates partial model coverage.
+The numeric rows show modeled shares, and the final paired bar shows the DRAM
+demand/HWPF share. Missing values display as --.
 The DRAM split requires both DC and L2 prefetch counters; the resource
 grid is dispatch pressure, not occupancy or mutually exclusive slots.
 Use the `kitchen-sink` preset for both the pipeline and 6Q sources, or
@@ -27,10 +35,9 @@ sources are expected on narrower presets. The ROB event is not validated
 on Zen 2, so the grid shows integer miscellaneous pressure instead.
 Reinstall the updated singleton provider before running the new binary.
 
-These user-supplied layouts have been migrated to the
-`zen2topMetrics` singleton provider. Their visual layers, source names,
-formulas and non-zen2top sources are preserved apart from the updated
-stall header and panel dimensions. Keep the unused
+These user-supplied layouts use the `zen2topMetrics` singleton provider.
+Source names, IDs, formulas and non-zen2top sources are preserved; hardware,
+decode and frametime layers are retained. Keep the unused
 `zen2top PDH keepalive` source so RTSS can invalidate stale readings when
 zen2top stops. Use `zen2top --rtss --headless` to publish without opening the
 TUI.
