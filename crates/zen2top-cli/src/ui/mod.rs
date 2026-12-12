@@ -3570,6 +3570,12 @@ mod tests {
         app.handle_key(key(KeyCode::Char('1')));
         app.handle_key(key(KeyCode::Char('v')));
         assert_eq!(app.active_tab, Tab::UPipe);
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.active_tab, Tab::Overview);
+        app.handle_key(key(KeyCode::Char('8')));
+        assert_eq!(app.active_tab, Tab::UPipe);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.active_tab, Tab::Overview);
         app.handle_key(key(KeyCode::Char('9')));
         assert_eq!(app.active_tab, Tab::OldVsNew);
         app.handle_key(key(KeyCode::Char('5')));

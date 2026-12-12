@@ -1148,9 +1148,15 @@ impl App {
                 return cmds;
             }
             KeyCode::Char('v')
-                if self.active_tab == Tab::Overview && self.overview_detail.is_none() =>
+                if matches!(self.active_tab, Tab::Overview | Tab::UPipe)
+                    && self.overview_detail.is_none() =>
             {
-                self.navigate_tab(Tab::UPipe, &mut cmds);
+                let tab = if self.active_tab == Tab::UPipe {
+                    Tab::Overview
+                } else {
+                    Tab::UPipe
+                };
+                self.navigate_tab(tab, &mut cmds);
                 return cmds;
             }
             KeyCode::Char('p') => {
@@ -1264,6 +1270,10 @@ impl App {
                 if matches!(self.active_tab, Tab::Overview | Tab::UPipe | Tab::OldVsNew)
                     && self.overview_detail.take().is_some()
                 {
+                    return cmds;
+                }
+                if self.active_tab == Tab::UPipe {
+                    self.navigate_tab(Tab::Overview, &mut cmds);
                     return cmds;
                 }
                 if matches!(self.target, TargetState::Waiting { .. }) {
