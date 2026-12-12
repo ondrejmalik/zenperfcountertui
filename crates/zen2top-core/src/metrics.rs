@@ -666,8 +666,9 @@ pub struct BackendQueues6 {
 fn stall_cycle_pct(c: &CoreCounters, id: CounterId, count: f64) -> Option<f64> {
     observed_count(c, id, count)
         .zip(effective_cycles(c))
-        // A contradictory count can indicate differing scope or multiplex
-        // scaling. Do not silently clamp it to an apparent 100% stall.
+        // Validate the ratio of sums for the requested scope/window.
+        // Mux scaling can make a short-window estimate exceed APERF.
+        // Do not silently clamp it to an apparent 100% stall.
         .filter(|(count, cycles)| count <= cycles)
         .and_then(|(count, cycles)| checked_ratio(count * 100.0, cycles))
 }
@@ -816,6 +817,17 @@ impl RingBuffer {
 
     pub fn latest(&self) -> Option<f64> {
         self.data.back().copied().flatten()
+    }
+
+    /// Last real observation and its age in sample positions. This never
+    /// inserts a repeated observation or changes any gaps in the history.
+    pub fn latest_with_age(&self, max_gap_samples: usize) -> Option<(f64, usize)> {
+        self.data
+            .iter()
+            .rev()
+            .take(max_gap_samples.saturating_add(1))
+            .enumerate()
+            .find_map(|(age, value)| value.map(|v| (v, age)))
     }
 
     pub fn mean(&self) -> Option<f64> {

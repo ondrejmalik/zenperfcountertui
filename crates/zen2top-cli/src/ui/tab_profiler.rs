@@ -1,4 +1,4 @@
-//! Tab 7 dual-engine profiler shell; live ETW and IBS capture arrive in v0.4.
+//! Tab 8 dual-engine profiler shell; live ETW and IBS capture arrive in v0.4.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{

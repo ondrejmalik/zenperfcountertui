@@ -9,7 +9,7 @@ use zen2top_platform::{
     core::{
         baseline::{BaselineDiff, BaselineSnapshot, DerivedBaselineRates, RawCumulativeCounters},
         config::Zen2Config,
-        csv_parser::CoreCounters,
+        csv_parser::{CoreCounters, CounterId},
         diagnostics::{DiagnosticReport, Severity},
         metrics::{
             CcxSummary, CoreMetrics, MetricHistory, SmtPair, StallGearLock, StallStackDynamics,
@@ -106,25 +106,23 @@ impl CoreScopeFilter {
     }
 }
 
-/// Stable numeric IDs; the new pipeline views sit beside Overview in display order.
+/// Numeric shortcuts follow the displayed tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Overview = 1,
-    Cache = 2,
-    Tlb = 3,
-    Memory = 4,
-    Advisor = 5,
-    Threads = 6,
-    Profiler = 7,
-    UPipe = 8,
-    OldVsNew = 9,
+    UPipe = 2,
+    Cache = 3,
+    Tlb = 4,
+    Memory = 5,
+    Advisor = 6,
+    Threads = 7,
+    Profiler = 8,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 8] = [
         Self::Overview,
         Self::UPipe,
-        Self::OldVsNew,
         Self::Cache,
         Self::Tlb,
         Self::Memory,
@@ -147,21 +145,19 @@ impl Tab {
             Self::Threads => "Threads",
             Self::Profiler => "Profiler",
             Self::UPipe => "uPipe & 6Q",
-            Self::OldVsNew => "Old vs New",
         }
     }
 
     pub const fn from_digit(ch: char) -> Option<Self> {
         match ch {
             '1' => Some(Self::Overview),
-            '2' => Some(Self::Cache),
-            '3' => Some(Self::Tlb),
-            '4' => Some(Self::Memory),
-            '5' => Some(Self::Advisor),
-            '6' => Some(Self::Threads),
-            '7' => Some(Self::Profiler),
-            '8' => Some(Self::UPipe),
-            '9' => Some(Self::OldVsNew),
+            '2' => Some(Self::UPipe),
+            '3' => Some(Self::Cache),
+            '4' => Some(Self::Tlb),
+            '5' => Some(Self::Memory),
+            '6' => Some(Self::Advisor),
+            '7' => Some(Self::Threads),
+            '8' => Some(Self::Profiler),
             _ => None,
         }
     }
@@ -169,8 +165,7 @@ impl Tab {
     pub const fn next(self) -> Self {
         match self {
             Self::Overview => Self::UPipe,
-            Self::UPipe => Self::OldVsNew,
-            Self::OldVsNew => Self::Cache,
+            Self::UPipe => Self::Cache,
             Self::Cache => Self::Tlb,
             Self::Tlb => Self::Memory,
             Self::Memory => Self::Advisor,
@@ -184,8 +179,7 @@ impl Tab {
         match self {
             Self::Overview => Self::Profiler,
             Self::UPipe => Self::Overview,
-            Self::OldVsNew => Self::UPipe,
-            Self::Cache => Self::OldVsNew,
+            Self::Cache => Self::UPipe,
             Self::Tlb => Self::Cache,
             Self::Memory => Self::Tlb,
             Self::Advisor => Self::Memory,
@@ -459,6 +453,9 @@ pub struct App {
     pub(super) snapshot_recycle: Option<std::sync::mpsc::SyncSender<Box<LiveSnapshot>>>,
     pub(super) retain_history: bool,
     pub history: MetricHistory,
+    /// Presentation-only fallback for a temporarily invalid mux-scaled SPEC
+    /// ratio: value, receipt time, and number of fresh invalid observations.
+    last_valid_speculation: Option<(f64, Instant, u8)>,
     /// Keep the overview selection attached to a metric even when CPI sorting changes.
     pub overview_selected: Option<&'static str>,
     pub overview_detail: Option<&'static str>,
@@ -533,6 +530,7 @@ impl App {
             snapshot_recycle: None,
             retain_history: true,
             history: MetricHistory::new(HISTORY_CAPACITY),
+            last_valid_speculation: None,
             overview_selected: None,
             overview_detail: None,
             pipeline_selected: 0,
@@ -583,6 +581,75 @@ impl App {
                 .pack_plan
                 .as_ref()
                 .is_some_and(|plan| plan.effective_packs.contains(&pack))
+    }
+
+    /// The raw SPEC metric stays unavailable when the observed dispatched and
+    /// retired counts contradict each other. For presentation only, retain
+    /// the last valid value over at most two fresh invalid samples and four
+    /// nominal intervals of wall-clock time. The bool marks this fallback.
+    pub(super) fn speculation_display(&self) -> Option<(f64, bool)> {
+        if !self.has_pack(MetricPack::PipelineStalls)
+            || !self.has_pack(MetricPack::OpCacheDecode)
+            || !self.has_pack(MetricPack::ExactRetiring)
+            || self.snapshot.pmu_unavailable_reason.is_some()
+            || !self.accepts_live_snapshot()
+        {
+            return None;
+        }
+        if let Some(value) = self
+            .snapshot
+            .core_metrics
+            .pipeline_stalls
+            .speculation_ops_pct
+        {
+            return Some((value, false));
+        }
+        if !Self::observed_spec_counts(&self.snapshot.core_counters) {
+            return None;
+        }
+        if let Some((value, at, gaps)) = self.last_valid_speculation {
+            if gaps <= 2
+                && at.elapsed() <= Duration::from_millis(self.interval_ms.saturating_mul(4))
+            {
+                return Some((value, true));
+            }
+        }
+        None
+    }
+
+    fn observed_spec_counts(counters: &CoreCounters) -> bool {
+        counters.has_counter(CounterId::DecUops)
+            && counters.has_counter(CounterId::OcUops)
+            && counters.has_counter(CounterId::RetUops)
+            && counters.dec_uops + counters.oc_uops > 0.0
+    }
+
+    fn observe_speculation(&mut self, snap: &LiveSnapshot) {
+        if self.no_pmu
+            || snap.pmu_unavailable_reason.is_some()
+            || !self.has_pack(MetricPack::PipelineStalls)
+            || !self.has_pack(MetricPack::OpCacheDecode)
+            || !self.has_pack(MetricPack::ExactRetiring)
+            || (snap.observed_affinity_mask.is_some()
+                && snap.observed_affinity_mask != self.affinity_mask)
+        {
+            self.last_valid_speculation = None;
+        }
+        if self.no_pmu || snap.pmu_unavailable_reason.is_some() || snap.pmu_held {
+            return;
+        }
+        if let Some(value) = snap.core_metrics.pipeline_stalls.speculation_ops_pct {
+            if self.has_pack(MetricPack::PipelineStalls)
+                && self.has_pack(MetricPack::OpCacheDecode)
+                && self.has_pack(MetricPack::ExactRetiring)
+            {
+                self.last_valid_speculation = Some((value, Instant::now(), 0));
+            }
+        } else if !Self::observed_spec_counts(&snap.core_counters) {
+            self.last_valid_speculation = None;
+        } else if let Some((_, _, gaps)) = &mut self.last_valid_speculation {
+            *gaps = gaps.saturating_add(1);
+        }
     }
 
     /// Returns the number of High-severity Advisor findings when the evidence gate has passed.
@@ -663,6 +730,10 @@ impl App {
     pub fn apply_core_scope(&mut self, scope: CoreScopeFilter) -> WorkerCommand {
         self.core_scope = scope;
         self.history = MetricHistory::new(HISTORY_CAPACITY);
+        self.last_valid_speculation = None;
+        self.snapshot.core_metrics = CoreMetrics::default();
+        self.snapshot.core_counters = CoreCounters::default();
+        self.sampling_changes_pending = self.sampling_changes_pending.saturating_add(1);
         self.set_status(format!("Core filter: {}", scope.label()));
         WorkerCommand::SetCoreScope(scope)
     }
@@ -818,6 +889,7 @@ impl App {
         match event {
             WorkerEvent::Snapshot(mut snap) => {
                 if self.accepts_live_snapshot() {
+                    self.observe_speculation(&snap);
                     if self.retain_history && !snap.pmu_held {
                         self.history.push(&snap.core_metrics);
                         let active_packs = self
@@ -1008,6 +1080,7 @@ impl App {
     fn reset_target_observations(&mut self) {
         self.snapshot = LiveSnapshot::default();
         self.history = MetricHistory::new(HISTORY_CAPACITY);
+        self.last_valid_speculation = None;
         self.overview_selected = None;
         self.overview_detail = None;
         self.pipeline_selected = 0;
@@ -1116,7 +1189,7 @@ impl App {
             return cmds;
         }
 
-        // Inline filter text entry on Tab 4 intercepts typing before global single-key hotkeys.
+        // Inline filter text entry on Tab 5 intercepts typing before global single-key hotkeys.
         if self.active_tab == Tab::Memory
             && !self.target.is_attached()
             && self.process_filter_active
@@ -1133,7 +1206,7 @@ impl App {
                 cmds.push(WorkerCommand::Shutdown);
                 return cmds;
             }
-            KeyCode::Char(ch @ '1'..='9') => {
+            KeyCode::Char(ch @ '1'..='8') => {
                 if let Some(tab) = Tab::from_digit(ch) {
                     self.navigate_tab(tab, &mut cmds);
                 }
@@ -1267,7 +1340,7 @@ impl App {
                 return cmds;
             }
             KeyCode::Esc => {
-                if matches!(self.active_tab, Tab::Overview | Tab::UPipe | Tab::OldVsNew)
+                if matches!(self.active_tab, Tab::Overview | Tab::UPipe)
                     && self.overview_detail.take().is_some()
                 {
                     return cmds;
@@ -1288,7 +1361,7 @@ impl App {
         }
 
         // Delegate tab-specific keys before global Space/scroll fallbacks so tabs like
-        // Tab 3 (IFEO Space toggle) or Tab 5 (Enter jump) can override cleanly in #90-#93.
+        // Tab 4 (IFEO Space toggle) or Tab 6 (Enter jump) can override cleanly in #90-#93.
         let consumed = match self.active_tab {
             Tab::Overview => tab_overview::handle_key(self, key, &mut cmds),
             Tab::Cache => tab_cache::handle_key(self, key, &mut cmds),
@@ -1298,7 +1371,6 @@ impl App {
             Tab::Threads => tab_threads::handle_key(self, key, &mut cmds),
             Tab::Profiler => tab_profiler::handle_key(self, key, &mut cmds),
             Tab::UPipe => super::tab_pipeline::handle_key(self, key, &mut cmds),
-            Tab::OldVsNew => super::tab_compare::handle_key(self, key, &mut cmds),
         };
         if consumed {
             self.invalidate_for_target_commands(&cmds);
@@ -1467,23 +1539,22 @@ impl App {
         if row == area.y + area.height - 1 {
             let rel_x = col.saturating_sub(area.x) as usize;
             let mut cursor = 1usize;
-            for (idx, (key, label)) in super::chrome::PRIMARY_BOTTOM_ITEMS.iter().enumerate() {
+            for (idx, (key, label)) in super::chrome::primary_bottom_items(self.active_tab)
+                .iter()
+                .enumerate()
+            {
                 if idx > 0 {
                     cursor += 2;
                 }
                 let len = key.chars().count() + 1 + label.chars().count();
                 if rel_x >= cursor && rel_x < cursor + len {
-                    let ch = match idx {
-                        0 => {
+                    let ch = match *key {
+                        "1-8" => {
                             self.navigate_tab(self.active_tab.next(), &mut cmds);
                             return cmds;
                         }
-                        1 => 'p',
-                        2 => 'm',
-                        3 => 'b',
-                        4 => 'c',
-                        5 => '?',
-                        _ => 'q',
+                        "Space" => ' ',
+                        other => other.chars().next().unwrap_or('q'),
                     };
                     return self.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
                 }
@@ -1513,12 +1584,12 @@ impl App {
                                 Some(KeyCode::Enter)
                             } else if segment.contains("Master IFEO") {
                                 Some(KeyCode::Char('U'))
-                            } else if segment.contains("Sort") {
+                            } else if segment.contains("Sort") || segment.contains("Sources") {
                                 Some(KeyCode::Char('s'))
                             } else if segment.contains("Jump") || segment.contains("Enter Detail") {
                                 Some(KeyCode::Enter)
-                            } else if segment.contains("8 uPipe") {
-                                Some(KeyCode::Char('8'))
+                            } else if segment.contains("2 uPipe") {
+                                Some(KeyCode::Char('2'))
                             } else if segment.contains("Esc Back") {
                                 Some(KeyCode::Esc)
                             } else if segment.contains("Affinity") {

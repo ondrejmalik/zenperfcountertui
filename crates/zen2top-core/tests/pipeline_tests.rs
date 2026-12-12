@@ -1,7 +1,9 @@
 use zen2top_core::{
     baseline::RawCumulativeCounters,
     config::Zen2Config,
-    csv_parser::{parse_report_core_csv, CoreCounters, CounterId, CsvSampleOptions},
+    csv_parser::{
+        merge_core_samples, parse_report_core_csv, CoreCounters, CounterId, CsvSampleOptions,
+    },
     diagnostics::DiagnosticInput,
     metrics::{compute_backend_queues6, compute_core_metrics, compute_pipeline_stalls},
     packs::{MetricPack, PresetId},
@@ -92,15 +94,37 @@ fn active_pack_gate_requires_dispatched_and_retired_ops() {
 }
 
 #[test]
-fn parser_does_not_hide_impossible_per_cpu_scope_in_aggregate() {
+fn mux_scaled_pipeline_ratio_is_validated_at_the_requested_scope() {
     let csv = "core,core/aperf=(aperf),core/mperf=(mperf),core/inst=(irperf),core/fe_queue_empty=(0x4300A9),core/be_stall_ae=(0x0143FFAE),core/be_stall_af=(0x014308AF)\nCore 0,100,100,200,101,70,20\nCore 1,900,900,1800,0,180,90\n";
     let sample = parse_report_core_csv(csv, &CsvSampleOptions::default()).unwrap();
     let p = compute_pipeline_stalls(&sample.per_cpu[0].counters);
     assert_eq!(p.frontend_pct, None);
     let aggregate = compute_pipeline_stalls(&sample.ccx_totals[0].counters);
-    assert_eq!(aggregate.frontend_pct, None);
+    assert_eq!(aggregate.frontend_pct, Some(10.1));
     assert_eq!(aggregate.backend_lower_pct, Some(25.0));
     assert_eq!(aggregate.backend_upper_pct, Some(36.0));
+}
+
+#[test]
+fn live_mux_estimates_keep_aggregate_coverage_through_smoothing() {
+    let opts = CsvSampleOptions::default();
+    let first = parse_report_core_csv(
+        "cpu,inst,aperf,mperf,fe_queue_empty,be_stall_ae,be_stall_af,dec_uops,oc_uops,ret_uops\n0,100,40874837,40874837,81968959,48110634,0,10,20,40\n1,200,311520082,311578736,76706870,36072920,3636733,60,40,70\n",
+        &opts,
+    )
+    .unwrap();
+    let single = compute_pipeline_stalls(&first.per_cpu[0].counters);
+    assert_eq!(single.frontend_pct, None);
+    assert_eq!(single.backend_lower_pct, None);
+    assert_eq!(single.speculation_ops_pct, None);
+    let aggregate = compute_pipeline_stalls(&first.total.counters);
+    let expected = (81968959.0 + 76706870.0) * 100.0 / (40874837.0 + 311520082.0);
+    assert!((aggregate.frontend_pct.unwrap() - expected).abs() < 1e-9);
+    assert!(aggregate.backend_lower_pct.is_some());
+    assert!(aggregate.speculation_ops_pct.is_some());
+    let (merged, _) = merge_core_samples(&[(&first, 0.5), (&first, 0.5)], 3800.0).unwrap();
+    assert_eq!(compute_pipeline_stalls(&merged.total.counters), aggregate);
+    assert_eq!(compute_pipeline_stalls(&merged.per_cpu[0].counters), single);
 }
 
 #[test]

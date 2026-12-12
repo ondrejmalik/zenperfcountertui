@@ -275,7 +275,7 @@ pub(super) fn render_cycle_pair(
     render_plot_header(
         frame,
         Rect::new(area.x, area.y, area.width, 1),
-        "FE empty / BE partial (cycles %)",
+        "FE / BE (% cycles)",
         stats,
     );
     if area.height < 2 || area.width < 5 {

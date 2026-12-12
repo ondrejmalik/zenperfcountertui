@@ -1,4 +1,4 @@
-//! Tab 2: Cache & Memory — 3-column hardware flowchart (`L1 -> L2 -> L3 -> DRAM`)
+//! Tab 3: Cache & Memory — 3-column hardware flowchart (`L1 -> L2 -> L3 -> DRAM`)
 //! with Demand vs. HWPF split bars, conditional HWPF/baseline collapsing, optional `+CPI`
 //! stall overlay (`v`), and Split-2 Braille graphs (`DRAM MPKI │ L3 Miss Latency ns`).
 

@@ -1,4 +1,4 @@
-//! Tab 6 thread observations and explicit, worker-owned affinity controls.
+//! Tab 7 thread observations and explicit, worker-owned affinity controls.
 
 use super::app::{App, WorkerCommand};
 use crossterm::event::KeyEvent;
@@ -444,7 +444,7 @@ mod native {
         let ps = &app.snapshot.win32_etw.present_etw;
         let has_present = ps.fps.is_finite() && ps.fps > 0.0 && ps.frametime_avg_ms > 0.0;
 
-        // Live DXGI/DxgKrnl ETW Frame Pacing Braille graph at top of Tab 6 when presenting.
+        // Live DXGI/DxgKrnl ETW Frame Pacing Braille graph at top of Tab 7 when presenting.
         if has_present && area.height >= 12 {
             let graph_h = ((u32::from(area.height) * 28) / 100).clamp(5, 8) as u16;
             let split = Layout::vertical([

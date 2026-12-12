@@ -353,7 +353,7 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
     assert!(f.is_primary_anchor);
     assert_eq!(f.scope, ActionScope::CodeBuild);
     assert_eq!(f.scope.label(), "[Code / Build]");
-    assert!(f.jump_tab >= 1 && f.jump_tab <= 7);
+    assert!(f.jump_tab >= 1 && f.jump_tab <= 8);
     assert!(
         !f.action.to_ascii_lowercase().contains("registry")
             && !f.action.to_ascii_lowercase().contains("power plan")
@@ -694,7 +694,7 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
             .count(),
         1
     );
-    assert!(mem_report.findings[0].jump_tab >= 1 && mem_report.findings[0].jump_tab <= 7);
+    assert!(mem_report.findings[0].jump_tab >= 1 && mem_report.findings[0].jump_tab <= 8);
 
     // GPU-Bound requires >=97% GPU 3D AND <75% hottest CPU C0, and also never emits an orphan verdict.
     let mut gpu = active_base_input();
@@ -731,7 +731,7 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
             impact: 88.0,
             title: "High L2 dTLB Walk Rate".to_string(),
             key_metric: "4.2 MPKI".to_string(),
-            jump_tab: 3,
+            jump_tab: 4,
             observed_metrics: vec![("L2 dTLB".into(), "4.2 MPKI".to_string())],
             ..Finding::default()
         });

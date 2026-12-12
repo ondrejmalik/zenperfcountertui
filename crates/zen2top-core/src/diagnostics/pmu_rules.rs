@@ -36,7 +36,7 @@ const LARGE_PRIV: Spec = Spec {
     category: "TLB Translation",
     scope: OsTui,
     confidence: High,
-    tab: 3,
+    tab: 4,
     title: "Large-page backing unavailable: Missing SeLockMemoryPrivilege",
     why: "Requested 2 MiB backing was not observed and the token lacks Lock Pages in Memory; inspect the actual allocation error.",
     action: "Open secpol.msc -> Local Policies -> User Rights Assignment -> Lock Pages in Memory, add your account, and sign out/in.",
@@ -48,7 +48,7 @@ const LARGE_FRAG: Spec = Spec {
     category: "TLB Translation",
     scope: OsTui,
     confidence: High,
-    tab: 3,
+    tab: 4,
     title: "Large-page allocation failed despite granted privilege",
     why: "SeLockMemoryPrivilege is granted; fragmentation is one possible cause, but the allocation error is not known.",
     action: "Inspect allocation errors and available RAM before retrying.",
@@ -60,10 +60,10 @@ const PE_ITLB: Spec = Spec {
     category: "TLB Translation",
     scope: OsTui,
     confidence: High,
-    tab: 3,
+    tab: 4,
     title: "4 KiB PE modules driving instruction TLB walks",
     why: "Candidate 4 KiB modules coexist with elevated iTLB misses; sampled attribution is unavailable.",
-    action: "Enable IFEO UseLargePages (Tab 3) for hot candidate DLLs and relaunch the target.",
+    action: "Enable IFEO UseLargePages (Tab 4) for hot candidate DLLs and relaunch the target.",
     cascade: "Frontend stalls on instruction fetch translation before decode can issue uops.",
 };
 
@@ -72,7 +72,7 @@ const MI_SPILL: Spec = Spec {
     category: "TLB Translation",
     scope: OsTui,
     confidence: High,
-    tab: 4,
+    tab: 5,
     title: "Mimalloc huge-page pool exhausted or spilling to 4 KiB OS arenas",
     why: "Observed OS arenas or low free huge-page headroom suggest possible reserve pressure; allocator attribution requires direct arena evidence.",
     action: "Increase MIMALLOC_RESERVE_HUGE_OS_PAGES to cover peak working set and relaunch.",
@@ -85,10 +85,10 @@ const CRT_DTLB: Spec = Spec {
     category: "TLB Translation",
     scope: OsTui,
     confidence: High,
-    tab: 4,
+    tab: 5,
     title: "Elevated L2 dTLB walks with a large 4 KiB working set",
     why: "A large working set and elevated L2 dTLB misses coexist; heap allocator attribution is unverified.",
-    action: "Back the heap with 2 MiB large pages (e.g., mimalloc huge OS pages on Tab 4).",
+    action: "Back the heap with 2 MiB large pages (e.g., mimalloc huge OS pages on Tab 5).",
     cascade: "Page walks serialize behind L2/L3 cache lookups and inflate effective load latency.",
 };
 
@@ -97,10 +97,10 @@ const SMT: Spec = Spec {
     category: "SMT Contention",
     scope: OsTui,
     confidence: High,
-    tab: 6,
+    tab: 7,
     title: "Hot SMT sibling contention while spare physical cores sit idle",
     why: "Active threads share a physical Zen 2 core via SMT while idle physical cores exist.",
-    action: "Pin hot threads to separate identified physical cores on Tab 6.",
+    action: "Pin hot threads to separate identified physical cores on Tab 7.",
     cascade:
         "SMT siblings split L1 caches, ROB entries, and execution ports, hurting tail latency.",
 };
@@ -110,7 +110,7 @@ const CCX_SPREAD: Spec = Spec {
     category: "L3 / Cross-CCX",
     scope: OsTui,
     confidence: High,
-    tab: 6,
+    tab: 7,
     title: "Active threads spread across both Zen 2 CCXs despite fitting in one",
     why: "Zen 2 splits L3 into two 16 MiB CCX slices; cross-CCX sharing traverses Infinity Fabric.",
     action: "Pin target process affinity to a single CCX so active threads share one L3 cache.",
@@ -122,7 +122,7 @@ const DRAM_Q: Spec = Spec {
     category: "Memory Bandwidth",
     scope: HwBios,
     confidence: High,
-    tab: 2,
+    tab: 3,
     title: "DRAM latency inflated by memory controller queueing",
     why: "Elevated measured L3-miss latency and DRAM traffic suggest possible queueing; latency attribution depends on the workload and calibration.",
     action: "Verify dual-channel 1:1 FCLK:MCLK, tighten DDR4 subtimings (tRFC/tFAW/tRRDS), or reduce background bandwidth.",
@@ -134,7 +134,7 @@ const DEM_DRAM: Spec = Spec {
     category: "Memory Latency",
     scope: CodeBuild,
     confidence: High,
-    tab: 2,
+    tab: 3,
     title: "Demand-dominated DRAM misses (possible irregular access)",
     why: "Demand misses dominate measured DRAM traffic; the access pattern requires profiling to identify.",
     action: "Refactor hot structures to contiguous SoA/flat arrays, shrink node size, or add software prefetching.",
@@ -158,7 +158,7 @@ const ICACHE: Spec = Spec {
     category: "Frontend Code",
     scope: CodeBuild,
     confidence: High,
-    tab: 2,
+    tab: 3,
     title: "Instruction cache capacity pressure starving frontend fetch",
     why: "Hot code footprint exceeds L1i (32 KiB) and spills into L2/L3 instruction fetches (PMCx064 includes L1i hardware prefetches and speculative wrong-path fetches, so modeled I-cache CPI is an upper-bound fetch-pressure estimate rather than pure blocking stalls).",
     action: "Apply PGO/LLVM-BOLT hot-cold code splitting, trim excessive inlining, and mark cold error paths #[cold].",
@@ -231,7 +231,7 @@ const OC_MASKED: Spec = Spec {
     category: "Frontend Code",
     scope: CodeBuild,
     confidence: High,
-    tab: 2,
+    tab: 3,
     title: "High legacy decode share alongside possible DRAM stalls",
     why: OC_WHY,
     action: OC_ACT,
@@ -507,7 +507,7 @@ fn eval_tlb(cx: &mut RuleContext<'_>) {
             ],
         );
         if !sil {
-            f.jump_tab = 4;
+            f.jump_tab = 5;
         }
     }
     let itlb = i.l2_itlb_mpki >= 0.35 || i.l1_itlb_miss_pct >= 1.5;

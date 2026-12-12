@@ -1,4 +1,4 @@
-//! Tab 3: active TLB counters and confirmed per-image IFEO settings.
+//! Tab 4: active TLB counters and confirmed per-image IFEO settings.
 
 use std::path::PathBuf;
 

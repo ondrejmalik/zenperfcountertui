@@ -107,7 +107,7 @@ impl Theme {
 
 /// Strictly <= 7 primary bottom bar items (`docs/ARCHITECTURE_RULES.md` §5.1 / `AG-06`).
 pub const PRIMARY_BOTTOM_ITEMS: [(&str, &str); 7] = [
-    ("1-9", "Tabs"),
+    ("1-8", "Tabs"),
     ("p", "Process"),
     ("m", "Packs"),
     ("b", "Baseline"),
@@ -115,6 +115,30 @@ pub const PRIMARY_BOTTOM_ITEMS: [(&str, &str); 7] = [
     ("?", "Help"),
     ("q", "Quit"),
 ];
+
+/// Keep the prototype's primary actions visible on the two dashboard tabs.
+pub(super) fn primary_bottom_items(tab: Tab) -> &'static [(&'static str, &'static str)] {
+    match tab {
+        Tab::Overview => &[
+            ("1-8", "Tabs"),
+            ("m", "Preset"),
+            ("g", "Gear"),
+            ("s", "Sources"),
+            ("Space", "Pause"),
+            ("?", "PMCs"),
+            ("q", "Quit"),
+        ],
+        Tab::UPipe => &[
+            ("1-8", "Tabs"),
+            ("m", "Preset"),
+            ("Space", "Pause"),
+            ("?", "PMCs"),
+            ("p", "Process"),
+            ("q", "Quit"),
+        ],
+        _ => &PRIMARY_BOTTOM_ITEMS,
+    }
+}
 
 /// Short mux label matching `prototype/js/packs.js` (`formatMuxShort`).
 pub fn format_mux_short(mux_groups: u8) -> String {
@@ -155,9 +179,8 @@ pub fn bottom_hint(app: &App) -> &'static str {
             "o On/Off-CPU │ f HW Burst │ v Flat/Tree │ t Scope │ r Clear │ / Filter"
         }
         Tab::Memory | Tab::Threads | Tab::Profiler => "/ Filter │ s Sort │ Enter Attach",
-        Tab::Overview => "↑/↓ Select │ Enter Detail │ 8 uPipe │ Esc Back │ Space Pause",
-        Tab::UPipe => "↑/↓ Select │ Enter Detail │ Esc Back │ Space Pause",
-        Tab::OldVsNew => "1 Overview │ 8 uPipe │ Space Pause",
+        Tab::Overview => "↑↓ Select │ Enter Detail",
+        Tab::UPipe => "↑↓ Select │ Enter Detail │ Esc Back",
         Tab::Cache => "v +CPI │ M Fast Preset │ Space Pause │ d Detach",
     }
 }
@@ -305,7 +328,6 @@ fn tab_label(tab: Tab, active: Tab, compact: u8) -> &'static str {
         match tab {
             Tab::Overview => "Ov",
             Tab::UPipe => "uPipe",
-            Tab::OldVsNew => "Old/New",
             Tab::Cache => "Ca",
             Tab::Tlb => "TLB",
             Tab::Memory => "Mem",
@@ -546,7 +568,7 @@ pub fn render_bottom_chrome(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let mut left: Vec<Span<'static>> = vec![Span::styled(" ", Theme::elev())];
-    for (idx, (key, label)) in PRIMARY_BOTTOM_ITEMS.iter().enumerate() {
+    for (idx, (key, label)) in primary_bottom_items(app.active_tab).iter().enumerate() {
         if idx > 0 {
             left.push(Span::styled("  ", Theme::elev()));
         }
@@ -850,7 +872,7 @@ fn build_ccx_strip_layout(area: Rect, app: &App) -> CcxStripLayout {
     }
 
     // Build right wide 2-row horizontal core grid (CCX0 on row 1, CCX1 on row 2),
-    // showing explicit logical CPU IDs (`C00`..`C11`) matching Tab 6 Threads 1:1.
+    // showing explicit logical CPU IDs (`C00`..`C11`) matching Tab 7 Threads 1:1.
     let right_y0 = if split || area.height <= 3 {
         right_rect.y
     } else {

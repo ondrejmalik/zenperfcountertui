@@ -96,7 +96,7 @@ fn assert_finding_well_formed(f: &Finding) {
         f.rule_id
     );
     assert!(
-        (1..=7).contains(&f.jump_tab),
+        (1..=8).contains(&f.jump_tab),
         "{}: bad jump_tab {}",
         f.rule_id,
         f.jump_tab
@@ -206,7 +206,7 @@ fn silent_ifeo_requires_marked_observation_and_keeps_requested_page_failure_inde
         .iter()
         .find(|finding| finding.rule_id == "pmu.large_page_failure_root_cause")
         .expect("an independently observed requested-huge-page failure still triggers");
-    assert_eq!(finding.jump_tab, 4);
+    assert_eq!(finding.jump_tab, 5);
     assert_eq!(
         finding
             .observed_metrics
@@ -845,7 +845,7 @@ fn no_pmu_suppresses_all_pmu_and_uarch_findings() {
 
 #[test]
 fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
-    // Boundary checks: L1 iTLB trigger, huge-page tab 4 jump without IFEO DLLs, L2Hwpf streaming suppression,
+    // Boundary checks: L1 iTLB trigger, huge-page tab 5 jump without IFEO DLLs, L2Hwpf streaming suppression,
     // cross-CCX saturation suppression (> half active), low-C0 clock suppression, and 1x mux noise suppression.
     let mut b = base_pmu_input(&[
         MetricPack::ItlbFull,
@@ -885,7 +885,7 @@ fn pmu_verdicts_boundaries_and_code_build_os_tweak_audit() {
         .iter()
         .find(|f| f.rule_id == "pmu.large_page_failure_root_cause")
         .unwrap();
-    assert_eq!(lp.jump_tab, 4);
+    assert_eq!(lp.jump_tab, 5);
     assert!(!rb
         .findings
         .iter()

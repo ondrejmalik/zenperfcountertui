@@ -1,4 +1,4 @@
-//! Tab 4: observed OS page sizes and read-only allocator evidence.
+//! Tab 5: observed OS page sizes and read-only allocator evidence.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{

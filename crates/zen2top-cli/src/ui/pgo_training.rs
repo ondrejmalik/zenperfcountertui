@@ -27,14 +27,13 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
             PresetId::KitchenSink,
             &[
                 ('1', 42),
-                ('8', 16),
-                ('9', 12),
-                ('2', 16),
-                ('5', 8),
-                ('3', 4),
-                ('4', 3),
-                ('6', 3),
-                ('7', 2),
+                ('2', 28),
+                ('3', 16),
+                ('6', 8),
+                ('4', 4),
+                ('5', 3),
+                ('7', 3),
+                ('8', 2),
                 ('1', 10),
             ],
         ),
@@ -119,11 +118,13 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
             app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snapshot)));
             if let Some(terminal) = terminal.as_mut() {
                 // Train selection and detail rendering in each primary metric view.
-                if matches!(tab, '1' | '8' | '9') && count >= 12 {
+                if matches!(tab, '1' | '2') && count >= 12 {
                     let key = match frame_idx {
                         3 => Some(KeyCode::Down),
                         4 => Some(KeyCode::Enter),
                         8 => Some(KeyCode::Esc),
+                        9 if tab == '1' => Some(KeyCode::Char('s')),
+                        11 if tab == '1' => Some(KeyCode::Esc),
                         _ => None,
                     };
                     if let Some(key) = key {

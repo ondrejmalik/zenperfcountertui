@@ -1,4 +1,4 @@
-//! Tab 5: evidence-gated diagnostic findings and their supporting explanations.
+//! Tab 6: evidence-gated diagnostic findings and their supporting explanations.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -273,7 +273,7 @@ fn finding_details<'a>(arena: &'a Bump, finding: &'a Finding, proof: &str) -> Ve
     };
     let jump = jump_tab(finding).map_or("No linked tab", |tab| {
         if tab == Tab::Advisor {
-            "Linked tab: 5 Advisor (current)"
+            "Linked tab: 6 Advisor (current)"
         } else {
             text!(arena, "Enter → {} {}", tab.number(), tab.label())
         }
@@ -742,7 +742,7 @@ mod tests {
                         ActionScope::CodeBuild,
                     ][idx % 3],
                     is_primary_anchor: idx == 0,
-                    jump_tab: if idx == 8 { 7 } else { 3 },
+                    jump_tab: if idx == 8 { 8 } else { 4 },
                     ..Finding::default()
                 })
                 .collect(),
@@ -791,7 +791,7 @@ mod tests {
             "HI",
             ">> Finding 0",
             "Confidence: High",
-            "Enter → 3 TLB",
+            "Enter → 4 TLB",
             "Est. Gain: Tail latency — No numeric IPC estimate",
             "Why: Measured page walks",
             "Action: Inspect page backing",
@@ -887,7 +887,7 @@ mod tests {
             .collect();
         let text = render_text(&app, 80, 24);
         assert!(text.contains(" > HI   [OS / TUI] >> Finding 0"));
-        assert!(text.contains("Enter → 3 TLB"));
+        assert!(text.contains("Enter → 4 TLB"));
         assert!(text.contains("More finding details"), "{text}");
         assert!(text.contains("Verified Healthy (20)"), "{text}");
         assert!(text.contains("More verified checks"), "{text}");
@@ -897,8 +897,8 @@ mod tests {
     fn linked_advisor_tab_preserves_selection() {
         let mut app = app();
         app.selected_row = 2;
-        app.snapshot.advisor.findings[2].jump_tab = 5;
-        assert!(render_text(&app, 100, 24).contains("Linked tab: 5 Advisor (current)"));
+        app.snapshot.advisor.findings[2].jump_tab = 6;
+        assert!(render_text(&app, 100, 24).contains("Linked tab: 6 Advisor (current)"));
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.active_tab, Tab::Advisor);
         assert_eq!(app.selected_row, 2);

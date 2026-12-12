@@ -95,31 +95,31 @@ A named target in the interactive UI can be selected before the program starts; 
 
 ## Interactive dashboard
 
-The keyboard- and mouse-driven terminal UI uses `ratatui` and `crossterm`. Its nine tabs progress from the overall performance picture to more focused views. The two pipeline views sit beside Overview in the tab bar; the original numeric shortcuts remain stable.
+The keyboard- and mouse-driven terminal UI uses `ratatui` and `crossterm`. Its eight tabs progress from the overall performance picture to more focused views. Numeric shortcuts follow their displayed order.
 
 | Tab | View | What it is for |
 |---|---|---|
 | 1 | Overview | IPC, retiring, throughput, effective GHz, exclusive CPI stack, rolling Braille charts and optional per-core CCX/SMT strip. |
-| 2 | Cache | Active cache and prefetch metrics across the L1/L2/L3 hierarchy and DRAM. |
-| 3 | TLB | Instruction/data address translation, TLB misses and explicit Windows large-page configuration controls. |
-| 4 | Memory | Target virtual address map, page-size evidence, module and allocator inspection, including read-only mimalloc telemetry where supported. |
-| 5 | Advisor | Primary performance hypothesis, evidence, confidence, suggested actions and verified healthy conditions. |
-| 6 | Threads | Thread activity, SMT sibling contention, affinity sandbox and available GPU/presentation telemetry. |
-| 7 | Profiler | Reserved for live function-level ETW On/Off-CPU profiling and on-demand AMD IBS bursts; these engines are not implemented in the current TUI. |
-| 8 | uPipe & 6Q | Pipeline stage diagram and independently observed dispatch-resource stall pressures, with metric history drill-down. |
-| 9 | Old vs New | Compare modeled CPI pressure with measured pipeline proxies without equating their units. |
+| 2 | uPipe & 6Q | Pipeline stage diagram and independently observed dispatch-resource stall pressures, with metric history drill-down. |
+| 3 | Cache | Active cache and prefetch metrics across the L1/L2/L3 hierarchy and DRAM. |
+| 4 | TLB | Instruction/data address translation, TLB misses and explicit Windows large-page configuration controls. |
+| 5 | Memory | Target virtual address map, page-size evidence, module and allocator inspection, including read-only mimalloc telemetry where supported. |
+| 6 | Advisor | Primary performance hypothesis, evidence, confidence, suggested actions and verified healthy conditions. |
+| 7 | Threads | Thread activity, SMT sibling contention, affinity sandbox and available GPU/presentation telemetry. |
+| 8 | Profiler | Reserved for live function-level ETW On/Off-CPU profiling and on-demand AMD IBS bursts; these engines are not implemented in the current TUI. |
 
 On Overview, select a stall or microarchitecture metric with Up/Down (or `k`/`j`), press Enter to inspect its own rolling history and Esc to return. The Top Stall chart follows the current leading stall. Missing observations remain gaps. The solid reference line is the mean of the valid visible samples, and the dashed line is the saved baseline when available.
 
 | Key | Action |
 |---|---|
-| `1`–`9`, Tab / Shift+Tab | Switch views (Tab follows the displayed order). |
+| `1`–`8`, Tab / Shift+Tab | Switch views (Tab follows the displayed order). |
 | `p` / `d` | Pick a process / detach to system-wide mode. |
 | `m` / `M` | Open metric pack and preset picker / cycle presets. |
 | `i` | Select a sampling interval. |
 | `w` | Cycle counter-weighted live sample smoothing (1–5 samples). |
 | `b` | Baselines and capture settings (pin, timed capture, load or clear). |
 | `c` | Toggle the CCX/SMT strip. |
+| `s` (Overview) | Inspect source counters and metric availability. |
 | `K` | Run host latency calibration. |
 | Enter (Advisor) | Jump to the view associated with a selected finding. |
 | `R` (Threads) | Revert affinity changes. |
@@ -186,7 +186,7 @@ All metric names are registered even when zen2top is not running. Missing measur
 
 ## How the CPI stack and Advisor work
 
-The Overview separates pipeline observations from the existing additive miss-pressure stack. Press `8` (or `v` on Overview) for the uPipe & 6Q tab and `9` for Old vs New. Use Up/Down and Enter for metric history, and Esc to close the detail. The standalone `pipeline` preset collects FE, backend and dispatched/retired operation counters in one group. For resource drill-down use `backend-6q`, or collect everything with Kitchen Sink.
+The Overview separates pipeline observations from the existing additive miss-pressure stack. Press `2` (or `v` on Overview) for the uPipe & 6Q tab. Use Up/Down and Enter for metric history, and Esc to close the detail. The standalone `pipeline` preset collects FE, backend and dispatched/retired operation counters in one group. For resource drill-down use `backend-6q`, or collect everything with Kitchen Sink.
 
 Zen 2 does not support native top-down slot accounting. Micro-op queue-empty cycles (A9) are a frontend proxy, not a complete measure of lost frontend slots. AE/AF token stall events can overlap; when both are observed over comparable cycles, the union of observed backend events (not total backend stalls) is bounded by max(AE, AF) and min(100%, AE + AF). With multiplexing those are estimates rather than proven bounds on simultaneous cycles. SPEC is the excess dispatched-operation fraction, not stalled cycles or a direct count of mispredictions. Resource token stalls are not queue occupancy. The installed Matisse event catalog documents AF/08 but not AF/20, so ROB token stalls remain unavailable. DirectL2Hits collects demand L2 fills and instruction L2 requests separately. The retirement-width reference is a utilization proxy, not a mutually exclusive slot category. See the [Zen 2 event catalog](https://lists.openwall.net/linux-kernel/2020/03/16/1170) and [frontend event correction](https://lkml.rescloud.iu.edu/2403.3/04211.html).
 

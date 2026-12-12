@@ -1122,35 +1122,10 @@ pub fn parse_report_core_csv(csv: &str, opts: &CsvSampleOptions) -> Result<Parse
             row.counters.present.remove_counter(CounterId::Branches);
             row.counters.present.remove_counter(CounterId::BranchMiss);
         }
-        // A cycle counter cannot exceed its cycle denominator if the
-        // counter scope and mux scaling are comparable. Do not let another
-        // CPU's smaller fraction conceal this contradiction in aggregation.
-        let c = &mut row.counters;
-        let cycles = if c.has_counter(CounterId::Aperf) {
-            Some(c.aperf)
-        } else if c.has_counter(CounterId::Cycles) {
-            Some(c.cycles)
-        } else {
-            None
-        };
-        if let Some(cycles) = cycles {
-            for (id, count) in [
-                (CounterId::FeQueueEmpty, c.fe_queue_empty),
-                (CounterId::BeStallAe, c.be_stall_ae),
-                (CounterId::BeStallAf, c.be_stall_af),
-                (CounterId::BeRetire, c.be_retire),
-                (CounterId::BeAlu, c.be_alu),
-                (CounterId::BeLoadQueue, c.be_load_queue),
-                (CounterId::BeStoreQueue, c.be_store_queue),
-                (CounterId::BeFpSched, c.be_fp_sched),
-                (CounterId::BePrf, c.be_prf),
-                (CounterId::BeIntMisc, c.be_int_misc),
-            ] {
-                if count > cycles {
-                    c.present.remove_counter(id);
-                }
-            }
-        }
+        // Pipeline counters are mux-scaled estimates. Preserve measured
+        // raw-count coverage here; ratio validity belongs to the selected
+        // CPU/CCX/system (and smoothing window) after summing counts. A noisy
+        // estimate on one CPU must not erase the machine-wide observation.
         (row.ipc, row.actual_cpi, row.eff_ghz, row.c0_pct, row.valid) =
             derive_core_metrics(&row.counters, opts.base_mhz, opts.interval_sec);
         per_cpu.push(row);

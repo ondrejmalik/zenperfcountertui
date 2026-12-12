@@ -10,7 +10,6 @@ pub(crate) mod pgo_training;
 pub(super) mod rtss_metrics;
 pub mod tab_advisor;
 pub mod tab_cache;
-pub mod tab_compare;
 pub mod tab_memory;
 pub mod tab_overview;
 pub mod tab_pipeline;
@@ -259,7 +258,6 @@ pub fn draw_ui(frame: &mut Frame, app: &App) {
         Tab::Threads => tab_threads::render(frame, body_area, app),
         Tab::Profiler => tab_profiler::render(frame, body_area, app),
         Tab::UPipe => tab_pipeline::render(frame, body_area, app),
-        Tab::OldVsNew => tab_compare::render(frame, body_area, app),
     }
 
     if app.open_modal.is_none() {
@@ -1578,19 +1576,17 @@ impl WorkerState {
             aggregate_filtered_core_rows(parsed_core, self.config.base_mhz, |r| {
                 self.core_scope.matches_cpu(r.cpu_id, r.ccx_id)
             })
-            .unwrap_or_else(|| parsed_core.total.clone())
+            .unwrap_or_default()
         } else {
             parsed_core.total.clone()
         };
         let scoped_l3: Option<CcxL3Row> = if self.core_scope.is_filtered() {
-            agg.ccx_id
-                .and_then(|ccx_id| {
-                    parsed_l3_full
-                        .as_ref()
-                        .and_then(|l3| filter_parsed_l3_ccx(l3, ccx_id, agg.eff_ghz))
-                        .map(|filtered| filtered.total)
-                })
-                .or_else(|| parsed_l3_full.as_ref().map(|l3| l3.total.clone()))
+            agg.ccx_id.and_then(|ccx_id| {
+                parsed_l3_full
+                    .as_ref()
+                    .and_then(|l3| filter_parsed_l3_ccx(l3, ccx_id, agg.eff_ghz))
+                    .map(|filtered| filtered.total)
+            })
         } else {
             parsed_l3_full.as_ref().map(|l3| l3.total.clone())
         };
@@ -2732,6 +2728,7 @@ fn handle_worker_command(
         WorkerCommand::ApplyPacks { .. }
             | WorkerCommand::SetInterval(_)
             | WorkerCommand::ResetWindow
+            | WorkerCommand::SetCoreScope(_)
     );
     match cmd {
         WorkerCommand::Shutdown => return false,
@@ -3451,6 +3448,51 @@ mod tests {
         })
     }
 
+    #[test]
+    fn spec_display_holds_only_a_recent_valid_observation_without_filling_history() {
+        let mut app = App::new(AppInit {
+            config: Zen2Config::default(),
+            enabled_packs: PresetId::KitchenSink.packs().to_vec(),
+            no_pmu: false,
+            interval_ms: 500,
+            target: TargetState::SystemWide,
+            logical_cpus: Some(12),
+            active_baseline: None,
+        });
+        let mut snap = LiveSnapshot::default();
+        snap.core_counters.present = [CounterId::DecUops, CounterId::OcUops, CounterId::RetUops]
+            .into_iter()
+            .collect();
+        snap.core_counters.dec_uops = 25.0;
+        snap.core_counters.oc_uops = 75.0;
+        snap.core_counters.ret_uops = 90.0;
+        snap.core_metrics.pipeline_stalls.speculation_ops_pct = Some(10.0);
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+        assert_eq!(app.speculation_display(), Some((10.0, false)));
+        snap.core_counters.ret_uops = 101.0;
+        snap.core_metrics.pipeline_stalls.speculation_ops_pct = None;
+        for _ in 0..2 {
+            app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+            assert_eq!(app.speculation_display(), Some((10.0, true)));
+        }
+        assert_eq!(
+            app.history
+                .overview("Speculation ops proxy")
+                .unwrap()
+                .latest(),
+            None
+        );
+        snap.pmu_held = true;
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+        assert_eq!(app.speculation_display(), Some((10.0, true)));
+        snap.pmu_held = false;
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+        assert_eq!(app.speculation_display(), None);
+        let _ = app.apply_core_scope(CoreScopeFilter::LogicalCpu(0));
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap)));
+        assert_eq!(app.speculation_display(), None);
+    }
+
     fn render_lines(app: &App, width: u16, height: u16) -> Vec<String> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test backend terminal");
@@ -3512,7 +3554,7 @@ mod tests {
             scope: ActionScope::OsTui,
             title: "iTLB page walks elevated".to_string(),
             key_metric: "1.40 MPKI".to_string(),
-            jump_tab: 3,
+            jump_tab: 4,
             ..Finding::default()
         });
 
@@ -3529,13 +3571,13 @@ mod tests {
         assert!(lines[0].contains("Base: none"));
         assert!(lines[0].contains("LIVE"));
 
-        // Top chrome line 2: nine tabs with stable IDs and telemetry status.
+        // Top chrome line 2: eight tabs in numeric order and telemetry status.
         assert!(lines[1].contains("[1] Overview"));
-        assert!(lines[1].contains("2 Cache"));
-        assert!(lines[1].contains("5 Advisor(1)"));
-        assert!(lines[1].contains("7 Profiler"));
-        assert!(lines[1].contains("8 uPipe & 6Q"));
-        assert!(lines[1].contains("9 Old vs New"));
+        assert!(lines[1].contains("3 Cache"));
+        assert!(lines[1].contains("6 Advisor(1)"));
+        assert!(lines[1].contains("8 Profiler"));
+        assert!(lines[1].contains("2 uPipe & 6Q"));
+        assert!(!lines[1].contains("Old vs New"));
         assert!(lines[1].contains("All 12T"));
         assert!(lines[1].contains("req 1000ms (1Hz)"));
         assert!(lines[1].contains("sm 1x"));
@@ -3543,7 +3585,7 @@ mod tests {
 
         // Bottom chrome (last line): <= 7 primary items + context hint
         let bottom = &lines[23];
-        for (k, label) in chrome::PRIMARY_BOTTOM_ITEMS {
+        for (k, label) in chrome::primary_bottom_items(app.active_tab) {
             assert!(
                 bottom.contains(&format!("{k} {label}")),
                 "missing bottom item '{k} {label}' in '{bottom}'"
@@ -3553,32 +3595,39 @@ mod tests {
     }
 
     #[test]
-    fn key_navigation_covers_all_9_tabs_modals_pause_detach_ccx_and_quit() {
+    fn key_navigation_covers_all_8_tabs_modals_pause_detach_ccx_and_quit() {
         let mut app = make_test_app();
         assert_eq!(app.active_tab, Tab::Overview);
         assert!(!app.ccx_open, "AG-06: CCX strip must default OFF");
 
-        // New views sit next to Overview while the original seven IDs stay stable.
+        // Numeric and sequential navigation match the displayed order.
+        for (index, tab) in Tab::ALL.into_iter().enumerate() {
+            app.handle_key(key(KeyCode::Char(char::from(b'1' + index as u8))));
+            assert_eq!(app.active_tab, tab);
+            assert_eq!(tab.number(), index as u8 + 1);
+            if app.open_modal.is_some() {
+                app.handle_key(key(KeyCode::Esc));
+            }
+        }
+        app.handle_key(key(KeyCode::Char('1')));
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::UPipe);
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.active_tab, Tab::OldVsNew);
-        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Cache);
         app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.active_tab, Tab::OldVsNew);
+        assert_eq!(app.active_tab, Tab::UPipe);
         app.handle_key(key(KeyCode::Char('1')));
         app.handle_key(key(KeyCode::Char('v')));
         assert_eq!(app.active_tab, Tab::UPipe);
         app.handle_key(key(KeyCode::Char('v')));
         assert_eq!(app.active_tab, Tab::Overview);
-        app.handle_key(key(KeyCode::Char('8')));
+        app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.active_tab, Tab::UPipe);
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.active_tab, Tab::Overview);
         app.handle_key(key(KeyCode::Char('9')));
-        assert_eq!(app.active_tab, Tab::OldVsNew);
-        app.handle_key(key(KeyCode::Char('5')));
+        assert_eq!(app.active_tab, Tab::Overview);
+        app.handle_key(key(KeyCode::Char('6')));
         assert_eq!(app.active_tab, Tab::Advisor);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Threads);
@@ -3635,7 +3684,7 @@ mod tests {
     }
 
     #[test]
-    fn all_9_tabs_render_cleanly_without_raw_pmc_hex_prefixes() {
+    fn all_8_tabs_render_cleanly_without_raw_pmc_hex_prefixes() {
         let mut app = make_test_app();
         for tab in Tab::ALL {
             app.active_tab = tab;
@@ -3665,7 +3714,7 @@ mod tests {
         for width in [40, 80, 128] {
             let mut app = make_test_app();
             let area = ratatui::layout::Rect::new(0, 0, width, 24);
-            for tab in [Tab::UPipe, Tab::OldVsNew, Tab::Overview] {
+            for tab in Tab::ALL {
                 let column = (0..width)
                     .find(|&col| chrome::tab_at_column(&app, width, usize::from(col)) == Some(tab))
                     .expect("tab must fit in viewport");
@@ -3688,6 +3737,9 @@ mod tests {
                     area,
                 );
                 assert_eq!(app.active_tab, tab);
+                if app.open_modal.is_some() {
+                    app.handle_key(key(KeyCode::Esc));
+                }
             }
         }
     }
@@ -3772,11 +3824,11 @@ mod tests {
                 inst: 1_000_000_000.0 + v * 8_000_000.0,
                 aperf: 2_000_000_000.0,
                 mperf: 1_900_000_000.0,
-                ret_uops: 1_800_000_000.0 + v * 4_000_000.0,
+                ret_uops: 1_876_000_000.0 + v * 4_000_000.0,
                 dec_uops: 720_000_000.0,
                 oc_uops: 1_280_000_000.0 + v * 4_000_000.0,
-                fe_queue_empty: 300_000_000.0 + v * 6_000_000.0,
-                be_stall_ae: 500_000_000.0 + v * 2_000_000.0,
+                fe_queue_empty: 778_000_000.0 + v * 6_000_000.0,
+                be_stall_ae: 546_000_000.0 + v * 2_000_000.0,
                 be_stall_af: 270_000_000.0 + v * 3_000_000.0,
                 be_alu: 240_000_000.0,
                 be_int_misc: 120_000_000.0,
@@ -3869,48 +3921,79 @@ mod tests {
             })));
         }
 
-        for (width, height) in [(140, 43), (100, 30)] {
-            for (tab, name) in [
-                (Tab::Overview, "overview"),
-                (Tab::UPipe, "upipe"),
-                (Tab::OldVsNew, "compare"),
-            ] {
-                app.active_tab = tab;
-                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-                terminal.draw(|frame| draw_ui(frame, &app)).unwrap();
-                let buf = terminal.backend().buffer();
-                let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
-                let mut lines = Vec::new();
-                for y in 0..height {
-                    let mut line = String::new();
-                    for x in 0..width {
-                        let cell = &buf[(x, y)];
-                        line.push_str(cell.symbol());
-                        let mut fg = rgb(cell.fg, chrome::Theme::FG);
-                        let mut bg = rgb(cell.bg, chrome::Theme::BG);
-                        if cell.modifier.contains(Modifier::REVERSED) {
-                            std::mem::swap(&mut fg, &mut bg);
+        let capture = |app: &mut App, suffix: &str| {
+            for (width, height) in [(140, 43), (100, 30), (80, 24)] {
+                for (tab, name) in [(Tab::Overview, "overview"), (Tab::UPipe, "upipe")] {
+                    app.active_tab = tab;
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal.draw(|frame| draw_ui(frame, app)).unwrap();
+                    let buf = terminal.backend().buffer();
+                    let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
+                    let mut lines = Vec::new();
+                    for y in 0..height {
+                        let mut line = String::new();
+                        for x in 0..width {
+                            let cell = &buf[(x, y)];
+                            line.push_str(cell.symbol());
+                            let mut fg = rgb(cell.fg, chrome::Theme::FG);
+                            let mut bg = rgb(cell.bg, chrome::Theme::BG);
+                            if cell.modifier.contains(Modifier::REVERSED) {
+                                std::mem::swap(&mut fg, &mut bg);
+                            }
+                            cells.push(serde_json::json!({
+                                "x": x, "y": y, "symbol": cell.symbol(),
+                                "fg": fg, "bg": bg,
+                                "bold": cell.modifier.contains(Modifier::BOLD),
+                            }));
                         }
-                        cells.push(serde_json::json!({
-                            "x": x, "y": y, "symbol": cell.symbol(),
-                            "fg": fg, "bg": bg,
-                            "bold": cell.modifier.contains(Modifier::BOLD),
-                        }));
+                        lines.push(line);
                     }
-                    lines.push(line);
+                    let stem = format!("{name}{suffix}-{width}x{height}");
+                    fs::write(out.join(format!("{stem}.txt")), lines.join("\n")).unwrap();
+                    fs::write(
+                        out.join(format!("{stem}.json")),
+                        serde_json::to_vec(&serde_json::json!({
+                            "width": width, "height": height, "cells": cells,
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
                 }
-                let stem = format!("{name}-{width}x{height}");
-                fs::write(out.join(format!("{stem}.txt")), lines.join("\n")).unwrap();
-                fs::write(
-                    out.join(format!("{stem}.json")),
-                    serde_json::to_vec(&serde_json::json!({
-                        "width": width, "height": height, "cells": cells,
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
             }
+        };
+        capture(&mut app, "");
+
+        // An OS-only refresh holds the last real measurement and must not
+        // insert another sample into the pipeline graph.
+        let mut held = app.snapshot.clone();
+        held.pmu_held = true;
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(held)));
+        capture(&mut app, "-held");
+
+        // A fresh measurement with missing events has a genuine history gap.
+        // Keep the remaining observations intact to exercise partial coverage.
+        let mut missing = app.snapshot.clone();
+        missing.pmu_held = false;
+        missing.sample_count += 1;
+        missing.elapsed_sec += 0.5;
+        for event in [
+            CounterId::FeQueueEmpty,
+            CounterId::BeStallAf,
+            CounterId::OcUops,
+            CounterId::BeLoadQueue,
+        ] {
+            missing.core_counters.present.remove_counter(event);
         }
+        missing.core_metrics = compute_core_metrics(
+            &missing.core_counters,
+            &app.config,
+            &app.enabled_packs,
+            None,
+            0.5,
+        );
+        missing.stall_dynamics = tracker.update(&missing.core_metrics.cpi_stack, 0.5);
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(missing)));
+        capture(&mut app, "-missing");
     }
 
     #[test]
