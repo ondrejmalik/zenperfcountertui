@@ -687,8 +687,8 @@ mod tests {
         // SAFETY: Handle is owned and closed on drop.
         let _keep = unsafe { SafeHandle::from_raw_owned(keep_raw) }.unwrap();
         let pipeline_wide = wide(&pipeline_mapping);
-        // SAFETY: Valid NUL-terminated UTF-16 mapping name.
         let pipeline_keep_raw =
+            // SAFETY: Valid NUL-terminated UTF-16 mapping name.
             unsafe { OpenFileMappingW(FILE_MAP_READ, 0, pipeline_wide.as_ptr()) };
         // SAFETY: Handle is owned and closed on drop.
         let _pipeline_keep = unsafe { SafeHandle::from_raw_owned(pipeline_keep_raw) }.unwrap();
