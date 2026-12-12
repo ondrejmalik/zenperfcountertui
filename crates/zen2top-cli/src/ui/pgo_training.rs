@@ -61,7 +61,6 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
         topology,
         enabled_packs,
         no_pmu: false,
-        rtss: scenario == "overlay",
         headless_rtss: scenario == "overlay",
         interval_ms,
         smooth_samples,
@@ -99,18 +98,18 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
             let (core, l3) = &rows[state.sample_count as usize % rows.len()];
             state.sample_count += 1;
             let timestamp = origin_ms + state.sample_count * interval_ms;
-            let sample = PmuSample {
-                timestamp_ms: timestamp,
-                raw_csv_core: Some(core.clone()),
-                raw_csv_l3: Some(l3.clone()),
-                interval_sec: 1,
-                interval_ms: Some(interval_ms),
-            };
+            let mut sample = PmuSample::new(
+                timestamp,
+                Some(core.clone()),
+                Some(l3.clone()),
+                1,
+                Some(interval_ms),
+            );
             state.elapsed_sec += sample.effective_interval_sec();
-            let win32 = fixture_win32();
-            let parsed = state.parse_pmu_sample(&sample, win32.affinity_mask);
-            state.observe_baseline_parsed(&sample, &parsed);
-            let snapshot = build_live_snapshot_with_parsed(&mut state, win32, parsed.ok(), false);
+            let parsed = parse_worker_pmu(&state, &mut sample, None);
+            state.observe_baseline_parsed(&sample, None, &parsed);
+            let snapshot =
+                build_live_snapshot_parsed(&mut state, fixture_win32(), parsed.ok(), false);
             saw_advisor |= snapshot.advisor.evidence_gate_passed;
             app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snapshot)));
             if let Some(terminal) = terminal.as_mut() {

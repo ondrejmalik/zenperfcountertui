@@ -67,7 +67,7 @@ fn base_pmu_input(packs: &[MetricPack]) -> DiagnosticInput {
             "mimalloc_os_arenas",
         ]
         .into_iter()
-        .map(str::to_owned)
+        .map(std::borrow::Cow::Borrowed)
         .collect(),
         opcache_hit_pct: 100.0,
         sample_count: 20,
@@ -660,7 +660,7 @@ fn measurement_hygiene_uses_canonical_comparison_over_legacy_ipc() {
             cpu_ids: [0].into_iter().collect(),
             present: ["inst", "aperf", "branch_miss"]
                 .into_iter()
-                .map(str::to_owned)
+                .map(|name| zen2top_core::csv_parser::CounterId::from_name(name).unwrap())
                 .collect(),
             inst: 1000,
             aperf: 1000,
@@ -699,7 +699,10 @@ fn measurement_hygiene_uses_canonical_comparison_over_legacy_ipc() {
         .iter()
         .any(|f| f.rule_id == "pmu.hygiene_mux_mismatch"));
 
-    current.counters.present.remove("branch_miss");
+    current
+        .counters
+        .present
+        .remove_counter(zen2top_core::csv_parser::CounterId::BranchMiss);
     input.baseline_diff = Some(compare_baselines(&baseline, &current));
     assert!(!DiagnosticEngine::evaluate(&input)
         .findings

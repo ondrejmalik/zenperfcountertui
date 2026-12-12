@@ -13,24 +13,27 @@ use zen2top_platform::allocator::{
     LiveInspectionStatus,
 };
 
+use super::text_arena::{mib as format_mib, repeat, text, with_text_arena};
+use bumpalo::{collections::String as BumpString, Bump};
+
 use super::{
     app::{App, ProcessEntry, ProcessSort, TargetState, WorkerCommand},
     braille::{render_braille_plot, split_two_graphs, BraillePlot},
-    chrome::{format_mib, render_h_rule, Theme},
+    chrome::{render_h_rule, Theme},
 };
 
 const MIB: u64 = 1024 * 1024;
 const BLOCK_BYTES: u64 = 32 * MIB;
 
 // Count logical rows without allocating strings for off-screen arena blocks.
-struct Rows {
+struct Rows<'a> {
     offset: usize,
     limit: usize,
     total: usize,
-    visible: Vec<Line<'static>>,
+    visible: Vec<Line<'a>>,
 }
 
-impl Rows {
+impl<'a> Rows<'a> {
     fn new(offset: usize, limit: usize) -> Self {
         Self {
             offset,
@@ -40,7 +43,7 @@ impl Rows {
         }
     }
 
-    fn push(&mut self, line: impl FnOnce() -> Line<'static>) {
+    fn push(&mut self, line: impl FnOnce() -> Line<'a>) {
         if self.total >= self.offset && self.visible.len() < self.limit {
             self.visible.push(line());
         }
@@ -207,7 +210,11 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
         }
         _ => return false,
     };
-    let last = memory_rows(app, 0, 0, true).total.saturating_sub(1);
+    let last = with_text_arena(|scratch| {
+        memory_rows(scratch, app, 0, 0, true)
+            .total
+            .saturating_sub(1)
+    });
     app.selected_row = app
         .selected_row
         .min(last)
@@ -217,6 +224,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    with_text_arena(|scratch| render_inner(scratch, frame, area, app));
+}
+
+fn render_inner(scratch: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -237,7 +248,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         && area.width >= 60
         && area.height >= 10
     {
-        render_inline_picker(frame, area, app);
+        render_inline_picker(scratch, frame, area, app);
         return;
     }
 
@@ -269,8 +280,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             );
             (left_r, right_r)
         };
-        render_os_telemetry_panel(frame, left, app);
-        render_page_faults_graph(frame, right, app);
+        render_os_telemetry_panel(scratch, frame, left, app);
+        render_page_faults_graph(scratch, frame, right, app);
         render_h_rule(frame, chunks[1]);
 
         // Prototype Mimalloc v2 Huge Arenas + Heap Stats (Split-2 >= 152 cols; stacked on half-screen).
@@ -279,33 +290,33 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         {
             if !app.mem_show_va_map {
                 if let Some(metrics) = verified_tier0_metrics(app) {
-                    render_mimalloc_split(frame, chunks[2], app, metrics);
+                    render_mimalloc_split(scratch, frame, chunks[2], app, metrics);
                     return;
                 }
             }
-            render_layer1_wide(frame, chunks[2], app);
+            render_layer1_wide(scratch, frame, chunks[2], app);
             return;
         }
 
         let limit = usize::from(chunks[2].height);
-        let mut rows = memory_rows(app, app.selected_row, limit, false);
+        let mut rows = memory_rows(scratch, app, app.selected_row, limit, false);
         if app.selected_row >= rows.total {
-            rows = memory_rows(app, rows.total.saturating_sub(limit), limit, false);
+            rows = memory_rows(scratch, app, rows.total.saturating_sub(limit), limit, false);
         }
         frame.render_widget(Paragraph::new(rows.visible).style(Theme::bg()), chunks[2]);
         return;
     }
 
     let limit = usize::from(area.height);
-    let mut rows = memory_rows(app, app.selected_row, limit, true);
+    let mut rows = memory_rows(scratch, app, app.selected_row, limit, true);
     // The latest observation may contain fewer arenas than the previous one.
     if app.selected_row >= rows.total {
-        rows = memory_rows(app, rows.total.saturating_sub(limit), limit, true);
+        rows = memory_rows(scratch, app, rows.total.saturating_sub(limit), limit, true);
     }
     frame.render_widget(Paragraph::new(rows.visible).style(Theme::bg()), area);
 }
 
-fn render_inline_picker(frame: &mut Frame, area: Rect, app: &App) {
+fn render_inline_picker(scratch: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     let entries = filtered_processes(app);
     let selected = app.selected_row.min(entries.len().saturating_sub(1));
     let sort_label = match app.process_sort {
@@ -324,21 +335,21 @@ fn render_inline_picker(frame: &mut Frame, area: Rect, app: &App) {
 
     let filter_disp = if app.filter_text.is_empty() {
         if app.process_filter_active {
-            "/ _".to_string()
+            "/ _"
         } else {
-            "/ Fuzzy filter process name or PID...".to_string()
+            "/ Fuzzy filter process name or PID..."
         }
     } else if app.process_filter_active {
-        format!("/ {}_", app.filter_text)
+        text!(scratch, "/ {}_", app.filter_text)
     } else {
-        format!("/ {}", app.filter_text)
+        text!(scratch, "/ {}", app.filter_text)
     };
-    let right_hint = format!("Sort: {sort_label} (s) │ Enter Attach │ p Picker ");
+    let right_hint = text!(scratch, "Sort: {sort_label} (s) │ Enter Attach │ p Picker ");
     let total_w = usize::from(chunks[0].width);
     let lw = filter_disp.chars().count() + 1;
     let rw = right_hint.chars().count();
     let mut hdr_spans = vec![Span::styled(
-        format!(" {filter_disp}"),
+        text!(scratch, " {filter_disp}"),
         if app.process_filter_active {
             Theme::cyan()
         } else {
@@ -346,7 +357,7 @@ fn render_inline_picker(frame: &mut Frame, area: Rect, app: &App) {
         },
     )];
     if lw + rw < total_w {
-        hdr_spans.push(Span::raw(" ".repeat(total_w - lw - rw)));
+        hdr_spans.push(Span::raw(repeat(scratch, ' ', total_w - lw - rw)));
         hdr_spans.push(Span::styled(right_hint, Theme::dim()));
     }
     frame.render_widget(
@@ -356,9 +367,14 @@ fn render_inline_picker(frame: &mut Frame, area: Rect, app: &App) {
     render_h_rule(frame, chunks[1]);
 
     let mut lines = vec![Line::styled(
-        format!(
+        text!(
+            scratch,
             "  {:>6}  {:<28} {:>7} {:>12}  {}",
-            "PID", "PROCESS", "CPU%", "WORKING SET", "PATH"
+            "PID",
+            "PROCESS",
+            "CPU%",
+            "WORKING SET",
+            "PATH"
         ),
         Theme::dim(),
     )];
@@ -367,17 +383,22 @@ fn render_inline_picker(frame: &mut Frame, area: Rect, app: &App) {
     for (idx, entry) in entries.iter().enumerate().skip(start).take(cap) {
         let cpu = entry
             .cpu_basis_points
-            .map_or_else(|| "N/A".into(), |v| format!("{:.1}%", f64::from(v) / 100.0));
+            .map_or("N/A", |v| text!(scratch, "{:.1}%", f64::from(v) / 100.0));
         let ws = entry
             .working_set_bytes
-            .map_or_else(|| "N/A".into(), |v| format_mib(v as f64 / 1_048_576.0));
+            .map_or("N/A", |v| format_mib(scratch, v as f64 / 1_048_576.0));
         let path = entry.exe_path.as_deref().unwrap_or("");
         let is_sel = idx == selected;
         let mark = if is_sel { ">" } else { " " };
-        let row_str = format!(
+        let row_str = text!(
+            scratch,
             "{mark} {:>6}  {:<28} {:>7} {:>12}  {}",
             entry.pid,
-            entry.name.chars().take(28).collect::<String>(),
+            &entry.name[..entry
+                .name
+                .char_indices()
+                .nth(28)
+                .map_or(entry.name.len(), |(idx, _)| idx)],
             cpu,
             ws,
             path
@@ -394,13 +415,13 @@ fn render_inline_picker(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).style(Theme::bg()), chunks[2]);
 }
 
-fn kv_line(width: usize, key: &str, val_spans: Vec<Span<'static>>) -> Line<'static> {
+fn kv_line<'a>(scratch: &'a Bump, width: usize, key: &str, val_spans: Vec<Span<'a>>) -> Line<'a> {
     let val_w: usize = val_spans.iter().map(|s| s.content.chars().count()).sum();
-    let key_str = format!(" {key}");
+    let key_str = text!(scratch, " {key}");
     let key_w = key_str.chars().count();
     let mut spans = vec![Span::styled(key_str, Theme::dim())];
     if key_w + val_w + 2 <= width {
-        spans.push(Span::raw(" ".repeat(width - key_w - val_w - 1)));
+        spans.push(Span::raw(repeat(scratch, ' ', width - key_w - val_w - 1)));
     } else {
         spans.push(Span::raw("  "));
     }
@@ -408,18 +429,18 @@ fn kv_line(width: usize, key: &str, val_spans: Vec<Span<'static>>) -> Line<'stat
     Line::from(spans)
 }
 
-fn fmt_iops(v: f64) -> String {
+fn fmt_iops(scratch: &Bump, v: f64) -> &str {
     if !v.is_finite() || v < 0.0 {
-        return "N/A".into();
+        return "N/A";
     }
     if v >= 1000.0 {
-        format!("{:.1}K", v / 1000.0)
+        text!(scratch, "{:.1}K", v / 1000.0)
     } else {
-        format!("{v:.0}")
+        text!(scratch, "{v:.0}")
     }
 }
 
-fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
+fn render_os_telemetry_panel(scratch: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -428,16 +449,16 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
     let available = |name: &str| os.available_metrics.iter().any(|metric| metric == name);
     let measured = |name: &str, value: f64, unit: &str| {
         if available(name) && value.is_finite() && value >= 0.0 {
-            format!("{value:.1}{unit}")
+            text!(scratch, "{value:.1}{unit}")
         } else {
-            "unavailable".into()
+            "unavailable"
         }
     };
 
     let tag = match &app.target {
-        TargetState::Attached { pid, name } => format!("{name} (PID {pid}) │ NtQueryInfo"),
-        TargetState::Waiting { name } => format!("Waiting: {name}"),
-        TargetState::SystemWide => "Layer 1 (Win32)".into(),
+        TargetState::Attached { pid, name } => text!(scratch, "{name} (PID {pid}) │ NtQueryInfo"),
+        TargetState::Waiting { name } => text!(scratch, "Waiting: {name}"),
+        TargetState::SystemWide => "Layer 1 (Win32)",
     };
     let mut hdr_spans = vec![Span::styled(
         " OS Working Set & CPU Telemetry",
@@ -446,7 +467,7 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
     let hw = 31usize;
     let tw = tag.chars().count();
     if hw + tw + 2 < width {
-        hdr_spans.push(Span::raw(" ".repeat(width - hw - tw - 1)));
+        hdr_spans.push(Span::raw(repeat(scratch, ' ', width - hw - tw - 1)));
         hdr_spans.push(Span::styled(tag, Theme::dim()));
     }
     let mut lines = vec![Line::from(hdr_spans)];
@@ -480,26 +501,29 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
         };
 
         lines.push(kv_line(
+            scratch,
             width,
             "Private Working Set",
             vec![Span::styled(
-                priv_ws.map_or_else(|| "N/A".into(), format_mib),
+                priv_ws.map_or("N/A", |v| format_mib(scratch, v)),
                 Theme::bright(),
             )],
         ));
         lines.push(kv_line(
+            scratch,
             width,
             "Shared Working Set",
             vec![Span::styled(
-                shared_ws.map_or_else(|| "N/A".into(), format_mib),
+                shared_ws.map_or("N/A", |v| format_mib(scratch, v)),
                 Theme::dim(),
             )],
         ));
         lines.push(kv_line(
+            scratch,
             width,
             "Total 4 KiB Working Set",
             vec![Span::styled(
-                total_ws.map_or_else(|| "N/A".into(), format_mib),
+                total_ws.map_or("N/A", |v| format_mib(scratch, v)),
                 Theme::fg_style(),
             )],
         ));
@@ -509,33 +533,36 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
             Theme::yellow()
         };
         lines.push(kv_line(
+            scratch,
             width,
             "Hardware 2 MiB Huge Pages",
             vec![Span::styled(
-                huge_mib.map_or_else(|| "N/A".into(), format_mib),
+                huge_mib.map_or("N/A", |v| format_mib(scratch, v)),
                 huge_style,
             )],
         ));
         lines.push(kv_line(
+            scratch,
             width,
             "Total Real Physical RAM",
             vec![Span::styled(
-                total_real.map_or_else(|| "N/A".into(), format_mib),
+                total_real.map_or("N/A", |v| format_mib(scratch, v)),
                 Theme::cyan().add_modifier(Modifier::BOLD),
             )],
         ));
         let commit = os
             .target_commit_mib
-            .map_or_else(|| "N/A".into(), format_mib);
+            .map_or("N/A", |v| format_mib(scratch, v));
         let peak = os
             .target_peak_commit_mib
-            .map_or_else(|| "N/A".into(), format_mib);
+            .map_or("N/A", |v| format_mib(scratch, v));
         lines.push(kv_line(
+            scratch,
             width,
             "Virtual Commit / Peak",
             vec![
                 Span::styled(commit, Theme::fg_style()),
-                Span::styled(format!(" / {peak}"), Theme::dim()),
+                Span::styled(text!(scratch, " / {peak}"), Theme::dim()),
             ],
         ));
         if let (Some(usr), Some(sys), Some(elap)) =
@@ -548,11 +575,12 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
                 0.0
             };
             lines.push(kv_line(
+                scratch,
                 width,
                 "CPU (usr / sys / elapsed)",
                 vec![
-                    Span::styled(format!("{usr:.1} s / {sys:.1} s"), Theme::fg_style()),
-                    Span::styled(format!(" / {elap:.1} s ({pct:.1}%)"), Theme::dim()),
+                    Span::styled(text!(scratch, "{usr:.1} s / {sys:.1} s"), Theme::fg_style()),
+                    Span::styled(text!(scratch, " / {elap:.1} s ({pct:.1}%)"), Theme::dim()),
                 ],
             ));
         }
@@ -583,25 +611,26 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
         || available("disk_read_iops") && os.disk_read_iops >= 1000.0;
     let disk_r = if available("disk_read_mb_s") && os.disk_read_mb_s.is_finite() {
         let iops = if available("disk_read_iops") {
-            format!(" ({} IOPS)", fmt_iops(os.disk_read_iops))
+            text!(scratch, " ({} IOPS)", fmt_iops(scratch, os.disk_read_iops))
         } else {
-            String::new()
+            ""
         };
-        format!("R {:.1} MB/s{iops}", os.disk_read_mb_s)
+        text!(scratch, "R {:.1} MB/s{iops}", os.disk_read_mb_s)
     } else {
-        "R N/A".into()
+        "R N/A"
     };
     let disk_w = if available("disk_write_mb_s") && os.disk_write_mb_s.is_finite() {
         let iops = if os.disk_write_iops.is_finite() && os.disk_write_iops > 0.0 {
-            format!(" ({})", fmt_iops(os.disk_write_iops))
+            text!(scratch, " ({})", fmt_iops(scratch, os.disk_write_iops))
         } else {
-            String::new()
+            ""
         };
-        format!("/ W {:.1} MB/s{iops}", os.disk_write_mb_s)
+        text!(scratch, "/ W {:.1} MB/s{iops}", os.disk_write_mb_s)
     } else {
-        "/ W N/A".into()
+        "/ W N/A"
     };
     lines.push(kv_line(
+        scratch,
         width,
         "Disk I/O (R / W)",
         vec![
@@ -613,7 +642,7 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
                     Theme::fg_style()
                 },
             ),
-            Span::styled(format!(" {disk_w}"), Theme::dim()),
+            Span::styled(text!(scratch, " {disk_w}"), Theme::dim()),
         ],
     ));
 
@@ -624,18 +653,18 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
         let warn = prio.is_some_and(|p| {
             p.eq_ignore_ascii_case("BELOW_NORMAL") || p.eq_ignore_ascii_case("IDLE")
         }) || os.ecoqos_active == Some(true);
-        let mut parts = Vec::new();
-        if let Some(p) = prio {
-            parts.push(p.to_string());
-        }
-        if os.ecoqos_active == Some(true) {
-            parts.push("EcoQoS Active".into());
-        }
+        let qos = match (prio, os.ecoqos_active == Some(true)) {
+            (Some(p), true) => text!(scratch, "{p} │ EcoQoS Active"),
+            (Some(p), false) => p,
+            (None, true) => "EcoQoS Active",
+            (None, false) => "",
+        };
         lines.push(kv_line(
+            scratch,
             width,
             "Priority / QoS",
             vec![Span::styled(
-                parts.join(" │ "),
+                qos,
                 if warn {
                     Theme::red().add_modifier(Modifier::BOLD)
                 } else {
@@ -649,7 +678,7 @@ fn render_os_telemetry_panel(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
 }
 
-fn render_page_faults_graph(frame: &mut Frame, area: Rect, app: &App) {
+fn render_page_faults_graph(scratch: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     let os = &app.snapshot.win32_etw;
     let available = |name: &str| os.available_metrics.iter().any(|metric| metric == name);
     let soft = available("soft_page_faults_per_sec")
@@ -686,20 +715,20 @@ fn render_page_faults_graph(frame: &mut Frame, area: Rect, app: &App) {
 
     let mut stats = Vec::new();
     if let Some(v) = live {
-        stats.push(Span::styled(format!("+{v:.0}/s"), pf_style));
+        stats.push(Span::styled(text!(scratch, "+{v:.0}/s"), pf_style));
     } else {
         stats.push(Span::styled("N/A", Theme::dim()));
     }
     stats.push(Span::styled(" │ ", Theme::muted()));
     if let Some(h) = hard {
         stats.push(Span::styled("Hard ", Theme::dim()));
-        stats.push(Span::styled(format!("{h:.1}/s"), hard_style));
+        stats.push(Span::styled(text!(scratch, "{h:.1}/s"), hard_style));
     } else {
         stats.push(Span::styled("Hard faults: unavailable", Theme::dim()));
     }
     if let Some(total) = os.target_page_faults_total {
         stats.push(Span::styled(" │ ", Theme::muted()));
-        stats.push(Span::styled(format!("total {total}"), Theme::dim()));
+        stats.push(Span::styled(text!(scratch, "total {total}"), Theme::dim()));
     }
     render_braille_plot(
         frame,
@@ -718,10 +747,11 @@ fn render_page_faults_graph(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn format_signed_int(v: i64) -> String {
+fn format_signed_int(scratch: &Bump, v: i64) -> &str {
     let neg = v < 0;
-    let digits = v.unsigned_abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    let digits = text!(scratch, "{}", v.unsigned_abs());
+    let mut out =
+        BumpString::with_capacity_in(digits.len() + digits.len() / 3 + usize::from(neg), scratch);
     if neg {
         out.push('-');
     }
@@ -732,19 +762,19 @@ fn format_signed_int(v: i64) -> String {
         }
         out.push(ch);
     }
-    out
+    out.into_bump_str()
 }
 
-fn format_signed_bytes(v: i64) -> String {
+fn format_signed_bytes(scratch: &Bump, v: i64) -> &str {
     let sign = if v < 0 { "-" } else { "" };
     let abs = v.unsigned_abs() as f64;
     let mib = abs / 1_048_576.0;
     if mib >= 1024.0 {
-        format!("{sign}{:.2} GiB", mib / 1024.0)
+        text!(scratch, "{sign}{:.2} GiB", mib / 1024.0)
     } else if mib >= 0.05 || abs == 0.0 {
-        format!("{sign}{mib:.1} MiB")
+        text!(scratch, "{sign}{mib:.1} MiB")
     } else {
-        format!("{sign}{:.1} KiB", abs / 1024.0)
+        text!(scratch, "{sign}{:.1} KiB", abs / 1024.0)
     }
 }
 
@@ -769,7 +799,13 @@ fn is_byte_stat(name: &str) -> bool {
     )
 }
 
-fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tier0Metrics) {
+fn render_mimalloc_split(
+    scratch: &Bump,
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    metrics: &Tier0Metrics,
+) {
     // Side-by-side Split-2 on wide terminals (>= 152 cols); clean vertical stack on half-screen
     // so the 32-block heatmap and 5-column _mi_stats_main table never clip horizontally.
     let (left, right) = if area.width >= 152 {
@@ -797,12 +833,12 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
         .unwrap_or("tier0.dll");
 
     // Left pane: Mimalloc v2 Huge Arenas heatmap + summary KV
-    let title = format!(" Mimalloc v2 Huge Arenas ({module_name})");
+    let title = text!(scratch, " Mimalloc v2 Huge Arenas ({module_name})");
     let legend_w = 34usize;
     let hdr_pad = lw.saturating_sub(title.chars().count() + legend_w);
     let mut left_lines = vec![Line::from(vec![
         Span::styled(title, Theme::bright()),
-        Span::raw(" ".repeat(hdr_pad)),
+        Span::raw(repeat(scratch, ' ', hdr_pad)),
         Span::styled("█", Theme::green()),
         Span::styled(" active ", Theme::dim()),
         Span::styled("▓", Theme::yellow()),
@@ -835,20 +871,21 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
             dirty_blocks += dirty;
 
             let tag = if arena.allocator_large {
-                format!(" GB #{chunk_num:<2}")
+                text!(scratch, " GB #{chunk_num:<2}")
             } else {
-                format!(" 4K #{chunk_num:<2}")
+                text!(scratch, " 4K #{chunk_num:<2}")
             };
             let chunk_addr = arena
                 .start
                 .saturating_add((chunk_idx as u64).saturating_mul(32 * BLOCK_BYTES));
             let addr_str = if lw >= 90 {
-                format!(" [0x{chunk_addr:012X}]  ")
+                text!(scratch, " [0x{chunk_addr:012X}]  ")
             } else {
-                format!(" [0x{chunk_addr:012X}] ")
+                text!(scratch, " [0x{chunk_addr:012X}] ")
             };
             let right_str = if lw >= 86 {
-                format!(
+                text!(
+                    scratch,
                     "{:>2}/{} ({:>4} MiB, free {:>2}) ",
                     act,
                     blocks.len(),
@@ -856,7 +893,7 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
                     free
                 )
             } else {
-                format!("{:>2}/{} ({:>4}M) ", act, blocks.len(), act * 32)
+                text!(scratch, "{:>2}/{} ({:>4}M) ", act, blocks.len(), act * 32)
             };
             let used_w = tag.chars().count() + addr_str.len() + blocks.len() + right_str.len();
             let gap = lw.saturating_sub(used_w).max(1);
@@ -872,7 +909,7 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
                 Span::styled(addr_str, Theme::dim()),
             ];
             spans.extend(blocks.iter().map(block_span));
-            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::raw(repeat(scratch, ' ', gap)));
             spans.push(Span::styled(right_str, Theme::dim()));
             left_lines.push(Line::from(spans));
         }
@@ -895,48 +932,55 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
     } else {
         Theme::red()
     };
-    left_lines.push(Line::styled("─".repeat(lw), Theme::rule()));
+    left_lines.push(Line::styled(repeat(scratch, '─', lw), Theme::rule()));
     left_lines.push(kv_line(
+        scratch,
         lw,
         "Active Huge Blocks",
         vec![Span::styled(
-            format!(
+            text!(
+                scratch,
                 "{active_blocks}/{total_blocks} ({}, {act_pct:.1}%)",
-                format_mib((active_blocks * 32) as f64)
+                format_mib(scratch, (active_blocks * 32) as f64)
             ),
             Theme::bright(),
         )],
     ));
     left_lines.push(kv_line(
+        scratch,
         lw,
         "Potentially Dirty Blocks",
         vec![Span::styled(
-            format!(
+            text!(
+                scratch,
                 "{dirty_blocks}/{total_blocks} ({})",
-                format_mib((dirty_blocks * 32) as f64)
+                format_mib(scratch, (dirty_blocks * 32) as f64)
             ),
             Theme::yellow(),
         )],
     ));
     left_lines.push(kv_line(
+        scratch,
         lw,
         "Real Free Headroom",
         vec![Span::styled(
-            format!(
+            text!(
+                scratch,
                 "{free_blocks}/{total_blocks} ({}, {free_pct:.1}%)",
-                format_mib((free_blocks * 32) as f64)
+                format_mib(scratch, (free_blocks * 32) as f64)
             ),
             free_style,
         )],
     ));
     left_lines.push(kv_line(
+        scratch,
         lw,
         "4 KiB OS Arenas",
         vec![if os_arenas == 0 {
             Span::styled("NONE (0.00 GiB)", Theme::green())
         } else {
             Span::styled(
-                format!("{os_arenas} active non-large arena(s)"),
+                text!(scratch, "{os_arenas} active non-large arena(s)"),
                 Theme::red().add_modifier(Modifier::BOLD),
             )
         }],
@@ -969,7 +1013,7 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(r_left, Theme::bright()),
-            Span::raw(" ".repeat(r_pad)),
+            Span::raw(repeat(scratch, ' ', r_pad)),
             Span::styled(r_right, Theme::dim()),
         ]))
         .style(Theme::bg()),
@@ -1012,16 +1056,16 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
         }
     }
 
-    let table_rows: Vec<Row<'static>> = ordered_keys
+    let table_rows: Vec<Row<'_>> = ordered_keys
         .into_iter()
         .filter_map(|name| {
             let count = stats.counts.get(name)?;
             let is_bytes = is_byte_stat(name);
             let fmt_v = |v: i64| {
                 if is_bytes {
-                    format_signed_bytes(v)
+                    format_signed_bytes(scratch, v)
                 } else {
-                    format_signed_int(v)
+                    format_signed_int(scratch, v)
                 }
             };
             let display_name = match name.as_str() {
@@ -1043,10 +1087,10 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
             let freed_val = count
                 .freed
                 .or_else(|| (count.total >= count.current).then_some(count.total - count.current));
-            let freed_str = freed_val.map_or_else(|| "--".into(), fmt_v);
+            let freed_str = freed_val.map_or("--", fmt_v);
             Some(Row::new([
                 Cell::from(Line::from(Span::styled(
-                    format!(" {display_name}"),
+                    text!(scratch, " {display_name}"),
                     name_style,
                 ))),
                 Cell::from(
@@ -1062,7 +1106,7 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
                 ),
                 Cell::from(
                     Line::from(Span::styled(
-                        format!("{} ", fmt_v(count.current)),
+                        text!(scratch, "{} ", fmt_v(count.current)),
                         cur_style,
                     ))
                     .alignment(Alignment::Right),
@@ -1099,20 +1143,20 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
             .counts
             .get("touched")
             .or_else(|| stats.counts.get("page_committed"))
-            .map(|c| format_signed_bytes(c.peak))
-            .unwrap_or_else(|| "N/A".into());
+            .map(|c| format_signed_bytes(scratch, c.peak))
+            .unwrap_or("N/A");
         let arenas_n = stats
             .counters
             .get("arenas")
             .or_else(|| stats.counters.get("arena_count"))
-            .map(|c| format_signed_int(c.total))
-            .unwrap_or_else(|| metrics.arenas.len().to_string());
+            .map(|c| format_signed_int(scratch, c.total))
+            .unwrap_or_else(|| text!(scratch, "{}", metrics.arenas.len()));
         let mmaps_n = stats
             .counters
             .get("mmaps")
             .or_else(|| stats.counters.get("mmap_calls"))
-            .map(|c| format_signed_int(c.total))
-            .unwrap_or_else(|| "N/A".into());
+            .map(|c| format_signed_int(scratch, c.total))
+            .unwrap_or("N/A");
         let foot = Line::from(vec![
             Span::styled(" touched peak: ", Theme::dim()),
             Span::styled(touched_peak, Theme::yellow()),
@@ -1134,7 +1178,7 @@ fn render_mimalloc_split(frame: &mut Frame, area: Rect, app: &App, metrics: &Tie
 }
 
 /// Full-width spacious Layer 1 Virtual Memory Backing + VA Region Breakdown matching prototype.
-fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
+fn render_layer1_wide(scratch: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -1153,13 +1197,16 @@ fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
     // Header row with right-aligned Allocator badge + clickable [VA Map / Allocator (v)] button.
     let w = usize::from(area.width);
     let left_hdr = " OS Virtual Memory Backing (Layer 1)";
-    let right_hdr = format!("Allocator: {alloc_label}  │   Toggle View (v)  ");
+    let right_hdr = text!(scratch, "Allocator: {alloc_label}  │   Toggle View (v)  ");
     let pad = w.saturating_sub(left_hdr.chars().count() + right_hdr.chars().count());
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(left_hdr, Theme::bright()),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(format!("Allocator: {alloc_label}  │  "), Theme::dim()),
+            Span::raw(repeat(scratch, ' ', pad)),
+            Span::styled(
+                text!(scratch, "Allocator: {alloc_label}  │  "),
+                Theme::dim(),
+            ),
             Span::styled(" Toggle View (v) ", Theme::elev()),
             Span::raw(" "),
         ]))
@@ -1232,28 +1279,31 @@ fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
                     "PE images, shared sections, and memory-mapped files",
                 ),
             ];
-            let rows: Vec<Row<'static>> = items
+            let rows: Vec<Row<'_>> = items
                 .into_iter()
                 .map(|(label, mib, color, note)| {
                     let pct = ((mib / total) * 100.0).clamp(0.0, 100.0);
                     let fill = ((pct / 100.0) * 20.0).round().clamp(0.0, 20.0) as usize;
                     Row::new([
                         Cell::from(Line::from(Span::styled(
-                            format!(" {label}"),
+                            text!(scratch, " {label}"),
                             Theme::bright(),
                         ))),
                         Cell::from(
-                            Line::from(Span::styled(format_mib(mib), Style::default().fg(color)))
-                                .alignment(Alignment::Right),
+                            Line::from(Span::styled(
+                                format_mib(scratch, mib),
+                                Style::default().fg(color),
+                            ))
+                            .alignment(Alignment::Right),
                         ),
                         Cell::from(
-                            Line::from(Span::styled(format!("{pct:.1}%"), Theme::dim()))
+                            Line::from(Span::styled(text!(scratch, "{pct:.1}%"), Theme::dim()))
                                 .alignment(Alignment::Right),
                         ),
                         Cell::from(Line::from(vec![
                             Span::raw("  "),
-                            Span::styled("█".repeat(fill), Style::default().fg(color)),
-                            Span::styled("·".repeat(20 - fill), Theme::muted()),
+                            Span::styled(repeat(scratch, '█', fill), Style::default().fg(color)),
+                            Span::styled(repeat(scratch, '·', 20 - fill), Theme::muted()),
                         ])),
                         Cell::from(Line::from(Span::styled(note, Theme::dim()))),
                     ])
@@ -1331,7 +1381,7 @@ fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
                 ),
             ];
 
-            let rows: Vec<Row<'static>> = breakdown
+            let rows: Vec<Row<'_>> = breakdown
                 .into_iter()
                 .map(|(label, large, small, note)| {
                     let is_jit = label.starts_with("JIT");
@@ -1344,7 +1394,7 @@ fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
                     };
                     Row::new([
                         Cell::from(Line::from(Span::styled(
-                            format!(" {label}"),
+                            text!(scratch, " {label}"),
                             if is_jit && small >= 8.0 {
                                 Theme::yellow().add_modifier(Modifier::BOLD)
                             } else {
@@ -1353,7 +1403,7 @@ fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
                         ))),
                         Cell::from(
                             Line::from(Span::styled(
-                                format_mib(large),
+                                format_mib(scratch, large),
                                 if large > 0.0 {
                                     Theme::green().add_modifier(Modifier::BOLD)
                                 } else {
@@ -1363,10 +1413,13 @@ fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
                             .alignment(Alignment::Right),
                         ),
                         Cell::from(
-                            Line::from(Span::styled(format_mib(small), small_style))
+                            Line::from(Span::styled(format_mib(scratch, small), small_style))
                                 .alignment(Alignment::Right),
                         ),
-                        Cell::from(Line::from(Span::styled(format!("  {note}"), Theme::dim()))),
+                        Cell::from(Line::from(Span::styled(
+                            text!(scratch, "  {note}"),
+                            Theme::dim(),
+                        ))),
                     ])
                 })
                 .collect();
@@ -1416,12 +1469,12 @@ fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
                     Theme::fg_style(),
                 ),
                 Span::styled("  │  ", Theme::muted()),
-                Span::styled(report.detection_method.clone(), Theme::dim()),
+                Span::styled(report.detection_method.as_str(), Theme::dim()),
             ]));
             if let Some(live) = &report.live {
                 if let Some(reason) = live.reason.as_deref().filter(|s| !s.is_empty()) {
                     foot.push(Line::from(Span::styled(
-                        format!(" Note: {reason}"),
+                        text!(scratch, " Note: {reason}"),
                         Theme::dim(),
                     )));
                 }
@@ -1440,7 +1493,7 @@ fn render_layer1_wide(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-fn push_backing_distribution(rows: &mut Rows, app: &App) {
+fn push_backing_distribution<'a>(scratch: &'a Bump, rows: &mut Rows<'a>, app: &App) {
     let os = &app.snapshot.win32_etw;
     let va = &os.va_map;
     let va_ready = os.available_metrics.iter().any(|m| m == "jit_exec_4k_mib");
@@ -1478,16 +1531,21 @@ fn push_backing_distribution(rows: &mut Rows, app: &App) {
         Line::from(vec![
             Span::styled(" OS Virtual Memory Backing (Layer 1)", Theme::bright()),
             Span::styled(
-                format!("  │  Allocator: {alloc_label}  │  v Toggle"),
+                text!(scratch, "  │  Allocator: {alloc_label}  │  v Toggle"),
                 Theme::dim(),
             ),
         ])
     });
     rows.push(|| {
         Line::styled(
-            format!(
+            text!(
+                scratch,
                 " {:<22} {:>10} {:>7}  {:<18}  {}",
-                "BACKING TYPE", "SIZE", "SHARE", "DISTRIBUTION", "NOTES"
+                "BACKING TYPE",
+                "SIZE",
+                "SHARE",
+                "DISTRIBUTION",
+                "NOTES"
             ),
             Theme::dim(),
         )
@@ -1518,39 +1576,50 @@ fn push_backing_distribution(rows: &mut Rows, app: &App) {
         let fill = fill.min(18);
         rows.push(move || {
             Line::from(vec![
-                Span::styled(format!(" {label:<22} "), Theme::bright()),
-                Span::styled(format!("{:>10} ", format_mib(mib)), Theme::fg_style()),
-                Span::styled(format!("{pct:>6.1}%  "), Theme::dim()),
-                Span::styled("█".repeat(fill), Style::default().fg(color)),
-                Span::styled("·".repeat(18 - fill), Theme::muted()),
-                Span::styled(format!("  {note}"), Theme::dim()),
+                Span::styled(text!(scratch, " {label:<22} "), Theme::bright()),
+                Span::styled(
+                    text!(scratch, "{:>10} ", format_mib(scratch, mib)),
+                    Theme::fg_style(),
+                ),
+                Span::styled(text!(scratch, "{pct:>6.1}%  "), Theme::dim()),
+                Span::styled(repeat(scratch, '█', fill), Style::default().fg(color)),
+                Span::styled(repeat(scratch, '·', 18 - fill), Theme::muted()),
+                Span::styled(text!(scratch, "  {note}"), Theme::dim()),
             ])
         });
     }
 }
 
-fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) -> Rows {
+fn memory_rows<'a>(
+    scratch: &'a Bump,
+    app: &App,
+    offset: usize,
+    limit: usize,
+    include_os_header: bool,
+) -> Rows<'a> {
     let mut rows = Rows::new(offset, limit);
     let os = &app.snapshot.win32_etw;
     let available = |name: &str| os.available_metrics.iter().any(|metric| metric == name);
     let measured = |name: &str, value: f64, unit: &str| {
         if available(name) && value.is_finite() && value >= 0.0 {
-            format!("{value:.1}{unit}")
+            text!(scratch, "{value:.1}{unit}")
         } else {
-            "unavailable".into()
+            "unavailable"
         }
     };
     if include_os_header {
         rows.heading(" Memory & Allocator  (↑↓ / j/k scroll)");
         rows.push(|| {
-            Line::from(format!(
+            Line::from(text!(
+                scratch,
                 " RAM free: {} │ Commit: {}",
                 measured("free_ram_pct", os.free_ram_pct, "%"),
                 measured("commit_pct", os.commit_pct, "%"),
             ))
         });
         rows.push(|| {
-            Line::from(format!(
+            Line::from(text!(
+                scratch,
                 " Hard faults: {}",
                 measured(
                     "hard_page_faults_per_sec",
@@ -1583,7 +1652,13 @@ fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) 
     {
         rows.push(|| {
             Line::styled(
-                format!(" {:<10} {:>12} {:>12}", "MiB", "2 MiB pages", "4 KiB pages"),
+                text!(
+                    scratch,
+                    " {:<10} {:>12} {:>12}",
+                    "MiB",
+                    "2 MiB pages",
+                    "4 KiB pages"
+                ),
                 Theme::dim(),
             )
         });
@@ -1605,16 +1680,16 @@ fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) 
             };
             rows.push(move || {
                 Line::from(vec![
-                    Span::styled(format!(" {label:<10} "), label_style),
+                    Span::styled(text!(scratch, " {label:<10} "), label_style),
                     Span::styled(
-                        format!("{large:>12.3} "),
+                        text!(scratch, "{large:>12.3} "),
                         if large > 0.0 {
                             Theme::green()
                         } else {
                             Theme::dim()
                         },
                     ),
-                    Span::styled(format!("{small:>12.3}"), small_style),
+                    Span::styled(text!(scratch, "{small:>12.3}"), small_style),
                 ])
             });
         }
@@ -1624,7 +1699,7 @@ fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) 
         rows.note(" VA map unavailable or incomplete in this snapshot.");
     }
     if !app.mem_show_va_map {
-        push_backing_distribution(&mut rows, app);
+        push_backing_distribution(scratch, &mut rows, app);
     }
 
     rows.heading(" ── Layer 2 · Allocator (read-only) ──");
@@ -1635,14 +1710,14 @@ fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) 
     rows.push(|| {
         Line::from(vec![
             Span::styled(" Allocator: ", Theme::dim()),
-            Span::styled(report.kind.generic_label().to_string(), Theme::cyan()),
+            Span::styled(report.kind.generic_label(), Theme::cyan()),
         ])
     });
     if !report.detection_method.is_empty() {
-        rows.push(|| Line::from(format!(" Detection: {}", report.detection_method)));
+        rows.push(|| Line::from(text!(scratch, " Detection: {}", report.detection_method)));
     }
     if let Some(module) = &report.matched_module {
-        rows.push(|| Line::from(format!(" Module: {module}")));
+        rows.push(|| Line::from(text!(scratch, " Module: {module}")));
     }
     let Some(live) = &report.live else {
         rows.note(" Layer 1 classification only; no live allocator inspection.");
@@ -1655,9 +1730,9 @@ fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) 
         LiveInspectionStatus::TargetUnavailable => "target unavailable",
         LiveInspectionStatus::Unavailable => "unavailable",
     };
-    rows.push(|| Line::from(format!(" Live observation: {status}")));
+    rows.push(|| Line::from(text!(scratch, " Live observation: {status}")));
     if let Some(reason) = &live.reason {
-        rows.push(|| Line::styled(format!(" {reason}"), Theme::dim()));
+        rows.push(|| Line::styled(text!(scratch, " {reason}"), Theme::dim()));
     }
     if !matches!(
         live.status,
@@ -1677,9 +1752,9 @@ fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) 
         Tier0Status::AccessDenied => "access denied",
         Tier0Status::Unavailable => "unavailable",
     };
-    rows.push(|| Line::from(format!(" Tier0: {status}")));
+    rows.push(|| Line::from(text!(scratch, " Tier0: {status}")));
     if !tier0.reason.is_empty() {
-        rows.push(|| Line::styled(format!(" {}", tier0.reason), Theme::dim()));
+        rows.push(|| Line::styled(text!(scratch, " {}", tier0.reason), Theme::dim()));
     }
     if tier0.status != Tier0Status::Available || !tier0.verified_build {
         return rows;
@@ -1691,13 +1766,13 @@ fn memory_rows(app: &App, offset: usize, limit: usize, include_os_header: bool) 
     if metrics.arena_block_bytes != BLOCK_BYTES {
         rows.note(" Unsupported allocator block size; heatmap unavailable.");
     } else {
-        arena_rows(&mut rows, metrics);
+        arena_rows(scratch, &mut rows, metrics);
     }
-    stats_rows(&mut rows, metrics);
+    stats_rows(scratch, &mut rows, metrics);
     rows
 }
 
-fn block_span(block: &Tier0Block) -> Span<'static> {
+fn block_span<'a>(block: &Tier0Block) -> Span<'a> {
     if block.in_use {
         Span::styled("█", Theme::green())
     } else {
@@ -1709,7 +1784,7 @@ fn block_span(block: &Tier0Block) -> Span<'static> {
     }
 }
 
-fn arena_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
+fn arena_rows<'a>(scratch: &'a Bump, rows: &mut Rows<'a>, metrics: &Tier0Metrics) {
     rows.heading(" Arena heatmap · 32 MiB/block, 1 GiB/row");
     rows.push(|| {
         Line::from(vec![
@@ -1730,9 +1805,10 @@ fn arena_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
     for arena in &metrics.arenas {
         rows.push(|| {
             Line::from(vec![
-                Span::styled(format!(" Arena {} ", arena.id), Theme::bright()),
+                Span::styled(text!(scratch, " Arena {} ", arena.id), Theme::bright()),
                 Span::styled(
-                    format!(
+                    text!(
+                        scratch,
                         "@ 0x{:X} │ reserved {} MiB",
                         arena.start,
                         arena.reserved_bytes / MIB
@@ -1743,9 +1819,12 @@ fn arena_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
         });
         rows.push(|| {
             Line::styled(
-                format!(
+                text!(
+                    scratch,
                     " Large flag: {} │ Pinned: {} │ NUMA: {}",
-                    arena.allocator_large, arena.pinned, arena.numa_node
+                    arena.allocator_large,
+                    arena.pinned,
+                    arena.numa_node
                 ),
                 Theme::dim(),
             )
@@ -1753,7 +1832,7 @@ fn arena_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
         for (chunk, blocks) in arena.chunks.iter().enumerate() {
             rows.push(|| {
                 let mut spans = Vec::with_capacity(blocks.len() + 1);
-                spans.push(Span::styled(format!(" {chunk:>4} "), Theme::dim()));
+                spans.push(Span::styled(text!(scratch, " {chunk:>4} "), Theme::dim()));
                 spans.extend(blocks.iter().map(block_span));
                 Line::from(spans)
             });
@@ -1761,19 +1840,22 @@ fn arena_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
     }
 }
 
-fn stats_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
+fn stats_rows<'a>(scratch: &'a Bump, rows: &mut Rows<'a>, metrics: &Tier0Metrics) {
     let stats = &metrics.global_stats;
     rows.heading(" Global statistics · raw allocator counters");
     rows.note(" May be disabled or unmerged; not process-wide totals.");
-    rows.push(|| Line::styled(format!(" {}", stats.collection_note), Theme::dim()));
+    rows.push(|| Line::styled(text!(scratch, " {}", stats.collection_note), Theme::dim()));
     for (name, count) in &stats.counts {
         rows.push(|| {
             let freed = count
                 .freed
-                .map_or_else(String::new, |value| format!(" freed={value}"));
-            Line::from(format!(
+                .map_or("", |value| text!(scratch, " freed={value}"));
+            Line::from(text!(
+                scratch,
                 " {name}: cur={} peak={} total={}{freed}",
-                count.current, count.peak, count.total
+                count.current,
+                count.peak,
+                count.total
             ))
         });
     }
@@ -1781,8 +1863,8 @@ fn stats_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
         rows.push(|| {
             let count = counter
                 .count
-                .map_or_else(String::new, |value| format!(" count={value}"));
-            Line::from(format!(" {name}: total={}{count}", counter.total))
+                .map_or("", |value| text!(scratch, " count={value}"));
+            Line::from(text!(scratch, " {name}: total={}{count}", counter.total))
         });
     }
     for (label, bins) in [
@@ -1793,10 +1875,13 @@ fn stats_rows(rows: &mut Rows, metrics: &Tier0Metrics) {
             rows.push(|| {
                 let freed = count
                     .freed
-                    .map_or_else(String::new, |value| format!(" freed={value}"));
-                Line::from(format!(
+                    .map_or("", |value| text!(scratch, " freed={value}"));
+                Line::from(text!(
+                    scratch,
                     " {label} {index}: cur={} peak={} total={}{freed}",
-                    count.current, count.peak, count.total
+                    count.current,
+                    count.peak,
+                    count.total
                 ))
             });
         }

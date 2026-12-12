@@ -328,35 +328,9 @@ pub(crate) fn classify_verified_mimalloc(
 }
 
 fn classify_hit(obs: &AllocatorObservation, hit: Hit) -> AllocatorReport {
-    use {AllocatorKind::*, RminjectMode::*, RminjectState::*};
+    use {AllocatorKind::*, RminjectState::*};
     let (kind, detected_label, detection_method, matched_module) = hit;
     let label = detected_label.unwrap_or_else(|| kind.generic_label().into());
-    let ram_observed = obs.total_ram_gib.is_finite()
-        && obs.total_ram_gib > 0.0
-        && (0.0..=100.0).contains(&obs.avail_phys_pct);
-    let available_ram_pct = if ram_observed {
-        obs.avail_phys_pct
-    } else {
-        0.0
-    };
-    let has_lock_memory_privilege = obs.has_lock_memory_privilege;
-    let max_safe_gib = if ram_observed {
-        (obs.total_ram_gib * (available_ram_pct * 0.0045)).floor() as u32
-    } else {
-        0
-    };
-    let w1 = "SeLockMemoryPrivilege missing (--large locked out)";
-    let w2 = format!("Available RAM < 20% ({available_ram_pct:.1}% free; --large locked out)");
-    let warnings: Vec<_> = [
-        (!has_lock_memory_privilege).then(|| w1.into()),
-        (ram_observed && available_ram_pct < 20.0).then_some(w2),
-        (!ram_observed).then(|| "RAM availability unverified (--large locked out)".into()),
-        (ram_observed && available_ram_pct >= 20.0 && max_safe_gib == 0)
-            .then(|| "Safe RAM budget below 1 GiB (--large locked out)".into()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
     let m_mim = format!("Target already loads {label}; tune native Mimalloc/IFEO.");
     let m_cus = format!("Skipped: target uses {label} rather than CRT/HeapAlloc.");
     let m_blk = "Protected process: PE import injection blocked.".into();
@@ -383,6 +357,52 @@ fn classify_hit(obs: &AllocatorObservation, hit: Hit) -> AllocatorReport {
         ),
         (false, _) => (CustomAllocator, false, m_cus),
     };
+    let eligibility = eligibility_for_observation(obs, state, can_relaunch, &label, reason);
+    AllocatorReport {
+        kind,
+        label,
+        detection_method: detection_method.into(),
+        matched_module,
+        rminject_eligibility: eligibility,
+        live: None,
+    }
+}
+
+/// Recalculate cheap, changing budget inputs without repeating PE or Tier0 inspection.
+fn eligibility_for_observation(
+    obs: &AllocatorObservation,
+    state: RminjectState,
+    can_relaunch: bool,
+    label: &str,
+    reason: String,
+) -> RminjectEligibility {
+    use RminjectMode::*;
+    let ram_observed = obs.total_ram_gib.is_finite()
+        && obs.total_ram_gib > 0.0
+        && (0.0..=100.0).contains(&obs.avail_phys_pct);
+    let available_ram_pct = if ram_observed {
+        obs.avail_phys_pct
+    } else {
+        0.0
+    };
+    let has_lock_memory_privilege = obs.has_lock_memory_privilege;
+    let max_safe_gib = if ram_observed {
+        (obs.total_ram_gib * (available_ram_pct * 0.0045)).floor() as u32
+    } else {
+        0
+    };
+    let w1 = "SeLockMemoryPrivilege missing (--large locked out)";
+    let w2 = format!("Available RAM < 20% ({available_ram_pct:.1}% free; --large locked out)");
+    let warnings: Vec<_> = [
+        (!has_lock_memory_privilege).then(|| w1.into()),
+        (ram_observed && available_ram_pct < 20.0).then_some(w2),
+        (!ram_observed).then(|| "RAM availability unverified (--large locked out)".into()),
+        (ram_observed && available_ram_pct >= 20.0 && max_safe_gib == 0)
+            .then(|| "Safe RAM budget below 1 GiB (--large locked out)".into()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let observed_ws = [obs.peak_ws_mib, obs.ws_mib]
         .into_iter()
         .filter(|ws| ws.is_finite() && *ws > 0.0)
@@ -404,10 +424,10 @@ fn classify_hit(obs: &AllocatorObservation, hit: Hit) -> AllocatorReport {
     } else {
         Standard
     };
-    let eligibility = RminjectEligibility {
+    RminjectEligibility {
         state,
         can_relaunch,
-        linkage_label: label.clone(),
+        linkage_label: label.to_owned(),
         reason,
         recommended_mode,
         recommended_huge_gib,
@@ -415,14 +435,29 @@ fn classify_hit(obs: &AllocatorObservation, hit: Hit) -> AllocatorReport {
         avail_phys_pct: available_ram_pct,
         max_safe_gib,
         warnings,
-    };
-    AllocatorReport {
-        kind,
-        label,
-        detection_method: detection_method.into(),
-        matched_module,
-        rminject_eligibility: eligibility,
-        live: None,
+    }
+}
+
+impl AllocatorReport {
+    /// Refresh budget evidence from the current interval. Cached classification
+    /// cannot grant eligibility that the last full inspection did not establish.
+    pub fn refresh_eligibility(&mut self, obs: &AllocatorObservation) {
+        let previous = &self.rminject_eligibility;
+        let (state, can_relaunch, reason) = if obs.protected_process {
+            (
+                RminjectState::BlockedGuardrail,
+                false,
+                "Protected process: PE import injection blocked.".into(),
+            )
+        } else {
+            (
+                previous.state,
+                previous.can_relaunch,
+                previous.reason.clone(),
+            )
+        };
+        self.rminject_eligibility =
+            eligibility_for_observation(obs, state, can_relaunch, &self.label, reason);
     }
 }
 

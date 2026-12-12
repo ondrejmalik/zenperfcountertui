@@ -38,7 +38,7 @@ fn active_base_input() -> DiagnosticInput {
             "tier_cpi.dram",
         ]
         .into_iter()
-        .map(str::to_owned)
+        .map(std::borrow::Cow::Borrowed)
         .collect(),
         no_pmu: false,
         mux_groups: 2,
@@ -51,6 +51,40 @@ fn active_base_input() -> DiagnosticInput {
         retiring_pct: 32.0,
         ..DiagnosticInput::default()
     }
+}
+
+#[test]
+fn metric_names_borrow_on_live_path_and_keep_string_schema() {
+    let input = DiagnosticInput {
+        available_metrics: vec!["ipc".into(), "future_metric".into()],
+        ..DiagnosticInput::default()
+    };
+    let cloned = input.clone();
+    assert!(matches!(
+        &cloned.available_metrics[0],
+        std::borrow::Cow::Borrowed("ipc")
+    ));
+    let encoded = serde_json::to_value(&input).unwrap();
+    assert_eq!(
+        encoded["available_metrics"],
+        serde_json::json!(["ipc", "future_metric"])
+    );
+    let mut decoded: DiagnosticInput = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.available_metrics, input.available_metrics);
+    assert!(decoded.has_metric("ipc"), "measured zero is valid");
+    assert!(
+        !decoded.has_metric("actual_cpi"),
+        "absent zero is not measured"
+    );
+    assert!(
+        !decoded.has_metric("future_metric"),
+        "unknown name is not evidence"
+    );
+    decoded.ipc = f64::NAN;
+    assert!(
+        !decoded.has_metric("ipc"),
+        "invalid observations remain unavailable"
+    );
 }
 
 fn selected_pmu_finding(
@@ -276,7 +310,7 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
         "priority_class",
     ]
     .into_iter()
-    .map(str::to_owned)
+    .map(std::borrow::Cow::Borrowed)
     .collect();
     input.l3_hit_pct = 95.0;
     input.l3_lat_ns = 30.0;
@@ -410,7 +444,7 @@ fn high_ipc_input() -> DiagnosticInput {
             "misal_access_mpki",
         ]
         .into_iter()
-        .map(str::to_owned),
+        .map(std::borrow::Cow::Borrowed),
     );
     input.ipc = 3.047;
     input.actual_cpi = 1.0 / input.ipc;
@@ -541,7 +575,7 @@ fn missing_l3_evidence_exposes_configured_latency_fallback() {
     let mut input = overlapping_memory_input();
     input
         .available_metrics
-        .retain(|metric| !matches!(metric.as_str(), "l3_lat_ns" | "l3_lat_cyc" | "l3_hit_pct"));
+        .retain(|metric| !matches!(metric.as_ref(), "l3_lat_ns" | "l3_lat_cyc" | "l3_hit_pct"));
     let report = DiagnosticEngine::evaluate(&input);
     assert_eq!(report.verdict_id, "core_execution_memory_overlap");
     assert!(report.proof.contains("configured latency fallback"));
@@ -577,7 +611,7 @@ fn balanced_and_micro_arch_partial_presets_offer_qualified_next_capture() {
     balanced.retiring_pct = 58.4;
     balanced.available_metrics.retain(|metric| {
         !matches!(
-            metric.as_str(),
+            metric.as_ref(),
             "ooo_hidden_cpi"
                 | "opcache_hit_pct"
                 | "legacy_decode_pct"
@@ -601,7 +635,7 @@ fn balanced_and_micro_arch_partial_presets_offer_qualified_next_capture() {
     micro_arch.retiring_pct = 58.4;
     micro_arch.available_metrics.retain(|metric| {
         matches!(
-            metric.as_str(),
+            metric.as_ref(),
             "avg_c0_pct"
                 | "inst_per_sec"
                 | "ipc"
@@ -698,7 +732,7 @@ fn no_orphan_verdict_invariant_gpu_thresholds_and_rule_hook() {
             title: "High L2 dTLB Walk Rate".to_string(),
             key_metric: "4.2 MPKI".to_string(),
             jump_tab: 3,
-            observed_metrics: vec![("L2 dTLB".to_string(), "4.2 MPKI".to_string())],
+            observed_metrics: vec![("L2 dTLB".into(), "4.2 MPKI".to_string())],
             ..Finding::default()
         });
         healthy.push(HealthyCheck {

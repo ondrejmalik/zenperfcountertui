@@ -43,7 +43,7 @@ fn sample_counters() -> RawCumulativeCounters {
             "misal_access",
         ]
         .into_iter()
-        .map(str::to_owned)
+        .map(|name| zen2top_core::csv_parser::CounterId::from_name(name).unwrap())
         .collect(),
         inst: 10_000_000_000,
         aperf: 5_000_000_000,
@@ -203,7 +203,7 @@ fn weighted_rates_derive_strictly_from_cumulative_totals() {
     let cumulative = RawCumulativeCounters {
         present: ["inst", "aperf", "dc_dem_dram"]
             .into_iter()
-            .map(str::to_owned)
+            .map(|name| zen2top_core::csv_parser::CounterId::from_name(name).unwrap())
             .collect(),
         inst: 10_000_000_000,
         aperf: 3_250_000_000,
@@ -332,7 +332,7 @@ fn small_delta_warning_uses_only_defined_comparable_metrics() {
             cpu_ids: [0].into_iter().collect(),
             present: ["inst", "aperf", "branch_miss"]
                 .into_iter()
-                .map(str::to_owned)
+                .map(|name| zen2top_core::csv_parser::CounterId::from_name(name).unwrap())
                 .collect(),
             inst: 1_000,
             aperf: 1_000,
@@ -357,9 +357,15 @@ fn small_delta_warning_uses_only_defined_comparable_metrics() {
     }
     current.counters.branch_miss = 99;
     assert!(compare_baselines(&baseline, &current).small_delta_mux_warning);
-    current.counters.present.remove("branch_miss");
+    current
+        .counters
+        .present
+        .remove_counter(zen2top_core::csv_parser::CounterId::BranchMiss);
     assert!(!compare_baselines(&baseline, &current).small_delta_mux_warning);
-    current.counters.present.insert("branch_miss".into());
+    current
+        .counters
+        .present
+        .insert_counter(zen2top_core::csv_parser::CounterId::BranchMiss);
 
     let mut zero_baseline = baseline.clone();
     zero_baseline.counters.branch_miss = 0;
@@ -402,7 +408,10 @@ fn composite_comparison_uses_common_constituents_and_zero_baseline_is_undefined(
         .is_empty());
 
     // An unshared prefetch pack must not affect the composite, even if its counter is absent.
-    current.counters.present.remove("dc_hwpf_dram");
+    current
+        .counters
+        .present
+        .remove_counter(zen2top_core::csv_parser::CounterId::DcHwpfDram);
     let diff = compare_baselines(&baseline, &current);
     assert_eq!(
         diff.deltas
@@ -555,7 +564,10 @@ fn raw_baseline_validation_preserves_valid_zero_and_absent_legacy_fields() {
 
     let legacy_with_absent_out_of_range = snapshot_with_counters(RawCumulativeCounters {
         cpu_ids: [0, 1].into_iter().collect(),
-        present: ["inst", "aperf"].into_iter().map(str::to_owned).collect(),
+        present: ["inst", "aperf"]
+            .into_iter()
+            .map(|name| zen2top_core::csv_parser::CounterId::from_name(name).unwrap())
+            .collect(),
         inst: 100,
         aperf: 50,
         l3_miss: (1 << 53) + 1,

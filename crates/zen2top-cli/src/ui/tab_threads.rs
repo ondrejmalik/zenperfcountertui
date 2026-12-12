@@ -11,7 +11,9 @@ mod native {
         app::{CoreScopeFilter, ModalKind, TargetState, ThreadSort},
         braille::{render_braille_plot, BraillePlot},
         chrome::{render_h_rule, Theme},
+        text_arena::{text, with_text_arena},
     };
+    use bumpalo::{collections::String as BumpString, Bump};
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::{
         layout::{Alignment, Constraint, Layout},
@@ -309,21 +311,24 @@ mod native {
         true
     }
 
-    fn observation_text(value: &str) -> String {
-        value
-            .chars()
-            .take(160)
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect()
+    fn observation_text<'a>(arena: &'a Bump, value: &str) -> &'a str {
+        let mut text = BumpString::with_capacity_in(value.len().min(160), arena);
+        text.extend(
+            value
+                .chars()
+                .take(160)
+                .map(|c| if c.is_control() { ' ' } else { c }),
+        );
+        text.into_bump_str()
     }
 
-    fn rate(value: Option<f64>, decimals: usize) -> String {
+    fn rate(arena: &Bump, value: Option<f64>, decimals: usize) -> &str {
         value
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .map_or_else(|| "?".into(), |v| format!("{v:.decimals$}"))
+            .map_or("?", |v| text!(arena, "{v:.decimals$}"))
     }
 
-    fn state_label(row: &ThreadRow) -> String {
+    fn state_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
         let state = match row.state {
             ThreadState::Initialized => "Init",
             ThreadState::Ready => "Ready",
@@ -335,7 +340,7 @@ mod native {
             ThreadState::DeferredReady => "DeferredReady",
             ThreadState::GateWait => "GateWait",
             ThreadState::WaitingForProcessInSwap => "ProcessInSwap",
-            ThreadState::Unknown(n) => return format!("State({n})"),
+            ThreadState::Unknown(n) => return text!(arena, "State({n})"),
         };
         // KWAIT_REASON numeric values match the native scheduler snapshot.
         const WAIT_NAMES: [&str; 39] = [
@@ -380,38 +385,42 @@ mod native {
             "WrDeferredPreempt",
         ];
         row.wait_reason.map_or_else(
-            || state.into(),
+            || state,
             |reason| {
                 WAIT_NAMES.get(reason.0 as usize).map_or_else(
-                    || format!("{state}/Wait({})", reason.0),
-                    |label| format!("{state}/{label}"),
+                    || text!(arena, "{state}/Wait({})", reason.0),
+                    |label| text!(arena, "{state}/{label}"),
                 )
             },
         )
     }
 
-    fn address_label(row: &ThreadRow) -> String {
+    fn address_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
         row.start_address
             .filter(|v| *v != 0)
-            .map_or_else(|| "?".into(), |v| format!("0x{v:X}"))
+            .map_or("?", |v| text!(arena, "0x{v:X}"))
     }
 
-    fn name_label(row: &ThreadRow) -> String {
+    fn name_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
         row.name
             .as_deref()
             .filter(|v| !v.trim().is_empty())
-            .map_or_else(|| "Name unavailable".into(), observation_text)
+            .map_or("Name unavailable", |name| observation_text(arena, name))
     }
 
-    fn affinity_label(row: &ThreadRow) -> String {
+    fn affinity_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
         let Some(mask) = row.affinity else {
             return row.affinity_error.as_deref().map_or_else(
-                || "?".into(),
+                || "?",
                 |err| {
-                    if err.to_ascii_lowercase().contains("denied") {
-                        "Access denied".into()
+                    if err
+                        .as_bytes()
+                        .windows(6)
+                        .any(|part| part.eq_ignore_ascii_case(b"denied"))
+                    {
+                        "Access denied"
                     } else {
-                        "Unavailable".into()
+                        "Unavailable"
                     }
                 },
             );
@@ -421,10 +430,14 @@ mod native {
             Some(false) => "",
             None => " SMT?",
         };
-        format!("G{}:0x{:X}{smt}", mask.group, mask.mask)
+        text!(arena, "G{}:0x{:X}{smt}", mask.group, mask.mask)
     }
 
-    pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
+    pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+        with_text_arena(|arena| render_inner(arena, frame, area, app));
+    }
+
+    fn render_inner(arena: &Bump, frame: &mut Frame, mut area: Rect, app: &App) {
         if area.is_empty() {
             return;
         }
@@ -467,13 +480,16 @@ mod native {
             };
             let stats = vec![
                 Span::styled("FPS ", Theme::dim()),
-                Span::styled(format!("{:.1}", ps.fps), Theme::bright()),
+                Span::styled(text!(arena, "{:.1}", ps.fps), Theme::bright()),
                 Span::styled(" │ Avg ", Theme::dim()),
-                Span::styled(format!("{:.1} ms", ps.frametime_avg_ms), Theme::bright()),
+                Span::styled(
+                    text!(arena, "{:.1} ms", ps.frametime_avg_ms),
+                    Theme::bright(),
+                ),
                 Span::styled(" │ 1% Low ", Theme::dim()),
-                Span::styled(format!("{:.1} ms", ps.frametime_p99_ms), low1_style),
+                Span::styled(text!(arena, "{:.1} ms", ps.frametime_p99_ms), low1_style),
                 Span::styled(" │ 0.1% Low ", Theme::dim()),
-                Span::styled(format!("{:.1} ms", ps.frametime_p999_ms), low01_style),
+                Span::styled(text!(arena, "{:.1} ms", ps.frametime_p999_ms), low01_style),
                 Span::styled(" │ Flip: ", Theme::dim()),
                 Span::styled(ps.flip_mode.clone(), flip_style),
             ];
@@ -513,16 +529,16 @@ mod native {
         };
         let mut header_spans = match &app.target {
             TargetState::Attached { pid, name } => vec![
-                Span::styled(format!(" {name}"), Theme::bright()),
-                Span::styled(format!(" ({pid})"), Theme::dim()),
+                Span::styled(text!(arena, " {name}"), Theme::bright()),
+                Span::styled(text!(arena, " ({pid})"), Theme::dim()),
                 Span::styled(" │ ", Theme::muted()),
-                Span::styled(format!("{} threads", rows(app).len()), Theme::cyan()),
+                Span::styled(text!(arena, "{} threads", rows(app).len()), Theme::cyan()),
             ],
             _ => vec![Span::styled(" Threads & Frames", Theme::bright())],
         };
         header_spans.extend([
             Span::styled(" │ ", Theme::muted()),
-            Span::styled(format!("Sort: {sort_label} (s)"), Theme::fg_style()),
+            Span::styled(text!(arena, "Sort: {sort_label} (s)"), Theme::fg_style()),
             Span::styled(" │ ↑/↓ Select  a Affinity  R Revert", Theme::dim()),
         ]);
         frame.render_widget(
@@ -534,9 +550,10 @@ mod native {
         if let Some(view) = target_view(app) {
             if let Some(error) = &view.error {
                 frame.render_widget(
-                    Paragraph::new(format!(
+                    Paragraph::new(text!(
+                        arena,
                         " Thread sampling unavailable: {}",
-                        observation_text(error)
+                        observation_text(arena, error)
                     ))
                     .style(Theme::dim())
                     .wrap(Wrap { trim: false }),
@@ -548,30 +565,32 @@ mod native {
                     chunks[2],
                 );
             } else {
-                render_table(frame, chunks[2], app, full, medium);
+                render_table(arena, frame, chunks[2], app, full, medium);
                 if let Some(row) = selected_thread(app) {
                     let mut lines = Vec::new();
                     if !full {
-                        lines.push(Line::from(format!(
+                        lines.push(Line::from(text!(
+                            arena,
                             " TID {} │ {} │ Start {}",
                             row.identity.tid,
-                            name_label(row),
-                            address_label(row)
+                            name_label(arena, row),
+                            address_label(arena, row)
                         )));
                         if !medium {
-                            lines.push(Line::from(format!(
+                            lines.push(Line::from(text!(
+                                arena,
                                 " Primary affinity {}",
-                                affinity_label(row)
+                                affinity_label(arena, row)
                             )));
                         }
                     }
-                    lines.push(Line::from(format!(
+                    lines.push(Line::from(text!(arena,
                         " ⇄ mask permits SMT siblings; not measured contention │ CPU% per logical processor │ ? unknown{}",
                         row.affinity_error
                             .as_deref()
-                            .map_or_else(String::new, |err| format!(
+                            .map_or("", |err| text!(arena,
                                 " │ {}",
-                                observation_text(err)
+                                observation_text(arena, err)
                             ))
                     )));
                     frame.render_widget(Paragraph::new(lines).style(Theme::dim()), chunks[3]);
@@ -597,7 +616,14 @@ mod native {
         }
     }
 
-    fn render_table(frame: &mut Frame, area: Rect, app: &App, full: bool, medium: bool) {
+    fn render_table(
+        arena: &Bump,
+        frame: &mut Frame,
+        area: Rect,
+        app: &App,
+        full: bool,
+        medium: bool,
+    ) {
         if area.is_empty() {
             return;
         }
@@ -644,32 +670,35 @@ mod native {
                     row.start_address.filter(|v| *v != 0),
                 ) {
                     (Some(name), Some(addr)) => vec![
-                        Span::styled(format!(" {}", observation_text(name)), Theme::fg_style()),
-                        Span::styled(format!(" (0x{addr:X})"), Theme::dim()),
+                        Span::styled(
+                            text!(arena, " {}", observation_text(arena, name)),
+                            Theme::fg_style(),
+                        ),
+                        Span::styled(text!(arena, " (0x{addr:X})"), Theme::dim()),
                     ],
                     (Some(name), None) => {
                         vec![Span::styled(
-                            format!(" {}", observation_text(name)),
+                            text!(arena, " {}", observation_text(arena, name)),
                             Theme::fg_style(),
                         )]
                     }
                     (None, Some(addr)) => {
-                        vec![Span::styled(format!(" 0x{addr:X}"), Theme::dim())]
+                        vec![Span::styled(text!(arena, " 0x{addr:X}"), Theme::dim())]
                     }
                     (None, None) => vec![Span::styled(" Name unavailable (?)", Theme::dim())],
                 };
 
-                let mut cpu_aff_spans: Vec<Span<'static>> = Vec::new();
+                let mut cpu_aff_spans: Vec<Span<'_>> = Vec::new();
                 if let Some(cpu) = row.current_cpu {
                     cpu_aff_spans.push(Span::styled(
-                        format!("C{cpu:02}"),
+                        text!(arena, "C{cpu:02}"),
                         Theme::cyan().add_modifier(Modifier::BOLD),
                     ));
                     cpu_aff_spans.push(Span::styled(" │ ", Theme::muted()));
                 }
                 if let Some(mask) = row.affinity {
                     cpu_aff_spans.push(Span::styled(
-                        format!("G{}:0x{:X}", mask.group, mask.mask),
+                        text!(arena, "G{}:0x{:X}", mask.group, mask.mask),
                         Theme::fg_style(),
                     ));
                     match row.smt_eligible {
@@ -681,34 +710,37 @@ mod native {
                         None => cpu_aff_spans.push(Span::styled(" SMT?", Theme::dim())),
                     }
                 } else {
-                    cpu_aff_spans.push(Span::styled(affinity_label(row), Theme::dim()));
+                    cpu_aff_spans.push(Span::styled(affinity_label(arena, row), Theme::dim()));
                 }
 
                 Row::new([
                     Cell::from(
-                        Line::from(Span::styled(row.identity.tid.to_string(), Theme::dim()))
-                            .alignment(Alignment::Right),
+                        Line::from(Span::styled(
+                            text!(arena, "{}", row.identity.tid),
+                            Theme::dim(),
+                        ))
+                        .alignment(Alignment::Right),
                     ),
                     Cell::from(Line::from(entry_spans)),
                     Cell::from(
-                        Line::from(Span::styled(rate(row.cpu_pct, 1), cpu_style))
+                        Line::from(Span::styled(rate(arena, row.cpu_pct, 1), cpu_style))
                             .alignment(Alignment::Right),
                     ),
                     Cell::from(
                         Line::from(Span::styled(
-                            rate(row.switches_per_sec, 0),
+                            rate(arena, row.switches_per_sec, 0),
                             Theme::fg_style(),
                         ))
                         .alignment(Alignment::Right),
                     ),
                     Cell::from(Line::from(Span::styled(
-                        format!(" {}", state_label(row)),
+                        text!(arena, " {}", state_label(arena, row)),
                         state_style,
                     ))),
                     Cell::from(Line::from(cpu_aff_spans)),
                     Cell::from(
                         Line::from(Span::styled(
-                            format!("{} ", row.base_priority),
+                            text!(arena, "{} ", row.base_priority),
                             if row.base_priority >= 12 {
                                 Theme::cyan()
                             } else {
@@ -769,14 +801,14 @@ mod native {
             let mut aff_spans = Vec::new();
             if let Some(cpu) = row.current_cpu {
                 aff_spans.push(Span::styled(
-                    format!("C{cpu:02}"),
+                    text!(arena, "C{cpu:02}"),
                     Theme::cyan().add_modifier(Modifier::BOLD),
                 ));
                 aff_spans.push(Span::styled(" │ ", Theme::muted()));
             }
             if let Some(mask) = row.affinity {
                 aff_spans.push(Span::styled(
-                    format!("G{}:0x{:X}", mask.group, mask.mask),
+                    text!(arena, "G{}:0x{:X}", mask.group, mask.mask),
                     Theme::fg_style(),
                 ));
                 match row.smt_eligible {
@@ -788,16 +820,19 @@ mod native {
                     None => aff_spans.push(Span::styled(" SMT?", Theme::dim())),
                 }
             } else {
-                aff_spans.push(Span::styled(affinity_label(row), Theme::dim()));
+                aff_spans.push(Span::styled(affinity_label(arena, row), Theme::dim()));
             }
             let mut cells = vec![
-                Cell::from(Span::styled(row.identity.tid.to_string(), Theme::dim())),
-                Cell::from(Span::styled(rate(row.cpu_pct, 1), cpu_style)),
                 Cell::from(Span::styled(
-                    rate(row.switches_per_sec, 0),
+                    text!(arena, "{}", row.identity.tid),
+                    Theme::dim(),
+                )),
+                Cell::from(Span::styled(rate(arena, row.cpu_pct, 1), cpu_style)),
+                Cell::from(Span::styled(
+                    rate(arena, row.switches_per_sec, 0),
                     Theme::fg_style(),
                 )),
-                Cell::from(Span::styled(state_label(row), state_style)),
+                Cell::from(Span::styled(state_label(arena, row), state_style)),
             ];
             if medium {
                 cells.push(Cell::from(Line::from(aff_spans)));

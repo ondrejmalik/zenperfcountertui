@@ -444,6 +444,8 @@ pub struct App {
     pub baseline_note_editing: bool,
     pub burst_remaining: Option<(String, u64)>,
     pub snapshot: LiveSnapshot,
+    pub(super) snapshot_recycle: Option<std::sync::mpsc::SyncSender<Box<LiveSnapshot>>>,
+    pub(super) retain_history: bool,
     pub history: MetricHistory,
     /// Keep the overview selection attached to a metric even when CPI sorting changes.
     pub overview_selected: Option<&'static str>,
@@ -515,6 +517,8 @@ impl App {
             baseline_note_editing: false,
             burst_remaining: None,
             snapshot: LiveSnapshot::default(),
+            snapshot_recycle: None,
+            retain_history: true,
             history: MetricHistory::new(HISTORY_CAPACITY),
             overview_selected: None,
             overview_detail: None,
@@ -798,9 +802,9 @@ impl App {
     /// Applies an asynchronous event from the background telemetry worker.
     pub fn apply_worker_event(&mut self, event: WorkerEvent) {
         match event {
-            WorkerEvent::Snapshot(snap) => {
+            WorkerEvent::Snapshot(mut snap) => {
                 if self.accepts_live_snapshot() {
-                    if !snap.pmu_held {
+                    if self.retain_history && !snap.pmu_held {
                         self.history.push(&snap.core_metrics);
                         let active_packs = self
                             .pack_plan
@@ -814,38 +818,43 @@ impl App {
                             active_packs,
                         );
                     }
-                    let os = &snap.win32_etw;
-                    let has_soft = os
-                        .available_metrics
-                        .iter()
-                        .any(|m| m == "soft_page_faults_per_sec");
-                    let has_hard = os
-                        .available_metrics
-                        .iter()
-                        .any(|m| m == "hard_page_faults_per_sec");
-                    if has_soft {
-                        self.history
-                            .page_faults_per_sec
-                            .push_observation(Some(os.soft_page_faults_per_sec));
-                    } else if has_hard {
-                        self.history
-                            .page_faults_per_sec
-                            .push_observation(Some(os.hard_page_faults_per_sec));
-                    }
-                    if os.present_etw.frametime_avg_ms.is_finite()
-                        && os.present_etw.frametime_avg_ms > 0.0
-                    {
-                        self.history
-                            .frametime_ms
-                            .push_observation(Some(os.present_etw.frametime_avg_ms));
+                    if self.retain_history {
+                        let os = &snap.win32_etw;
+                        let has_soft = os
+                            .available_metrics
+                            .iter()
+                            .any(|m| m == "soft_page_faults_per_sec");
+                        let has_hard = os
+                            .available_metrics
+                            .iter()
+                            .any(|m| m == "hard_page_faults_per_sec");
+                        if has_soft {
+                            self.history
+                                .page_faults_per_sec
+                                .push_observation(Some(os.soft_page_faults_per_sec));
+                        } else if has_hard {
+                            self.history
+                                .page_faults_per_sec
+                                .push_observation(Some(os.hard_page_faults_per_sec));
+                        }
+                        if os.present_etw.frametime_avg_ms.is_finite()
+                            && os.present_etw.frametime_avg_ms > 0.0
+                        {
+                            self.history
+                                .frametime_ms
+                                .push_observation(Some(os.present_etw.frametime_avg_ms));
+                        }
                     }
                     if let Some(mask) = snap.observed_affinity_mask {
                         self.affinity_mask = Some(mask);
                     }
-                    self.snapshot = *snap;
-                    if !self.snapshot.pmu_held {
+                    std::mem::swap(&mut self.snapshot, &mut *snap);
+                    if self.retain_history && !self.snapshot.pmu_held {
                         tab_overview::record_history(self);
                     }
+                }
+                if let Some(recycle) = &self.snapshot_recycle {
+                    let _ = recycle.try_send(snap);
                 }
             }
             WorkerEvent::SamplingChanged => {

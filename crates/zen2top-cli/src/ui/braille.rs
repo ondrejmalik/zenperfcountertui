@@ -1,4 +1,5 @@
 //! Colored 2x4 subpixel Unicode Braille time-series graph matching `prototype/js/braille.js`.
+use std::cell::RefCell;
 
 use ratatui::{
     layout::Rect,
@@ -14,9 +15,16 @@ use super::chrome::{render_v_rule, Theme};
 /// 2x4 subpixel Braille dot bitmasks (`[row 0..4][col 0..2]`).
 const BRAILLE_BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
+// Rendering is synchronous on one UI thread. Reuse typed plot storage between
+// draws and between plots; never retain an unusually large viewport allocation.
+const MAX_RETAINED_PLOT_CELLS: usize = 64 * 1024;
+thread_local! {
+    static PLOT_CELLS: RefCell<Vec<[u8; 2]>> = const { RefCell::new(Vec::new()) };
+}
+
 pub struct BraillePlot<'a> {
     pub title: &'a str,
-    pub stats: Vec<Span<'static>>,
+    pub stats: Vec<Span<'a>>,
     pub history: &'a RingBuffer,
     pub enabled: bool,
     pub color: Color,
@@ -88,24 +96,21 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
     let pix_w = cols * 2;
     let pix_h = rows * 4;
     let skip = plot.history.len().saturating_sub(pix_w);
-    let samples: Vec<Option<f64>> = plot
-        .history
-        .iter()
-        .skip(skip)
-        .map(|v| {
+    let samples = || {
+        plot.history.iter().skip(skip).map(|v| {
             if plot.enabled {
                 v.filter(|x| x.is_finite() && *x >= 0.0)
             } else {
                 None
             }
         })
-        .collect();
+    };
 
     let mut data_min = f64::INFINITY;
     let mut data_max = f64::NEG_INFINITY;
     let mut average = 0.0;
     let mut count = 0usize;
-    for value in samples.iter().flatten().copied() {
+    for value in samples().flatten() {
         data_min = data_min.min(value);
         data_max = data_max.max(value);
         count += 1;
@@ -134,122 +139,128 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
     let average_row = average_y / 4;
     let average_mask = BRAILLE_BITS[average_y & 3][0] | BRAILLE_BITS[average_y & 3][1];
 
-    let mut grid = vec![0u8; rows * cols];
-    let mut base_grid = vec![0u8; rows * cols];
+    PLOT_CELLS.with_borrow_mut(|grid| {
+        grid.clear();
+        grid.resize(rows * cols, [0; 2]);
 
-    let set_pix = |target: &mut [u8], px: usize, py: usize| {
-        if px < pix_w && py < pix_h {
-            let cx = px >> 1;
-            let cy = py >> 2;
-            target[cy * cols + cx] |= BRAILLE_BITS[py & 3][px & 1];
-        }
-    };
-
-    if let Some(b) = baseline {
-        let norm = ((b - lo) / span).clamp(0.0, 1.0);
-        let by = ((1.0 - norm) * (pix_h - 1) as f64).round() as usize;
-        for px in (0..pix_w).step_by(4) {
-            set_pix(&mut base_grid, px, by);
-        }
-    }
-
-    let x_offset = pix_w.saturating_sub(samples.len());
-    let mut prev: Option<(usize, usize)> = None;
-    for (i, sample) in samples.into_iter().enumerate() {
-        let Some(value) = sample else {
-            prev = None;
-            continue;
+        let set_pix = |target: &mut [[u8; 2]], plane: usize, px: usize, py: usize| {
+            if px < pix_w && py < pix_h {
+                let cx = px >> 1;
+                let cy = py >> 2;
+                target[cy * cols + cx][plane] |= BRAILLE_BITS[py & 3][px & 1];
+            }
         };
-        let px = x_offset + i;
-        let norm = ((value - lo) / span).clamp(0.0, 1.0);
-        let py = ((1.0 - norm) * (pix_h - 1) as f64).round() as usize;
-        set_pix(&mut grid, px, py);
-        if let Some((prev_x, prev_y)) = prev {
-            let dx = px as isize - prev_x as isize;
-            let dy = py as isize - prev_y as isize;
-            let steps = dx.unsigned_abs().max(dy.unsigned_abs());
-            if steps > 1 {
-                for s in 1..steps {
-                    let frac = s as f64 / steps as f64;
-                    let ix = (prev_x as f64 + dx as f64 * frac).round() as usize;
-                    let iy = (prev_y as f64 + dy as f64 * frac).round() as usize;
-                    set_pix(&mut grid, ix, iy);
+
+        if let Some(b) = baseline {
+            let norm = ((b - lo) / span).clamp(0.0, 1.0);
+            let by = ((1.0 - norm) * (pix_h - 1) as f64).round() as usize;
+            for px in (0..pix_w).step_by(4) {
+                set_pix(grid, 1, px, by);
+            }
+        }
+
+        let x_offset = pix_w.saturating_sub(plot.history.len() - skip);
+        let mut prev: Option<(usize, usize)> = None;
+        for (i, sample) in samples().enumerate() {
+            let Some(value) = sample else {
+                prev = None;
+                continue;
+            };
+            let px = x_offset + i;
+            let norm = ((value - lo) / span).clamp(0.0, 1.0);
+            let py = ((1.0 - norm) * (pix_h - 1) as f64).round() as usize;
+            set_pix(grid, 0, px, py);
+            if let Some((prev_x, prev_y)) = prev {
+                let dx = px as isize - prev_x as isize;
+                let dy = py as isize - prev_y as isize;
+                let steps = dx.unsigned_abs().max(dy.unsigned_abs());
+                if steps > 1 {
+                    for s in 1..steps {
+                        let frac = s as f64 / steps as f64;
+                        let ix = (prev_x as f64 + dx as f64 * frac).round() as usize;
+                        let iy = (prev_y as f64 + dy as f64 * frac).round() as usize;
+                        set_pix(grid, 0, ix, iy);
+                    }
                 }
             }
-        }
-        prev = Some((px, py));
-    }
-
-    let series_style = Style::default().fg(plot.color).bg(Theme::BG);
-    let base_style = Theme::muted().bg(Theme::BG);
-    let average_style = Theme::dim().bg(Theme::BG);
-    let axis_style = Theme::muted().bg(Theme::BG);
-    let hi_label = format_axis(hi, plot.axis_decimals);
-    let mid_label = format_axis((hi + lo) * 0.5, plot.axis_decimals);
-    let lo_label = format_axis(lo, plot.axis_decimals);
-    let mid_row = rows / 2;
-
-    let mut rendered = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let mut spans = Vec::with_capacity(4);
-        if show_axis {
-            let label = if r == 0 {
-                hi_label.as_str()
-            } else if r == rows - 1 {
-                lo_label.as_str()
-            } else if rows >= 3 && r == mid_row {
-                mid_label.as_str()
-            } else {
-                ""
-            };
-            spans.push(Span::styled(format!("{label:>axis_w$} "), axis_style));
+            prev = Some((px, py));
         }
 
-        // Coalesce consecutive cells with the same style so we emit minimal spans.
-        let mut run = String::with_capacity(cols);
-        let mut run_kind = 0u8; // 0 = empty, 1 = series, 2 = baseline, 3 = average
-        let flush = |spans: &mut Vec<Span<'static>>, run: &mut String, kind: u8| {
-            if run.is_empty() {
-                return;
+        let series_style = Style::default().fg(plot.color).bg(Theme::BG);
+        let base_style = Theme::muted().bg(Theme::BG);
+        let average_style = Theme::dim().bg(Theme::BG);
+        let axis_style = Theme::muted().bg(Theme::BG);
+        let hi_label = format_axis(hi, plot.axis_decimals);
+        let mid_label = format_axis((hi + lo) * 0.5, plot.axis_decimals);
+        let lo_label = format_axis(lo, plot.axis_decimals);
+        let mid_row = rows / 2;
+
+        let buf = frame.buffer_mut();
+        buf.set_style(body_area, Theme::bg());
+        for r in 0..rows {
+            let y = body_area.y + r as u16;
+            let mut col = 0usize;
+            if show_axis {
+                let label = if r == 0 {
+                    hi_label.as_str()
+                } else if r == rows - 1 {
+                    lo_label.as_str()
+                } else if rows >= 3 && r == mid_row {
+                    mid_label.as_str()
+                } else {
+                    ""
+                };
+                let pad = axis_w.saturating_sub(label.chars().count());
+                for ch in std::iter::repeat_n(' ', pad)
+                    .chain(label.chars())
+                    .chain(std::iter::once(' '))
+                {
+                    if col >= total_w {
+                        break;
+                    }
+                    if let Some(cell) = buf.cell_mut((body_area.x + col as u16, y)) {
+                        cell.set_char(ch).set_style(axis_style);
+                    }
+                    col += 1;
+                }
             }
-            let style = match kind {
-                1 => series_style,
-                2 => base_style,
-                3 => average_style,
-                _ => Theme::bg(),
-            };
-            spans.push(Span::styled(std::mem::take(run), style));
-        };
-        for c in 0..cols {
-            let m = grid[r * cols + c];
-            let b = base_grid[r * cols + c];
-            let (ch, kind) = if m != 0 {
-                (char::from_u32(0x2800 + u32::from(m | b)).unwrap_or(' '), 1)
-            } else if r == average_row {
-                // A reference must not add series-colored dots through missing samples.
-                (
-                    char::from_u32(0x2800 + u32::from(average_mask | b)).unwrap_or(' '),
-                    3,
-                )
-            } else if b != 0 {
-                (char::from_u32(0x2800 + u32::from(b)).unwrap_or(' '), 2)
-            } else {
-                (' ', 0)
-            };
-            if kind != run_kind {
-                flush(&mut spans, &mut run, run_kind);
-                run_kind = kind;
+            for c in 0..cols {
+                if col >= total_w {
+                    break;
+                }
+                let [m, b] = grid[r * cols + c];
+                let (ch, style) = if m != 0 {
+                    (
+                        char::from_u32(0x2800 + u32::from(m | b)).unwrap_or(' '),
+                        series_style,
+                    )
+                } else if r == average_row {
+                    // A reference must not add series-colored dots through missing samples.
+                    (
+                        char::from_u32(0x2800 + u32::from(average_mask | b)).unwrap_or(' '),
+                        average_style,
+                    )
+                } else if b != 0 {
+                    (
+                        char::from_u32(0x2800 + u32::from(b)).unwrap_or(' '),
+                        base_style,
+                    )
+                } else {
+                    (' ', Theme::bg())
+                };
+                if let Some(cell) = buf.cell_mut((body_area.x + col as u16, y)) {
+                    cell.set_char(ch).set_style(style);
+                }
+                col += 1;
             }
-            run.push(ch);
         }
-        flush(&mut spans, &mut run, run_kind);
-        rendered.push(Line::from(spans));
-    }
-
-    frame.render_widget(Paragraph::new(rendered).style(Theme::bg()), body_area);
+        if grid.capacity() > MAX_RETAINED_PLOT_CELLS {
+            *grid = Vec::new();
+        }
+    });
 }
 
-fn render_plot_header(frame: &mut Frame, area: Rect, title: &str, stats: Vec<Span<'static>>) {
+fn render_plot_header(frame: &mut Frame, area: Rect, title: &str, stats: Vec<Span<'_>>) {
     let total_w = usize::from(area.width);
     let left_text = format!(" {title}");
     let left_w = left_text.chars().count();
