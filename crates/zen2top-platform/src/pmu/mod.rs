@@ -3,6 +3,7 @@
 pub mod contention;
 pub mod uprof;
 
+use crate::core::csv_parser::{CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv};
 use serde::{Deserialize, Serialize};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -101,18 +102,99 @@ mod sampling_tests {
 }
 
 /// One raw PMU telemetry sample emitted by a `PmuBackend`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PmuSample {
     pub timestamp_ms: u64,
-    pub raw_csv_core: Option<String>,
-    pub raw_csv_l3: Option<String>,
+    raw_csv_core: Option<String>,
+    raw_csv_l3: Option<String>,
     pub interval_sec: u64,
     /// Exact millisecond interval when sub-second polling (e.g. 500 ms) is used.
     #[serde(default)]
     pub interval_ms: Option<u64>,
+    #[serde(skip)]
+    validated: Option<ValidatedPmu>,
 }
 
+#[derive(Debug, Clone)]
+struct ValidatedPmu {
+    options: CsvSampleOptions,
+    core: ParsedCoreCsv,
+    l3: ParsedL3Csv,
+}
+
+// A validated cache is an implementation detail, not part of the sample's
+// identity or serialized representation.
+impl PartialEq for PmuSample {
+    fn eq(&self, other: &Self) -> bool {
+        self.timestamp_ms == other.timestamp_ms
+            && self.raw_csv_core == other.raw_csv_core
+            && self.raw_csv_l3 == other.raw_csv_l3
+            && self.interval_sec == other.interval_sec
+            && self.interval_ms == other.interval_ms
+    }
+}
+impl Eq for PmuSample {}
+
 impl PmuSample {
+    pub fn new(
+        timestamp_ms: u64,
+        raw_csv_core: Option<String>,
+        raw_csv_l3: Option<String>,
+        interval_sec: u64,
+        interval_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            timestamp_ms,
+            raw_csv_core,
+            raw_csv_l3,
+            interval_sec,
+            interval_ms,
+            validated: None,
+        }
+    }
+
+    pub fn raw_csv_core(&self) -> Option<&str> {
+        self.raw_csv_core.as_deref()
+    }
+    pub fn raw_csv_l3(&self) -> Option<&str> {
+        self.raw_csv_l3.as_deref()
+    }
+    pub fn with_interval_ms(mut self, ms: u64) -> Self {
+        self.interval_ms = Some(ms);
+        self.validated = None;
+        self
+    }
+
+    // Only the acquisition module can associate validated data with the raw
+    // immutable CSV. Consumers must match all derivation inputs before reuse.
+    fn with_validated(
+        mut self,
+        options: CsvSampleOptions,
+        core: ParsedCoreCsv,
+        l3: ParsedL3Csv,
+    ) -> Self {
+        self.validated = Some(ValidatedPmu { options, core, l3 });
+        self
+    }
+
+    pub fn take_validated(
+        &mut self,
+        options: &CsvSampleOptions,
+    ) -> Option<(ParsedCoreCsv, ParsedL3Csv)> {
+        let cached = self.validated.take()?;
+        let old = &cached.options;
+        if old.affinity_mask == options.affinity_mask
+            && old.base_mhz == options.base_mhz
+            && old.interval_sec == options.interval_sec
+            && old.topology == options.topology
+            && options.interval_sec == self.effective_interval_sec()
+        {
+            Some((cached.core, cached.l3))
+        } else {
+            None
+        }
+    }
+
     pub fn effective_interval_ms(&self) -> u64 {
         self.interval_ms
             .filter(|&ms| ms > 0)
@@ -121,6 +203,67 @@ impl PmuSample {
 
     pub fn effective_interval_sec(&self) -> f64 {
         self.effective_interval_ms() as f64 / 1000.0
+    }
+}
+
+#[cfg(test)]
+mod validated_sample_tests {
+    use super::*;
+    use crate::core::csv_parser::{parse_report_core_csv, parse_report_l3_csv, CcxTopology};
+
+    #[test]
+    fn validated_sample_reuse_requires_exact_derivation_context() {
+        let opts = CsvSampleOptions {
+            topology: CcxTopology::from_cpu_ccx_pairs(&[(0, 0)]),
+            interval_sec: 0.125,
+            ..Default::default()
+        };
+        let core_csv = "cpu,inst,aperf,mperf\n0,100,200,300\n";
+        let l3_csv = "ccx,l3_access,l3_miss\n0,100,10\n";
+        let core = parse_report_core_csv(core_csv, &opts).unwrap();
+        let l3 = parse_report_l3_csv(l3_csv, core.total.eff_ghz).unwrap();
+        let raw = PmuSample::new(
+            125,
+            Some(core_csv.into()),
+            Some(l3_csv.into()),
+            1,
+            Some(125),
+        );
+        let cached = raw
+            .clone()
+            .with_validated(opts.clone(), core.clone(), l3.clone());
+        assert_eq!(raw, cached);
+        assert_eq!(
+            serde_json::to_string(&raw).unwrap(),
+            serde_json::to_string(&cached).unwrap()
+        );
+        let mut roundtrip: PmuSample =
+            serde_json::from_str(&serde_json::to_string(&cached).unwrap()).unwrap();
+        assert!(roundtrip.take_validated(&opts).is_none());
+        let mut exact = cached.clone();
+        assert_eq!(exact.take_validated(&opts), Some((core, l3)));
+        assert!(exact.take_validated(&opts).is_none());
+        for changed in [
+            CsvSampleOptions {
+                affinity_mask: Some(1),
+                ..opts.clone()
+            },
+            CsvSampleOptions {
+                base_mhz: 3900.0,
+                ..opts.clone()
+            },
+            CsvSampleOptions {
+                interval_sec: 0.25,
+                ..opts.clone()
+            },
+            CsvSampleOptions {
+                topology: CcxTopology::from_cpu_ccx_pairs(&[(0, 1)]),
+                ..opts.clone()
+            },
+        ] {
+            assert!(cached.clone().take_validated(&changed).is_none());
+        }
+        assert!(cached.with_interval_ms(250).take_validated(&opts).is_none());
     }
 }
 

@@ -64,7 +64,10 @@ pub struct CpuUsage {
 /// discontinuous individual counters are omitted from the next interval.
 #[derive(Debug, Default)]
 pub struct SystemPerfSampler {
-    previous: Option<Vec<Vec<ProcessorTimes>>>,
+    previous: Vec<Vec<ProcessorTimes>>,
+    current: Vec<Vec<ProcessorTimes>>,
+    has_baseline: bool,
+    usage: Vec<CpuUsage>,
 }
 
 impl SystemPerfSampler {
@@ -73,36 +76,40 @@ impl SystemPerfSampler {
     }
 
     pub fn sample(&mut self) -> io::Result<Vec<CpuUsage>> {
-        let current = match query_times() {
-            Ok(times) => times,
-            Err(error) => {
-                self.previous = None;
-                return Err(error);
-            }
-        };
-        let result = self
-            .previous
-            .as_ref()
-            .map_or_else(Vec::new, |old| normalize_groups(old, &current));
-        self.previous = Some(current);
-        Ok(result)
+        Ok(self.sample_reused()?.to_vec())
+    }
+
+    /// Borrow the latest interval from persistent output and NT query buffers.
+    pub fn sample_reused(&mut self) -> io::Result<&[CpuUsage]> {
+        self.usage.clear();
+        if let Err(error) = query_times(&mut self.current) {
+            self.has_baseline = false;
+            return Err(error);
+        }
+        if self.has_baseline {
+            normalize_groups(&self.previous, &self.current, &mut self.usage);
+        }
+        self.has_baseline = true;
+        std::mem::swap(&mut self.previous, &mut self.current);
+        Ok(&self.usage)
     }
 }
 
-fn query_times() -> io::Result<Vec<Vec<ProcessorTimes>>> {
+fn query_times(result: &mut Vec<Vec<ProcessorTimes>>) -> io::Result<()> {
     // SAFETY: This parameterless API returns the active group count.
     let groups = unsafe { GetActiveProcessorGroupCount() };
     if groups == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut result = Vec::with_capacity(usize::from(groups));
+    result.resize_with(usize::from(groups), Vec::new);
     for group in 0..groups {
         // SAFETY: The group is within the active range just returned by Windows.
         let count = unsafe { GetActiveProcessorCount(group) };
         if !(1..=64).contains(&count) {
             return Err(io::Error::other("Invalid active processor count"));
         }
-        let mut times = vec![ProcessorTimes::default(); count as usize];
+        let times = &mut result[usize::from(group)];
+        times.resize(count as usize, ProcessorTimes::default());
         let bytes = count * size_of::<ProcessorTimes>() as u32;
         let mut returned = 0;
         // SAFETY: The group selector and return length remain live throughout
@@ -138,13 +145,12 @@ fn query_times() -> io::Result<Vec<Vec<ProcessorTimes>>> {
                 "Processor performance record count changed",
             ));
         }
-        result.push(times);
     }
     // SAFETY: Same parameterless API as above; reject changes during sampling.
     if unsafe { GetActiveProcessorGroupCount() } != groups {
         return Err(io::Error::other("Active processor groups changed"));
     }
-    Ok(result)
+    Ok(())
 }
 
 fn delta(old: i64, new: i64) -> Option<u64> {
@@ -180,23 +186,29 @@ fn normalize(
     })
 }
 
-fn normalize_groups(old: &[Vec<ProcessorTimes>], new: &[Vec<ProcessorTimes>]) -> Vec<CpuUsage> {
+fn normalize_groups(
+    old: &[Vec<ProcessorTimes>],
+    new: &[Vec<ProcessorTimes>],
+    usage: &mut Vec<CpuUsage>,
+) {
+    usage.clear();
     if old.len() != new.len() {
-        return Vec::new();
+        return;
     }
-    old.iter()
-        .zip(new)
-        .enumerate()
-        .filter(|(_, (old, new))| old.len() == new.len())
-        .flat_map(|(group, (old, new))| {
-            old.iter()
-                .zip(new)
-                .enumerate()
-                .filter_map(move |(processor, (&old, &new))| {
-                    normalize(old, new, group as u16, processor as u8)
-                })
-        })
-        .collect()
+    usage.extend(
+        old.iter()
+            .zip(new)
+            .enumerate()
+            .filter(|(_, (old, new))| old.len() == new.len())
+            .flat_map(|(group, (old, new))| {
+                old.iter()
+                    .zip(new)
+                    .enumerate()
+                    .filter_map(move |(processor, (&old, &new))| {
+                        normalize(old, new, group as u16, processor as u8)
+                    })
+            }),
+    );
 }
 
 #[cfg(test)]
@@ -246,10 +258,22 @@ mod tests {
     fn topology_changes_do_not_pair_unrelated_processors() {
         let old = times(0, 0, 0, 0, 0);
         let new = times(40, 80, 20, 5, 5);
-        assert!(normalize_groups(&[vec![old]], &[vec![new], vec![new]]).is_empty());
-        let usage = normalize_groups(&[vec![old], vec![old]], &[vec![new, new], vec![new]]);
+        let mut usage = Vec::new();
+        normalize_groups(&[vec![old]], &[vec![new], vec![new]], &mut usage);
+        assert!(usage.is_empty());
+        normalize_groups(
+            &[vec![old], vec![old]],
+            &[vec![new, new], vec![new]],
+            &mut usage,
+        );
         assert_eq!(usage.len(), 1);
         assert_eq!((usage[0].group, usage[0].processor), (1, 0));
+        let allocation = usage.as_ptr();
+        normalize_groups(&[vec![old]], &[vec![new], vec![new]], &mut usage);
+        assert!(usage.is_empty());
+        normalize_groups(&[vec![old]], &[vec![new]], &mut usage);
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage.as_ptr(), allocation);
     }
 
     #[test]
@@ -257,7 +281,8 @@ mod tests {
         assert_eq!(size_of::<ProcessorTimes>(), 48);
         assert_eq!(std::mem::offset_of!(ProcessorTimes, dpc), 24);
         assert_eq!(std::mem::offset_of!(ProcessorTimes, irq), 32);
-        let groups = query_times().expect("query Windows processor performance");
+        let mut groups = Vec::new();
+        query_times(&mut groups).expect("query Windows processor performance");
         assert!(!groups.is_empty());
         assert!(groups.iter().all(|group| !group.is_empty()));
         let mut sampler = SystemPerfSampler::new();

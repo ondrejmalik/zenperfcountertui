@@ -1,7 +1,7 @@
 //! Live Windows telemetry, AMD uProf PMU orchestration, `--calibrate`, and `--unlock-pmc` flows.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     env,
     ffi::OsStr,
     fmt, fs, io,
@@ -395,7 +395,7 @@ impl LiveWin32Sampler {
                 }
             }
         }
-        if let Ok(os_info) = crate::win32::threads::process_os_info(target.pid) {
+        if let Ok(os_info) = self.native.thread_sampler.process_os_info(target.pid) {
             let total_ws_mib = self
                 .ws_mib
                 .unwrap_or(os_info.working_set_bytes as f64 / MIB);
@@ -442,7 +442,7 @@ impl LiveWin32Sampler {
 
     #[cfg(windows)]
     fn sample_interval_windows(&mut self, target: Option<&RetainedTarget>, elapsed: Duration) {
-        if let Ok(usages) = self.native.sys_perf.sample() {
+        if let Ok(usages) = self.native.sys_perf.sample_reused() {
             for usage in usages {
                 if let Some(&logical_id) = self
                     .topology
@@ -531,11 +531,20 @@ impl LiveWin32Sampler {
     /// accumulators while retaining persistent native delta baselines (PDH, IO,
     /// page faults, sys_perf, threads) and cached VA/static target metadata.
     pub fn take_interval_result(&mut self) -> LiveWin32Result {
+        self.take_interval_result_reusing(Win32EtwSummary::default())
+    }
+
+    /// Emits an interval while recycling the previous summary's metric-name
+    /// and CPU-topology allocations. All other fields start from defaults.
+    pub fn take_interval_result_reusing(&mut self, summary: Win32EtwSummary) -> LiveWin32Result {
         let mut win32 = Win32EtwSummary {
+            available_metrics: summary.available_metrics,
+            cpu_topology: summary.cpu_topology,
             logical_cpus: self.topology.logical_cpus,
             ..Default::default()
         };
-        let mut available = BTreeSet::<String>::new();
+        win32.available_metrics.clear();
+        win32.cpu_topology.clear();
         let mut avg_c0_override_pct = None;
 
         if self.completed_intervals > 0 {
@@ -545,15 +554,8 @@ impl LiveWin32Sampler {
                 let mut total_cpu_obs = 0u64;
                 let mut max_hot_dpc_irq = 0.0_f64;
 
-                let selected_ids: Option<BTreeSet<usize>> = self.affinity_mask.map(|mask| {
-                    (0..64)
-                        .filter(|i| mask & (1u64 << i) != 0)
-                        .collect::<BTreeSet<_>>()
-                });
-
                 let mut selected_c0_sum = 0.0;
                 let mut selected_c0_count = 0usize;
-                let mut topo_rows = Vec::new();
                 let mut topo_complete = self.topology.ccx_topology.is_some();
 
                 for (&cpu_id, acc) in &self.cpu_accums {
@@ -573,9 +575,9 @@ impl LiveWin32Sampler {
                         max_hot_dpc_irq = max_hot_dpc_irq.max((dpc + irq).min(100.0));
                     }
 
-                    let included = selected_ids
-                        .as_ref()
-                        .is_none_or(|set| set.contains(&cpu_id));
+                    let included = self
+                        .affinity_mask
+                        .is_none_or(|mask| cpu_id < 64 && mask & (1u64 << cpu_id) != 0);
                     if included {
                         selected_c0_sum += c0;
                         selected_c0_count += 1;
@@ -587,7 +589,7 @@ impl LiveWin32Sampler {
                                 if let (Ok(logical_u32), Ok(ccx_u32)) =
                                     (u32::try_from(cpu_id), u32::try_from(ccx))
                                 {
-                                    topo_rows.push(DiagnosticCpu {
+                                    win32.cpu_topology.push(DiagnosticCpu {
                                         logical_cpu: logical_u32,
                                         physical_core,
                                         ccx: ccx_u32,
@@ -611,30 +613,36 @@ impl LiveWin32Sampler {
                     win32.cpu_usr_pct = (total_user / total_cpu_obs as f64).clamp(0.0, 100.0);
                     win32.cpu_sys_pct = (total_kernel / total_cpu_obs as f64).clamp(0.0, 100.0);
                     win32.max_hot_core_dpc_irq_pct = max_hot_dpc_irq;
-                    available.insert("cpu_usr_pct".into());
-                    available.insert("cpu_sys_pct".into());
+                    win32.available_metrics.push("cpu_usr_pct".into());
+                    win32.available_metrics.push("cpu_sys_pct".into());
                 }
 
-                let expected_ids: Option<BTreeSet<usize>> = selected_ids.or_else(|| {
-                    self.topology
-                        .ccx_topology
-                        .as_ref()
-                        .map(|t| t.cpu_ids().collect())
-                });
-                let observed_topo_ids: BTreeSet<usize> = topo_rows
+                // CPU accumulators and the topology map both enumerate unique
+                // logical IDs in increasing order; compare directly.
+                let observed_topo_ids = win32
+                    .cpu_topology
                     .iter()
-                    .map(|cpu| cpu.logical_cpu as usize)
-                    .collect();
-                let coverage_ok = expected_ids
-                    .as_ref()
-                    .is_some_and(|exp| !exp.is_empty() && observed_topo_ids == *exp);
+                    .map(|cpu| cpu.logical_cpu as usize);
+                let coverage_ok = !win32.cpu_topology.is_empty()
+                    && match self.affinity_mask {
+                        Some(mask) => {
+                            observed_topo_ids.eq((0..64).filter(|i| mask & (1u64 << i) != 0))
+                        }
+                        None => self
+                            .topology
+                            .ccx_topology
+                            .as_ref()
+                            .is_some_and(|topology| observed_topo_ids.eq(topology.cpu_ids())),
+                    };
 
                 if topo_complete && coverage_ok {
-                    win32.cpu_topology = topo_rows;
-                    available.insert("cpu_topology".into());
-                } else if selected_c0_count > 0 {
-                    avg_c0_override_pct =
-                        Some((selected_c0_sum / selected_c0_count as f64).clamp(0.0, 100.0));
+                    win32.available_metrics.push("cpu_topology".into());
+                } else {
+                    win32.cpu_topology.clear();
+                    if selected_c0_count > 0 {
+                        avg_c0_override_pct =
+                            Some((selected_c0_sum / selected_c0_count as f64).clamp(0.0, 100.0));
+                    }
                 }
             }
 
@@ -644,25 +652,29 @@ impl LiveWin32Sampler {
 
             if self.hard_fault_count > 0 {
                 win32.hard_page_faults_per_sec = self.hard_fault_sum / self.hard_fault_count as f64;
-                available.insert("hard_page_faults_per_sec".into());
+                win32
+                    .available_metrics
+                    .push("hard_page_faults_per_sec".into());
             }
 
             if self.soft_fault_intervals > 0 && self.soft_fault_elapsed_sec > 0.0 {
                 win32.soft_page_faults_per_sec =
                     self.soft_fault_delta as f64 / self.soft_fault_elapsed_sec;
-                available.insert("soft_page_faults_per_sec".into());
+                win32
+                    .available_metrics
+                    .push("soft_page_faults_per_sec".into());
             }
 
             if self.free_ram_count > 0 {
                 win32.free_ram_pct =
                     (self.free_ram_pct_sum / self.free_ram_count as f64).clamp(0.0, 100.0);
-                available.insert("free_ram_pct".into());
+                win32.available_metrics.push("free_ram_pct".into());
             }
 
             if self.commit_count > 0 {
                 win32.commit_pct =
                     (self.commit_pct_sum / self.commit_count as f64).clamp(0.0, 100.0);
-                available.insert("commit_pct".into());
+                win32.available_metrics.push("commit_pct".into());
             }
 
             if self.io_intervals > 0 && self.io_elapsed_sec > 0.0 {
@@ -670,22 +682,22 @@ impl LiveWin32Sampler {
                 win32.disk_read_iops = self.io_read_ops / self.io_elapsed_sec;
                 win32.disk_write_mb_s = (self.io_write_bytes / self.io_elapsed_sec) / MB;
                 win32.disk_write_iops = self.io_write_ops / self.io_elapsed_sec;
-                available.insert("disk_read_mb_s".into());
-                available.insert("disk_read_iops".into());
-                available.insert("disk_write_mb_s".into());
-                available.insert("disk_write_iops".into());
+                win32.available_metrics.push("disk_read_mb_s".into());
+                win32.available_metrics.push("disk_read_iops".into());
+                win32.available_metrics.push("disk_write_mb_s".into());
+                win32.available_metrics.push("disk_write_iops".into());
             }
 
             if self.ctx_intervals > 0 && self.ctx_elapsed_sec > 0.0 {
                 win32.ctx_sw_per_sec = self.ctx_sw_total as f64 / self.ctx_elapsed_sec;
-                available.insert("ctx_sw_per_sec".into());
+                win32.available_metrics.push("ctx_sw_per_sec".into());
             }
 
             if self.thread_obs_total > 0 {
                 win32.sync_wait_pct =
                     (self.thread_sync_wait_obs as f64 / self.thread_obs_total as f64 * 100.0)
                         .clamp(0.0, 100.0);
-                available.insert("sync_wait_pct".into());
+                win32.available_metrics.push("sync_wait_pct".into());
             }
 
             if let Some((&reason, _)) = self
@@ -694,12 +706,12 @@ impl LiveWin32Sampler {
                 .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
             {
                 win32.top_wait_reason = reason.to_owned();
-                available.insert("top_wait_reason".into());
+                win32.available_metrics.push("top_wait_reason".into());
             }
 
             if let Some(priority) = self.priority_class.clone() {
                 win32.priority_class = priority;
-                available.insert("priority_class".into());
+                win32.available_metrics.push("priority_class".into());
             }
 
             win32.ecoqos_active = self.ecoqos_active;
@@ -717,12 +729,12 @@ impl LiveWin32Sampler {
                 win32.present_etw = present.clone();
                 win32.composed_flip_pct = present.composed_flip_pct;
                 if present.fps.is_finite() && present.fps > 0.0 {
-                    available.insert("fps".into());
-                    available.insert("frametime_avg_ms".into());
-                    available.insert("frametime_spikes".into());
+                    win32.available_metrics.push("fps".into());
+                    win32.available_metrics.push("frametime_avg_ms".into());
+                    win32.available_metrics.push("frametime_spikes".into());
                 }
                 if !present.flip_mode.is_empty() {
-                    available.insert("flip_mode".into());
+                    win32.available_metrics.push("flip_mode".into());
                 }
             }
 
@@ -730,15 +742,16 @@ impl LiveWin32Sampler {
                 win32.va_map = va.va_map.clone();
                 if va.complete {
                     win32.target_huge_mib = va.target_huge_mib;
-                    available.insert("jit_exec_4k_mib".into());
+                    win32.available_metrics.push("jit_exec_4k_mib".into());
                     if va.va_map.image_2m_mib + va.va_map.image_4k_mib > 0.0 {
-                        available.insert("image_large_2m_pct".into());
+                        win32.available_metrics.push("image_large_2m_pct".into());
                     }
                 }
             }
         }
 
-        win32.available_metrics = available.into_iter().collect();
+        win32.available_metrics.sort_unstable();
+        win32.available_metrics.dedup();
 
         let allocator_obs = if self.had_target {
             let (private_rw_reserved_mib, private_rw_huge_2mib_mib) =
@@ -1697,12 +1710,13 @@ mod native {
         process::{open_process, ProcessAccess, ProcessOpen},
         sys_perf::SystemPerfSampler,
         threads::{
-            process_affinity, process_ecoqos, process_priority, EcoQos, ThreadSampler, ThreadState,
-            WaitReason,
+            process_affinity, process_ecoqos, process_priority, EcoQos, ThreadSample,
+            ThreadSampler, ThreadState, WaitReason,
         },
         topology::{query_topology, CpuTopology},
         va_map::{scan_va_map, VaScanStop},
     };
+    use std::collections::BTreeSet;
     use std::{
         mem::size_of,
         os::windows::io::{AsRawHandle, RawHandle},
@@ -2094,7 +2108,8 @@ mod native {
         pub sys_perf: SystemPerfSampler,
         pub gpu: GpuSampler,
         pub page_reads: Option<SystemPageReads>,
-        thread_sampler: ThreadSampler,
+        pub(super) thread_sampler: ThreadSampler,
+        thread_samples: Vec<ThreadSample>,
         prev_io: Option<(IoCounters, Instant)>,
         present_etw: Option<Option<crate::win32::present_etw::PresentEtwMonitor>>,
     }
@@ -2106,6 +2121,7 @@ mod native {
                 gpu: GpuSampler::new(),
                 page_reads: SystemPageReads::new().ok(),
                 thread_sampler: ThreadSampler::default(),
+                thread_samples: Vec::new(),
                 prev_io: None,
                 present_etw: None,
             }
@@ -2126,14 +2142,16 @@ mod native {
         }
 
         pub(super) fn begin(&mut self, target: Option<&RetainedTarget>) {
-            let _ = self.sys_perf.sample();
+            let _ = self.sys_perf.sample_reused();
             let _ = self.gpu.sample();
             if let Some(target) = target {
                 if target.is_alive().unwrap_or(false) {
                     if let Ok(io_counters) = read_process_io(target.inner.best_handle()) {
                         self.prev_io = Some((io_counters, Instant::now()));
                     }
-                    let _ = self.thread_sampler.sample(target.pid);
+                    let _ = self
+                        .thread_sampler
+                        .sample_into(target.pid, &mut self.thread_samples);
                     let _ = self.sample_present_etw(Some(target.pid));
                 }
             }
@@ -2163,7 +2181,10 @@ mod native {
             pid: u32,
             elapsed: Duration,
         ) -> Option<ThreadIntervalStats> {
-            let samples = self.thread_sampler.sample(pid).ok()?;
+            self.thread_sampler
+                .sample_into(pid, &mut self.thread_samples)
+                .ok()?;
+            let samples = &self.thread_samples;
             if samples.is_empty() {
                 return None;
             }
@@ -2172,7 +2193,7 @@ mod native {
             let mut sync_waiting = 0u64;
             let mut wait_reasons = BTreeMap::new();
 
-            for sample in &samples {
+            for sample in samples {
                 if let Some(delta) = sample.context_switch_delta {
                     ctx_total = ctx_total.saturating_add(u64::from(delta));
                     any_ctx_delta = true;
@@ -2372,8 +2393,14 @@ mod tests {
     enum ScriptStep {
         EmptyRunning,
         EmptyEof,
-        Sample(PmuSample),
+        Sample(Box<PmuSample>),
         Contention(PmcContentionReport),
+    }
+
+    impl ScriptStep {
+        fn sample(sample: PmuSample) -> Self {
+            Self::Sample(Box::new(sample))
+        }
     }
 
     struct ScriptedPmuBackend {
@@ -2425,7 +2452,7 @@ mod tests {
                     self.running = false;
                     Ok(None)
                 }
-                Some(ScriptStep::Sample(sample)) => Ok(Some(sample)),
+                Some(ScriptStep::Sample(sample)) => Ok(Some(*sample)),
                 Some(ScriptStep::Contention(report)) => {
                     self.running = false;
                     Err(anyhow::Error::new(LiveContentionError(report)))
@@ -2435,20 +2462,18 @@ mod tests {
     }
 
     fn fixture_sample(timestamp_ms: u64, interval_sec: u64) -> PmuSample {
-        PmuSample {
+        PmuSample::new(
             timestamp_ms,
-            raw_csv_core: Some(
+            Some(
                 "cpu,inst,aperf,mperf,dc_dem_l3,dc_dem_dram\n\
                  0,3000000000,3000000000,3000000000,100000,50000\n\
                  1,3000000000,3000000000,3000000000,100000,50000\n"
                     .into(),
             ),
-            raw_csv_l3: Some(
-                "ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,500000,50000,100000,40000\n".into(),
-            ),
+            Some("ccx,l3_access,l3_miss,l3_lat,l3_mtype\n0,500000,50000,100000,40000\n".into()),
             interval_sec,
-            interval_ms: None,
-        }
+            None,
+        )
     }
 
     fn fast_calibration_config() -> CalibrationConfig {
@@ -2511,9 +2536,9 @@ mod tests {
         let backend = ScriptedPmuBackend::new(vec![
             ScriptStep::EmptyRunning,
             ScriptStep::EmptyRunning,
-            ScriptStep::Sample(fixture_sample(10_000, 1)),
+            ScriptStep::sample(fixture_sample(10_000, 1)),
             ScriptStep::EmptyRunning,
-            ScriptStep::Sample(fixture_sample(11_000, 1)),
+            ScriptStep::sample(fixture_sample(11_000, 1)),
             ScriptStep::EmptyEof,
         ]);
         let mut coordinator = PmuCoordinator::new(backend);
@@ -2556,13 +2581,12 @@ mod tests {
             max_consecutive_empty_polls: 4,
             empty_poll_delay: Duration::ZERO,
         };
-        let make_sample = |timestamp_ms, interval_ms| PmuSample {
-            interval_ms: Some(interval_ms),
-            ..fixture_sample(timestamp_ms, 1)
+        let make_sample = |timestamp_ms, interval_ms| {
+            fixture_sample(timestamp_ms, 1).with_interval_ms(interval_ms)
         };
         let mut coordinator = PmuCoordinator::new(ScriptedPmuBackend::new(
             (1..=101)
-                .map(|i| ScriptStep::Sample(make_sample(1_000 + i * 10, 10)))
+                .map(|i| ScriptStep::sample(make_sample(1_000 + i * 10, 10)))
                 .collect(),
         ));
         let outcome = collect_live_pmu_session_ms::<_, FakeMonitor>(
@@ -2583,7 +2607,7 @@ mod tests {
         assert!(!coordinator.backend().is_running());
 
         let mut coordinator =
-            PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::Sample(
+            PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::sample(
                 make_sample(1_016, 16),
             )]));
         let error = collect_live_pmu_session_ms::<_, FakeMonitor>(
@@ -2610,7 +2634,7 @@ mod tests {
         };
 
         // Case 1: target exits before first sample -> target_missing_or_exited = true (exit 2)
-        let mut coord1 = PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::Sample(
+        let mut coord1 = PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::sample(
             fixture_sample(10_000, 1),
         )]));
         let mut mon1 = FakeMonitor::new(&[true]);
@@ -2632,8 +2656,8 @@ mod tests {
 
         // Case 2: target alive for sample 1, exits right after -> preserve sample, exit 0 + exited_early
         let mut coord2 = PmuCoordinator::new(ScriptedPmuBackend::new(vec![
-            ScriptStep::Sample(fixture_sample(10_000, 1)),
-            ScriptStep::Sample(fixture_sample(11_000, 1)),
+            ScriptStep::sample(fixture_sample(10_000, 1)),
+            ScriptStep::sample(fixture_sample(11_000, 1)),
         ]));
         let mut mon2 = FakeMonitor::new(&[false, true]);
         let out2 = collect_live_pmu_session(&mut coord2, None, None, Some(&mut mon2), 5, 1, policy)
@@ -2925,6 +2949,68 @@ mod tests {
         assert!(!called);
     }
 
+    #[test]
+    fn interval_result_reuses_vectors_and_clears_stale_metrics() {
+        let topology = DiscoveredTopology {
+            ccx_topology: Some(CcxTopology::from_cpu_ccx_pairs(&[(0, 0), (1, 0)])),
+            logical_cpus: Some(2),
+            cpu_to_physical_core: BTreeMap::from([(0, 0), (1, 0)]),
+            ..Default::default()
+        };
+        let mut sampler = LiveWin32Sampler::new(topology);
+        let mut old = Win32EtwSummary {
+            available_metrics: Vec::with_capacity(16),
+            cpu_topology: Vec::with_capacity(4),
+            gpu_3d_pct: Some(99.0),
+            priority_class: "stale".into(),
+            ..Default::default()
+        };
+        old.available_metrics.push("stale".into());
+        let metrics_ptr = old.available_metrics.as_ptr();
+        let topology_ptr = old.cpu_topology.as_ptr();
+        let accum = CpuAccum {
+            idle_sum: 25.0,
+            user_sum: 60.0,
+            kernel_sum: 15.0,
+            count: 1,
+            ..Default::default()
+        };
+        sampler.completed_intervals = 1;
+        sampler.cpu_accums.insert(0, accum.clone());
+        sampler.cpu_accums.insert(1, accum.clone());
+        let result = sampler.take_interval_result_reusing(old);
+        let summary = result.win32_etw;
+        assert_eq!(
+            summary.available_metrics,
+            ["cpu_sys_pct", "cpu_topology", "cpu_usr_pct"]
+        );
+        assert_eq!(summary.cpu_topology.len(), 2);
+        assert_eq!(summary.available_metrics.as_ptr(), metrics_ptr);
+        assert_eq!(summary.cpu_topology.as_ptr(), topology_ptr);
+        assert_eq!(summary.gpu_3d_pct, None);
+        assert!(summary.priority_class.is_empty());
+
+        sampler.completed_intervals = 1;
+        sampler.cpu_accums.insert(0, accum);
+        let result = sampler.take_interval_result_reusing(summary);
+        assert_eq!(result.avg_c0_override_pct, Some(75.0));
+        let summary = result.win32_etw;
+        assert_eq!(summary.available_metrics, ["cpu_sys_pct", "cpu_usr_pct"]);
+        assert!(summary.cpu_topology.is_empty());
+        assert_eq!(summary.cpu_topology.as_ptr(), topology_ptr);
+
+        let empty = sampler.take_interval_result_reusing(summary).win32_etw;
+        assert_eq!(
+            empty,
+            Win32EtwSummary {
+                logical_cpus: Some(2),
+                ..Default::default()
+            }
+        );
+        assert_eq!(empty.available_metrics.as_ptr(), metrics_ptr);
+        assert_eq!(empty.cpu_topology.as_ptr(), topology_ptr);
+    }
+
     #[cfg(windows)]
     #[test]
     fn live_windows_topology_and_memory_status_are_honest() {
@@ -2981,8 +3067,8 @@ mod tests {
         };
         let mut sampler = LiveWin32Sampler::new(topo.clone());
         let mut coord = PmuCoordinator::new(ScriptedPmuBackend::new(vec![
-            ScriptStep::Sample(fixture_sample(10_000, 1)),
-            ScriptStep::Sample(fixture_sample(11_000, 1)),
+            ScriptStep::sample(fixture_sample(10_000, 1)),
+            ScriptStep::sample(fixture_sample(11_000, 1)),
             ScriptStep::EmptyEof,
         ]));
         let outcome = collect_live_pmu_session::<_, FakeMonitor>(

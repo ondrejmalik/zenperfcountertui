@@ -20,7 +20,10 @@ use zen2top_platform::core::{
 use super::{
     app::{App, TargetState, WorkerCommand},
     braille::{render_braille_plot, split_two_graphs, BraillePlot},
-    chrome::{format_delta_span, format_mib, format_rate, render_h_rule, severity_style, Theme},
+    chrome::{
+        delta_pct_style, format_delta_span, format_mib, format_rate, render_h_rule, severity_style,
+        Theme,
+    },
 };
 
 pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
@@ -1995,12 +1998,62 @@ fn render_cpi_stack(
     }
 }
 
+thread_local! {
+    // One bounded, reusable text arena per rendering thread. The table borrows
+    // strings only for the duration of a synchronous render.
+    static TABLE_TEXT: std::cell::RefCell<bumpalo::Bump> = std::cell::RefCell::new(bumpalo::Bump::with_capacity(16 * 1024));
+}
+
+fn arena_delta<'a>(
+    arena: &'a bumpalo::Bump,
+    live: Option<f64>,
+    base: Option<f64>,
+    higher_is_better: bool,
+) -> Span<'a> {
+    let (pct, style) = delta_pct_style(live, base, higher_is_better);
+    match pct {
+        Some(pct) => Span::styled(
+            bumpalo::format!(in arena, "{}{pct:.1}%", if pct >= 0.0 { "+" } else { "" })
+                .into_bump_str() as &str,
+            style,
+        ),
+        None => Span::styled("--", style),
+    }
+}
+
+fn bar_text(glyph: &str, count: usize) -> &'static str {
+    let text = match glyph {
+        "█" => "██████████████████████████████████",
+        "▒" => "▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒",
+        "·" => "··································",
+        _ => unreachable!("known table bar glyph"),
+    };
+    &text[..count * glyph.len()]
+}
+
 fn render_tables(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    stall_rows: &[StallRow],
+    uarch_rows: &[UarchRow],
+) {
+    TABLE_TEXT.with_borrow_mut(|arena| {
+        arena.reset();
+        render_tables_inner(frame, area, app, stall_rows, uarch_rows, arena);
+        if arena.allocated_bytes() > 64 * 1024 {
+            *arena = bumpalo::Bump::with_capacity(16 * 1024);
+        }
+    });
+}
+
+fn render_tables_inner(
     frame: &mut Frame,
     mut area: Rect,
     app: &App,
     stall_rows: &[StallRow],
     uarch_rows: &[UarchRow],
+    arena: &bumpalo::Bump,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -2078,7 +2131,7 @@ fn render_tables(
 
         let visible = usize::from(stall_height.saturating_sub(1));
         let offset = selected_stall.map_or(0, |i| (i + 1).saturating_sub(visible));
-        let table_rows: Vec<Row<'static>> = stall_rows
+        let table_rows: Vec<Row<'_>> = stall_rows
             .iter()
             .skip(offset)
             .take(visible)
@@ -2101,30 +2154,24 @@ fn render_tables(
                     Span::styled("    ", Theme::muted().bg(row_bg))
                 };
                 let fmt_mpki = |v: Option<f64>| {
-                    v.map_or_else(
-                        || "N/A".to_string(),
-                        |x| {
-                            if x < 1.0 {
-                                format!("{x:.3}")
-                            } else {
-                                format!("{x:.2}")
-                            }
-                        },
-                    )
+                    v.map_or("N/A", |x| {
+                        if x < 1.0 {
+                            bumpalo::format!(in arena, "{x:.3}",).into_bump_str() as &str
+                        } else {
+                            bumpalo::format!(in arena, "{x:.2}",).into_bump_str() as &str
+                        }
+                    })
                 };
                 let live_s = fmt_mpki(row.mpki);
                 let avg_s = fmt_mpki(row.avg_mpki.or(row.mpki));
-                let cpi_s = row.cpi.map_or_else(
-                    || "N/A".to_string(),
-                    |v| {
-                        if row.group == StallGroup::Fetch {
-                            format!("~{v:.3}")
-                        } else {
-                            format!("{v:.3}")
-                        }
-                    },
-                );
-                let delta = format_delta_span(row.mpki, row.base_mpki, false);
+                let cpi_s = row.cpi.map_or("N/A", |v| {
+                    if row.group == StallGroup::Fetch {
+                        bumpalo::format!(in arena, "~{v:.3}",).into_bump_str() as &str
+                    } else {
+                        bumpalo::format!(in arena, "{v:.3}",).into_bump_str() as &str
+                    }
+                });
+                let delta = arena_delta(arena, row.mpki, row.base_mpki, false);
                 let delta_style = delta.style.bg(row_bg);
 
                 let filled = row
@@ -2162,9 +2209,9 @@ fn render_tables(
                 let mut name_spans = vec![prefix, Span::styled(row.name, name_style)];
                 if let Some(lat) = row.latency_cyc {
                     let lat_s = if lat >= 100.0 {
-                        format!(" ({lat:.0}c)")
+                        bumpalo::format!(in arena, " ({lat:.0}c)",).into_bump_str() as &str
                     } else {
-                        format!(" ({lat:.1}c)")
+                        bumpalo::format!(in arena, " ({lat:.1}c)",).into_bump_str() as &str
                     };
                     name_spans.push(Span::styled(lat_s, Theme::dim().bg(row_bg)));
                 }
@@ -2178,7 +2225,7 @@ fn render_tables(
                             .alignment(Alignment::Right),
                     ),
                     Cell::from(
-                        Line::from(Span::styled(delta.content.into_owned(), delta_style))
+                        Line::from(Span::styled(delta.content, delta_style))
                             .alignment(Alignment::Right),
                     ),
                     Cell::from(
@@ -2192,8 +2239,11 @@ fn render_tables(
                     } else {
                         Line::from(vec![
                             Span::styled("  ", Style::default().bg(row_bg)),
-                            Span::styled("█".repeat(filled), bar_style),
-                            Span::styled("·".repeat(bar_len - filled), Theme::muted().bg(row_bg)),
+                            Span::styled(bar_text("█", filled), bar_style),
+                            Span::styled(
+                                bar_text("·", bar_len - filled),
+                                Theme::muted().bg(row_bg),
+                            ),
                         ])
                     }),
                 ])
@@ -2233,33 +2283,29 @@ fn render_tables(
         let table_h = ((uarch_rows.len() + 1) as u16).min(area.height);
         let visible = usize::from(table_h.saturating_sub(1));
         let offset = selected_uarch.map_or(0, |i| (i + 1).saturating_sub(visible));
-        let table_rows: Vec<Row<'static>> = uarch_rows
+        let table_rows: Vec<Row<'_>> = uarch_rows
             .iter()
             .skip(offset)
             .take(visible)
             .map(|row| {
                 let is_selected = Some(row.name) == selected;
                 let fmt_val = |v: Option<f64>| {
-                    v.map_or_else(
-                        || "N/A".to_string(),
-                        |x| {
-                            if row.unit == "%" {
-                                format!("{x:.1}%")
-                            } else if x < 1.0 {
-                                format!("{x:.3}")
-                            } else {
-                                format!("{x:.2}")
-                            }
-                        },
-                    )
+                    v.map_or("N/A", |x| {
+                        if row.unit == "%" {
+                            bumpalo::format!(in arena, "{x:.1}%",).into_bump_str() as &str
+                        } else if x < 1.0 {
+                            bumpalo::format!(in arena, "{x:.3}",).into_bump_str() as &str
+                        } else {
+                            bumpalo::format!(in arena, "{x:.2}",).into_bump_str() as &str
+                        }
+                    })
                 };
                 let live_s = fmt_val(row.live);
                 let avg_s = fmt_val(row.avg.or(row.live));
-                let bound_s = row.bound_cpi.map_or_else(
-                    || "--".to_string(),
-                    |v| format!("{}{v:.3}", row.bound_prefix),
-                );
-                let delta = format_delta_span(row.live, row.base, row.higher_is_better);
+                let bound_s = row.bound_cpi.map_or("--", |v| {
+                    bumpalo::format!(in arena, "{}{v:.3}", row.bound_prefix).into_bump_str() as &str
+                });
+                let delta = arena_delta(arena, row.live, row.base, row.higher_is_better);
                 let filled = row
                     .live
                     .map(|v| {
@@ -2292,8 +2338,8 @@ fn render_tables(
                     ),
                     Cell::from(Line::from(vec![
                         Span::raw("  "),
-                        Span::styled(glyph.repeat(filled), Style::default().fg(row.color)),
-                        Span::styled("·".repeat(bar_len - filled), Theme::muted()),
+                        Span::styled(bar_text(glyph, filled), Style::default().fg(row.color)),
+                        Span::styled(bar_text("·", bar_len - filled), Theme::muted()),
                     ])),
                 ])
                 .style(if is_selected {

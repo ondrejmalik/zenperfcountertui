@@ -451,11 +451,12 @@ pub fn render_h_rule(frame: &mut Frame, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let line = "─".repeat(usize::from(area.width));
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(line, Theme::rule()))),
-        area,
-    );
+    let buf = frame.buffer_mut();
+    for x in area.left()..area.right() {
+        if let Some(cell) = buf.cell_mut((x, area.y)) {
+            cell.set_char('─').set_style(Theme::rule());
+        }
+    }
 }
 
 /// Renders a single-column thin vertical separator (`│`) matching `.v-rule` in the prototype.
@@ -463,10 +464,13 @@ pub fn render_v_rule(frame: &mut Frame, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let lines: Vec<Line<'static>> = (0..area.height)
-        .map(|_| Line::from(Span::styled("│", Theme::rule())))
-        .collect();
-    frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+    let buf = frame.buffer_mut();
+    buf.set_style(area, Theme::bg());
+    for y in area.top()..area.bottom() {
+        if let Some(cell) = buf.cell_mut((area.x, y)) {
+            cell.set_char('│').set_style(Theme::rule());
+        }
+    }
 }
 
 /// Severity-colored style matching `prototype/js/utils.js` (`severityClass`).
@@ -497,18 +501,31 @@ pub fn format_delta_span(
     base: Option<f64>,
     higher_is_better: bool,
 ) -> Span<'static> {
+    let (pct, style) = delta_pct_style(live, base, higher_is_better);
+    match pct {
+        Some(pct) => Span::styled(
+            format!("{}{pct:.1}%", if pct >= 0.0 { "+" } else { "" }),
+            style,
+        ),
+        None => Span::styled("--", style),
+    }
+}
+
+pub(super) fn delta_pct_style(
+    live: Option<f64>,
+    base: Option<f64>,
+    higher_is_better: bool,
+) -> (Option<f64>, Style) {
     let (Some(live), Some(base)) = (
         live.filter(|v| v.is_finite()),
         base.filter(|v| v.is_finite() && *v > 1e-9),
     ) else {
-        return Span::styled("--", Theme::muted());
+        return (None, Theme::muted());
     };
     let pct = ((live - base) / base) * 100.0;
     if !pct.is_finite() {
-        return Span::styled("--", Theme::muted());
+        return (None, Theme::muted());
     }
-    let sign = if pct >= 0.0 { "+" } else { "" };
-    let text = format!("{sign}{pct:.1}%");
     let style = if pct.abs() < 1.0 {
         Theme::dim()
     } else if (pct > 0.0) == higher_is_better {
@@ -516,7 +533,7 @@ pub fn format_delta_span(
     } else {
         Theme::red()
     };
-    Span::styled(text, style)
+    (Some(pct), style)
 }
 
 /// Compact human-readable event rate matching `fmtRate` in the prototype.

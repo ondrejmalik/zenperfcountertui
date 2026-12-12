@@ -15,6 +15,9 @@ use zen2top_platform::core::{
     packs::MetricPack,
 };
 
+use super::text_arena::{repeat, text, with_text_arena};
+use bumpalo::Bump;
+
 use super::{
     app::{App, ModalKind, WorkerCommand},
     braille::{render_braille_plot, split_two_graphs, BraillePlot},
@@ -690,10 +693,10 @@ fn observed(c: &CoreCounters, id: CounterId, value: f64) -> Option<f64> {
     (c.has_counter(id) && value.is_finite() && value >= 0.0).then_some(value)
 }
 
-fn metric(value: Option<f64>, decimals: usize) -> String {
+fn metric(arena: &Bump, value: Option<f64>, decimals: usize) -> &str {
     value
         .filter(|v| v.is_finite())
-        .map_or_else(|| "N/A".into(), |v| format!("{v:.decimals$}"))
+        .map_or("N/A", |v| text!(arena, "{v:.decimals$}"))
 }
 
 fn baseline_value(app: &App, metric_name: &str) -> Option<f64> {
@@ -741,20 +744,23 @@ fn dtlb_metrics(app: &App) -> (Option<f64>, Option<f64>) {
     (to_mpki(walk), to_mpki(l2_hit))
 }
 
-fn build_itlb_plot<'a>(app: &'a App) -> BraillePlot<'a> {
+fn build_itlb_plot<'a>(arena: &'a Bump, app: &'a App) -> BraillePlot<'a> {
     let (mpki, miss_pct) = itlb_metrics(app);
     let base = baseline_value(app, "l2_itlb_mpki");
     let mut stats = vec![
-        Span::styled(format!("{} MPKI", metric(mpki, 3)), Theme::cyan()),
+        Span::styled(
+            text!(arena, "{} MPKI", metric(arena, mpki, 3)),
+            Theme::cyan(),
+        ),
         Span::styled(" │ ", Theme::muted()),
         Span::styled(
-            format!("L1 miss {}%", metric(miss_pct, 2)),
+            text!(arena, "L1 miss {}%", metric(arena, miss_pct, 2)),
             Theme::fg_style(),
         ),
     ];
     if let Some(avg) = app.history.l2_itlb_mpki.mean() {
         stats.push(Span::styled(" │ ", Theme::muted()));
-        stats.push(Span::styled(format!("avg {avg:.3}"), Theme::dim()));
+        stats.push(Span::styled(text!(arena, "avg {avg:.3}"), Theme::dim()));
     }
     if base.is_some() {
         stats.push(Span::styled(" ", Theme::bg()));
@@ -773,20 +779,27 @@ fn build_itlb_plot<'a>(app: &'a App) -> BraillePlot<'a> {
     }
 }
 
-fn build_dtlb_plot<'a>(app: &'a App) -> BraillePlot<'a> {
+fn build_dtlb_plot<'a>(arena: &'a Bump, app: &'a App) -> BraillePlot<'a> {
     let (walk_mpki, l1_to_l2_mpki) = dtlb_metrics(app);
     let base = baseline_value(app, "l2_dtlb_mpki");
     let mut stats = vec![
-        Span::styled(format!("{} MPKI", metric(walk_mpki, 3)), Theme::fg_style()),
+        Span::styled(
+            text!(arena, "{} MPKI", metric(arena, walk_mpki, 3)),
+            Theme::fg_style(),
+        ),
         Span::styled(" │ ", Theme::muted()),
         Span::styled(
-            format!("L1 misses hitting L2 {} MPKI", metric(l1_to_l2_mpki, 3)),
+            text!(
+                arena,
+                "L1 misses hitting L2 {} MPKI",
+                metric(arena, l1_to_l2_mpki, 3)
+            ),
             Theme::dim(),
         ),
     ];
     if let Some(avg) = app.history.l2_dtlb_mpki.mean() {
         stats.push(Span::styled(" │ ", Theme::muted()));
-        stats.push(Span::styled(format!("avg {avg:.3}"), Theme::dim()));
+        stats.push(Span::styled(text!(arena, "avg {avg:.3}"), Theme::dim()));
     }
     if base.is_some() {
         stats.push(Span::styled(" ", Theme::bg()));
@@ -813,11 +826,12 @@ fn flag(value: Option<bool>) -> &'static str {
     }
 }
 
-fn render_lr_line(
+fn render_lr_line<'a>(
+    arena: &'a Bump,
     frame: &mut Frame,
     area: Rect,
-    left: Vec<Span<'static>>,
-    right: Vec<Span<'static>>,
+    left: Vec<Span<'a>>,
+    right: Vec<Span<'a>>,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -827,13 +841,17 @@ fn render_lr_line(
     let pad = usize::from(area.width).saturating_sub(lw + rw);
     let mut spans = left;
     if pad > 0 {
-        spans.push(Span::styled(" ".repeat(pad), Theme::bg()));
+        spans.push(Span::styled(repeat(arena, ' ', pad), Theme::bg()));
     }
     spans.extend(right);
     frame.render_widget(Paragraph::new(Line::from(spans)).style(Theme::bg()), area);
 }
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    with_text_arena(|arena| render_inner(arena, frame, area, app));
+}
+
+fn render_inner(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -872,8 +890,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(Paragraph::new(empty).style(Theme::bg()), chunks[0]);
     } else if has_itlb && has_dtlb && chunks[0].width >= 56 {
         let (left, right) = split_two_graphs(frame, chunks[0]);
-        render_braille_plot(frame, left, build_itlb_plot(app));
-        render_braille_plot(frame, right, build_dtlb_plot(app));
+        render_braille_plot(frame, left, build_itlb_plot(arena, app));
+        render_braille_plot(frame, right, build_dtlb_plot(arena, app));
     } else if has_itlb && has_dtlb {
         let mid = chunks[0].height / 2;
         let top = Rect::new(chunks[0].x, chunks[0].y, chunks[0].width, mid.max(1));
@@ -883,14 +901,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             chunks[0].width,
             chunks[0].height.saturating_sub(top.height),
         );
-        render_braille_plot(frame, top, build_itlb_plot(app));
+        render_braille_plot(frame, top, build_itlb_plot(arena, app));
         if bot.height > 0 {
-            render_braille_plot(frame, bot, build_dtlb_plot(app));
+            render_braille_plot(frame, bot, build_dtlb_plot(arena, app));
         }
     } else if has_itlb {
-        render_braille_plot(frame, chunks[0], build_itlb_plot(app));
+        render_braille_plot(frame, chunks[0], build_itlb_plot(arena, app));
     } else {
-        render_braille_plot(frame, chunks[0], build_dtlb_plot(app));
+        render_braille_plot(frame, chunks[0], build_dtlb_plot(arena, app));
     }
 
     render_h_rule(frame, chunks[1]);
@@ -925,7 +943,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         if let Some(error) = &state.error {
             msg.insert(
                 0,
-                Line::from(Span::styled(format!(" {error}"), Theme::red())),
+                Line::from(Span::styled(text!(arena, " {error}"), Theme::red())),
             );
         }
         frame.render_widget(Paragraph::new(msg).style(Theme::bg()), lower);
@@ -935,7 +953,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let Some(snapshot) = &state.snapshot else {
         let mut msg = Vec::new();
         if let Some(error) = &state.error {
-            msg.push(Line::from(Span::styled(format!(" {error}"), Theme::red())));
+            msg.push(Line::from(Span::styled(
+                text!(arena, " {error}"),
+                Theme::red(),
+            )));
         }
         msg.push(Line::styled(
             if state.target.is_some() {
@@ -971,10 +992,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             .count();
         let exe = state.target().map_or("", |t| t.exe_name.as_str());
         let mut left = vec![
-            Span::styled(format!(" IFEO\\{exe}\\UseLargePages: "), Theme::dim()),
+            Span::styled(text!(arena, " IFEO\\{exe}\\UseLargePages: "), Theme::dim()),
             Span::styled(master_text, master_style),
             Span::styled(
-                format!(" ({dll_count} DLLs in LargePageDLLs)"),
+                text!(arena, " ({dll_count} DLLs in LargePageDLLs)"),
                 Theme::dim(),
             ),
         ];
@@ -983,12 +1004,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         }
         let sort_label = if state.sort_by_name { "name" } else { "size" };
         let right = vec![
-            Span::styled(format!(" Sort: {sort_label} "), Theme::elev()),
+            Span::styled(text!(arena, " Sort: {sort_label} "), Theme::elev()),
             Span::styled(" ", Theme::bg()),
             Span::styled(" Toggle Master (U) ", Theme::elev()),
             Span::styled(" ", Theme::bg()),
         ];
-        render_lr_line(frame, Rect::new(lower.x, y, lower.width, 1), left, right);
+        render_lr_line(
+            arena,
+            frame,
+            Rect::new(lower.x, y, lower.width, 1),
+            left,
+            right,
+        );
         y += 1;
     }
 
@@ -1029,7 +1056,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             vec![
                 Span::styled(" 2 MiB: ", Theme::dim()),
                 Span::styled(
-                    format!("{mib_2m:.1} MiB ({mods_2m} mods, ~{ent_2m} ent)"),
+                    text!(arena, "{mib_2m:.1} MiB ({mods_2m} mods, ~{ent_2m} ent)"),
                     if mods_2m > 0 {
                         Theme::green()
                     } else {
@@ -1039,13 +1066,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled("  │  ", Theme::muted()),
                 Span::styled("4 KiB: ", Theme::dim()),
                 Span::styled(
-                    format!("{mib_4k:.1} MiB ({mods_4k} mods, ~{ent_4k} ent)"),
+                    text!(arena, "{mib_4k:.1} MiB ({mods_4k} mods, ~{ent_4k} ent)"),
                     Theme::fg_style(),
                 ),
                 Span::styled("  │  ", Theme::muted()),
                 Span::styled("iTLB Saved: ", Theme::dim()),
                 Span::styled(
-                    format!("-{saved} ({saved_pct:.1}%)"),
+                    text!(arena, "-{saved} ({saved_pct:.1}%)"),
                     if saved > 0 {
                         Theme::green()
                     } else {
@@ -1060,10 +1087,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         {
             vec![
                 Span::styled(" Image backing: ", Theme::dim()),
-                Span::styled(format!("2 MiB {:.1} MiB", va.image_2m_mib), Theme::green()),
+                Span::styled(
+                    text!(arena, "2 MiB {:.1} MiB", va.image_2m_mib),
+                    Theme::green(),
+                ),
                 Span::styled("  │  ", Theme::muted()),
                 Span::styled(
-                    format!("4 KiB {:.1} MiB", va.image_4k_mib),
+                    text!(arena, "4 KiB {:.1} MiB", va.image_4k_mib),
                     Theme::fg_style(),
                 ),
             ]
@@ -1077,7 +1107,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             "Space/Enter or dbl-click: toggle DLL ",
             Theme::muted(),
         )];
-        render_lr_line(frame, Rect::new(lower.x, y, lower.width, 1), left, right);
+        render_lr_line(
+            arena,
+            frame,
+            Rect::new(lower.x, y, lower.width, 1),
+            left,
+            right,
+        );
         y += 1;
     }
 
@@ -1086,14 +1122,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     if y < bottom_y && jit_4k >= 1.0 {
         let left = vec![
             Span::styled(" Private JIT/RWX Code: ", Theme::dim()),
-            Span::styled(format!("{jit_4k:.1} MiB (4 KiB)"), Theme::cyan()),
+            Span::styled(text!(arena, "{jit_4k:.1} MiB (4 KiB)"), Theme::cyan()),
             Span::styled(
                 " (dynamic executable pages outside PE images; IFEO cannot back with 2 MiB)",
                 Theme::muted(),
             ),
         ];
         let right = vec![Span::styled("VA Map ", Theme::dim())];
-        render_lr_line(frame, Rect::new(lower.x, y, lower.width, 1), left, right);
+        render_lr_line(
+            arena,
+            frame,
+            Rect::new(lower.x, y, lower.width, 1),
+            left,
+            right,
+        );
         y += 1;
     }
 
@@ -1101,8 +1143,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     if y < bottom_y {
         if let Some(error) = &state.error {
             frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(format!(" {error}"), Theme::red())))
-                    .style(Theme::bg()),
+                Paragraph::new(Line::from(Span::styled(
+                    text!(arena, " {error}"),
+                    Theme::red(),
+                )))
+                .style(Theme::bg()),
                 Rect::new(lower.x, y, lower.width, 1),
             );
             y += 1;
@@ -1167,7 +1212,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
     let header = Row::new(header_cells).style(Theme::bg()).height(1);
 
-    let table_rows: Vec<Row<'static>> = snapshot
+    let table_rows: Vec<Row<'_>> = snapshot
         .modules
         .iter()
         .enumerate()
@@ -1190,7 +1235,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             let mut mod_spans = vec![
                 Span::styled(prefix, prefix_style),
                 Span::styled(
-                    module.name.clone(),
+                    module.name.as_str(),
                     if selected {
                         Theme::bright()
                     } else if module.protected {
@@ -1208,9 +1253,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             }
 
             let image_text = if module.size_bytes == 0 {
-                "not loaded".to_string()
+                "not loaded"
             } else {
-                format!("{:.2} MiB", f64::from(module.size_bytes) / 1_048_576.0)
+                text!(
+                    arena,
+                    "{:.2} MiB",
+                    f64::from(module.size_bytes) / 1_048_576.0
+                )
             };
 
             let (page_text, page_style) = match module.large_page {
@@ -1252,9 +1301,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
             let base_text = match &module.observation {
                 ModuleObservation::Loaded(id) if id.base_address != 0 => {
-                    format!("0x{:014X} ", id.base_address)
+                    text!(arena, "0x{:014X} ", id.base_address)
                 }
-                _ => "-- ".to_string(),
+                _ => "-- ",
             };
 
             let mut cells = vec![
@@ -1275,9 +1324,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 Cell::from(
                     Line::from(Span::styled(
                         if show_base_addr {
-                            shared_text.to_string()
+                            shared_text
                         } else {
-                            format!("{shared_text} ")
+                            text!(arena, "{shared_text} ")
                         },
                         shared_style,
                     ))
