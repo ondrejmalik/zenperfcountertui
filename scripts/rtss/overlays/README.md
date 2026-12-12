@@ -11,6 +11,13 @@ the Windows performance counter provider as described in
 - `minimal_centered_overlay_side_by_side.ovl`: compact top-centered (`434x124`) side-by-side hardware + Opposing Bookends stall stack with 2x2 recessed `%`-only group cards and centered headers.
 - `minimal_centered_overlay_cache_levels.ovl`: sleek top-centered (`232x216`) stacked hardware + Opposing Bookends stall stack + 2x2 recessed `%`-only group cards with centered headers + decode/frametime.
 
+The STALLS header shows `M` (modeled demand CPI, the larger of
+FETCH + DATA and TLB + BR) and `R` (real measured CPI) side by side.
+Both are in cycles per retired instruction; `--` means unavailable.
+The `*` marks partial model coverage. The right-hand gear ceiling
+remains `1.0c` or `2.5c` (`!` marks demand above the ceiling;
+the bar uses an effective span expanded to fit the demand).
+
 These user-supplied layouts have been migrated to the
 `zen2topMetrics` singleton provider. Their visual layers, source names,
 formulas and non-zen2top sources are preserved. Keep the unused

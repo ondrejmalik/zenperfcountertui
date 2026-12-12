@@ -12,7 +12,7 @@ LockUserSettings=0
 EmbeddedImage=Overlay-BG.png
 PingAddr=
 [General]
-Sources=132
+Sources=133
 Tables=1
 Layers=66
 [Source0]
@@ -1198,6 +1198,15 @@ Name=zen2top PDH keepalive
 ObjectName=Memory
 CounterName=Available Bytes
 Dynamic=1
+[Source132]
+Name=z2 actual CPI valid
+Units=
+Format=%.0f
+Formula=(validate("z2 actual CPI"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
 [Table0]
 Name=
 Lines=1
@@ -1417,7 +1426,7 @@ MarginTop=69
 TextColor=FF00
 [Layer21]
 Name=PMU | Stall header
-Text=<A=18>STALLS<IF z2 partial model>*<IF><A><A=-10><IF z2 gear fast><C=6EE7B7>1.0c<C><IF><IF z2 gear heavy><C=94A3B8>%z2 gear ceiling%c<C><IF><IF z2 gear clipped><C=FDA4AF>%z2 gear ceiling%c!<C><IF><A>
+Text=<A=22>STALLS<IF z2 partial model>*<IF> <C=CDD6E0>M<IF z2 modeled valid>%z2 demand cpi%<ELSE>--<IF><C> <C=8EC2F5>R<IF z2 actual CPI valid>%z2 actual CPI%<ELSE>--<IF><C><A><A=-6><IF z2 gear fast><C=6EE7B7>1.0c<C><IF><IF z2 gear heavy><C=94A3B8>%z2 gear ceiling%c<C><IF><IF z2 gear clipped><C=FDA4AF>%z2 gear ceiling%c!<C><IF><A>
 PositionSticky=1
 ExtentX=176
 ExtentY=12
