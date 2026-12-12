@@ -2390,13 +2390,17 @@ mod tests {
         }
     }
 
-    // Test-only scripted samples exercise the backend value directly.
-    #[allow(clippy::large_enum_variant)]
     enum ScriptStep {
         EmptyRunning,
         EmptyEof,
-        Sample(PmuSample),
+        Sample(Box<PmuSample>),
         Contention(PmcContentionReport),
+    }
+
+    impl ScriptStep {
+        fn sample(sample: PmuSample) -> Self {
+            Self::Sample(Box::new(sample))
+        }
     }
 
     struct ScriptedPmuBackend {
@@ -2448,7 +2452,7 @@ mod tests {
                     self.running = false;
                     Ok(None)
                 }
-                Some(ScriptStep::Sample(sample)) => Ok(Some(sample)),
+                Some(ScriptStep::Sample(sample)) => Ok(Some(*sample)),
                 Some(ScriptStep::Contention(report)) => {
                     self.running = false;
                     Err(anyhow::Error::new(LiveContentionError(report)))
@@ -2532,9 +2536,9 @@ mod tests {
         let backend = ScriptedPmuBackend::new(vec![
             ScriptStep::EmptyRunning,
             ScriptStep::EmptyRunning,
-            ScriptStep::Sample(fixture_sample(10_000, 1)),
+            ScriptStep::sample(fixture_sample(10_000, 1)),
             ScriptStep::EmptyRunning,
-            ScriptStep::Sample(fixture_sample(11_000, 1)),
+            ScriptStep::sample(fixture_sample(11_000, 1)),
             ScriptStep::EmptyEof,
         ]);
         let mut coordinator = PmuCoordinator::new(backend);
@@ -2582,7 +2586,7 @@ mod tests {
         };
         let mut coordinator = PmuCoordinator::new(ScriptedPmuBackend::new(
             (1..=101)
-                .map(|i| ScriptStep::Sample(make_sample(1_000 + i * 10, 10)))
+                .map(|i| ScriptStep::sample(make_sample(1_000 + i * 10, 10)))
                 .collect(),
         ));
         let outcome = collect_live_pmu_session_ms::<_, FakeMonitor>(
@@ -2603,7 +2607,7 @@ mod tests {
         assert!(!coordinator.backend().is_running());
 
         let mut coordinator =
-            PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::Sample(
+            PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::sample(
                 make_sample(1_016, 16),
             )]));
         let error = collect_live_pmu_session_ms::<_, FakeMonitor>(
@@ -2630,7 +2634,7 @@ mod tests {
         };
 
         // Case 1: target exits before first sample -> target_missing_or_exited = true (exit 2)
-        let mut coord1 = PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::Sample(
+        let mut coord1 = PmuCoordinator::new(ScriptedPmuBackend::new(vec![ScriptStep::sample(
             fixture_sample(10_000, 1),
         )]));
         let mut mon1 = FakeMonitor::new(&[true]);
@@ -2652,8 +2656,8 @@ mod tests {
 
         // Case 2: target alive for sample 1, exits right after -> preserve sample, exit 0 + exited_early
         let mut coord2 = PmuCoordinator::new(ScriptedPmuBackend::new(vec![
-            ScriptStep::Sample(fixture_sample(10_000, 1)),
-            ScriptStep::Sample(fixture_sample(11_000, 1)),
+            ScriptStep::sample(fixture_sample(10_000, 1)),
+            ScriptStep::sample(fixture_sample(11_000, 1)),
         ]));
         let mut mon2 = FakeMonitor::new(&[false, true]);
         let out2 = collect_live_pmu_session(&mut coord2, None, None, Some(&mut mon2), 5, 1, policy)
@@ -3063,8 +3067,8 @@ mod tests {
         };
         let mut sampler = LiveWin32Sampler::new(topo.clone());
         let mut coord = PmuCoordinator::new(ScriptedPmuBackend::new(vec![
-            ScriptStep::Sample(fixture_sample(10_000, 1)),
-            ScriptStep::Sample(fixture_sample(11_000, 1)),
+            ScriptStep::sample(fixture_sample(10_000, 1)),
+            ScriptStep::sample(fixture_sample(11_000, 1)),
             ScriptStep::EmptyEof,
         ]));
         let outcome = collect_live_pmu_session::<_, FakeMonitor>(
