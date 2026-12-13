@@ -13,8 +13,13 @@ import struct
 import zlib
 
 ROOT = Path(__file__).resolve().parent / "overlays"
-PANEL_W, PANEL_H = 356, 348
-X, W = 14, 322
+PANEL_W, PANEL_H = 284, 264
+X, W = 10, 264
+HW_W, HW_H = 184, 150
+HEADER_H = 98
+PANEL_ALPHA = 217  # match the previous hardware panel's 85% opacity
+RET_GREEN = "5DC27F"
+RET_FILL = "458D60"  # 70% green composited on the dark rail
 ATLAS = "zen2top-prototype.png"
 BACKGROUND = "101217"
 TRACK = "0D1016"
@@ -38,37 +43,44 @@ def rgba(color, a=255):
 
 def write_atlas():
     # Reference-sized static accents; dynamic content is drawn by the OVL.
-    width = height = 512
+    width, height = 512, 1024
     pixels = bytearray(width * height * 4)
 
     def put(x, y, color):
         i = 4 * (y * width + x)
         pixels[i:i + 4] = color
 
-    def inside(x, y, inset, radius):
-        left, top = inset, inset
-        right, bottom = PANEL_W - inset, PANEL_H - inset
-        if not (left <= x < right and top <= y < bottom):
-            return False
-        cx = min(max(x + .5, left + radius), right - radius)
-        cy = min(max(y + .5, top + radius), bottom - radius)
-        return (x + .5 - cx)**2 + (y + .5 - cy)**2 <= radius**2
+    def rounded_panel(sx, sy, w, h, dividers=()):
+        def inside(x, y, inset, radius):
+            left, top, right, bottom = inset, inset, w-inset, h-inset
+            if not (left <= x < right and top <= y < bottom):
+                return False
+            cx = min(max(x+.5, left+radius), right-radius)
+            cy = min(max(y+.5, top+radius), bottom-radius)
+            return (x+.5-cx)**2+(y+.5-cy)**2 <= radius**2
 
-    for y in range(PANEL_H):
-        for x in range(PANEL_W):
-            if inside(x, y, 0, 10):
-                put(x, y, rgba(BORDER if not inside(x, y, 1, 9) else BACKGROUND, 250))
-    for y in (43, 209):
-        for x in range(X, X + W):
-            put(x, y, rgba("242932"))
+        for y in range(h):
+            for x in range(w):
+                if inside(x,y,0,8):
+                    put(sx+x,sy+y,rgba(BACKGROUND,PANEL_ALPHA) if inside(x,y,1,7)
+                        else rgba(BORDER,150))
+        for y in dividers:
+            for x in range(X,w-X):
+                put(sx+x,sy+y,rgba("303640",180))
+
+    rounded_panel(0,0,PANEL_W,PANEL_H,(30,156))
+    rounded_panel(300,0,HW_W,HW_H,(23,94))
+    rounded_panel(0,400,PANEL_W,HEADER_H,(23,))
+    rounded_panel(0,512,PANEL_W,62)
+    rounded_panel(0,584,PANEL_W,122)
 
     # Two sprites at native resolution. Slash stripes, as in the HTML
     # prototype, are dark on red for BE uncertainty and dark translucent on
     # cyan/mint L2. Mask the non-applicable range with native graph layers.
-    for y in range(15):
+    for y in range(12):
         for x in range(W):
             put(x, 352 + y, rgba("824348" if (x + y) % 8 < 3 else "3D2228"))
-    for y in range(14):
+    for y in range(11):
         for x in range(W):
             if (x + y) % 7 < 3:
                 put(x, 372 + y, rgba("111820", 220))
@@ -102,11 +114,8 @@ def convert(path):
     boxed = path.name == "zen2top_boxed_overlay.ovl"
     side = "side_by_side" in path.name
     queues = "_6q" in path.name
-    panel = layers[1 if boxed else 0]
-    old_w = int(panel["ExtentX"])
-    # On subsequent runs the generated panel is already before the KPI row.
-    first = layers.index(named.get("PMU | Prototype panel", named["PMU | KPI CPI"]))
-    prefix = [l for l in layers[:first] if l["Name"] != "Hardware | background"]
+    # New hardware and pipeline layers are generated from the same tokens.
+    # Retain source IDs by name and reuse the graph/visibility contracts below.
     # The old source IDs are not references: all formulas bind by name. Remove
     # only the obsolete stripe formulas, which were one PDH query per stripe.
     obsolete = {"z2 slot ret value", "z2 slot ret exact vis",
@@ -136,37 +145,20 @@ def convert(path):
     end = 'min(999,max(0,round(1000-10*"z2 bar d total")))'
     add_source("z2 pressure gap range", f'(if("z2 shares valid"*({end}>{start}),{start}+{end}*1000,0))')
 
-    # Preserve the left-side hardware panel and centered hardware header.
-    # Side-by-side keeps its 240px hardware region, stacked keeps 35px header.
-    ox = 240 if side else 0
-    oy = 35 if not boxed and not side else 0
+    ox = HW_W + 8 if side else 0
+    oy = HEADER_H + 6 if not boxed and not side else 0
     total_w = PANEL_W + ox
-    extra_h = (112 if queues else 52) if not boxed and not side else 0
+    extra_h = (128 if queues else 68) if not boxed and not side else 0
     total_h = PANEL_H + oy + extra_h
-    panel["ExtentX"], panel["ExtentY"] = str(total_w), str(total_h)
+    out = []
     if boxed:
-        # Transparent anchor; the atlas supplies the panel surface.
-        panel.pop("BgndColor", None)
-    if side:
-        panel.pop("BgndColor", None)
-    # Center-anchored old hardware items retain their absolute x positions
-    # relative to the left panel; centered stacked header follows the center.
-    if side:
-        delta = (old_w - total_w) // 2
-        for l in prefix[1:]:
-            l["MarginLeft"] = str(int(l.get("MarginLeft", "0")) + delta)
-            if l["Name"] == "Panel separator":
-                l["ExtentY"] = "94"
-    # The old suffix (decode + frametime and optional queue grid) stays
-    # outside the reference panel. Reuse its live sources.
-    out = list(prefix)
-    if side:
-        # Independent hardware background; do not extend a black empty
-        # rectangle under the much shorter hardware section.
-        hw = {"Name":"Hardware | background","Text":"","PositionSticky":"1",
-              "ExtentOrigin":"1","MarginLeft":str(120-total_w//2),
-              "MarginTop":"0","ExtentX":"240","ExtentY":"94","BgndColor":"D914181E"}
-        out.insert(1, hw)
+        out.append({"Name":"Hardware | Panel","Text":"","PositionSticky":"3",
+                    "ExtentOrigin":"0","ExtentX":str(HW_W),"ExtentY":str(HW_H)})
+        out.append({"Name":"Stalls | Panel","Text":"","PositionSticky":"5",
+                    "ExtentOrigin":"5","ExtentX":str(total_w),"ExtentY":str(total_h)})
+    else:
+        out.append({"Name":"","Text":"","PositionSticky":"1","ExtentOrigin":"0",
+                    "ExtentX":str(total_w),"ExtentY":str(total_h)})
 
     def place(l, x, y, w, h, horiz=None):
         l = dict(l)
@@ -225,66 +217,117 @@ def convert(path):
         put(name,x,y,w,h,text,col,size,align,
             horiz="center" if center else "right" if align is not None else "left")
 
+    def hardware_layer(name,x,y,w,h,body,col=None,size=None,vis=None,image_layer=False):
+        l = {"Name":"Hardware | "+name,"Text":body}
+        if col: l["TextColor"] = col
+        if size: l["Size"] = str(size)
+        if vis: l["VisibilitySource"] = vis
+        if boxed:
+            # Left-edge panel: the native text renderer applies the top
+            # margin to its extent and text position. Centered y offsets
+            # compensate for that behavior just as the right panel does.
+            offset = y+h/2-HW_H/2
+            # Negative margins above screen center receive extra padding;
+            # positive margins below it do not.
+            margin = round(offset / (1.5 if offset < 0 else 1))
+            l.update(PositionSticky="3",ExtentOrigin="0",
+                     ExtentX=str(w),ExtentY=str(h),MarginLeft=str(x),
+                     MarginTop=str(0 if image_layer else margin))
+        else:
+            l = place(l,x-ox,y-oy,w,h,"center" if image_layer else "left")
+        out.append(l)
+
+    hw_width = HW_W if boxed or side else PANEL_W
+    hw_height = HW_H if boxed or side else HEADER_H
+    sx, sy = (300,0) if boxed or side else (0,400)
+    hardware_layer("Surface",0,0,hw_width,hw_height,
+                   f"<I={hw_width},{hw_height},{sx},{sy},{hw_width},{hw_height}>",image_layer=True)
+    cw = (hw_width-2*X-6)//2
+    rx = hw_width-X-cw
+    # Keep one FPS readout on the hardware side, not a second one on the
+    # pipeline card. Remove the hardware IPC/RET duplicates as well.
+    hardware_layer("FPS",X,8,cw,13,color(GOLD,"<FR>")+" FPS",FG,110)
+    hardware_layer("1% low",rx,8,cw,13,"1% %Framerate 1% Low%",MUTED,100,"Framerate 1% Low")
+    hardware_rows = (
+        ("CPU clock","CPU %CPU clock%M",FE,"GPU clock","GPU %Core clock%M",BE),
+        ("CPU temp / power","%CPU temperature%\xb0C %CPU power%W",FG,
+         "GPU temp / power","%GPU1 temperature 2%\xb0C %GPU1 power%W",FG),
+        ("CPU load","Load %CPU usage%%",MUTED,"GPU load","Load %GPU usage%%",MUTED),
+        ("RAM","RAM %RAM usage%M",MINT,"VRAM","VR %Gpu Memory usage%M",MINT),
+        ("Process","P %Memory usage \\ process%M",MINT,"Excess",
+         '<C=8793A1>Exc<IF z2 partial model>*<IF><C> <IF z2 excess full valid>%z2 excess pct%%<IF><IF z2 excess partial valid>>=%z2 excess pct%%<IF><IF !z2 excess valid>--<IF>',FG),
+    )
+    for i,(ln,lt,lc,rn,rt,rc) in enumerate(hardware_rows):
+        yy=27+i*13
+        hardware_layer(ln,X,yy,cw,12,lt,lc,100)
+        if i!=4 or boxed or side:
+            hardware_layer(rn,rx,yy,cw,12,rt,rc,100)
+    if boxed or side:
+        hardware_layer("OpC",X,95,cw,12,"OpC "+pct("z2 decode","zen2top PMU opcache hit pct"),RET_GREEN,100)
+        hardware_layer("Legacy",rx,95,cw,12,"Leg "+pct("z2 decode","zen2top PMU legacy decode pct"),BE,100)
+        for n,src,col in (("Decode track","z2 decode full",BE),("OpC fill","zen2top PMU opcache hit pct",RET_FILL)):
+            hardware_layer(n,X,109,hw_width-2*X,5,f"<G={src},{hw_width-2*X},5,0,0,100,8>",col,vis="z2 decode valid")
+        hardware_layer("Frametime",X,120,hw_width-2*X,19,
+                       f"<G=Frametime,{hw_width-2*X},19,1,0,33,0>",RET_GREEN)
+
     image("Prototype panel",0,0,PANEL_W,PANEL_H,0,0)
-    # KPI row. Labels use restrained gray; actual values carry the accent.
-    label("KPI CPI",14,16,96,19,"CPI "+color("FFFFFF",valid("z2 actual CPI")),MUTED,150)
-    label("KPI IPC",110,16,95,19,"IPC "+color(MINT,valid("z2 IPC")),MUTED,150)
+    label("KPI CPI",X,10,120,15,"CPI "+color("FFFFFF",valid("z2 actual CPI")),MUTED,120)
+    label("KPI IPC",200,10,74,15,"IPC "+color(MINT,valid("z2 IPC")),MUTED,120,-12)
     ret = '<IF z2 retiring exact valid>%zen2top PMU retiring exact pct%%<IF><IF z2 retiring estimated valid>~%zen2top PMU retiring estimated pct%%<IF><IF !z2 retiring valid>--<IF>'
-    label("KPI Ret",205,16,68,19,"RET "+color(FE,ret),MUTED,120)
-    label("KPI FPS",273,16,63,19,color(GOLD,"<FR>")+"FPS",FG,115,-7)
 
     # Cycle stall header above the rail, exactly as in the reference.
-    label("FE label",X,53,92,17,"FE "+pct("z2 pipe FE"),FE,140)
-    label("Stall title",105,53,127,17,
-          "STALLS % CYC<IF z2 PMU held> <C=E5BC66>HELD<C><IF><IF !z2 PMU available> <C=8E99AA>NO PMU<C><IF>",MUTED,115,center=True)
+    label("FE label",X,37,66,13,"FE "+pct("z2 pipe FE"),FE,105)
+    label("Stall title",76,37,102,13,
+          "STALLS % CYC<IF z2 PMU held> <C=E5BC66>HELD<C><IF><IF !z2 PMU available> <C=8E99AA>NO PMU<C><IF>",MUTED,90,center=True)
     be = '<IF z2 pipe BE low valid>%z2 pipe BE low%<ELSE>--<IF>-<IF z2 pipe BE high valid>%z2 pipe BE high%%<ELSE>--<IF> BE*'
-    label("BE label",232,53,104,17,be,BE,130,-12)
-    graph("Stall border",X-1,74,W+2,17,"z2 full",BORDER)
-    graph("Stall track",X,75,W,15,"z2 full",TRACK)
+    label("BE label",194,37,80,13,be,BE,100,-12)
+    graph("Stall border",X-1,51,W+2,14,"z2 full",BORDER)
+    graph("Stall track",X,52,W,12,"z2 full",TRACK)
     # Native full-width sprite, then mask away all pixels outside BE upper
     # bound. Bright lower bound and independent FE are painted afterward.
-    image("BE uncertainty hatch",X,75,W,15,0,352,"z2 pipe BE high valid")
-    graph("BE high gap",X,75,W,15,"z2 pipe BE high gap",TRACK)
-    copy("BE low fill",X,75,W,15)
-    copy("FE fill",X,75,W,15)
-    copy("Overlap high",X,75,W,15)
-    copy("Overlap low",X,75,W,15)
+    image("BE uncertainty hatch",X,52,W,12,0,352,"z2 pipe BE high valid")
+    graph("BE high gap",X,52,W,12,"z2 pipe BE high gap",TRACK)
+    copy("BE low fill",X,52,W,12)
+    copy("FE fill",X,52,W,12)
+    copy("Overlap high",X,52,W,12)
+    copy("Overlap low",X,52,W,12)
 
-    label("FETCH hdr",X,103,84,17,"FETCH",GOLD,145)
-    label("Pressure header",113,103,150,17,
+    label("FETCH hdr",X,73,56,13,"FETCH",GOLD,110)
+    label("Pressure header",70,73,144,13,
           "M "+valid("z2 modeled","z2 demand cpi")+
-          "c ["+valid("z2 modeled","z2 gear ceiling")+"c]<IF z2 partial model>*<IF>",MUTED,130,center=True)
-    label("DATA hdr",280,103,56,17,"DATA",BE,145,-6)
+          "c ["+valid("z2 modeled","z2 gear ceiling")+"c]<IF z2 partial model>*<IF>",MUTED,100,center=True)
+    label("DATA hdr",218,73,56,13,"DATA",BE,110,-6)
     for n in ("Bar border idle","Bar border fast","Bar border heavy","Bar border clipped"):
-        copy(n,X-1,124,W+2,26)
-    graph("Bar track",X,125,W,24,"z2 full",TRACK)
+        copy(n,X-1,87,W+2,21)
+    graph("Bar track",X,88,W,19,"z2 full",TRACK)
     # L2 spills are lower 58% of the pressure bar. Color fill + alpha stripe
     # sprite + central gap mask + full-height deeper tiers is a bounded
     # composition: the hatching cannot cross the visible L2 interval.
-    copy("FETCH L2 spill",X,135,W,14,TextColor=FE)
-    copy("DATA L2 spill",X,135,W,14,TextColor=MINT)
-    image("L2 diagonal hatch",X,135,W,14,0,372,"z2 shares valid")
-    graph("Pressure gap mask",X,135,W,14,"z2 pressure gap range",TRACK,2000,"z2 pressure gap range",True)
-    copy("FETCH L3+",X,125,W,24)
-    copy("DATA L3",X,125,W,24)
-    copy("DATA DR",X,125,W,24)
-    copy("Ghost FETCH",X,125,W,24)
-    copy("Ghost DATA",X,125,W,24)
-    copy("No stall data",X,131,W,12,Size="120")
+    copy("FETCH L2 spill",X,96,W,11,TextColor=FE)
+    copy("DATA L2 spill",X,96,W,11,TextColor=MINT)
+    image("L2 diagonal hatch",X,96,W,11,0,372,"z2 shares valid")
+    graph("Pressure gap mask",X,96,W,11,"z2 pressure gap range",TRACK,2000,"z2 pressure gap range",True)
+    copy("FETCH L3+",X,88,W,19)
+    copy("DATA L3",X,88,W,19)
+    copy("DATA DR",X,88,W,19)
+    copy("Ghost FETCH",X,88,W,19)
+    copy("Ghost DATA",X,88,W,19)
+    copy("No stall data",X,91,W,12,Size="100")
 
     # Control rail has no giant second box. Thin track and independent TLB/BR.
-    graph("Ctrl track",X,154,W,7,"z2 full","171B24")
+    graph("Ctrl track",X,111,W,5,"z2 full","171B24")
     for n in ("Ctrl dTLB","Ctrl iTLB","Ctrl BR"):
-        copy(n,X,154,W,7)
-    label("Slots label",X,171,187,15,"SLOTS Flush "+pct("z2 pipe flush"),PURPLE,130)
-    label("Slots raw label",236,171,100,15,"("+pct("z2 pipe SPEC")+" disp)",MUTED,125,-12)
-    graph("Slots border",X-1,188,W+2,7,"z2 full","303640")
-    graph("Slots track",X,189,W,5,"z2 full",TRACK)
-    graph("Flush fill",X,189,W,5,"z2 slot dispatched value",PURPLE,
+        copy(n,X,111,W,5)
+    label("Slots ret label",X,125,78,13,"RET "+ret,RET_GREEN,100)
+    label("Slots label",88,125,86,13,"Flush "+pct("z2 pipe flush"),PURPLE,100,center=True)
+    label("Slots raw label",196,125,78,13,"("+pct("z2 pipe SPEC")+" disp)",MUTED,95,-12)
+    graph("Slots border",X-1,139,W+2,7,"z2 full","303640")
+    graph("Slots track",X,140,W,5,"z2 full",TRACK)
+    graph("Flush fill",X,140,W,5,"z2 slot dispatched value",PURPLE,
           vis="z2 slot flush visible")
-    graph("Ret estimated fill",X,189,W,5,"zen2top PMU retiring estimated pct","3C5D49",
+    graph("Ret estimated fill",X,140,W,5,"zen2top PMU retiring estimated pct","3C5D49",
           vis="z2 retiring estimated valid")
-    graph("Ret fill",X,189,W,5,"zen2top PMU retiring exact pct","78BB8B",
+    graph("Ret fill",X,140,W,5,"zen2top PMU retiring exact pct",RET_FILL,
           vis="z2 retiring exact valid")
 
     # Four paired rows. Values have their own fixed right-aligned layer,
@@ -296,27 +339,28 @@ def convert(path):
         ("dTLB row","dTLB","9AE66E","z2 dTLB share","BR hdr","BR","B388FF","z2 Br share"),
     )
     for i,(ln,lt,lc,ls,rn,rt,rc,rs) in enumerate(rows):
-        y = 216 + i*19
-        label(ln,X,y,75,17,lt,lc,140)
-        label(ln+" value",123,y,46,17,pct(ls),FG,140,-5)
-        label(rn,185,y,68,17,rt,rc,140)
-        label(rn+" value",290,y,46,17,pct(rs),FG,140,-5)
+        y = 164 + i*15
+        label(ln,X,y,62,13,lt,lc,105)
+        label(ln+" value",106,y,31,13,pct(ls),FG,105,-5)
+        label(rn,147,y,62,13,rt,rc,105)
+        label(rn+" value",243,y,31,13,pct(rs),FG,105,-5)
 
-    label("DRAM PF label",X,298,145,15,"DRAM Dem "+color("E05757",pct("z2 pipe DR demand")),MUTED,130)
-    label("DRAM PF HWPF label",236,298,100,15,"HWPF "+color(FE,pct("z2 pipe DR HWPF")),MUTED,130,-10)
-    graph("DRAM PF track",X,314,W,7,"z2 full",TRACK)
-    copy("DR demand fill",X,314,W,7,TextColor="E05757")
-    copy("DR HWPF fill",X,314,W,7,TextColor="5EC4F2")
+    label("DRAM PF label",X,231,140,13,"DRAM Dem "+color("E05757",pct("z2 pipe DR demand")),MUTED,100)
+    label("DRAM PF HWPF label",196,231,78,13,"HWPF "+color(FE,pct("z2 pipe DR HWPF")),MUTED,100,-10)
+    graph("DRAM PF track",X,245,W,6,"z2 full",TRACK)
+    copy("DR demand fill",X,245,W,6,TextColor="E05757")
+    copy("DR HWPF fill",X,245,W,6,TextColor="5EC4F2")
 
     if not boxed and not side:
-        y = PANEL_H + 3
+        y = PANEL_H + 12
+        image("Footer surface",0,PANEL_H+6,PANEL_W,extra_h-6,0,584 if queues else 512)
         if queues:
-            label("6Q title",X,y,W,14,"6Q | dispatch stall % cyc",MUTED,125)
+            label("6Q title",X,y,W,14,"6Q | dispatch stall % cyc",MUTED,100)
             for i,n in enumerate(("LQ","ALU","SQ","FP","ROB","PRF")):
-                qx = X+(i%2)*164
+                qx = X+(i%2)*135
                 qy = y+16+(i//2)*15
                 for suffix in (" track"," fill"," label"):
-                    copy(n+suffix,qx,qy,158,13)
+                    copy(n+suffix,qx,qy,129,13)
             y += 60
         copy("Exc",X,y,W,11)
         copy("Decode row",X,y+13,W,10)

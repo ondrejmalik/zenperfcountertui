@@ -9,17 +9,19 @@ for counter-weighted rolling smoothing) and configure
 the Windows performance counter provider as described in
 [the RTSS setup guide](../README.md).
 
-- `zen2top_boxed_overlay.ovl`: edge panels (`116x152` hardware left, `356x348` pipeline right).
-- `minimal_centered_overlay_side_by_side.ovl`: top-centered (`596x348`) side-by-side hardware and pipeline.
-- `minimal_centered_overlay_cache_levels.ovl`: top-centered (`356x435`) stacked hardware, pipeline, decode and frametime.
-- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`356x495`) with an additional 2x3 independent resource-pressure grid (LQ, INT, SQ, FP, ROB, PRF).
+- `zen2top_boxed_overlay.ovl`: edge panels (`184x150` hardware left, `284x264` pipeline right).
+- `minimal_centered_overlay_side_by_side.ovl`: top-centered (`476x264`) side-by-side hardware and pipeline.
+- `minimal_centered_overlay_cache_levels.ovl`: top-centered (`284x436`) stacked hardware, pipeline, decode and frametime.
+- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`284x496`) with an additional 2x3 independent resource-pressure grid (LQ, INT, SQ, FP, ROB, PRF).
 
-All layouts share the same 356x348 reference panel: real CPI, IPC, retiring
-and FPS in the header, FE and BE* labels above the 15px STALLS rail,
-FETCH/M/DATA labels above the 24px pressure rail, a 7px TLB/BR rail,
-and a separate 5px slot rail with labels above it. Below the divider
+All layouts share the compact 284x264 pipeline panel: real CPI and IPC
+in the header, FE and BE* labels above the 12px STALLS rail,
+FETCH/M/DATA labels above the 19px pressure rail, a 5px TLB/BR rail,
+and a separate 5px slot rail with RET, Flush and raw SPEC labels above it.
+The sole FPS readout is on the hardware panel. Both panels and the optional
+footer use the same rounded, 85%-opaque background and compact typography. Below the divider
 are four aligned pairs of colored tier names and right-aligned values,
-followed by the labeled 7px DRAM demand/HWPF rail. STALLS uses a
+followed by the labeled 6px DRAM demand/HWPF rail. STALLS uses a
 shared full-width 0–100% cycle scale. Cyan FE grows from the left; BE* grows
 from the right with the lower bound in bright red and the uncertain
 extension in diagonal dark-red hatching.
@@ -34,7 +36,8 @@ the measured slot budget is unavailable. The raw dispatched-operation
 percentage is displayed beside the slot-normalized flush percentage; these
 are different denominators. The undispatched remainder is left empty.
 Flush is drawn as a purple dispatched prefix with the exact retiring
-prefix drawn over it in green.
+prefix drawn over it in muted green (the equivalent of a 70% green fill
+over the dark track, precomposited to avoid purple showing through).
 Missing values are shown as --, not zero. HELD marks the previous PMU sample;
 NO PMU means the publisher reports no available PMU data.
 
@@ -57,7 +60,8 @@ the slot-budget counters. The visual reflow itself requires no new counters.
 
 These user-supplied layouts use the `zen2topMetrics` singleton provider.
 Existing PMU counter names and IDs, validity handling and non-zen2top
-sources are preserved; hardware, decode and frametime layers are retained.
+sources are preserved; the hardware, decode and frametime readouts use
+the same shared layout style without duplicate IPC or retiring labels.
 The reflow replaces obsolete per-stripe formula sources with shared
 sprites and native clipping masks. Keep the unused
 `zen2top PDH keepalive` source so RTSS can invalidate stale readings when

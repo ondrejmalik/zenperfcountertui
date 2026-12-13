@@ -9,6 +9,8 @@ import configparser
 import operator
 from pathlib import Path
 import re
+import struct
+import zlib
 import unittest
 
 
@@ -212,9 +214,14 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                 raw = overlay.pmu("Slots raw label")
                 self.assertIn("%z2 pipe flush%%", label["Text"])
                 self.assertIn("%z2 pipe SPEC%%", raw["Text"])
-                self.assertIn("SLOTS Flush", label["Text"])
+                self.assertIn("Flush", label["Text"])
+                ret_label = overlay.pmu("Slots ret label")
+                self.assertIn("%zen2top PMU retiring exact pct%%", ret_label["Text"])
+                self.assertIn("%zen2top PMU retiring estimated pct%%", ret_label["Text"])
+                self.assertEqual(ret_label["TextColor"], "5DC27F")
+                self.assertEqual(ret["TextColor"], "458D60")
                 self.assertIn("disp", raw["Text"])
-                for l in (label, raw):
+                for l in (ret_label, label, raw):
                     _, y, _, h = overlay.rect(l)
                     self.assertLessEqual(y+h, slots[1])
                 self.assertEqual(slots[3], 5)
@@ -244,7 +251,7 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
         for filename in LAYOUTS:
             with self.subTest(layout=filename):
                 overlay = Overlay(filename)
-                kpis = [overlay.rect(overlay.pmu("KPI " + name)) for name in ("CPI", "IPC", "Ret", "FPS")]
+                kpis = [overlay.rect(overlay.pmu("KPI " + name)) for name in ("CPI", "IPC")]
                 for left, right in zip(kpis, kpis[1:]):
                     self.assertEqual(left[1], right[1])
                     self.assertLessEqual(left[0] + left[2], right[0] + 1)
@@ -283,16 +290,16 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
             with self.subTest(layout=filename):
                 o = Overlay(filename)
                 panel = o.rect(o.pmu("Prototype panel"))
-                self.assertEqual(panel[2:], (356, 348))
+                self.assertEqual(panel[2:], (284, 264))
                 self.assertEqual(o.config["Settings"]["EmbeddedImage"], "zen2top-prototype.png")
-                self.assertEqual(o.pmu("Prototype panel")["Text"], "<I=356,348,0,0,356,348>")
+                self.assertEqual(o.pmu("Prototype panel")["Text"], "<I=284,264,0,0,284,264>")
                 self.assertEqual((OVERLAYS / o.config["Settings"]["EmbeddedImage"]).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
                 for name, expected in (
-                    ("Stall track", (14, 75, 322, 15)),
-                    ("Bar track", (14, 125, 322, 24)),
-                    ("Ctrl track", (14, 154, 322, 7)),
-                    ("Slots track", (14, 189, 322, 5)),
-                    ("DRAM PF track", (14, 314, 322, 7)),
+                    ("Stall track", (10, 52, 264, 12)),
+                    ("Bar track", (10, 88, 264, 19)),
+                    ("Ctrl track", (10, 111, 264, 5)),
+                    ("Slots track", (10, 140, 264, 5)),
+                    ("DRAM PF track", (10, 245, 264, 6)),
                 ):
                     x,y,w,h = o.rect(o.pmu(name))
                     self.assertEqual((x-panel[0],y-panel[1],w,h), expected, name)
@@ -300,23 +307,58 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                     ("FETCH L3+ row","DATA DR row"), ("FETCH L2 row","DATA L3 row"),
                     ("TLB row","DATA L2 row"), ("dTLB row","BR hdr"),
                 )):
-                    y = panel[1] + 216 + 19*i
+                    y = panel[1] + 164 + 15*i
                     for n in (l,r,l+" value",r+" value"):
                         self.assertEqual(o.rect(o.pmu(n))[1],y)
                     for n in (l,r):
                         self.assertEqual(o.pmu(n+" value")["Alignment"], "-5")
-                for n in ("FE label","FETCH hdr","Slots label","DRAM PF label",
+                for n in ("FE label","FETCH hdr","Slots ret label","DRAM PF label",
                           "FETCH L3+ row","DATA DR row","TLB row","BR hdr"):
                     self.assertEqual(o.pmu(n)["ExtentOrigin"], "3" if o.boxed else "0")
                 for n in ("BE label","DATA hdr","Slots raw label","DRAM PF HWPF label",
                           "FETCH L3+ row value","DATA DR row value"):
                     self.assertEqual(o.pmu(n)["ExtentOrigin"], "5" if o.boxed else "2")
-                for n in ("Stall title","Pressure header"):
+                for n in ("KPI IPC","BE label","DATA hdr","Slots raw label",
+                          "DRAM PF HWPF label","DATA DR row value"):
+                    x,y,w,h = o.rect(o.pmu(n))
+                    self.assertLessEqual(abs(x+w-(panel[0]+panel[2]-10)),1,n)
+                for n in ("Stall title","Pressure header","Slots label"):
                     self.assertEqual(o.pmu(n)["ExtentOrigin"], "4" if o.boxed else "1")
+                self.assertNotIn("PMU | KPI FPS",o.named)
+                self.assertNotIn("PMU | KPI Ret",o.named)
+                self.assertEqual(sum("<FR>" in l["Text"] for l in o.layers), 1)
+                self.assertEqual(sum("%zen2top PMU retiring exact pct%" in l["Text"] for l in o.layers), 1)
+                self.assertIn("Hardware | Surface",o.named)
+                for name in ("CPU clock","GPU clock","CPU temp / power","GPU temp / power",
+                             "CPU load","GPU load","RAM","VRAM","Process"):
+                    self.assertIn("Hardware | "+name,o.named)
                 self.assertNotIn("PMU | Card FETCH bg",o.named)
                 self.assertNotIn("PMU | Card DATA bg",o.named)
-                self.assertLessEqual(o.rect(o.pmu("DRAM PF label"))[1] + 15,
+                self.assertLessEqual(o.rect(o.pmu("DRAM PF label"))[1] + 13,
                                      o.rect(o.pmu("DRAM PF track"))[1])
+
+    def test_shared_translucent_panel_texture(self):
+        png = (OVERLAYS / "zen2top-prototype.png").read_bytes()
+        offset, data = 8, bytearray()
+        while offset < len(png):
+            length = struct.unpack_from(">I", png, offset)[0]
+            kind = png[offset+4:offset+8]
+            payload = png[offset+8:offset+8+length]
+            if kind == b"IHDR":
+                width, height, depth, mode, *_ = struct.unpack(">IIBBBBB", payload)
+                self.assertEqual((depth, mode), (8, 6))
+            if kind == b"IDAT":
+                data.extend(payload)
+            offset += length+12
+        raw = zlib.decompress(data)
+        def pixel(x,y):
+            base = y*(width*4+1)
+            self.assertEqual(raw[base], 0)
+            i = base+1+x*4
+            return tuple(raw[i:i+4])
+        for x,y in ((100,100),(350,60),(100,450),(100,540),(100,640)):
+            self.assertEqual(pixel(x,y),(16,18,23,217))
+        self.assertEqual(pixel(0,0)[3],0)
 
     def test_held_observations_are_marked_distinctly_from_unavailable(self):
         for filename in LAYOUTS:
