@@ -114,3 +114,24 @@ integration attempt also required a hardware-only reset of both core
 and L3 PMCs, rather than only core PMCs. The ten-sample captures are
 shorter than the diagnostic advisor's ten-second evidence gate.
 See [integration evidence](dispatch-mask-integration-3600x.json).
+
+## Six-group live sampling follow-up
+
+The expanded RTSS preset exposed the old six-group fallback of 500 ms.
+On the same Ryzen 5 3600X, live `AMDuProfPcm top` measurements with the
+same six-group core configuration gave the following timing results:
+
+| Requested period | Mux slice | Rows | Mean interval | Min–max interval | Mean Hz |
+|---|---:|---:|---:|---:|---:|
+| 144 ms | 2 ms | 69 | 142.941 ms | 104–257 ms | 6.996 |
+| 150 ms | 5 ms | 67 | 149.136 ms | 107–219 ms | 6.705 |
+| 192 ms | 16 ms | 34 | 192.576 ms | 127–227 ms | 5.193 |
+
+Use 150 ms as the default: it completes five whole rotations of the six
+groups with 5 ms slices, avoiding the more aggressive 2 ms timing for a
+small frequency gain. The rebuilt zen2top streaming RTSS path delivered
+60 raw rows at a mean interval of 150.136 ms (6.661 Hz, range 108–215 ms).
+All 42 PerfLib readings (seven counters across six checks) were valid and
+the publisher exited successfully. These short captures demonstrate live
+compatibility, not a long-duration overhead or jitter guarantee. They do
+not establish that bounded report collection with the RTSS preset works.

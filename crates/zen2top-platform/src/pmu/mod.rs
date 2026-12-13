@@ -29,8 +29,8 @@ pub fn sampling_interval_compatible(ms: u64, core_groups: u8) -> bool {
 
 /// Default sampling period for a selected plan, using its actual core event group count.
 /// Empirically verified on Ryzen 5 3600X with uProf 6.0 using drift-free 16 ms / 5 ms mux slices:
-/// 1-group (0-Mux): 125 ms (8.0 Hz), 2-Mux: 128 ms (7.8 Hz), 3-Mux: 144 ms (6.9 Hz),
-/// 4-Mux: 128 ms (7.8 Hz), 5-Mux: 160 ms (6.25 Hz).
+/// One through five groups: 125, 128, 144, 128 and 160 ms respectively.
+/// Six groups: 150 ms, five full rotations with 5 ms slices.
 pub fn recommended_sampling_interval_ms(core_groups: u8) -> u64 {
     match core_groups {
         1 => 125,
@@ -38,6 +38,7 @@ pub fn recommended_sampling_interval_ms(core_groups: u8) -> u64 {
         3 => 144,
         4 => 128,
         5 => 160,
+        6 => 150,
         _ => 500,
     }
 }
@@ -77,6 +78,7 @@ mod sampling_tests {
                 5,
                 &[125, 150, 160, 200, 240, 250, 300, 400, 500, 750, 1000][..],
             ),
+            (6, &[144, 150, 192, 240, 300, 500, 750, 1000][..]),
         ] {
             let compatible: Vec<_> = SAMPLING_INTERVALS_MS
                 .iter()

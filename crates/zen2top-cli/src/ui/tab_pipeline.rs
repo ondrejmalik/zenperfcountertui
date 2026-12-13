@@ -198,16 +198,10 @@ fn bounded_height(p: Option<f64>, max: u16) -> u16 {
     p.map_or(0, |v| (v * f64::from(max) / 100.0).round() as u16)
 }
 
-// Split the diagram into three contiguous shapes with only a narrow stage gap.
+// The three stages meet without a background gutter: a band must remain
+// continuous from its entry to the point where it exits the pipe.
 fn stage_area(area: Rect, stage: u16) -> Rect {
-    let c = columns(area, 3, stage);
-    let margin = if area.width >= 60 { 1 } else { 0 };
-    Rect::new(
-        c.x + margin,
-        c.y,
-        c.width.saturating_sub(2 * margin),
-        c.height,
-    )
+    columns(area, 3, stage)
 }
 
 // Half cells preserve a continuous filled polygon even on a short terminal.
@@ -226,19 +220,45 @@ fn taper(height: u16, x: u16, width: u16) -> u16 {
         .div_ceil(u32::from(width.saturating_sub(1).max(1))) as u16
 }
 
-// Geometry is schematic; all input percentages are independent observations.
-// A positive value gets a minimum visible thickness. None and zero never
-// acquire a colored wedge. A missing retiring value retains a neutral guide.
-fn schematic(value: Option<f64>, max: u16, minimum: u16) -> u16 {
-    if value.is_some_and(|v| v > 0.0) {
-        bounded_height(value, max).max(minimum).min(max)
-    } else {
-        0
+// A group reports the maximum observed resource rate, not an additive
+// category or a union. A missing sibling makes the maximum a lower estimate.
+fn resource_max(values: &[Option<f64>]) -> (Option<f64>, bool) {
+    (
+        values.iter().flatten().copied().reduce(f64::max),
+        values.iter().any(Option::is_none),
+    )
+}
+
+fn resource_label(name: &str, value: (Option<f64>, bool)) -> String {
+    match value {
+        (Some(v), true) => format!("{name} ≥{v:.1}%"),
+        (v, _) => format!("{name} {}", format_pct(v)),
     }
 }
 
+fn band_color(value: Option<f64>, color: Color) -> Color {
+    if value.is_some_and(|v| v > 0.0) {
+        color
+    } else {
+        PIPE
+    }
+}
+
+fn band_label(frame: &mut Frame, area: Rect, row: u16, label: String, color: Color) {
+    let width = (label.chars().count() as u16 + 2).min(area.width);
+    centered(
+        frame,
+        Rect::new(area.x, area.y + row, width, 1),
+        label,
+        Style::default()
+            .fg(if color == PIPE { Theme::FG } else { Theme::BG })
+            .bg(color)
+            .add_modifier(Modifier::BOLD),
+    );
+}
+
 fn diagram(frame: &mut Frame, area: Rect, app: &App, rows: &[Reading; 10], spec_held: bool) {
-    if area.height < 6 || area.width < 18 {
+    if area.height < 7 || area.width < 36 {
         return;
     }
     let mut body = area;
@@ -260,9 +280,11 @@ fn diagram(frame: &mut Frame, area: Rect, app: &App, rows: &[Reading; 10], spec_
             Theme::dim(),
         );
     }
-    let graphics_height = body.height.saturating_sub(2);
+    let graphics_height = body.height.saturating_sub(1);
     let graphics = take(&mut body, graphics_height);
-    let height = graphics.height * 2;
+    if graphics.height < 5 {
+        return;
+    }
     let ret = app.snapshot.core_metrics.retiring;
     let ret_value =
         if available(app) && ret.valid && ret.exact && app.has_pack(MetricPack::ExactRetiring) {
@@ -272,75 +294,71 @@ fn diagram(frame: &mut Frame, area: Rect, app: &App, rows: &[Reading; 10], spec_
         };
     let fe = rows[0].value;
     let spec = rows[3].value;
-    // A group label denotes its strongest measured queue, never a sum or an
-    // inferred union. Missing counterparts are not silently treated as zero.
-    let max_pair = |a: Option<f64>, b: Option<f64>| a.zip(b).map(|(a, b)| a.max(b));
-    let mem = max_pair(rows[7].value, rows[8].value);
-    let exec = max_pair(rows[5].value, rows[6].value);
-    let ret_h = schematic(ret_value, height.saturating_sub(4), 2).div_ceil(2) * 2;
-    let stripe_h = if ret_value.is_none() { 2 } else { ret_h };
-    let ret_top = (height - stripe_h) / 4 * 2;
-    let ret_end = ret_top + stripe_h;
-    // The amber wedge starts at the top of the pipe, with its bottom defining
-    // the delivery body. Both backend wedges start at the corresponding body
-    // edge and converge on the retiring stripe. Their width is schematic;
-    // the independent queue percentages are printed underneath.
-    let body_top = schematic(fe, ret_top.saturating_sub(1), 2);
-    let body_end = (height - height / 5)
-        .max(ret_end.saturating_add(1))
-        .min(height.saturating_sub(1));
-    let fe_h = body_top;
-    let mem_h = ret_top.saturating_sub(body_top);
-    let exec_h = body_end.saturating_sub(ret_end);
-    let mem_color = if mem.is_some_and(|v| v > 0.0) {
-        Theme::RED
-    } else {
-        PIPE
-    };
-    let exec_color = if exec.is_some_and(|v| v > 0.0) {
-        Theme::BLUE
-    } else {
-        PIPE
-    };
-    let spec_h = schematic(spec, (height - body_end).max(1), 1);
-    let stripe = if ret_value.is_none() {
-        PIPE
-    } else {
-        Theme::GREEN
-    };
+    let mem = resource_max(&[rows[7].value, rows[8].value]);
+    // ROB and integer PRF are core-side resource pressure, not execution
+    // throughput. Include them in the core-side maximum, never add them.
+    let core = resource_max(&[rows[4].value, rows[5].value, rows[6].value, rows[9].value]);
+    // Reserve a complete terminal row per band so every value fits INSIDE
+    // the schematic at normal terminal heights, including zero and N/A.
+    let h = graphics.height;
+    let ret_rows = bounded_height(ret_value, h - 4).max(1).min(h - 4);
+    let fe_rows = bounded_height(fe, h - ret_rows - 3)
+        .max(1)
+        .min(h - ret_rows - 3);
+    let spec_rows = bounded_height(spec, h - ret_rows - fe_rows - 2)
+        .max(1)
+        .min(h - ret_rows - fe_rows - 2);
+    let resource_rows = h - ret_rows - fe_rows - spec_rows;
+    let mem_rows = resource_rows.div_ceil(2);
+    let core_rows = resource_rows - mem_rows;
+    let body_top = fe_rows * 2;
+    let ret_top = body_top + mem_rows * 2;
+    let ret_end = ret_top + ret_rows * 2;
+    let body_end = ret_end + core_rows * 2;
+    let height = h * 2;
+    let fe_color = band_color(fe, Theme::YELLOW);
+    let mem_color = band_color(mem.0, Theme::RED);
+    let core_color = band_color(core.0, Theme::BLUE);
+    let spec_color = band_color(spec, rows[3].color);
+    let ret_color = band_color(ret_value, Theme::GREEN);
+    let fe_label = format!("FE {}", format_pct(fe));
+    let mem_label = resource_label("Mem Q", mem);
+    let core_label = resource_label("Core Q", core);
+    let spec_label = format!("SPEC {}", display_pct(spec, spec_held));
+    let ret_label = format!("Retiring {}", format_pct(ret_value));
+    // Keep an entire cell behind the FE label before the taper begins.
+    let front = stage_area(graphics, 0);
+    let fe_plateau = (fe_label.chars().count() as u16 + 2).min(front.width);
+    let spec_h = ((spec_rows.saturating_sub(1)).max(1) * 2).min(height - body_end);
     for stage in 0..3 {
         let c = stage_area(graphics, stage);
         for x in 0..c.width {
-            let fe_t = taper(fe_h, x, c.width);
-            let mem_t = taper(mem_h, x, c.width);
-            let exec_t = taper(exec_h, x, c.width);
-            // The speculation rail runs all the way across stage 1 and bends
-            // down at its right edge, as in the prototype.
+            let fe_t = if x < fe_plateau {
+                body_top
+            } else {
+                taper(body_top, x - fe_plateau, c.width - fe_plateau)
+            };
+            let mem_t = taper(mem_rows * 2, x, c.width);
+            let core_t = taper(core_rows * 2, x, c.width);
             let elbow_width = (c.width / 7).max(1);
             let elbow_start = c.width.saturating_sub(elbow_width);
-            let elbow = if x >= elbow_start && spec_h > 0 {
-                ((u32::from(height - body_end - spec_h.min(height - body_end))
-                    * u32::from(x - elbow_start + 1))
+            let elbow = if x >= elbow_start {
+                ((u32::from(height - body_end - spec_h) * u32::from(x - elbow_start + 1))
                     / u32::from(elbow_width)) as u16
             } else {
                 0
             };
             let color_at = |y: u16| {
-                let retiring = stripe_h > 0 && y >= ret_top && y < ret_end;
-                if retiring {
-                    return stripe;
+                if y >= ret_top && y < ret_end {
+                    return ret_color;
                 }
                 match stage {
-                    0 if spec_h > 0
-                        && y >= body_end
-                        && y < body_end.saturating_add(spec_h).saturating_add(elbow) =>
-                    {
-                        rows[3].color
-                    }
-                    0 if y >= body_top.saturating_sub(fe_t) && y < body_top => Theme::YELLOW,
-                    0 if y >= body_top && y < body_end => PIPE,
+                    0 if y >= body_end && y < body_end + spec_h + elbow => spec_color,
+                    0 if y >= body_top.saturating_sub(fe_t) && y < body_top => fe_color,
+                    0 if y >= body_top && y < ret_top => mem_color,
+                    0 if y >= ret_end && y < body_end => core_color,
                     1 if y < ret_top && y >= ret_top.saturating_sub(mem_t) => mem_color,
-                    1 if y >= ret_end && y < ret_end.saturating_add(exec_t) => exec_color,
+                    1 if y >= ret_end && y < ret_end + core_t => core_color,
                     _ => Theme::BG,
                 }
             };
@@ -356,49 +374,31 @@ fn diagram(frame: &mut Frame, area: Rect, app: &App, rows: &[Reading; 10], spec_
         }
     }
 
-    let ret_label = format!("Retiring {}", format_pct(ret_value));
-    let ret_area = stage_area(graphics, 2);
-    let retiring_inside = ret_h >= 2 && usize::from(ret_area.width) >= ret_label.len();
-    if retiring_inside {
-        centered(
-            frame,
-            Rect::new(ret_area.x, graphics.y + ret_top / 2, ret_area.width, 1),
-            ret_label.clone(),
-            Style::default()
-                .fg(Theme::BG)
-                .bg(Theme::GREEN)
-                .add_modifier(Modifier::BOLD),
-        );
-    }
-    let labels = take(&mut body, 1);
-    centered(
+    // Labels replace only complete cells of their own band, never paint over
+    // an adjacent wedge or a half-cell boundary.
+    band_label(frame, front, (fe_rows - 1) / 2, fe_label, fe_color);
+    band_label(
         frame,
-        columns(labels, 3, 0),
-        format!(
-            "FE {}  SPEC {}",
-            format_pct(fe),
-            display_pct(spec, spec_held)
-        ),
-        Theme::fg_style(),
+        front,
+        fe_rows + (mem_rows - 1) / 2,
+        mem_label,
+        mem_color,
     );
-    centered(
+    band_label(
         frame,
-        columns(labels, 3, 1),
-        format!("Mem Q {}  Exec Q {}", format_pct(mem), format_pct(exec)),
-        Theme::fg_style(),
+        front,
+        ret_end / 2 + (core_rows - 1) / 2,
+        core_label,
+        core_color,
     );
-    if !retiring_inside {
-        centered(
-            frame,
-            columns(labels, 3, 2),
-            ret_label,
-            if ret_value.is_some() {
-                Theme::green()
-            } else {
-                Theme::dim()
-            },
-        );
-    }
+    band_label(frame, front, body_end / 2, spec_label, spec_color);
+    band_label(
+        frame,
+        stage_area(graphics, 2),
+        ret_top / 2 + (ret_rows - 1) / 2,
+        ret_label,
+        ret_color,
+    );
     let labels = take(&mut body, 1);
     let t = app.snapshot.core_metrics.throughput;
     let ipc = (available(app) && t.ipc_valid).then_some(t.ipc);
@@ -406,7 +406,7 @@ fn diagram(frame: &mut Frame, area: Rect, app: &App, rows: &[Reading; 10], spec_
     centered(
         frame,
         columns(labels, 3, 0),
-        "cycle / op proxies".into(),
+        "Q = max observed resources".into(),
         Theme::dim(),
     );
     centered(
@@ -701,7 +701,7 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         .height
         .saturating_sub(gauge_rows.max(1) + 3 + reserved_tables)
         .min(19);
-    if diagram_height >= 6 {
+    if diagram_height >= 7 {
         diagram(
             frame,
             take(&mut area, diagram_height),
@@ -879,7 +879,7 @@ mod tests {
             t.draw(|f| diagram(f, f.area(), &app, &rows, false))
                 .unwrap();
             let b = t.backend().buffer();
-            let body = Rect::new(0, 1, width, height - 3);
+            let body = Rect::new(0, 1, width, height - 2);
             let stage1 = stage_area(body, 0);
             let stage2 = stage_area(body, 1);
             let stage3 = stage_area(body, 2);
@@ -892,27 +892,17 @@ mod tests {
                 }
             };
             assert_eq!(half_color(stage1.x, 0), Theme::YELLOW);
-            // Every half cell of the delivered body must reach the backend
-            // at its left edge: red above the green stripe, blue below it.
-            let mut below_stripe = false;
+            // The upstream and downstream bands meet with the same color
+            // on both sides of the dispatch boundary (no gray delivery body).
             for half in 0..body.height * 2 {
-                let fe = half_color(stage1.right() - 1, half);
-                let be = half_color(stage2.x, half);
-                match fe {
-                    Theme::GREEN => {
-                        assert_eq!(be, Theme::GREEN);
-                        below_stripe = true;
-                    }
-                    PIPE => assert_eq!(
-                        be,
-                        if below_stripe {
-                            Theme::BLUE
-                        } else {
-                            Theme::RED
-                        },
-                        "disconnected body at half cell {half}"
+                let upstream = half_color(stage1.right() - 1, half);
+                let downstream = half_color(stage2.x, half);
+                match upstream {
+                    Theme::GREEN | Theme::RED | Theme::BLUE => assert_eq!(
+                        downstream, upstream,
+                        "disconnected band at half cell {half}"
                     ),
-                    _ => assert_eq!(be, Theme::BG),
+                    _ => assert_eq!(downstream, Theme::BG),
                 }
             }
             let halves = |x, color| {
@@ -946,9 +936,47 @@ mod tests {
                 assert!((stage.x..stage.right()).all(|x| halves(x, Theme::GREEN) > 0));
             }
             assert!((stage1.x..stage1.right()).all(|x| halves(x, Theme::MAGENTA) > 0));
-            assert!(halves(stage1.right() - 1, Theme::MAGENTA) > halves(stage1.x, Theme::MAGENTA));
+            assert!(halves(stage1.right() - 1, Theme::MAGENTA) >= halves(stage1.x, Theme::MAGENTA));
+            for (label, color) in [
+                ("FE 44.0%", Theme::YELLOW),
+                ("Mem Q 56.0%", Theme::RED),
+                ("Core Q 32.0%", Theme::BLUE),
+                ("SPEC 31.0%", Theme::MAGENTA),
+                ("Retiring 14.0%", Theme::GREEN),
+            ] {
+                let found = (body.y..body.bottom()).any(|y| {
+                    let line: String = (0..width).map(|x| b[(x, y)].symbol()).collect();
+                    line.find(label).is_some_and(|start| {
+                        (start..start + label.len()).all(|x| b[(x as u16, y)].bg == color)
+                    })
+                });
+                assert!(found, "missing embedded label {label} at {width}x{height}");
+            }
             assert!((body.y..body.bottom()).all(|y| (0..width).all(|x| b[(x, y)].symbol() != "░")));
         }
+    }
+
+    #[test]
+    fn partial_resource_max_keeps_observed_pressure_and_includes_rob() {
+        let mut app = fixture();
+        let q = &mut app.snapshot.core_metrics.backend_queues6;
+        q.retire_pct = Some(78.0);
+        q.alu_pct = None;
+        q.store_queue_pct = None;
+        let mut t = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        t.draw(|f| diagram(f, f.area(), &app, &readings(&app), false))
+            .unwrap();
+        let b = t.backend().buffer();
+        let text = (0..12)
+            .map(|y| (0..100).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Mem Q ≥56.0%"), "{text}");
+        assert!(text.contains("Core Q ≥78.0%"), "{text}");
+        assert!((1..10).any(|y| b[(0, y)].bg == Theme::RED));
+        assert!((1..10).any(|y| b[(0, y)].bg == Theme::BLUE));
+        assert_eq!(resource_max(&[None, None]), (None, true));
+        assert_eq!(band_color(Some(0.0), Theme::RED), PIPE);
     }
 
     #[test]
