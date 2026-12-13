@@ -923,13 +923,16 @@ fn raw_baseline_sample(
     copy_counter!(counters, FeQueueEmpty, fe_queue_empty);
     copy_counter!(counters, BeStallAe, be_stall_ae);
     copy_counter!(counters, BeStallAf, be_stall_af);
+    copy_counter!(counters, BeStallAfAll, be_stall_af_all);
     copy_counter!(counters, BeRetire, be_retire);
     copy_counter!(counters, BeAlu, be_alu);
+    copy_counter!(counters, BeIntAgu, be_int_agu);
     copy_counter!(counters, BeIntMisc, be_int_misc);
     copy_counter!(counters, BeLoadQueue, be_load_queue);
     copy_counter!(counters, BeStoreQueue, be_store_queue);
     copy_counter!(counters, BeFpSched, be_fp_sched);
     copy_counter!(counters, BePrf, be_prf);
+    copy_counter!(counters, BeIntPrf, be_int_prf);
     copy_counter!(counters, L2DcHit, l2_dc_hit);
     copy_counter!(counters, L2IcHit, l2_ic_hit);
     copy_counter!(counters, DcDemL3, dc_dem_l3);
@@ -1017,13 +1020,16 @@ fn merge_raw_baseline(
     merge_counter!(fe_queue_empty);
     merge_counter!(be_stall_ae);
     merge_counter!(be_stall_af);
+    merge_counter!(be_stall_af_all);
     merge_counter!(be_retire);
     merge_counter!(be_alu);
+    merge_counter!(be_int_agu);
     merge_counter!(be_int_misc);
     merge_counter!(be_load_queue);
     merge_counter!(be_store_queue);
     merge_counter!(be_fp_sched);
     merge_counter!(be_prf);
+    merge_counter!(be_int_prf);
     merge_counter!(l2_dc_hit);
     merge_counter!(l2_ic_hit);
     merge_counter!(dc_dem_l3);
@@ -2992,13 +2998,16 @@ fn core_counters_from_cumulative(c: &RawCumulativeCounters) -> CoreCounters {
         fe_queue_empty: c.fe_queue_empty as f64,
         be_stall_ae: c.be_stall_ae as f64,
         be_stall_af: c.be_stall_af as f64,
+        be_stall_af_all: c.be_stall_af_all as f64,
         be_retire: c.be_retire as f64,
         be_alu: c.be_alu as f64,
+        be_int_agu: c.be_int_agu as f64,
         be_int_misc: c.be_int_misc as f64,
         be_load_queue: c.be_load_queue as f64,
         be_store_queue: c.be_store_queue as f64,
         be_fp_sched: c.be_fp_sched as f64,
         be_prf: c.be_prf as f64,
+        be_int_prf: c.be_int_prf as f64,
         l2_dc_hit: c.l2_dc_hit as f64,
         l2_ic_hit: c.l2_ic_hit as f64,
         dc_dem_l3: c.dc_dem_l3 as f64,
@@ -3829,13 +3838,13 @@ mod tests {
                 oc_uops: 1_280_000_000.0 + v * 4_000_000.0,
                 fe_queue_empty: 778_000_000.0 + v * 6_000_000.0,
                 be_stall_ae: 546_000_000.0 + v * 2_000_000.0,
-                be_stall_af: 270_000_000.0 + v * 3_000_000.0,
-                be_alu: 240_000_000.0,
-                be_int_misc: 120_000_000.0,
+                be_stall_af_all: 270_000_000.0 + v * 3_000_000.0,
+                be_int_agu: 240_000_000.0,
+                be_retire: 120_000_000.0,
                 be_load_queue: 460_000_000.0 + v * 1_000_000.0,
                 be_store_queue: 90_000_000.0,
                 be_fp_sched: 80_000_000.0,
-                be_prf: 140_000_000.0,
+                be_int_prf: 140_000_000.0,
                 dc_dem_l3: 7_000_000.0,
                 dc_dem_dram: 2_000_000.0,
                 dc_hwpf_l3: 2_000_000.0,
@@ -3870,13 +3879,13 @@ mod tests {
                 CounterId::OcUops,
                 CounterId::FeQueueEmpty,
                 CounterId::BeStallAe,
-                CounterId::BeStallAf,
-                CounterId::BeAlu,
-                CounterId::BeIntMisc,
+                CounterId::BeStallAfAll,
+                CounterId::BeIntAgu,
+                CounterId::BeRetire,
                 CounterId::BeLoadQueue,
                 CounterId::BeStoreQueue,
                 CounterId::BeFpSched,
-                CounterId::BePrf,
+                CounterId::BeIntPrf,
                 CounterId::DcDemL3,
                 CounterId::DcDemDram,
                 CounterId::DcHwpfL3,
@@ -3978,7 +3987,7 @@ mod tests {
         missing.elapsed_sec += 0.5;
         for event in [
             CounterId::FeQueueEmpty,
-            CounterId::BeStallAf,
+            CounterId::BeStallAfAll,
             CounterId::OcUops,
             CounterId::BeLoadQueue,
         ] {

@@ -1217,12 +1217,12 @@ mod pack_picker_tests {
             vec![WorkerCommand::ApplyPacks {
                 packs: PresetId::Rtss.packs().to_vec(),
                 no_pmu: false,
-                interval_ms: recommended_sampling_interval_ms(5),
+                interval_ms: recommended_sampling_interval_ms(6),
             }]
         );
         let plan_rtss = app.pack_plan.as_ref().unwrap();
-        assert_eq!(plan_rtss.core_slots, 26);
-        assert_eq!(plan_rtss.mux_groups, 5);
+        assert_eq!(plan_rtss.core_slots, 32);
+        assert_eq!(plan_rtss.mux_groups, 6);
         key(&mut app, KeyCode::End);
         assert!(screen(&app).contains("Backend 6Q"));
         assert_eq!(

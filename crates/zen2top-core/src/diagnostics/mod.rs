@@ -298,6 +298,7 @@ impl DiagnosticInput {
             "pipeline.speculation_ops_pct" => {
                 self.pipeline_stalls.speculation_ops_pct.unwrap_or(f64::NAN)
             }
+            "backend_queues6.retire_pct" => self.backend_queues6.retire_pct.unwrap_or(f64::NAN),
             "backend_queues6.int_misc_pct" => self.backend_queues6.int_misc_pct.unwrap_or(f64::NAN),
             "backend_queues6.alu_pct" => self.backend_queues6.alu_pct.unwrap_or(f64::NAN),
             "backend_queues6.load_queue_pct" => {

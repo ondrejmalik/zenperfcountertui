@@ -17,7 +17,7 @@ LAYOUTS = (
     "minimal_centered_overlay_side_by_side.ovl",
     "zen2top_boxed_overlay.ovl",
 )
-QUEUES = ("LQ", "ALU", "SQ", "FP", "INT misc", "PRF")
+QUEUES = ("LQ", "ALU", "SQ", "FP", "ROB", "PRF")
 
 
 class Overlay:
@@ -162,7 +162,7 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                         self.assertEqual(overlay.rect(overlay.pmu(name + " fill")), rect)
                         self.assertEqual(overlay.rect(overlay.pmu(name + " label")), rect)
                         self.assertIn(f"%z2 pipe {name}%", overlay.pmu(name + " label")["Text"])
-                    self.assertIn("ROB N/A", overlay.pmu("6Q title")["Text"])
+                    self.assertIn("dispatch stall % cyc", overlay.pmu("6Q title")["Text"])
                 else:
                     self.assertFalse(queue_names)
                     self.assertNotIn("PMU | 6Q title", overlay.named)

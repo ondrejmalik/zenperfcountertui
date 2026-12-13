@@ -94,20 +94,20 @@ pub(super) fn readings(app: &App) -> [Reading; 10] {
             "Dispatched minus retired operations / dispatched operations; not cycles.",
         ),
         row(
-            "Integer misc token stall",
-            "INT misc",
-            q.int_misc_pct,
+            "Retire / ROB stall",
+            "ROB",
+            q.retire_pct,
             Theme::BLUE,
             queues,
-            "Dispatch stall cycles on integer miscellaneous tokens.",
+            "Dispatch stall cycles on retirement tokens (AF/20); not ROB occupancy.",
         ),
         row(
-            "ALU token stall",
-            "ALU tokens",
+            "Integer / AGU scheduler stall",
+            "INT/AGU",
             q.alu_pct,
             Theme::BLUE,
             queues,
-            "Dispatch stall cycles on ALU tokens; not scheduler occupancy.",
+            "Dispatch stall cycles on INT/AGU; not scheduler occupancy.",
         ),
         row(
             "FP scheduler stall",
@@ -134,12 +134,12 @@ pub(super) fn readings(app: &App) -> [Reading; 10] {
             "Dispatch stall cycles on store queue resources.",
         ),
         row(
-            "Physical register stall",
-            "PRF",
+            "Integer physical register stall",
+            "IntPRF",
             q.prf_pct,
             Theme::MAGENTA,
             queues,
-            "Dispatch stall cycles on physical register resources.",
+            "Dispatch stall cycles on integer physical register resources.",
         ),
     ]
 }
@@ -577,7 +577,7 @@ fn tables(frame: &mut Frame, area: Rect, app: &App) {
         ("Retiring", Theme::GREEN, "Exact 6-wide (C1 / 6*cyc)"),
         ("Front-End", Theme::YELLOW, "A9 empty micro-op queue cycles"),
         ("Bad Spec", Theme::MAGENTA, "Dispatched vs retired ops"),
-        ("Mem vs Core", Theme::RED, "LQ/SQ vs ALU/FP; ROB N/A"),
+        ("Mem vs Core", Theme::RED, "LQ/SQ vs INT/AGU/FP; ROB stall"),
     ] {
         table_row(frame, take(&mut left, 1), label, color, desc.into());
     }
@@ -734,14 +734,14 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         Line::styled(
             if let Some(selection) = selection {
                 if area.width < 70 {
-                    format!("{selection} │ ↑↓/Enter │ ROB N/A")
+                    format!("{selection} │ ↑↓/Enter")
                 } else {
-                    format!("{selection}  │  ↑↓ Select · Enter History · ROB N/A")
+                    format!("{selection}  │  ↑↓ Select · Enter History")
                 }
             } else if area.width >= 64 {
-                "6Q  │  ↑↓ Select · Enter History · ROB N/A".into()
+                "6Q  │  ↑↓ Select · Enter History".into()
             } else {
-                "6Q · ROB N/A │ ↑↓ Select · Enter History".into()
+                "6Q │ ↑↓ Select · Enter History".into()
             },
             Theme::bright(),
         ),
@@ -816,7 +816,7 @@ mod tests {
             ..Default::default()
         };
         m.backend_queues6 = BackendQueues6 {
-            int_misc_pct: Some(19.0),
+            retire_pct: Some(19.0),
             alu_pct: Some(32.0),
             fp_sched_pct: Some(10.0),
             load_queue_pct: Some(56.0),
@@ -850,13 +850,12 @@ mod tests {
             "FRONTEND DELIVERY",
             "DISPATCH GATE / BACKEND",
             "RETIRING (6-WIDE)",
-            "ROB N/A",
-            "INT misc",
-            "ALU tokens",
+            "ROB",
+            "INT/AGU",
             "FP sched",
             "Load queue",
             "Store queue",
-            "PRF",
+            "IntPRF",
             "VTUNE TMA VS ZEN 2 PMU REALITY",
             "ZEN 2 6-PMC COUNTER PACKING",
         ] {
@@ -1000,7 +999,7 @@ mod tests {
         for label in [
             "VTUNE TMA VS ZEN 2 PMU REALITY",
             "ZEN 2 6-PMC COUNTER PACKING",
-            "› PRF",
+            "› IntPRF",
         ] {
             assert!(text.contains(label), "{label}: {text}");
         }
@@ -1008,14 +1007,14 @@ mod tests {
             text.find("RETIRING (6-WIDE)").unwrap()
                 < text.find("VTUNE TMA VS ZEN 2 PMU REALITY").unwrap()
         );
-        assert!(text.find("ZEN 2 6-PMC COUNTER PACKING").unwrap() < text.find("INT misc").unwrap());
+        assert!(text.find("ZEN 2 6-PMC COUNTER PACKING").unwrap() < text.find("ROB").unwrap());
         assert!(!text.contains("BE lo"), "{text}");
         assert!(handle_key(
             &mut app,
             KeyEvent::from(KeyCode::Enter),
             &mut cmds
         ));
-        assert_eq!(app.overview_detail, Some("Physical register stall"));
+        assert_eq!(app.overview_detail, Some("Integer physical register stall"));
         assert!(handle_key(
             &mut app,
             KeyEvent::from(KeyCode::Esc),
@@ -1035,7 +1034,6 @@ mod tests {
             .map(|y| (0..55).map(|x| b[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("› PRF"), "{text}");
-        assert!(text.contains("ROB N/A"), "{text}");
+        assert!(text.contains("› IntPRF"), "{text}");
     }
 }

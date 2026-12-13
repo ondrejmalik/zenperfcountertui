@@ -562,6 +562,11 @@ mod tests {
         assert_eq!(v["PMU_queue_int_misc_pressure_pct"], Some(19.0));
         assert_eq!(v["PMU_queue_load_pressure_pct"], Some(45.0));
         assert_eq!(v["PMU_queue_rob_pressure_pct"], None);
+        snapshot.core_metrics.backend_queues6.retire_pct = Some(21.25);
+        assert_eq!(
+            metrics(&snapshot)["PMU_queue_rob_pressure_pct"],
+            Some(21.25)
+        );
         assert_eq!(v["PMU_held"], Some(0.0));
         snapshot.pmu_unavailable_reason = Some("collection stopped".into());
         let v = metrics(&snapshot);

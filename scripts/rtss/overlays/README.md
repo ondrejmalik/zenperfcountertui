@@ -10,7 +10,7 @@ the Windows performance counter provider as described in
 - `zen2top_boxed_overlay.ovl`: edge panels (`116x152` hardware left, `184x194` pipeline right).
 - `minimal_centered_overlay_side_by_side.ovl`: top-centered (`434x194`) side-by-side hardware and pipeline.
 - `minimal_centered_overlay_cache_levels.ovl`: top-centered (`232x280`) stacked hardware, pipeline, decode and frametime.
-- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`232x332`) with an additional 2x3 independent resource-pressure grid (LQ, ALU, SQ, FP, INT misc, PRF).
+- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`232x332`) with an additional 2x3 independent resource-pressure grid (LQ, INT/AGU, SQ, FP, ROB, IntPRF).
 
 All layouts follow the prototype's Updated layout: real CPI, IPC and retiring
 in the header, STALLS above PRESSURE, a separate SPEC rail, and two numeric
@@ -29,10 +29,11 @@ The numeric rows show modeled shares, and the final paired bar shows the DRAM
 demand/HWPF share. Missing values display as --.
 The DRAM split requires both DC and L2 prefetch counters; the resource
 grid is dispatch pressure, not occupancy or mutually exclusive slots.
-Use the `kitchen-sink` preset for both the pipeline and 6Q sources, or
+Use the `rtss` or `kitchen-sink` preset for both the pipeline and 6Q sources, or
 `backend-6q` for focused resource-pressure sampling. Unavailable
-sources are expected on narrower presets. The ROB event is not validated
-on Zen 2, so the grid shows integer miscellaneous pressure instead.
+sources are expected on narrower presets. The ROB event follows the Matisse
+PMU catalog (AF/20), validated on a Ryzen 5 3600X using dependent loads and
+short/long NOP windows. See [the hardware evidence](../../../docs/benchmarks/dispatch-mask-validation.md).
 Reinstall the updated singleton provider before running the new binary.
 
 These user-supplied layouts use the `zen2topMetrics` singleton provider.

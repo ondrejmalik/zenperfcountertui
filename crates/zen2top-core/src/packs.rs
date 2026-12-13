@@ -150,13 +150,15 @@ impl MetricPack {
                 short_name: "Pipeline",
                 // A9 is queue-empty cycles. AE/AF use CntMask=1 to ensure
                 // at most one increment per cycle across their enabled subevents.
-                // AF/08 is the only supported AF mask in Rome PPR 55803
-                // and the installed Matisse uProf catalog. The wider Linux
-                // catalog conflicts with these sources; do not use reserved bits.
+                // Matisse-specific PPR 56176 Rev 3.06, as reflected by Linux
+                // amdzen2/other.json, defines AF bits 0..6. The earlier
+                // Family 17h table differs; do not program AF bit 7.
+                // AF/7F and AF/20 were validated on Ryzen 5 3600X using uProf
+                // and dependent-load/NOP-window probes (docs/benchmarks).
                 events: &[
                     "core/fe_queue_empty=(0x4300A9)",
                     "core/be_stall_ae=(0x0143FFAE)",
-                    "core/be_stall_af=(0x014308AF)",
+                    "core/be_stall_af_all=(0x01437FAF)",
                 ],
             },
             Self::BackendQueues6 => PackDef {
@@ -164,12 +166,12 @@ impl MetricPack {
                 display_name: "Backend Resource Stall Cycles",
                 short_name: "Backend 6Q",
                 events: &[
-                    "core/be_int_misc=(0x4308AE)",
-                    "core/be_alu=(0x4308AF)",
+                    "core/be_retire=(0x014320AF)",
+                    "core/be_int_agu=(0x01435FAF)",
                     "core/be_load_queue=(0x4302AE)",
                     "core/be_store_queue=(0x4304AE)",
                     "core/be_fp_sched=(0x4340AE)",
-                    "core/be_prf=(0x014321AE)",
+                    "core/be_int_prf=(0x014301AE)",
                 ],
             },
             Self::DirectL2Hits => PackDef {
@@ -308,6 +310,7 @@ impl PresetId {
                     OpCacheDecode,
                     ExactRetiring,
                     PipelineStalls,
+                    BackendQueues6,
                     DirectL2Hits,
                 ],
             },

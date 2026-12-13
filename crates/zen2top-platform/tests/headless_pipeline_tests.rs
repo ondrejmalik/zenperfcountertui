@@ -213,7 +213,7 @@ const FIXED: &str = "cpu,inst,aperf,mperf\n0,4000000000,2000000000,1900000000\n"
 fn pipeline_report_keeps_independent_cycle_and_operation_proxies() {
     // Two accepted intervals: FE and BE overlap and SPEC has a different
     // denominator. The cumulative report must not normalize them to 100%.
-    let csv = "cpu,inst,aperf,mperf,fe_queue_empty,be_stall_ae,be_stall_af,dec_uops,oc_uops,ret_uops\n0,1000000000,1000000000,900000000,600000000,700000000,400000000,400000000,600000000,800000000\n";
+    let csv = "cpu,inst,aperf,mperf,fe_queue_empty,be_stall_ae,be_stall_af_all,dec_uops,oc_uops,ret_uops\n0,1000000000,1000000000,900000000,600000000,700000000,400000000,400000000,600000000,800000000\n";
     let mut coord = PmuCoordinator::new(QueuePmuBackend {
         running: false,
         samples: (1..=2)

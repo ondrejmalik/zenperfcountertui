@@ -16,12 +16,12 @@ fn counters() -> CoreCounters {
             CounterId::Inst,
             CounterId::FeQueueEmpty,
             CounterId::BeStallAe,
-            CounterId::BeStallAf,
+            CounterId::BeStallAfAll,
             CounterId::DecUops,
             CounterId::OcUops,
             CounterId::RetUops,
             CounterId::BeLoadQueue,
-            CounterId::BePrf,
+            CounterId::BeIntPrf,
             CounterId::BeRetire,
         ]
         .into_iter()
@@ -30,12 +30,12 @@ fn counters() -> CoreCounters {
         inst: 2000.0,
         fe_queue_empty: 0.0,
         be_stall_ae: 600.0,
-        be_stall_af: 500.0,
+        be_stall_af_all: 500.0,
         dec_uops: 100.0,
         oc_uops: 900.0,
         ret_uops: 900.0,
         be_load_queue: 150.0,
-        be_prf: 50.0,
+        be_int_prf: 50.0,
         be_retire: 200.0,
         ..Default::default()
     }
@@ -55,7 +55,37 @@ fn observed_stall_subsets_overlap_and_operation_proxy_is_not_a_cycle_share() {
     assert_eq!(q.load_queue_pct, Some(15.0));
     assert_eq!(q.prf_pct, Some(5.0));
     assert_eq!(q.store_queue_pct, None);
+    assert_eq!(q.retire_pct, Some(20.0));
+}
+
+#[test]
+fn legacy_masks_never_become_wider_resource_or_backend_measurements() {
+    let c = CoreCounters {
+        aperf: 1000.0,
+        be_stall_ae: 120.0,
+        be_stall_af: 450.0,
+        be_alu: 250.0,
+        be_prf: 300.0,
+        present: [
+            CounterId::Aperf,
+            CounterId::BeStallAe,
+            CounterId::BeStallAf,
+            CounterId::BeAlu,
+            CounterId::BePrf,
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let p = compute_pipeline_stalls(&c);
+    assert_eq!(p.backend_ae_pct, Some(12.0));
+    assert_eq!(p.backend_af_pct, None);
+    assert_eq!(p.backend_lower_pct, None);
+    assert_eq!(p.backend_upper_pct, None);
+    let q = compute_backend_queues6(&c);
     assert_eq!(q.retire_pct, None);
+    assert_eq!(q.alu_pct, None);
+    assert_eq!(q.prf_pct, None);
 }
 
 #[test]
@@ -95,7 +125,7 @@ fn active_pack_gate_requires_dispatched_and_retired_ops() {
 
 #[test]
 fn mux_scaled_pipeline_ratio_is_validated_at_the_requested_scope() {
-    let csv = "core,core/aperf=(aperf),core/mperf=(mperf),core/inst=(irperf),core/fe_queue_empty=(0x4300A9),core/be_stall_ae=(0x0143FFAE),core/be_stall_af=(0x014308AF)\nCore 0,100,100,200,101,70,20\nCore 1,900,900,1800,0,180,90\n";
+    let csv = "core,core/aperf=(aperf),core/mperf=(mperf),core/inst=(irperf),core/fe_queue_empty=(0x4300A9),core/be_stall_ae=(0x0143FFAE),core/be_stall_af_all=(0x01437FAF)\nCore 0,100,100,200,101,70,20\nCore 1,900,900,1800,0,180,90\n";
     let sample = parse_report_core_csv(csv, &CsvSampleOptions::default()).unwrap();
     let p = compute_pipeline_stalls(&sample.per_cpu[0].counters);
     assert_eq!(p.frontend_pct, None);
@@ -109,7 +139,7 @@ fn mux_scaled_pipeline_ratio_is_validated_at_the_requested_scope() {
 fn live_mux_estimates_keep_aggregate_coverage_through_smoothing() {
     let opts = CsvSampleOptions::default();
     let first = parse_report_core_csv(
-        "cpu,inst,aperf,mperf,fe_queue_empty,be_stall_ae,be_stall_af,dec_uops,oc_uops,ret_uops\n0,100,40874837,40874837,81968959,48110634,0,10,20,40\n1,200,311520082,311578736,76706870,36072920,3636733,60,40,70\n",
+        "cpu,inst,aperf,mperf,fe_queue_empty,be_stall_ae,be_stall_af_all,dec_uops,oc_uops,ret_uops\n0,100,40874837,40874837,81968959,48110634,0,10,20,40\n1,200,311520082,311578736,76706870,36072920,3636733,60,40,70\n",
         &opts,
     )
     .unwrap();
@@ -151,7 +181,8 @@ fn baseline_uses_weighted_raw_counters_and_does_not_fabricate_legacy_observation
         aperf: 1000,
         inst: 2000,
         be_stall_ae: 600,
-        be_stall_af: 500,
+        be_stall_af_all: 500,
+        be_retire: 200,
         dec_uops: 100,
         oc_uops: 900,
         ret_uops: 900,

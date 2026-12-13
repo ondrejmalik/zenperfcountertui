@@ -4,7 +4,7 @@
 Run only when the hardware PMCs are free. The harness does not stop other
 collectors. Preserve all raw reports under target/pipeline-smoke; medians are
 comparisons, not a proof of exclusive slot attribution. Backend bounds apply
-only to the observed AE/FF and AF/08 event subsets; they do not bound total
+only to the observed AE/FF and AF/7F event subsets; they do not bound total
 backend stalls. Compare frontend and mixed for equal instruction footprints
 with independent ALU work versus a dependent multiply chain. Fetch L3+ CPI
 is modeled L2 instruction-miss pressure, not measured L3 fetch stall cycles.
@@ -40,7 +40,6 @@ FIELDS = {
     "backend_af_pct": ("pipeline_stalls", "backend_af_pct"),
     "speculation_ops_pct": ("pipeline_stalls", "speculation_ops_pct"),
     "retire_token_pct": ("backend_queues6", "retire_pct"),
-    "int_misc_pct": ("backend_queues6", "int_misc_pct"),
     "alu_token_pct": ("backend_queues6", "alu_pct"),
     "fp_sched_pct": ("backend_queues6", "fp_sched_pct"),
     "load_queue_pct": ("backend_queues6", "load_queue_pct"),
@@ -185,7 +184,7 @@ def main() -> None:
         "workload_sha256": hashlib.sha256(workload.read_bytes()).hexdigest(),
         "cpu": args.cpu, "duration": args.duration, "warmup": args.warmup,
         "repeat": args.repeat, "rows": rows, "medians": {},
-        "backend_coverage": "Partial union of observed AE/FF and AF/08 subsets; not total backend stalls",
+        "backend_coverage": "Partial union of observed AE/FF and AF/7F subsets; not total backend stalls",
         "fetch_l3_plus": "Modeled L2 instruction-cache miss pressure at assumed L3 latency",
     }
     summary_path = run_dir / "summary.json"

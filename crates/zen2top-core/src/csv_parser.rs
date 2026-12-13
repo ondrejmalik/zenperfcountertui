@@ -106,20 +106,26 @@ pub enum CounterId {
     L2DcHit,
     L2IcHit,
     BeIntMisc,
+    BeStallAfAll,
+    BeIntAgu,
+    BeIntPrf,
 }
 
 impl CounterId {
     // Alphabetical order preserves the previous serialized BTreeSet order.
-    const ALL: [Self; 45] = [
+    const ALL: [Self; 48] = [
         Self::Aperf,
         Self::BeAlu,
         Self::BeFpSched,
+        Self::BeIntAgu,
         Self::BeIntMisc,
+        Self::BeIntPrf,
         Self::BeLoadQueue,
         Self::BePrf,
         Self::BeRetire,
         Self::BeStallAe,
         Self::BeStallAf,
+        Self::BeStallAfAll,
         Self::BeStoreQueue,
         Self::BranchMiss,
         Self::Branches,
@@ -196,12 +202,15 @@ impl CounterId {
             Self::FeQueueEmpty => "fe_queue_empty",
             Self::BeStallAe => "be_stall_ae",
             Self::BeStallAf => "be_stall_af",
+            Self::BeStallAfAll => "be_stall_af_all",
             Self::BeRetire => "be_retire",
             Self::BeAlu => "be_alu",
+            Self::BeIntAgu => "be_int_agu",
             Self::BeLoadQueue => "be_load_queue",
             Self::BeStoreQueue => "be_store_queue",
             Self::BeFpSched => "be_fp_sched",
             Self::BePrf => "be_prf",
+            Self::BeIntPrf => "be_int_prf",
             Self::L2DcHit => "l2_dc_hit",
             Self::L2IcHit => "l2_ic_hit",
             Self::BeIntMisc => "be_int_misc",
@@ -246,12 +255,15 @@ impl CounterId {
             "fe_queue_empty" => Some(Self::FeQueueEmpty),
             "be_stall_ae" => Some(Self::BeStallAe),
             "be_stall_af" => Some(Self::BeStallAf),
+            "be_stall_af_all" => Some(Self::BeStallAfAll),
             "be_retire" => Some(Self::BeRetire),
             "be_alu" => Some(Self::BeAlu),
+            "be_int_agu" => Some(Self::BeIntAgu),
             "be_load_queue" => Some(Self::BeLoadQueue),
             "be_store_queue" => Some(Self::BeStoreQueue),
             "be_fp_sched" => Some(Self::BeFpSched),
             "be_prf" => Some(Self::BePrf),
+            "be_int_prf" => Some(Self::BeIntPrf),
             "l2_dc_hit" => Some(Self::L2DcHit),
             "l2_ic_hit" => Some(Self::L2IcHit),
             "be_int_misc" => Some(Self::BeIntMisc),
@@ -397,9 +409,13 @@ pub struct CoreCounters {
     #[serde(default)]
     pub be_stall_af: f64,
     #[serde(default)]
+    pub be_stall_af_all: f64,
+    #[serde(default)]
     pub be_retire: f64,
     #[serde(default)]
     pub be_alu: f64,
+    #[serde(default)]
+    pub be_int_agu: f64,
     #[serde(default)]
     pub be_load_queue: f64,
     #[serde(default)]
@@ -408,6 +424,8 @@ pub struct CoreCounters {
     pub be_fp_sched: f64,
     #[serde(default)]
     pub be_prf: f64,
+    #[serde(default)]
+    pub be_int_prf: f64,
     #[serde(default)]
     pub l2_dc_hit: f64,
     #[serde(default)]
@@ -465,12 +483,15 @@ impl CoreCounters {
             (CounterId::FeQueueEmpty, self.fe_queue_empty),
             (CounterId::BeStallAe, self.be_stall_ae),
             (CounterId::BeStallAf, self.be_stall_af),
+            (CounterId::BeStallAfAll, self.be_stall_af_all),
             (CounterId::BeRetire, self.be_retire),
             (CounterId::BeAlu, self.be_alu),
+            (CounterId::BeIntAgu, self.be_int_agu),
             (CounterId::BeLoadQueue, self.be_load_queue),
             (CounterId::BeStoreQueue, self.be_store_queue),
             (CounterId::BeFpSched, self.be_fp_sched),
             (CounterId::BePrf, self.be_prf),
+            (CounterId::BeIntPrf, self.be_int_prf),
             (CounterId::L2DcHit, self.l2_dc_hit),
             (CounterId::L2IcHit, self.l2_ic_hit),
             (CounterId::BeIntMisc, self.be_int_misc),
@@ -517,12 +538,15 @@ impl CoreCounters {
         self.fe_queue_empty += o.fe_queue_empty;
         self.be_stall_ae += o.be_stall_ae;
         self.be_stall_af += o.be_stall_af;
+        self.be_stall_af_all += o.be_stall_af_all;
         self.be_retire += o.be_retire;
         self.be_alu += o.be_alu;
+        self.be_int_agu += o.be_int_agu;
         self.be_load_queue += o.be_load_queue;
         self.be_store_queue += o.be_store_queue;
         self.be_fp_sched += o.be_fp_sched;
         self.be_prf += o.be_prf;
+        self.be_int_prf += o.be_int_prf;
         self.l2_dc_hit += o.l2_dc_hit;
         self.l2_ic_hit += o.l2_ic_hit;
         self.be_int_misc += o.be_int_misc;
@@ -559,6 +583,10 @@ impl CoreCounters {
             "0x4300a9" => CounterId::FeQueueEmpty,
             "0x0143ffae" => CounterId::BeStallAe,
             "0x014308af" => CounterId::BeStallAf,
+            "0x01437faf" => CounterId::BeStallAfAll,
+            "0x014320af" => CounterId::BeRetire,
+            "0x01435faf" => CounterId::BeIntAgu,
+            "0x014301ae" => CounterId::BeIntPrf,
             "0x4308ae" => CounterId::BeIntMisc,
             "0x4308af" => CounterId::BeAlu,
             "0x4302ae" => CounterId::BeLoadQueue,
@@ -605,12 +633,15 @@ impl CoreCounters {
             CounterId::FeQueueEmpty => self.fe_queue_empty = v,
             CounterId::BeStallAe => self.be_stall_ae = v,
             CounterId::BeStallAf => self.be_stall_af = v,
+            CounterId::BeStallAfAll => self.be_stall_af_all = v,
             CounterId::BeRetire => self.be_retire = v,
             CounterId::BeAlu => self.be_alu = v,
+            CounterId::BeIntAgu => self.be_int_agu = v,
             CounterId::BeLoadQueue => self.be_load_queue = v,
             CounterId::BeStoreQueue => self.be_store_queue = v,
             CounterId::BeFpSched => self.be_fp_sched = v,
             CounterId::BePrf => self.be_prf = v,
+            CounterId::BeIntPrf => self.be_int_prf = v,
             CounterId::L2DcHit => self.l2_dc_hit = v,
             CounterId::L2IcHit => self.l2_ic_hit = v,
             CounterId::BeIntMisc => self.be_int_misc = v,

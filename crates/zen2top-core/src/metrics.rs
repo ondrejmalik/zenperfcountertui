@@ -634,7 +634,7 @@ impl StallStackTracker {
 pub struct PipelineStalls {
     /// Cycles with an empty micro-op queue (A9), relative to measured cycles.
     pub frontend_pct: Option<f64>,
-    /// Maximum of the observed AE/FF and AF/08 subsets, if scope is comparable.
+    /// Maximum of the observed AE/FF and AF/7F event unions, if scope is comparable.
     pub backend_lower_pct: Option<f64>,
     /// Sum capped at 100%; the overlap is unknown. This bounds only the
     /// union of observed event families, not all backend stall cycles.
@@ -650,16 +650,16 @@ pub struct PipelineStalls {
 /// selected resource. These are not queue occupancy or exclusive shares.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct BackendQueues6 {
-    /// Unavailable until a retire-token event is validated on this silicon.
+    /// Matisse AF/20 retire-token stall cycles; not occupancy.
     pub retire_pct: Option<f64>,
     /// Integer scheduler miscellaneous resource stalls, not occupancy.
     pub int_misc_pct: Option<f64>,
-    /// Total ALU tokens unavailable, not scheduler occupancy.
+    /// Combined AF/5F integer scheduler / AGU stall cycles; not occupancy.
     pub alu_pct: Option<f64>,
     pub load_queue_pct: Option<f64>,
     pub store_queue_pct: Option<f64>,
     pub fp_sched_pct: Option<f64>,
-    /// Integer or FP physical register file unavailable.
+    /// Integer physical register file unavailable (AE/01).
     pub prf_pct: Option<f64>,
 }
 
@@ -680,7 +680,7 @@ fn stall_cycle_pct(c: &CoreCounters, id: CounterId, count: f64) -> Option<f64> {
 pub fn compute_pipeline_stalls(c: &CoreCounters) -> PipelineStalls {
     let frontend_pct = stall_cycle_pct(c, CounterId::FeQueueEmpty, c.fe_queue_empty);
     let backend_ae_pct = stall_cycle_pct(c, CounterId::BeStallAe, c.be_stall_ae);
-    let backend_af_pct = stall_cycle_pct(c, CounterId::BeStallAf, c.be_stall_af);
+    let backend_af_pct = stall_cycle_pct(c, CounterId::BeStallAfAll, c.be_stall_af_all);
     let bounds = backend_ae_pct.zip(backend_af_pct);
     let speculation_ops_pct = observed_count(c, CounterId::DecUops, c.dec_uops)
         .zip(observed_count(c, CounterId::OcUops, c.oc_uops))
@@ -703,13 +703,13 @@ pub fn compute_pipeline_stalls(c: &CoreCounters) -> PipelineStalls {
 
 pub fn compute_backend_queues6(c: &CoreCounters) -> BackendQueues6 {
     BackendQueues6 {
-        retire_pct: None,
+        retire_pct: stall_cycle_pct(c, CounterId::BeRetire, c.be_retire),
         int_misc_pct: stall_cycle_pct(c, CounterId::BeIntMisc, c.be_int_misc),
-        alu_pct: stall_cycle_pct(c, CounterId::BeAlu, c.be_alu),
+        alu_pct: stall_cycle_pct(c, CounterId::BeIntAgu, c.be_int_agu),
         load_queue_pct: stall_cycle_pct(c, CounterId::BeLoadQueue, c.be_load_queue),
         store_queue_pct: stall_cycle_pct(c, CounterId::BeStoreQueue, c.be_store_queue),
         fp_sched_pct: stall_cycle_pct(c, CounterId::BeFpSched, c.be_fp_sched),
-        prf_pct: stall_cycle_pct(c, CounterId::BePrf, c.be_prf),
+        prf_pct: stall_cycle_pct(c, CounterId::BeIntPrf, c.be_int_prf),
     }
 }
 

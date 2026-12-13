@@ -86,6 +86,23 @@ fn chase(nodes: &[Node], mut p: usize) -> usize {
 }
 
 #[inline(never)]
+fn chase_rob(nodes: &[Node], mut p: usize, large: bool) -> usize {
+    // A long-latency dependent load holds retirement while NOPs consume
+    // reorder entries without requiring additional destination registers.
+    // The short control has the same load and fence but fewer NOPs.
+    for _ in 0..8192 {
+        unsafe {
+            if large {
+                asm!("shl {p}, 6", "mov {p}, [{base} + {p}]", ".rept 320", "nop", ".endr", "lfence", p=inout(reg) p, base=in(reg) nodes.as_ptr(), options(readonly, nostack));
+            } else {
+                asm!("shl {p}, 6", "mov {p}, [{base} + {p}]", ".rept 32", "nop", ".endr", "lfence", p=inout(reg) p, base=in(reg) nodes.as_ptr(), options(readonly, nostack));
+            }
+        }
+    }
+    p
+}
+
+#[inline(never)]
 fn chase_mlp(nodes: &[Node], mut p: [usize; 8]) -> [usize; 8] {
     for _ in 0..1024 {
         // Eight independent chains hide a portion of the miss latency.
@@ -110,7 +127,7 @@ fn branches(bytes: &[u8], mut x: u64) -> u64 {
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.len() != 4 {
-        eprintln!("usage: workload <alu|frontend|mixed|serial|l3|l3-mlp|dram|dram-mlp|branch|branch-predictable|idle> <seconds> <logical-cpu-index>");
+        eprintln!("usage: workload <alu|frontend|mixed|serial|l3|l3-mlp|dram|dram-mlp|rob-small|rob-large|branch|branch-predictable|idle> <seconds> <logical-cpu-index>");
         std::process::exit(2);
     }
     let mode = args[1].as_str();
@@ -126,7 +143,7 @@ fn main() {
     );
     let bytes = match mode {
         "l3" | "l3-mlp" => 8 * 1024 * 1024,
-        "dram" | "dram-mlp" => 128 * 1024 * 1024,
+        "dram" | "dram-mlp" | "rob-small" | "rob-large" => 128 * 1024 * 1024,
         _ => 0,
     };
     let (nodes, mut starts) = if bytes != 0 {
@@ -159,6 +176,8 @@ fn main() {
                 | "l3-mlp"
                 | "dram"
                 | "dram-mlp"
+                | "rob-small"
+                | "rob-large"
                 | "branch"
                 | "branch-predictable"
                 | "idle"
@@ -174,7 +193,7 @@ fn main() {
     let work_per_batch = match mode {
         "alu" | "serial" => 256,
         "frontend" | "mixed" => 262144,
-        "l3" | "l3-mlp" | "dram" | "dram-mlp" => 8192,
+        "l3" | "l3-mlp" | "dram" | "dram-mlp" | "rob-small" | "rob-large" => 8192,
         "branch" | "branch-predictable" => bits.len(),
         _ => 0,
     };
@@ -191,6 +210,10 @@ fn main() {
             "mixed" => mixed(state, state ^ 0xaa),
             "l3" | "dram" => {
                 starts[0] = chase(&nodes, starts[0]);
+                starts[0] as u64
+            }
+            "rob-small" | "rob-large" => {
+                starts[0] = chase_rob(&nodes, starts[0], mode == "rob-large");
                 starts[0] as u64
             }
             "l3-mlp" | "dram-mlp" => {

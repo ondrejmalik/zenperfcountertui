@@ -161,7 +161,7 @@ fn exhaustive_all_subsets_satisfy_bin_packing_invariants() {
 #[test]
 fn canonical_presets_and_legacy_aliases_resolve_accurately() {
     let cases = [
-        ("rtss", PresetId::Rtss, 26u8, 5u8, false),
+        ("rtss", PresetId::Rtss, 32u8, 6u8, false),
         ("kitchen-sink", PresetId::KitchenSink, 36u8, 6u8, false),
         ("all", PresetId::KitchenSink, 36u8, 6u8, false),
         ("pipeline", PresetId::Pipeline, 6u8, 1u8, false),
@@ -253,6 +253,21 @@ fn pack_hex_codes_and_base_events_match_zen2_spec() {
         &["0x430224", "0x430047"]
     );
     assert_eq!(MetricPack::ExactRetiring.hex_codes(), &["0x4300C1"]);
+    assert_eq!(
+        MetricPack::PipelineStalls.hex_codes(),
+        &["0x4300A9", "0x0143FFAE", "0x01437FAF"]
+    );
+    assert_eq!(
+        MetricPack::BackendQueues6.hex_codes(),
+        &[
+            "0x014320AF",
+            "0x01435FAF",
+            "0x4302AE",
+            "0x4304AE",
+            "0x4340AE",
+            "0x014301AE"
+        ]
+    );
 
     for pack in MetricPack::ALL {
         assert_eq!(MetricPack::parse_name(pack.id_str()), Some(pack));
@@ -432,7 +447,7 @@ fn zen2_family_skips_0x430443_making_cross_ccx_locks_one_slot() {
     assert!(ks_zen2.core_events.iter().any(|e| e.contains("0x430729")));
     let rtss_zen2 =
         pack_core_pmcs_for_family(PresetId::Rtss.packs(), Some(AMD_FAMILY_ZEN2)).unwrap();
-    assert_eq!((rtss_zen2.core_slots, rtss_zen2.mux_groups), (26, 5));
+    assert_eq!((rtss_zen2.core_slots, rtss_zen2.mux_groups), (32, 6));
 
     // Saving 1 slot keeps a 4-pack custom selection in a single 6-slot mux group (100% duty).
     let custom = [

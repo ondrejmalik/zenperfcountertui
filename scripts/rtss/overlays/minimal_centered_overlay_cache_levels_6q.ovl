@@ -1388,19 +1388,19 @@ ObjectName=zen2topMetrics
 CounterName=PMU_CPI
 Dynamic=1
 [Source153]
-Name=z2 pipe INT misc
+Name=z2 pipe ROB
 Units=%
 Format=%.0f
 Formula=x / (1000 * (x < 1099511627776.0))
 Provider=PerfCounter
 ObjectName=zen2topMetrics
-CounterName=PMU_queue_int_misc_pressure_pct
+CounterName=PMU_queue_rob_pressure_pct
 Dynamic=1
 [Source154]
-Name=z2 pipe INT misc valid
+Name=z2 pipe ROB valid
 Units=
 Format=%.0f
-Formula=(validate("z2 pipe INT misc"))
+Formula=(validate("z2 pipe ROB"))
 Provider=PerfCounter
 ObjectName=zen2topMetrics
 CounterName=PMU_CPI
@@ -2175,7 +2175,7 @@ TextColor=FFFFFF
 Size=88
 [Layer70]
 Name=PMU | 6Q title
-Text=6Q | ROB N/A | dispatch % cyc
+Text=6Q | dispatch stall % cyc
 TextColor=8E99AA
 Size=90
 ExtentX=220
@@ -2239,7 +2239,7 @@ TextColor=365D83
 VisibilitySource=z2 pipe ALU valid
 [Layer76]
 Name=PMU | ALU label
-Text= ALU <IF z2 pipe ALU valid>%z2 pipe ALU%%<ELSE>--<IF>
+Text= INT/AGU <IF z2 pipe ALU valid>%z2 pipe ALU%%<ELSE>--<IF>
 PositionSticky=1
 ExtentX=108
 ExtentY=11
@@ -2313,7 +2313,7 @@ MarginTop=251
 TextColor=FFFFFF
 Size=90
 [Layer83]
-Name=PMU | INT misc track
+Name=PMU | ROB track
 Text=<G=z2 full,108,11,0,0,100,8>
 PositionSticky=1
 ExtentX=108
@@ -2323,8 +2323,8 @@ MarginLeft=-56
 MarginTop=264
 TextColor=171D28
 [Layer84]
-Name=PMU | INT misc fill
-Text=<G=z2 pipe INT misc,108,11,0,0,100,8>
+Name=PMU | ROB fill
+Text=<G=z2 pipe ROB,108,11,0,0,100,8>
 PositionSticky=1
 ExtentX=108
 ExtentY=11
@@ -2332,10 +2332,10 @@ ExtentOrigin=1
 MarginLeft=-56
 MarginTop=264
 TextColor=365D83
-VisibilitySource=z2 pipe INT misc valid
+VisibilitySource=z2 pipe ROB valid
 [Layer85]
-Name=PMU | INT misc label
-Text= INT misc <IF z2 pipe INT misc valid>%z2 pipe INT misc%%<ELSE>--<IF>
+Name=PMU | ROB label
+Text= ROB <IF z2 pipe ROB valid>%z2 pipe ROB%%<ELSE>--<IF>
 PositionSticky=1
 ExtentX=108
 ExtentY=11
@@ -2367,7 +2367,7 @@ TextColor=365D83
 VisibilitySource=z2 pipe PRF valid
 [Layer88]
 Name=PMU | PRF label
-Text= PRF <IF z2 pipe PRF valid>%z2 pipe PRF%%<ELSE>--<IF>
+Text= IntPRF <IF z2 pipe PRF valid>%z2 pipe PRF%%<ELSE>--<IF>
 PositionSticky=1
 ExtentX=108
 ExtentY=11

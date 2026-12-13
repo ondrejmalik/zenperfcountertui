@@ -1,0 +1,248 @@
+{
+  "backend-6q": {
+    "meta": {
+      "preset": "backend-6q",
+      "core_pmc_slots": 6,
+      "mux_groups": 1,
+      "sample_count": 10,
+      "interval_ms": 500,
+      "evidence_gate_reason": "Collecting baseline evidence (5.000/10.000 s measured, 10 samples); capture a longer active window."
+    },
+    "pipeline_stalls": {
+      "frontend_pct": null,
+      "backend_lower_pct": null,
+      "backend_upper_pct": null,
+      "backend_ae_pct": null,
+      "backend_af_pct": null,
+      "speculation_ops_pct": null
+    },
+    "backend_queues6": {
+      "retire_pct": 75.2585848193976,
+      "int_misc_pct": null,
+      "alu_pct": 0.03585461431476787,
+      "load_queue_pct": 0.0002380539752760821,
+      "store_queue_pct": 0.03567287927201237,
+      "fp_sched_pct": 3.307999328506972e-06,
+      "prf_pct": 0.020925120560655167
+    },
+    "raw_cumulative_counters": {
+      "present": [
+        "aperf",
+        "be_fp_sched",
+        "be_int_agu",
+        "be_int_prf",
+        "be_load_queue",
+        "be_retire",
+        "be_store_queue",
+        "inst",
+        "mperf"
+      ],
+      "cpu_ids": [
+        4
+      ],
+      "inst": 17511744227,
+      "aperf": 20495771996,
+      "mperf": 20495772000,
+      "cycles": 0,
+      "ret_uops": 0,
+      "l3_access": 0,
+      "l3_miss": 0,
+      "l3_lat": 0,
+      "l3_mtype": 0,
+      "dc_dem_l3": 0,
+      "dc_dem_dram": 0,
+      "dc_hwpf_l3": 0,
+      "dc_hwpf_dram": 0,
+      "l1_dc_access": 0,
+      "l1_dc_miss": 0,
+      "l2_dc_miss": 0,
+      "l1_ic_miss": 0,
+      "l2_ic_miss": 0,
+      "l2_pf_l3": 0,
+      "l2_pf_dram": 0,
+      "branches": 0,
+      "branch_miss": 0,
+      "l1_itlb_hit": 0,
+      "l1_itlb_miss_l2_hit": 0,
+      "l2_itlb_miss": 0,
+      "l1_dtlb_miss_l2_hit": 0,
+      "l2_dtlb_miss": 0,
+      "dc_cross_ccx": 0,
+      "locks_serial": 0,
+      "dec_uops": 0,
+      "oc_uops": 0,
+      "stlf_interlock": 0,
+      "misal_access": 0,
+      "fe_queue_empty": 0,
+      "be_stall_ae": 0,
+      "be_stall_af": 0,
+      "be_stall_af_all": 0,
+      "be_retire": 15424827952,
+      "be_alu": 0,
+      "be_int_agu": 7348680,
+      "be_load_queue": 48791,
+      "be_store_queue": 7311432,
+      "be_fp_sched": 678,
+      "be_prf": 0,
+      "be_int_prf": 4288765,
+      "l2_dc_hit": 0,
+      "l2_ic_hit": 0,
+      "be_int_misc": 0,
+      "base_mhz": 3800.0
+    }
+  },
+  "pipeline": {
+    "meta": {
+      "preset": "pipeline",
+      "core_pmc_slots": 6,
+      "mux_groups": 1,
+      "sample_count": 10,
+      "interval_ms": 500,
+      "evidence_gate_reason": "Collecting baseline evidence (5.000/10.000 s measured, 10 samples); capture a longer active window."
+    },
+    "pipeline_stalls": {
+      "frontend_pct": 0.8588765593261832,
+      "backend_lower_pct": 91.06247132112571,
+      "backend_upper_pct": 93.16415136566553,
+      "backend_ae_pct": 2.1016800445398145,
+      "backend_af_pct": 91.06247132112571,
+      "speculation_ops_pct": 17.4159931225333
+    },
+    "backend_queues6": {
+      "retire_pct": null,
+      "int_misc_pct": null,
+      "alu_pct": null,
+      "load_queue_pct": null,
+      "store_queue_pct": null,
+      "fp_sched_pct": null,
+      "prf_pct": null
+    },
+    "raw_cumulative_counters": {
+      "present": [
+        "aperf",
+        "be_stall_ae",
+        "be_stall_af_all",
+        "dec_uops",
+        "fe_queue_empty",
+        "inst",
+        "mperf",
+        "oc_uops",
+        "ret_uops"
+      ],
+      "cpu_ids": [
+        4
+      ],
+      "inst": 670020843,
+      "aperf": 20489531131,
+      "mperf": 20489534680,
+      "cycles": 0,
+      "ret_uops": 658817390,
+      "l3_access": 0,
+      "l3_miss": 0,
+      "l3_lat": 0,
+      "l3_mtype": 0,
+      "dc_dem_l3": 0,
+      "dc_dem_dram": 0,
+      "dc_hwpf_l3": 0,
+      "dc_hwpf_dram": 0,
+      "l1_dc_access": 0,
+      "l1_dc_miss": 0,
+      "l2_dc_miss": 0,
+      "l1_ic_miss": 0,
+      "l2_ic_miss": 0,
+      "l2_pf_l3": 0,
+      "l2_pf_dram": 0,
+      "branches": 0,
+      "branch_miss": 0,
+      "l1_itlb_hit": 0,
+      "l1_itlb_miss_l2_hit": 0,
+      "l2_itlb_miss": 0,
+      "l1_dtlb_miss_l2_hit": 0,
+      "l2_dtlb_miss": 0,
+      "dc_cross_ccx": 0,
+      "locks_serial": 0,
+      "dec_uops": 335137820,
+      "oc_uops": 462616388,
+      "stlf_interlock": 0,
+      "misal_access": 0,
+      "fe_queue_empty": 175979780,
+      "be_stall_ae": 430624387,
+      "be_stall_af": 0,
+      "be_stall_af_all": 18658273410,
+      "be_retire": 0,
+      "be_alu": 0,
+      "be_int_agu": 0,
+      "be_load_queue": 0,
+      "be_store_queue": 0,
+      "be_fp_sched": 0,
+      "be_prf": 0,
+      "be_int_prf": 0,
+      "l2_dc_hit": 0,
+      "l2_ic_hit": 0,
+      "be_int_misc": 0,
+      "base_mhz": 3800.0
+    }
+  },
+  "rtss_stream": {
+    "interval_ms": 500,
+    "exit_code": 0,
+    "samples": [
+      {
+        "counter": "pmu_queue_rob_pressure_pct",
+        "raw": 24016,
+        "pct": 24.016,
+        "status": 0
+      },
+      {
+        "counter": "pmu_pipeline_backend_stall_lower_bound_pct",
+        "raw": 28814,
+        "pct": 28.814,
+        "status": 0
+      },
+      {
+        "counter": "pmu_queue_rob_pressure_pct",
+        "raw": 35312,
+        "pct": 35.312,
+        "status": 0
+      },
+      {
+        "counter": "pmu_pipeline_backend_stall_lower_bound_pct",
+        "raw": 37349,
+        "pct": 37.349,
+        "status": 0
+      },
+      {
+        "counter": "pmu_queue_rob_pressure_pct",
+        "raw": 28710,
+        "pct": 28.71,
+        "status": 0
+      },
+      {
+        "counter": "pmu_pipeline_backend_stall_lower_bound_pct",
+        "raw": 32657,
+        "pct": 32.657,
+        "status": 0
+      },
+      {
+        "counter": "pmu_queue_rob_pressure_pct",
+        "raw": 34653,
+        "pct": 34.653,
+        "status": 0
+      },
+      {
+        "counter": "pmu_pipeline_backend_stall_lower_bound_pct",
+        "raw": 36932,
+        "pct": 36.932,
+        "status": 0
+      }
+    ]
+  },
+  "bounded_rtss_capture": {
+    "intervals_ms": [
+      500,
+      1000
+    ],
+    "error": "AMDuProfPcm timed out waiting for a completed report",
+    "exit_code": 1
+  }
+}

@@ -94,7 +94,7 @@ mod tests {
             ]
         );
         for (preset, (slots, groups)) in presets.iter().zip([
-            (26, 5),
+            (32, 6),
             (36, 6),
             (14, 3),
             (6, 1),
@@ -124,7 +124,7 @@ mod tests {
         }
         let zen2 = canonical_presets_for_family(Some(0x17));
         let rtss = zen2.iter().find(|p| p.slug == "rtss").unwrap();
-        assert_eq!((rtss.core_pmc_slots, rtss.mux_groups), (26, 5));
+        assert_eq!((rtss.core_pmc_slots, rtss.mux_groups), (32, 6));
         let kitchen_sink = zen2.iter().find(|p| p.slug == "kitchen-sink").unwrap();
         assert_eq!(
             (kitchen_sink.core_pmc_slots, kitchen_sink.mux_groups),

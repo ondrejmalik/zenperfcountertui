@@ -230,7 +230,7 @@ pub(super) fn pipeline_rows(app: &App) -> [PipelineRow; PIPELINE_METRIC_COUNT] {
             pipeline.backend_lower_pct,
             stalls_enabled,
             "≥",
-            "Lower bound on covered dispatch stalls: documented AE/FF and AF/08 may overlap.",
+            "Lower bound on covered dispatch stalls: documented AE/FF and AF/7F may overlap.",
         ),
         row(
             "Backend token stalls (upper)",
@@ -249,20 +249,20 @@ pub(super) fn pipeline_rows(app: &App) -> [PipelineRow; PIPELINE_METRIC_COUNT] {
             "Dispatched versus retired operation evidence; not a percentage of lost cycles.",
         ),
         row(
-            "Integer misc token stall",
-            "INT misc",
-            queues.int_misc_pct,
+            "Retire / ROB stall",
+            "ROB",
+            queues.retire_pct,
             queues_enabled,
             "",
-            "Cycles dispatch stalled on documented integer miscellaneous tokens.",
+            "Cycles dispatch stalled on documented retirement tokens (AF/20); not ROB occupancy.",
         ),
         row(
-            "ALU token stall",
-            "ALU tokens",
+            "Integer / AGU scheduler stall",
+            "INT/AGU",
             queues.alu_pct,
             queues_enabled,
             "",
-            "Cycles dispatch stalled on ALU tokens; not integer scheduler occupancy.",
+            "Cycles dispatch stalled on INT/AGU; not integer scheduler occupancy.",
         ),
         row(
             "FP scheduler stall",
@@ -289,12 +289,12 @@ pub(super) fn pipeline_rows(app: &App) -> [PipelineRow; PIPELINE_METRIC_COUNT] {
             "Cycles dispatch stalled on store queue resources; not queue occupancy.",
         ),
         row(
-            "Physical register stall",
-            "PRF",
+            "Integer physical register stall",
+            "IntPRF",
             queues.prf_pct,
             queues_enabled,
             "",
-            "Cycles dispatch stalled on physical register resources.",
+            "Cycles dispatch stalled on integer physical register resources.",
         ),
     ]
 }
@@ -1284,8 +1284,7 @@ fn render_resources(frame: &mut Frame, mut area: Rect, app: &App, p: &[PipelineR
     }
     let columns = if area.width >= 62 { 2 } else { 1 };
     let visible = usize::from(area.height) * columns;
-    // Mirror load/store queues against ALU/FP resources; INT misc replaces
-    // the prototype's unsupported ROB occupancy.
+    // Mirror load/store queues against INT/AGU and FP resources; ROB is a stall proxy.
     let ordered = [3, 1, 4, 2, 0, 5];
     let selected = ordered
         .iter()
@@ -2797,7 +2796,7 @@ mod tests {
         m.pipeline_stalls.backend_lower_pct = Some(29.0);
         m.pipeline_stalls.backend_upper_pct = Some(54.0);
         m.pipeline_stalls.speculation_ops_pct = Some(6.0);
-        m.backend_queues6.int_misc_pct = Some(20.0);
+        m.backend_queues6.retire_pct = Some(20.0);
         m.backend_queues6.alu_pct = Some(30.0);
         m.backend_queues6.fp_sched_pct = Some(40.0);
         m.backend_queues6.load_queue_pct = Some(50.0);
@@ -2828,7 +2827,7 @@ mod tests {
         // The left load gauge is 50% red and the right ALU gauge 30% yellow.
         let gauge_y = (resource + 1) as u16;
         assert!(text[resource + 1].contains("Load queue"));
-        assert!(text[resource + 1].contains("ALU tokens"));
+        assert!(text[resource + 1].contains("INT/AGU"));
         assert!((0..half).any(|x| buf[(x, gauge_y)].bg == Theme::RED));
         assert!((half..buf.area.width).any(|x| buf[(x, gauge_y)].bg == Theme::ORANGE));
         // Even a compressed viewport preserves the selected metric identity.
@@ -2875,7 +2874,7 @@ mod tests {
         app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
         app.set_cpu_family(None);
         let queues = &mut app.snapshot.core_metrics.backend_queues6;
-        queues.int_misc_pct = Some(0.0);
+        queues.retire_pct = Some(0.0);
         queues.alu_pct = Some(15.0);
         queues.fp_sched_pct = Some(25.0);
         queues.load_queue_pct = Some(35.0);
@@ -2886,26 +2885,26 @@ mod tests {
         let view = rows(&buffer).join("\n");
         assert!(view.contains("BACKEND RESOURCE PRESSURE"), "{view}");
         for label in [
-            "INT misc",
-            "ALU tokens",
+            "ROB",
+            "INT/AGU",
             "FP sched",
             "Load queue",
             "Store queue",
-            "PRF",
+            "IntPRF",
         ] {
             assert!(view.contains(label), "{view}");
         }
-        assert!(!view.contains("Retire / ROB"), "{view}");
-        app.overview_selected = Some("Physical register stall");
+        assert!(view.contains("ROB"), "{view}");
+        app.overview_selected = Some("Integer physical register stall");
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let detail = rows(&render_buf(&app, 100, 24)).join("\n");
         assert!(detail.contains("Live 55.000 %"), "{detail}");
         assert!(
-            detail.contains("Physical register stall history (%)"),
+            detail.contains("Integer physical register stall history (%)"),
             "{detail}"
         );
         app.overview_detail = None;
-        app.enabled_packs = PresetId::Rtss.packs().to_vec();
+        app.enabled_packs = PresetId::Balanced.packs().to_vec();
         app.set_cpu_family(None);
         let disabled = rows(&render_buf(&app, 120, 35)).join("\n");
         assert!(disabled.contains("m: enable Backend 6Q"), "{disabled}");
