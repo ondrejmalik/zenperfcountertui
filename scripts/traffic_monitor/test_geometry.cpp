@@ -49,6 +49,40 @@ private:
 }
 
 int main() {
+    // The host concatenates multiple plugin tooltips; keep ours compact even
+    // with all fields available, held samples, and extreme numeric input.
+    SharedTelemetry tooltip_data{};
+    tooltip_data.ipc = 2.45;
+    SlotTelemetry tooltip_slots{};
+    tooltip_slots.pressure.frontend_pct = 12.5;
+    tooltip_slots.pressure.backend_lower_pct = 23.4;
+    tooltip_slots.pressure.backend_upper_pct = 45.6;
+    tooltip_slots.retiring_slots_pct = 40;
+    tooltip_slots.flush_slots_pct = 5;
+    tooltip_slots.undispatched_slots_pct = 55;
+    const auto tip = BuildTooltip(tooltip_data, &tooltip_slots.pressure, &tooltip_slots);
+    assert(tip.size() <= kTooltipLimit);
+    assert(tip.find(L"FE 12.5%") != std::wstring::npos);
+    assert(tip.find(L"BE* 23.4%-45.6%") != std::wstring::npos);
+    assert(tip.find(L"Fl 5.0%") != std::wstring::npos);
+    assert(tip.find(L"U 55.0%") != std::wstring::npos);
+    tooltip_slots.pressure.flags = kFlagPmuHeld;
+    const auto held_tip = BuildTooltip(tooltip_data, &tooltip_slots.pressure, &tooltip_slots);
+    assert(held_tip.find(L"Slots: N/A") != std::wstring::npos);
+    assert(held_tip.find(L"Fl 5.0%") == std::wstring::npos);
+    assert(held_tip.size() <= kTooltipLimit);
+    tooltip_data.ipc = std::numeric_limits<double>::max();
+    assert(FormatFixed(tooltip_data.ipc, L"%.2f") == L"N/A");
+    assert(BuildTooltip(tooltip_data, nullptr, nullptr).size() <= kTooltipLimit);
+    // Exercise the plugin callback too: a live publisher, if present, or
+    // the inactive fallback must both obey the host tooltip budget.
+    Zen2TopPlugin live_plugin;
+    live_plugin.DataRequired();
+    const std::wstring live_tip(live_plugin.GetTooltipInfo());
+    assert(!live_tip.empty() && live_tip.size() <= kTooltipLimit);
+    std::printf("Plugin callback tooltip: %zu characters (%s).\n",
+        live_tip.size(), live_tip.find(L"inactive") == std::wstring::npos ? "live" : "inactive");
+
     TestSurface surface;
     const auto dark_track = RGB(20, 24, 32);
     const auto light_track = RGB(220, 224, 234);

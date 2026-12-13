@@ -630,7 +630,8 @@ std::wstring FormatFixed(double value, const wchar_t* fmt) {
         return L"N/A";
     }
     wchar_t buf[64]{};
-    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), fmt, value);
+    // Avoid the CRT invalid-parameter path even for an extreme finite sample.
+    if (_snwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, value) < 0) return L"N/A";
     return buf;
 }
 
@@ -664,6 +665,56 @@ std::wstring DominantGroupLabel(const SharedTelemetry& d) {
         }
     }
     return best->label;
+}
+
+// TrafficMonitor concatenates plugin and host tooltips in an MFC control
+// with a 1024-character limit (upstream issue #2413). Leave most of that
+// budget to the host and other plugins; never return an unbounded string.
+constexpr size_t kTooltipLimit = 320;
+
+std::wstring BuildTooltip(const SharedTelemetry& d, const PipelineTelemetry* pipeline,
+                          const SlotTelemetry* slots) {
+    const auto pct = [](double v) { return FormatFixed(v, L"%.1f%%"); };
+    const auto num = [](double v) { return FormatFixed(v, L"%.2f"); };
+    std::wstring tip = L"zen2top";
+    if ((d.flags & kFlagPmuHeld) != 0u) tip += L" [held]";
+    if ((d.flags & kFlagPartialModel) != 0u) tip += L" [partial]";
+    // Append complete lines only, prioritizing the current pipeline budget.
+    const auto line = [&tip](const std::wstring& text) {
+        if (tip.size() + 2 + text.size() <= kTooltipLimit) tip += L"\r\n" + text;
+    };
+    line(L"IPC " + num(d.ipc) + L" CPI " + num(d.cpi) + L" GHz " + num(d.eff_ghz));
+    if (pipeline != nullptr && (pipeline->flags & kFlagPmuHeld) == 0u) {
+        line(L"FE " + pct(pipeline->frontend_pct)
+            + L" BE* " + pct(pipeline->backend_lower_pct)
+            + L"-" + pct(pipeline->backend_upper_pct)
+            + L" SPEC ops " + pct(pipeline->speculation_pct));
+    } else {
+        line(L"FE / BE* / SPEC: N/A");
+    }
+    if (slots != nullptr && (slots->pressure.flags & kFlagPmuHeld) == 0u) {
+        line(L"Slots: Ret " + pct(slots->retiring_slots_pct)
+            + L" Fl " + pct(slots->flush_slots_pct)
+            + L" U " + pct(slots->undispatched_slots_pct));
+        const wchar_t* labels[] = {L"ROB", L"ALU", L"FP", L"LQ", L"SQ", L"PRF", L"Int misc"};
+        size_t best = 7;
+        for (size_t i = 0; i < 7; ++i) {
+            if (IsValidPct(slots->queue_pct[i])
+                && (best == 7 || slots->queue_pct[i] > slots->queue_pct[best])) best = i;
+        }
+        if (best != 7) line(L"Top Q: " + std::wstring(labels[best]) + L" " + pct(slots->queue_pct[best]));
+    } else {
+        line(L"Slots: N/A");
+    }
+    const double fetch = d.cpi_l2i + d.cpi_l2im;
+    const double data = d.cpi_l2d + d.cpi_l3d + d.cpi_dram;
+    const double tlb = d.cpi_itlb + d.cpi_dtlb;
+    line(L"Modeled CPI: F " + num(fetch) + L" D " + num(data)
+        + L" TLB " + num(tlb) + L" BR " + num(d.cpi_br)
+        + L" (gear " + FormatFixed(d.stall_gear_ceiling, L"%.1f") + L")");
+    line(L"L1D " + pct(d.l1d_hit_pct) + L" L2D " + pct(d.l2d_hit_pct)
+        + L" L3 " + pct(d.l3_hit_pct));
+    return tip;
 }
 
 class Zen2TopPlugin final : public ITMPlugin {
@@ -751,7 +802,7 @@ public:
         item_eff_ghz_.SetValue(FormatFixed(data.eff_ghz, L"%.2f"));
         item_bound_.SetValue(DominantGroupLabel(data));
 
-        BuildTooltip(data, has_pipeline ? &pipeline : nullptr, has_slots ? &slots : nullptr);
+        tooltip_ = BuildTooltip(data, has_pipeline ? &pipeline : nullptr, has_slots ? &slots : nullptr);
     }
 
     const wchar_t* GetInfo(PluginInfoIndex index) override {
@@ -765,7 +816,7 @@ public:
             case TMI_COPYRIGHT:
                 return L"zen2top";
             case TMI_VERSION:
-                return L"1.2.0";
+                return L"1.2.1";
             case TMI_URL:
                 return L"https://github.com/ondrejmalik/zenperfcountertui";
             default:
@@ -776,79 +827,6 @@ public:
     const wchar_t* GetTooltipInfo() override { return tooltip_.c_str(); }
 
 private:
-    void BuildTooltip(const SharedTelemetry& d, const PipelineTelemetry* pipeline, const SlotTelemetry* slots) {
-        std::wstring tip = L"zen2top PMU";
-        if ((d.flags & kFlagPmuHeld) != 0u) {
-            tip += L" [held]";
-        }
-        if ((d.flags & kFlagPartialModel) != 0u) {
-            tip += L" [partial]";
-        }
-        tip += L"\r\nIPC: " + FormatFixed(d.ipc, L"%.2f")
-            + L"  CPI: " + FormatFixed(d.cpi, L"%.2f")
-            + L"  GHz: " + FormatFixed(d.eff_ghz, L"%.2f")
-            + L"  Ret: " + FormatFixed(d.retiring_pct, L"%.0f%%");
-        tip += L"\r\nL1D: " + FormatFixed(d.l1d_hit_pct, L"%.1f%%")
-            + L"  L2D: " + FormatFixed(d.l2d_hit_pct, L"%.1f%%")
-            + L"  L3: " + FormatFixed(d.l3_hit_pct, L"%.1f%%")
-            + L"  OpC: " + FormatFixed(d.opcache_hit_pct, L"%.0f%%");
-
-        const double fetch = d.cpi_l2i + d.cpi_l2im;
-        const double data = d.cpi_l2d + d.cpi_l3d + d.cpi_dram;
-        const double tlb = d.cpi_itlb + d.cpi_dtlb;
-        const double total = fetch + data + tlb + d.cpi_br;
-        const auto group = [total](double value) {
-            std::wstring result = FormatFixed(value, L"%.2fc");
-            if (IsValidMetric(value) && IsValidMetric(total) && total > 1e-9) {
-                result += L" (" + FormatFixed(value * 100.0 / total, L"%.0f%%") + L")";
-            }
-            return result;
-        };
-        tip += L"\r\nModeled stalls: " + FormatFixed(total, L"%.2fc")
-            + L" [gear " + FormatFixed(d.stall_gear_ceiling, L"%.1fc") + L"]"
-            + L"\r\nFETCH " + group(fetch) + L": L3+ " + group(d.cpi_l2im)
-            + L"  L2 " + group(d.cpi_l2i)
-            + L"  (L2i hit " + FormatFixed(d.l2i_hit_pct, L"%.0f%%") + L")"
-            + L"\r\nDATA " + group(data) + L": L2 " + group(d.cpi_l2d)
-            + L"  L3 " + group(d.cpi_l3d) + L"  DR " + group(d.cpi_dram)
-            + L"\r\nTLB " + group(tlb) + L": i " + group(d.cpi_itlb)
-            + L"  d " + group(d.cpi_dtlb) + L"  |  BR " + group(d.cpi_br);
-        tip += L"\r\nPipeline cycle proxies (opposing 0-100%):";
-        if (pipeline == nullptr || (pipeline->flags & kFlagPmuHeld) != 0u) {
-            tip += L"\r\nFE / partial BE / SPEC: N/A (unavailable or stale)";
-        } else {
-            tip += L"\r\nFE: " + FormatFixed(pipeline->frontend_pct, L"%.1f%%")
-                + L"\r\nPartial BE observed resource stalls: lower " + FormatFixed(pipeline->backend_lower_pct, L"%.1f%%")
-                + L"  AE/AF union upper " + FormatFixed(pipeline->backend_upper_pct, L"%.1f%%")
-                + L"\r\nBE bounds cover observed AE/AF events only, not complete BE."
-                + L"\r\nRaw SPEC ops proxy: " + FormatFixed(pipeline->speculation_pct, L"%.1f%%");
-        }
-        tip += L"\r\n6-wide slot budget:";
-        if (slots == nullptr || (slots->pressure.flags & kFlagPmuHeld) != 0u) {
-            tip += L" N/A";
-        } else {
-            tip += L" Ret " + FormatFixed(slots->retiring_slots_pct, L"%.1f%%")
-                + L"  Flush " + FormatFixed(slots->flush_slots_pct, L"%.1f%%")
-                + L"  Undisp " + FormatFixed(slots->undispatched_slots_pct, L"%.1f%%");
-            if (IsValidPct(slots->retiring_slots_pct) && IsValidPct(slots->flush_slots_pct)
-                && IsValidPct(slots->undispatched_slots_pct)) {
-                tip += L"\r\nDispatch (derived): "
-                    + FormatFixed(6.0 * (1.0 - slots->undispatched_slots_pct / 100.0), L"%.2f ops/cyc");
-            }
-            const wchar_t* labels[] = {L"ROB", L"ALU", L"FP", L"LQ", L"SQ", L"PRF", L"Int misc"};
-            size_t best = 7;
-            for (size_t i = 0; i < 7; ++i) {
-                if (IsValidPct(slots->queue_pct[i])
-                    && (best == 7 || slots->queue_pct[i] > slots->queue_pct[best])) best = i;
-            }
-            if (best != 7) {
-                tip += L"\r\nTop observed resource: " + std::wstring(labels[best])
-                    + L" " + FormatFixed(slots->queue_pct[best], L"%.1f%% cycles");
-            }
-        }
-        tooltip_ = std::move(tip);
-    }
-
     SharedMemoryReader<SharedTelemetry> reader_{kMappingName, kShmVersion};
     SharedMemoryReader<PipelineTelemetry> pipeline_reader_{kPipelineMappingName, kPipelineShmVersion};
     SharedMemoryReader<SlotTelemetry> slots_reader_{kSlotsMappingName, kSlotsShmVersion};

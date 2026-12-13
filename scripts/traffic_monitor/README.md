@@ -69,12 +69,14 @@ By default, `Install` enables:
 - `zen2top_ipc` — live instructions per cycle (`IPC`).
 - `zen2top_l3_hit` — live L3 cache hit rate (`L3`).
 
-Hovering over TrafficMonitor's taskbar window shows a full breakdown tooltip
-with active gear ceiling, group CPI + shares, L2i/L2d hit rates and independent
-pipeline proxy percentages (including bounds on observed AE/AF resource
-stalls when available), the slot budget, derived dispatched ops/cycle and
-the largest observed resource stall percentage. Incomplete CPI tiers retain
-N/A rather than contributing fake zero shares.
+Hovering over TrafficMonitor's taskbar window shows a compact summary of
+IPC/CPI, independent pipeline proxy percentages (BE* is partial), raw SPEC
+operations, the slot budget, top observed resource, modeled group CPI and
+cache hit rates. Incomplete CPI tiers retain N/A rather than contributing
+fake zero shares. The plugin limits its tooltip to 320 characters to leave
+room for the host and other plugins within TrafficMonitor's 1024-character
+combined tooltip limit (upstream issue #2413). Use zen2top's TUI for full
+breakdowns.
 Additional metrics (`CPI`, `OpC`, `L1D`, `L2D`, `L2I`, `Ret`, `DRAM`, `L3ns`,
 `GHz`, `Bnd`) can be toggled from TrafficMonitor's right-click **Display
 Settings** menu.
