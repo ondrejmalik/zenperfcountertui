@@ -19,6 +19,9 @@ Tools, are required. The script discovers the installed tools automatically.
 # Once, from an elevated PowerShell:
 .\scripts\rtss\manage.ps1 Install
 
+# Update an existing registration after a zen2top schema change (close zen2top first):
+.\scripts\rtss\manage.ps1 Upgrade
+
 # Optional: remove this provider's registration, also elevated.
 .\scripts\rtss\manage.ps1 Uninstall
 ```
@@ -26,10 +29,12 @@ Tools, are required. The script discovers the installed tools automatically.
 The build produces `target/rtss-singleton/zen2top-singleton.dll`. Install
 copies the manifest and resource-only DLL into
 `%ProgramFiles%\zen2top\rtss-singleton` and registers the manifest using native
-`lodctr.exe`. The resource location is independent of the checkout. Updating
-an already registered manifest requires `Uninstall` followed by `Install`.
+`lodctr.exe`. The resource location is independent of the checkout. Use
+`Upgrade` for an already registered manifest.
 Uninstall uses only this provider's GUID and leaves the resource files in
-place. Neither action modifies RTSS profiles or layouts.
+place. Upgrade builds resources before unregistering the previous provider,
+backs up its installed files and restores them if registration fails.
+None of these actions modifies RTSS profiles or layouts.
 
 The registration stays installed even when zen2top is not running. Check it
 with `typeperf -q zen2topMetrics`, which should list all 83 named counters.

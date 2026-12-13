@@ -49,8 +49,8 @@ fn inline(
     end: u16,
     color: Color,
     args: fmt::Arguments<'_>,
-) {
-    inline_with_tick(buf, area, start, end, color, args, None);
+) -> bool {
+    inline_with_tick(buf, area, start, end, color, args, None)
 }
 
 fn inline_with_tick(
@@ -61,20 +61,20 @@ fn inline_with_tick(
     color: Color,
     args: fmt::Arguments<'_>,
     tick: Option<u16>,
-) {
+) -> bool {
     let mut label = Label {
         bytes: [0; 64],
         len: 0,
     };
     if label.write_fmt(args).is_err() {
-        return;
+        return false;
     }
     let Ok(s) = std::str::from_utf8(&label.bytes[..label.len]) else {
-        return;
+        return false;
     };
     let available = end.saturating_sub(start);
     if s.len() > usize::from(available) || !s.is_ascii() {
-        return;
+        return false;
     }
     let len = s.len() as u16;
     let mut left = start + (available - len) / 2;
@@ -85,7 +85,7 @@ fn inline_with_tick(
             left = tick + 1;
         } else {
             // The marker takes precedence over an optional inline label.
-            return;
+            return false;
         }
     }
     let y = area.y + area.height.saturating_sub(1) / 2;
@@ -94,6 +94,7 @@ fn inline_with_tick(
             .set_char(ch)
             .set_style(Style::default().fg(color).add_modifier(Modifier::BOLD));
     }
+    true
 }
 
 fn paint(buf: &mut Buffer, area: Rect, x: u16, symbol: &str, fg: Color, bg: Color) {
@@ -213,7 +214,7 @@ pub(super) fn render_slot_budget_bar(
     }
     if let (Some(r), Some(f)) = (ret, flush) {
         let prefix = if held { "~" } else { "" };
-        inline_with_tick(
+        let fitted = inline_with_tick(
             buf,
             area,
             ret_end,
@@ -221,12 +222,47 @@ pub(super) fn render_slot_budget_bar(
             TRACK,
             format_args!("{prefix}Fl {f:.1}%"),
             ceil,
-        );
+        ) || inline_with_tick(
+            buf,
+            area,
+            ret_end,
+            flush_end,
+            TRACK,
+            format_args!("{prefix}{f:.1}%"),
+            ceil,
+        ) || (f == 0.0 || f >= 0.5)
+            && inline_with_tick(
+                buf,
+                area,
+                ret_end,
+                flush_end,
+                TRACK,
+                format_args!("{prefix}{f:.0}%"),
+                ceil,
+            );
+        // If even a compact percentage cannot fit, label the narrow purple
+        // segment just to its right, without increasing its measured width.
+        // Both views also show the exact percentage in their slot heading.
+        let mut tail_start = flush_end;
+        if !fitted && w.saturating_sub(flush_end) >= 12 {
+            let label_end = flush_end + 12;
+            if inline_with_tick(
+                buf,
+                area,
+                flush_end,
+                label_end,
+                Theme::MAGENTA,
+                format_args!("{prefix}Fl {f:.1}%"),
+                ceil,
+            ) {
+                tail_start = label_end;
+            }
+        }
         let undisp = (100.0 - r - f).max(0.0);
         inline_with_tick(
             buf,
             area,
-            flush_end,
+            tail_start,
             w,
             Theme::FG_DIM,
             format_args!("Undispatched {undisp:.1}%"),
@@ -351,6 +387,30 @@ mod tests {
         assert_eq!(b[(14, 0)].bg, Theme::MAGENTA);
         assert_eq!(b[(18, 0)].bg, Theme::MAGENTA);
         assert_eq!(b[(19, 0)].bg, Theme::BG_ELEV);
+        assert_eq!(b[(55, 0)].symbol(), "┃");
+    }
+
+    #[test]
+    fn narrow_flush_label_keeps_percentage_without_distorting_bar() {
+        for (flush, expected) in [(5.0, "5.0%"), (2.0, "2%")] {
+            let mut t = Terminal::new(TestBackend::new(100, 1)).unwrap();
+            t.draw(|f| render_slot_budget_bar(f, f.area(), Some(14.0), Some(flush), false))
+                .unwrap();
+            let b = t.backend().buffer();
+            let end = 14 + flush as u16;
+            let label: String = (14..end).map(|x| b[(x, 0)].symbol()).collect();
+            assert!(label.contains(expected), "{label:?}");
+            assert!((14..end).all(|x| b[(x, 0)].bg == Theme::MAGENTA));
+            assert_eq!(b[(end, 0)].bg, Theme::BG_ELEV);
+        }
+        let mut t = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        t.draw(|f| render_slot_budget_bar(f, f.area(), Some(14.0), Some(1.0), true))
+            .unwrap();
+        let b = t.backend().buffer();
+        let label: String = (15..27).map(|x| b[(x, 0)].symbol()).collect();
+        assert!(label.contains("~Fl 1.0%"), "{label:?}");
+        assert_eq!(b[(14, 0)].bg, HELD);
+        assert_eq!(b[(15, 0)].bg, Theme::BG_ELEV);
         assert_eq!(b[(55, 0)].symbol(), "┃");
     }
 }

@@ -220,19 +220,20 @@ fn check_singleton_registration() -> Result<()> {
     const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
     if code == ERROR_NOT_ENOUGH_MEMORY {
         anyhow::bail!(
-            "singleton RTSS counter schema mismatch (registered {actual} bytes, this zen2top binary expects {size} bytes for {SINGLETON_COUNT} counters); rebuild/update zen2top or reinstall scripts/rtss/manage.ps1"
+            "singleton RTSS counter schema mismatch (registered {actual} bytes, this zen2top binary expects {size} bytes for {SINGLETON_COUNT} counters); run scripts/rtss/manage.ps1 Upgrade from elevated PowerShell using the matching checkout"
         );
     }
     status(code).context("query singleton counter schema")?;
     anyhow::ensure!(
         actual == size && buf[3] == SINGLETON_COUNT as u64,
-        "incompatible singleton counter schema; reinstall provider"
+        "incompatible singleton counter schema (registered {} counters, expected {SINGLETON_COUNT}); close zen2top and run scripts/rtss/manage.ps1 Upgrade from elevated PowerShell",
+        buf[3]
     );
     for (i, counter) in buf[4..].chunks_exact(6).enumerate() {
         anyhow::ensure!(
             counter[0] == (0x00010100u64 << 32 | (i + 1) as u64)
                 && counter[2] >> 32 == (-3i32 as u32) as u64,
-            "incompatible singleton counter ID {}; reinstall provider",
+            "incompatible singleton counter ID {}; run scripts/rtss/manage.ps1 Upgrade from elevated PowerShell",
             i + 1
         );
     }
