@@ -4,10 +4,13 @@
 lock-free Windows shared-memory mapping (`Local\zen2top-traffic-monitor-v1`)
 read by the native TrafficMonitor plugin `zen2topTrafficMonitor.dll`
 (TrafficMonitor API v6 / v1.85.1, 64-bit).
-The legacy mapping retains its v2, 248-byte ABI. The new pipeline proxy uses a
-separate 64-byte v3 payload (`Local\zen2top-traffic-monitor-v1-pipeline`).
-Old plugins can still read the legacy mapping from new publishers; new plugins
-can display the legacy bar with the pipeline bar unavailable on old publishers.
+The legacy mapping retains its v2, 248-byte ABI and the independent pressure
+proxy retains its 64-byte v3 payload (`Local\zen2top-traffic-monitor-v1-pipeline`).
+The 144-byte v4 slot extension (`Local\zen2top-traffic-monitor-v1-pipeline-slots`)
+adds exact retiring, flush, undispatched and resource stall readings. All three
+are published together. Installed older plugins can still read v2/v3 without
+restarting to resize their views; new plugins fall back to v3 pressure with
+unavailable slot budget when running an older publisher. Missing readings are NaN.
 
 ## Build and install
 
@@ -17,6 +20,9 @@ Studio x64 C++ Build Tools and a Windows 10/11 SDK):
 ```powershell
 # Build target/traffic-monitor/zen2topTrafficMonitor.dll only:
 .\scripts\traffic_monitor\manage.ps1 Build
+
+# Build and run native GDI pixel/geometry tests without installing:
+.\scripts\traffic_monitor\manage.ps1 Test
 
 # Elevated: build, install into TrafficMonitor\plugins, enable default taskbar
 # items (Stall Stack and Pipeline Stalls bars, IPC, L3 hit %), exclude TrafficMonitor.exe from RTSS
@@ -49,22 +55,28 @@ Like `--rtss`, `--traffic-monitor` defaults to the `rtss` preset (26 core PMCs,
 By default, `Install` enables:
 
 - `zen2top_stalls` — custom-drawn Opposing Bookends Stall Stack mini-bar (`FETCH` left: `L3+` gold + crisp diagonal-hatched half-height `L2` cyan; `DATA` right: `DR` rose + `L3` orange + diagonal-hatched half-height `L2` mint; 5s ghost ticks; gear-tinted `1.0c`/`2.5c` frame; fused `TLB`/`BR` rail underneath).
-- `zen2top_pipeline_stalls` — independently selectable pipeline-pressure proxy.
-  Cyan FE and orange partial BE rails each have their own 0–100% scale.
-  Solid orange is the lower bound on observed backend resource stall cycles;
-  the striped extension marks the optional upper bound on the union of the
-  observed AE/AF resource stall events only. Neither measures complete
-  backend stalls. The thin purple SPEC rail shows the separate speculation operations
-  proxy. These readings have different meanings and are not normalized to
-  a 100% stack or represented as Intel-style execution slots. A dashed neutral
-  rail means unavailable or stale, and an empty rail means a measured zero.
+- `zen2top_pipeline_stalls` — independently selectable 104×24 pipeline-pressure
+  item using the same frame and bottom rail as the CPI item. Cyan FE grows from
+  the left, while solid red partial BE grows from the right. Orange hatching
+  extends BE to the upper bound on the observed AE/AF resource-stall union.
+  Purple hatching marks the graphical collision with the BE lower bound;
+  dark purple stripes on cyan distinguish collision with its uncertain extension.
+  The cycle proxies are independent and do not measure a complete causal partition.
+  The separate three-pixel bottom rail shows exact retiring slots (green), excess
+  dispatch/flush slots (purple), and the undispatched remainder on the track.
+  Raw SPEC operations remain available in the tooltip. Dashed neutral regions
+  mean unavailable or stale; an empty valid region means measured zero.
 - `zen2top_ipc` — live instructions per cycle (`IPC`).
 - `zen2top_l3_hit` — live L3 cache hit rate (`L3`).
 
-Hovering over TrafficMonitor's taskbar window shows a full breakdown tooltip
-with active gear ceiling, group CPI + shares, L2i/L2d hit rates and independent
-pipeline proxy percentages (including bounds on observed AE/AF resource
-stalls when available).
+Hovering over TrafficMonitor's taskbar window shows a compact summary of
+IPC/CPI, independent pipeline proxy percentages (BE* is partial), raw SPEC
+operations, the slot budget, top observed resource, modeled group CPI and
+cache hit rates. Incomplete CPI tiers retain N/A rather than contributing
+fake zero shares. The plugin limits its tooltip to 320 characters to leave
+room for the host and other plugins within TrafficMonitor's 1024-character
+combined tooltip limit (upstream issue #2413). Use zen2top's TUI for full
+breakdowns.
 Additional metrics (`CPI`, `OpC`, `L1D`, `L2D`, `L2I`, `Ret`, `DRAM`, `L3ns`,
 `GHz`, `Bnd`) can be toggled from TrafficMonitor's right-click **Display
 Settings** menu.

@@ -1,37 +1,43 @@
-//! Tab 2: three-stage uPipe diagram and compact resource gauges.
+//! Tab 2: additive operation-slot budget and independent dispatch-stall evidence.
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
-    layout::{Alignment, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
 };
 use zen2top_platform::core::{
-    metrics::RingBuffer,
-    packs::{pack_core_pmcs_for_family, MetricPack, PresetId, AMD_FAMILY_ZEN2},
+    metrics::{RingBuffer, ZEN2_RETIRE_WIDTH},
+    packs::MetricPack,
 };
 
 use super::{
     app::{App, WorkerCommand},
-    braille::{render_braille_plot, BraillePlot},
-    chrome::{render_h_rule, Theme},
+    braille::{render_braille_percent_plot, BraillePlot},
+    chrome::Theme,
+    pipeline_bars::{render_cycle_range_bar, render_slot_budget_bar, undispatched_cue, FE},
 };
 
-const PIPE: Color = Color::Rgb(38, 48, 61);
-const HELD_SPEC: Color = Color::Rgb(117, 91, 137);
+const BE_UPPER_HISTORY: &str = "Backend token stalls (upper)";
+pub(super) const BE_ID: usize = 1;
+const SLOT_HEIGHT: u16 = 4;
+const CYCLE_HEADER_HEIGHT: u16 = 2;
+const BE_BAND: Color = Color::Rgb(0x52, 0x18, 0x1c);
 
 #[derive(Clone, Copy)]
-pub(super) struct Reading {
-    pub name: &'static str,
-    pub short: &'static str,
-    pub value: Option<f64>,
-    pub color: Color,
-    pub enabled: bool,
-    pub note: &'static str,
+struct Reading {
+    id: usize,
+    name: &'static str,
+    short: &'static str,
+    value: Option<f64>,
+    upper: Option<f64>,
+    color: Color,
+    enabled: bool,
+    note: &'static str,
 }
 
-pub(super) fn available(app: &App) -> bool {
+fn available(app: &App) -> bool {
     !app.no_pmu && app.snapshot.pmu_unavailable_reason.is_none()
 }
 
@@ -39,16 +45,14 @@ fn pct(value: Option<f64>) -> Option<f64> {
     value.filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
 }
 
-pub(super) fn readings(app: &App) -> [Reading; 10] {
+fn readings(app: &App) -> [Reading; 8] {
     let m = &app.snapshot.core_metrics;
     let p = &m.pipeline_stalls;
     let q = &m.backend_queues6;
     let stalls = !app.no_pmu && app.has_pack(MetricPack::PipelineStalls);
-    let spec = stalls
-        && app.has_pack(MetricPack::ExactRetiring)
-        && app.has_pack(MetricPack::OpCacheDecode);
     let queues = !app.no_pmu && app.has_pack(MetricPack::BackendQueues6);
-    let row = |name, short, value, color, enabled, note| Reading {
+    let row = |id, name, short, value, upper, color, enabled, note| Reading {
+        id,
         name,
         short,
         value: if enabled && available(app) {
@@ -56,114 +60,129 @@ pub(super) fn readings(app: &App) -> [Reading; 10] {
         } else {
             None
         },
+        upper: if enabled && available(app) {
+            pct(upper)
+        } else {
+            None
+        },
         color,
         enabled,
         note,
     };
-    [
+    let mut rows = [
         row(
+            0,
             "Frontend queue empty",
-            "FE empty",
+            "FE queue empty",
             p.frontend_pct,
-            Theme::YELLOW,
+            None,
+            FE,
             stalls,
-            "A9: whole cycles with an empty micro-op queue, not lost slots.",
+            "A9: cycles with empty micro-op queue; not frontend slots lost.",
         ),
         row(
+            BE_ID,
             "Backend token stalls (lower)",
-            "BE lo",
+            "BE token stalls",
             p.backend_lower_pct,
-            Theme::RED,
-            stalls,
-            "Lower bound of the observed AE/AF union only.",
-        ),
-        row(
-            "Backend token stalls (upper)",
-            "BE hi",
             p.backend_upper_pct,
             Theme::RED,
             stalls,
-            "Upper bound of the observed AE/AF union only; not complete backend stalls.",
+            "AE/AF observed union bounds: solid = lower, hatched = possible overlap uncertainty.",
         ),
         row(
-            "Speculation ops proxy",
-            "SPEC ops",
-            p.speculation_ops_pct,
-            Theme::MAGENTA,
-            spec,
-            "Dispatched minus retired operations / dispatched operations; not cycles.",
-        ),
-        row(
+            2,
             "Retire / ROB stall",
-            "ROB",
+            "ROB / retire",
             q.retire_pct,
-            Theme::BLUE,
+            None,
+            Theme::RED,
             queues,
-            "Dispatch stall cycles on retirement tokens (AF/20); not ROB occupancy.",
+            "Dispatch stall cycles on retirement tokens; not ROB occupancy.",
         ),
         row(
+            3,
             "Integer / AGU scheduler stall",
             "INT/AGU",
             q.alu_pct,
-            Theme::BLUE,
+            None,
+            Theme::RED,
             queues,
-            "Dispatch stall cycles on INT/AGU; not scheduler occupancy.",
+            "Dispatch stall cycles on INT/AGU resources; not scheduler occupancy.",
         ),
         row(
+            4,
             "FP scheduler stall",
-            "FP sched",
+            "FP scheduler",
             q.fp_sched_pct,
-            Theme::BLUE,
+            None,
+            Theme::RED,
             queues,
-            "Dispatch stall cycles on FP scheduler resources.",
+            "Dispatch stall cycles on FP scheduler resources; not scheduler occupancy.",
         ),
         row(
+            5,
             "Load queue stall",
             "Load queue",
             q.load_queue_pct,
+            None,
             Theme::RED,
             queues,
-            "Dispatch stall cycles on load queue resources.",
+            "Dispatch stall cycles on load queue resources; not queue occupancy.",
         ),
         row(
+            6,
             "Store queue stall",
             "Store queue",
             q.store_queue_pct,
-            Theme::ORANGE,
+            None,
+            Theme::RED,
             queues,
-            "Dispatch stall cycles on store queue resources.",
+            "Dispatch stall cycles on store queue resources; not queue occupancy.",
         ),
         row(
+            7,
             "Integer physical register stall",
             "IntPRF",
             q.prf_pct,
-            Theme::MAGENTA,
+            None,
+            Theme::RED,
             queues,
-            "Dispatch stall cycles on integer physical register resources.",
+            "Dispatch stall cycles on integer physical register resources; not register occupancy.",
         ),
-    ]
+    ];
+    // FE and BE remain fixed. Sort queues by measured rate with missing values
+    // last and a deterministic tie-breaker. Selection uses id, never rank.
+    rows[2..].sort_unstable_by(|a, b| {
+        match (a.value, b.value) {
+            (Some(a), Some(b)) => b.total_cmp(&a),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| a.id.cmp(&b.id))
+    });
+    rows
 }
 
-pub(super) fn format_pct(value: Option<f64>) -> String {
+fn format_pct(value: Option<f64>) -> String {
     value.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%"))
 }
 
-fn display_pct(value: Option<f64>, held: bool) -> String {
-    let value = format_pct(value);
-    if held {
-        format!("~{value}")
+fn format_reading(row: Reading) -> String {
+    if row.id == BE_ID {
+        match (row.value, row.upper) {
+            (Some(lo), Some(hi)) if hi >= lo => format!("{lo:.1}–{hi:.1}%"),
+            (Some(lo), _) => format!("≥{lo:.1}%"),
+            (_, Some(hi)) => format!("≤{hi:.1}%"),
+            _ => "N/A".into(),
+        }
     } else {
-        value
+        format_pct(row.value)
     }
 }
 
-pub(super) fn format_num(value: Option<f64>) -> String {
-    value
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map_or_else(|| "N/A".into(), |v| format!("{v:.2}"))
-}
-
-pub(super) fn take(area: &mut Rect, height: u16) -> Rect {
+fn take(area: &mut Rect, height: u16) -> Rect {
     let h = height.min(area.height);
     let result = Rect::new(area.x, area.y, area.width, h);
     area.y += h;
@@ -171,331 +190,439 @@ pub(super) fn take(area: &mut Rect, height: u16) -> Rect {
     result
 }
 
-pub(super) fn line(frame: &mut Frame, area: Rect, content: impl Into<Line<'static>>) {
-    if area.width > 0 && area.height > 0 {
+fn line(frame: &mut Frame, area: Rect, content: impl Into<Line<'static>>) {
+    if !area.is_empty() {
         frame.render_widget(Paragraph::new(content.into()).style(Theme::bg()), area);
     }
 }
 
-fn centered(frame: &mut Frame, area: Rect, value: String, style: Style) {
-    if area.width > 0 && area.height > 0 {
-        frame.render_widget(
-            Paragraph::new(value)
-                .alignment(Alignment::Center)
-                .style(style),
-            area,
-        );
-    }
-}
-
-fn columns(area: Rect, count: u16, index: u16) -> Rect {
-    let left = area.width * index / count;
-    let right = area.width * (index + 1) / count;
-    Rect::new(area.x + left, area.y, right - left, area.height)
-}
-
-fn bounded_height(p: Option<f64>, max: u16) -> u16 {
-    p.map_or(0, |v| (v * f64::from(max) / 100.0).round() as u16)
-}
-
-// The three stages meet without a background gutter: a band must remain
-// continuous from its entry to the point where it exits the pipe.
-fn stage_area(area: Rect, stage: u16) -> Rect {
-    columns(area, 3, stage)
-}
-
-// Half cells preserve a continuous filled polygon even on a short terminal.
-// Equal colors use a solid background rather than a grid of block glyphs.
-fn paint_half(frame: &mut Frame, x: u16, y: u16, upper: Color, lower: Color) {
-    let cell = &mut frame.buffer_mut()[(x, y)];
-    if upper == lower {
-        cell.set_symbol(" ").set_fg(upper).set_bg(upper);
+fn slot_budget(frame: &mut Frame, mut area: Rect, app: &App) {
+    let m = &app.snapshot.core_metrics;
+    let p = &m.pipeline_stalls;
+    let (ret, flush, undisp, held) = app.slot_budget_display().map_or_else(
+        || {
+            let ret = if available(app)
+                && m.retiring.valid
+                && m.retiring.exact
+                && app.has_pack(MetricPack::ExactRetiring)
+            {
+                pct(Some(m.retiring.pct))
+            } else {
+                None
+            };
+            (ret, None, None, app.snapshot.pmu_held && ret.is_some())
+        },
+        |(ret, flush, undisp, held)| (Some(ret), Some(flush), Some(undisp), held),
+    );
+    let prefix = if held { "~" } else { "" };
+    let fmt = |v: Option<f64>| v.map_or_else(|| "N/A".into(), |v| format!("{prefix}{v:.1}%"));
+    let dispatch = undisp.map_or_else(
+        || "N/A".into(),
+        |u| format!("{prefix}{:.2}", ZEN2_RETIRE_WIDTH * (1.0 - u / 100.0)),
+    );
+    let spec = app.speculation_display().map_or_else(
+        || "N/A".into(),
+        |(s, held)| {
+            format!(
+                "{}{}",
+                if held { "~" } else { "" },
+                format_pct(pct(Some(s)))
+            )
+        },
+    );
+    let throughput = m.throughput;
+    let rate = |value: f64, valid: bool| {
+        if available(app) && valid && value.is_finite() && value >= 0.0 {
+            format!("{value:.2}")
+        } else {
+            "N/A".into()
+        }
+    };
+    let ipc = rate(throughput.ipc, throughput.ipc_valid);
+    let cpi = rate(throughput.actual_cpi, throughput.actual_cpi_valid);
+    line(
+        frame,
+        take(&mut area, 1),
+        Line::from(vec![
+            Span::styled("TRACK 1 · SLOT BUDGET ÷6×cycles  ", Theme::bright()),
+            Span::styled(
+                format!(
+                    "Dispatch {dispatch} ops/cyc │ Raw SPEC {spec} of ops │ IPC {ipc} CPI {cpi}"
+                ),
+                Theme::dim(),
+            ),
+        ]),
+    );
+    render_slot_budget_bar(frame, take(&mut area, 1), ret, flush, held);
+    line(
+        frame,
+        take(&mut area, 1),
+        Line::from(vec![
+            Span::styled(
+                format!("Retiring {}  ", fmt(ret)),
+                Style::default().fg(Theme::GREEN),
+            ),
+            Span::styled(
+                format!("Flush est. {}  ", fmt(flush)),
+                Style::default().fg(Theme::MAGENTA),
+            ),
+            Span::styled(
+                format!("Undispatched {}  │  55% practical guide", fmt(undisp)),
+                Theme::dim(),
+            ),
+        ]),
+    );
+    let fe = if available(app) && app.has_pack(MetricPack::PipelineStalls) {
+        pct(p.frontend_pct)
     } else {
-        cell.set_symbol("▀").set_fg(upper).set_bg(lower);
+        None
+    };
+    let be = if available(app) && app.has_pack(MetricPack::PipelineStalls) {
+        pct(p.backend_lower_pct)
+    } else {
+        None
+    };
+    line(
+        frame,
+        take(&mut area, 1),
+        Line::styled(
+            if held {
+                "Held slot budget · awaiting coherent sample"
+            } else {
+                undispatched_cue(ret, undisp, fe, be)
+            },
+            Theme::dim(),
+        ),
+    );
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    visible: usize,
+    offset: usize,
+    selected: Option<usize>,
+}
+
+fn layout(rows: &[Reading; 8], selected: usize, height: u16) -> Layout {
+    let enabled = || rows.iter().filter(|r| r.enabled);
+    let count = enabled().count();
+    let selected_rank = enabled().position(|r| r.id == selected).unwrap_or(0);
+    // Preserve a graph even when the terminal shrinks. At a 24-line body
+    // this leaves ten lines for its heading, eight plot rows and explanation.
+    let visible = count.min(usize::from(
+        height.saturating_sub(SLOT_HEIGHT + CYCLE_HEADER_HEIGHT + 4),
+    ));
+    let offset = (selected_rank + 1)
+        .saturating_sub(visible)
+        .min(count.saturating_sub(visible));
+    Layout {
+        visible,
+        offset,
+        selected: enabled().nth(selected_rank).map(|r| r.id),
     }
 }
 
-fn taper(height: u16, x: u16, width: u16) -> u16 {
-    (u32::from(height) * u32::from(width.saturating_sub(x + 1)))
-        .div_ceil(u32::from(width.saturating_sub(1).max(1))) as u16
-}
-
-// A group reports the maximum observed resource rate, not an additive
-// category or a union. A missing sibling makes the maximum a lower estimate.
-fn resource_max(values: &[Option<f64>]) -> (Option<f64>, bool) {
+fn cycle_columns(area: Rect) -> (Rect, Rect, Rect) {
+    let label_w = if area.width >= 70 { 20 } else { 16 }.min(area.width);
+    let value_w = 14.min(area.width.saturating_sub(label_w));
     (
-        values.iter().flatten().copied().reduce(f64::max),
-        values.iter().any(Option::is_none),
+        Rect::new(area.x, area.y, label_w, area.height),
+        Rect::new(
+            area.x + label_w,
+            area.y,
+            area.width - label_w - value_w,
+            area.height,
+        ),
+        Rect::new(area.right() - value_w, area.y, value_w, area.height),
     )
 }
 
-fn resource_label(name: &str, value: (Option<f64>, bool)) -> String {
-    match value {
-        (Some(v), true) => format!("{name} ≥{v:.1}%"),
-        (v, _) => format!("{name} {}", format_pct(v)),
-    }
-}
-
-fn band_color(value: Option<f64>, color: Color) -> Color {
-    if value.is_some_and(|v| v > 0.0) {
-        color
-    } else {
-        PIPE
-    }
-}
-
-fn band_label(frame: &mut Frame, area: Rect, row: u16, label: String, color: Color) {
-    let width = (label.chars().count() as u16 + 2).min(area.width);
-    centered(
+fn ruler(frame: &mut Frame, area: Rect) {
+    let (label, bar, _) = cycle_columns(area);
+    line(
         frame,
-        Rect::new(area.x, area.y + row, width, 1),
         label,
-        Style::default()
-            .fg(if color == PIPE { Theme::FG } else { Theme::BG })
-            .bg(color)
-            .add_modifier(Modifier::BOLD),
+        Line::styled("↑↓ select · Enter", Theme::dim()),
     );
-}
-
-fn diagram(frame: &mut Frame, area: Rect, app: &App, rows: &[Reading; 10], spec_held: bool) {
-    if area.height < 7 || area.width < 36 {
+    if bar.width < 5 || bar.is_empty() {
         return;
     }
-    let mut body = area;
-    let headers = take(&mut body, 1);
-    let headings = if area.width >= 90 {
-        [
-            "1. FRONTEND DELIVERY",
-            "2. DISPATCH GATE / BACKEND",
-            "3. RETIRING (6-WIDE)",
-        ]
-    } else {
-        ["1. FRONTEND", "2. BACKEND", "3. RETIRING"]
-    };
-    for (i, label) in headings.into_iter().enumerate() {
-        centered(
-            frame,
-            columns(headers, 3, i as u16),
-            label.into(),
-            Theme::dim(),
-        );
+    let buf = frame.buffer_mut();
+    for x in 0..bar.width {
+        buf[(bar.x + x, bar.y)]
+            .set_symbol("─")
+            .set_style(Theme::dim());
     }
-    let graphics_height = body.height.saturating_sub(1);
-    let graphics = take(&mut body, graphics_height);
-    if graphics.height < 5 {
-        return;
-    }
-    let ret = app.snapshot.core_metrics.retiring;
-    let ret_value =
-        if available(app) && ret.valid && ret.exact && app.has_pack(MetricPack::ExactRetiring) {
-            pct(Some(ret.pct))
-        } else {
-            None
-        };
-    let fe = rows[0].value;
-    let spec = rows[3].value;
-    let mem = resource_max(&[rows[7].value, rows[8].value]);
-    // ROB and integer PRF are core-side resource pressure, not execution
-    // throughput. Include them in the core-side maximum, never add them.
-    let core = resource_max(&[rows[4].value, rows[5].value, rows[6].value, rows[9].value]);
-    // Reserve a complete terminal row per band so every value fits INSIDE
-    // the schematic at normal terminal heights, including zero and N/A.
-    let h = graphics.height;
-    let ret_rows = bounded_height(ret_value, h - 4).max(1).min(h - 4);
-    let fe_rows = bounded_height(fe, h - ret_rows - 3)
-        .max(1)
-        .min(h - ret_rows - 3);
-    let spec_rows = bounded_height(spec, h - ret_rows - fe_rows - 2)
-        .max(1)
-        .min(h - ret_rows - fe_rows - 2);
-    let resource_rows = h - ret_rows - fe_rows - spec_rows;
-    let mem_rows = resource_rows.div_ceil(2);
-    let core_rows = resource_rows - mem_rows;
-    let body_top = fe_rows * 2;
-    let ret_top = body_top + mem_rows * 2;
-    let ret_end = ret_top + ret_rows * 2;
-    let body_end = ret_end + core_rows * 2;
-    let height = h * 2;
-    let fe_color = band_color(fe, Theme::YELLOW);
-    let mem_color = band_color(mem.0, Theme::RED);
-    let core_color = band_color(core.0, Theme::BLUE);
-    let spec_color = band_color(spec, rows[3].color);
-    let ret_color = band_color(ret_value, Theme::GREEN);
-    let fe_label = format!("FE {}", format_pct(fe));
-    let mem_label = resource_label("Mem Q", mem);
-    let core_label = resource_label("Core Q", core);
-    let spec_label = format!("SPEC {}", display_pct(spec, spec_held));
-    let ret_label = format!("Retiring {}", format_pct(ret_value));
-    // Keep an entire cell behind the FE label before the taper begins.
-    let front = stage_area(graphics, 0);
-    let fe_plateau = (fe_label.chars().count() as u16 + 2).min(front.width);
-    let spec_h = ((spec_rows.saturating_sub(1)).max(1) * 2).min(height - body_end);
-    for stage in 0..3 {
-        let c = stage_area(graphics, stage);
-        for x in 0..c.width {
-            let fe_t = if x < fe_plateau {
-                body_top
-            } else {
-                taper(body_top, x - fe_plateau, c.width - fe_plateau)
-            };
-            let mem_t = taper(mem_rows * 2, x, c.width);
-            let core_t = taper(core_rows * 2, x, c.width);
-            let elbow_width = (c.width / 7).max(1);
-            let elbow_start = c.width.saturating_sub(elbow_width);
-            let elbow = if x >= elbow_start {
-                ((u32::from(height - body_end - spec_h) * u32::from(x - elbow_start + 1))
-                    / u32::from(elbow_width)) as u16
-            } else {
-                0
-            };
-            let color_at = |y: u16| {
-                if y >= ret_top && y < ret_end {
-                    return ret_color;
-                }
-                match stage {
-                    0 if y >= body_end && y < body_end + spec_h + elbow => spec_color,
-                    0 if y >= body_top.saturating_sub(fe_t) && y < body_top => fe_color,
-                    0 if y >= body_top && y < ret_top => mem_color,
-                    0 if y >= ret_end && y < body_end => core_color,
-                    1 if y < ret_top && y >= ret_top.saturating_sub(mem_t) => mem_color,
-                    1 if y >= ret_end && y < ret_end + core_t => core_color,
-                    _ => Theme::BG,
-                }
-            };
-            for y in 0..graphics.height {
-                paint_half(
-                    frame,
-                    c.x + x,
-                    c.y + y,
-                    color_at(y * 2),
-                    color_at(y * 2 + 1),
-                );
+    for tick in [0u16, 25, 50, 75, 100] {
+        let label = tick.to_string();
+        let start = (u32::from(bar.width - 1) * u32::from(tick) / 100) as u16;
+        let start = start
+            .saturating_sub(label.len() as u16 / 2)
+            .min(bar.width.saturating_sub(label.len() as u16));
+        if label.len() <= usize::from(bar.width) {
+            for (i, ch) in label.chars().enumerate() {
+                buf[(bar.x + start + i as u16, bar.y)]
+                    .set_char(ch)
+                    .set_style(Theme::dim());
             }
         }
     }
-
-    // Labels replace only complete cells of their own band, never paint over
-    // an adjacent wedge or a half-cell boundary.
-    band_label(frame, front, (fe_rows - 1) / 2, fe_label, fe_color);
-    band_label(
-        frame,
-        front,
-        fe_rows + (mem_rows - 1) / 2,
-        mem_label,
-        mem_color,
-    );
-    band_label(
-        frame,
-        front,
-        ret_end / 2 + (core_rows - 1) / 2,
-        core_label,
-        core_color,
-    );
-    band_label(frame, front, body_end / 2, spec_label, spec_color);
-    band_label(
-        frame,
-        stage_area(graphics, 2),
-        ret_top / 2 + (ret_rows - 1) / 2,
-        ret_label,
-        ret_color,
-    );
-    let labels = take(&mut body, 1);
-    let t = app.snapshot.core_metrics.throughput;
-    let ipc = (available(app) && t.ipc_valid).then_some(t.ipc);
-    let cpi = (available(app) && t.actual_cpi_valid).then_some(t.actual_cpi);
-    centered(
-        frame,
-        columns(labels, 3, 0),
-        "Q = max observed resources".into(),
-        Theme::dim(),
-    );
-    centered(
-        frame,
-        columns(labels, 3, 1),
-        format!(
-            "BE {} / {}",
-            format_pct(rows[1].value),
-            format_pct(rows[2].value)
-        ),
-        Theme::dim(),
-    );
-    centered(
-        frame,
-        columns(labels, 3, 2),
-        format!("IPC {}  CPI {}", format_num(ipc), format_num(cpi)),
-        Theme::dim(),
-    );
 }
 
-fn gauge(frame: &mut Frame, area: Rect, row: Reading, selected: bool) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
+fn cycle_row(frame: &mut Frame, area: Rect, row: Reading, selected: bool) {
+    let (label, bar, value) = cycle_columns(area);
     let style = if selected {
         Theme::selected().add_modifier(Modifier::BOLD)
     } else {
         Theme::bg()
     };
-    let label = format!(
-        "{} {:<10} {:>6}",
-        if selected { "›" } else { " " },
-        row.short,
-        format_pct(row.value)
+    line(
+        frame,
+        label,
+        Line::styled(
+            format!("{} {}", if selected { "›" } else { " " }, row.short),
+            style,
+        ),
     );
-    let width = area.width.saturating_sub(21).min(12);
-    let filled = bounded_height(row.value, width);
-    let bar = if row.value.is_some() {
-        "█".repeat(usize::from(filled))
-    } else {
-        String::new()
-    };
-    let remainder = if row.value.is_some() { "░" } else { "·" }.repeat(usize::from(width - filled));
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(label, style),
-            Span::styled(bar, Style::default().fg(row.color)),
-            Span::styled(remainder, Theme::muted()),
-        ]))
-        .style(style),
-        area,
+    let upper = row.upper.filter(|hi| row.value.is_none_or(|lo| *hi >= lo));
+    render_cycle_range_bar(frame, bar, row.value, upper, row.color);
+    let text = format_reading(row);
+    line(
+        frame,
+        value,
+        Line::styled(
+            format!("{text:>width$}", width = usize::from(value.width)),
+            style,
+        ),
     );
 }
 
-fn detail(frame: &mut Frame, mut area: Rect, app: &App, row: Reading) {
+fn mux_warning(rows: &[Reading; 8]) -> bool {
+    rows[1].enabled
+        && rows[2..].iter().any(|q| {
+            q.enabled
+                && q.value
+                    .zip(rows[1].upper)
+                    .is_some_and(|(q, hi)| q > hi + 1.0)
+        })
+}
+
+fn cycles(frame: &mut Frame, mut area: Rect, rows: &[Reading; 8], plan: Layout) {
+    let warning = mux_warning(rows);
     line(
         frame,
         take(&mut area, 1),
-        Line::styled(format!(" {} | Esc: back", row.name), Theme::bright()),
+        Line::from(vec![
+            Span::styled("TRACK 2 · STALL CYCLES ÷cycles  ", Theme::bright()),
+            Span::styled(
+                if warning {
+                    "⚠ 6Q exceeds BE hi: mux/scope mismatch"
+                } else {
+                    "Independent rates · BE range · overlap possible"
+                },
+                if warning {
+                    Style::default().fg(Theme::YELLOW)
+                } else {
+                    Theme::dim()
+                },
+            ),
+        ]),
     );
-    line(
-        frame,
-        take(&mut area, 1),
-        Line::styled(row.note, Theme::dim()),
-    );
+    ruler(frame, take(&mut area, 1));
+    for row in rows
+        .iter()
+        .filter(|r| r.enabled)
+        .skip(plan.offset)
+        .take(plan.visible)
+    {
+        cycle_row(
+            frame,
+            take(&mut area, 1),
+            *row,
+            plan.selected == Some(row.id),
+        );
+    }
+}
+
+// BE history uses the same sample index on both bounded ring buffers. Align
+// recent samples at the right edge, never bridge a missing observation or
+// turn a lone upper bound into a measured lower bound.
+fn backend_history(frame: &mut Frame, mut area: Rect, app: &App, row: Reading) {
     let empty = RingBuffer::new(1);
-    let history = app.history.overview(row.name).unwrap_or(&empty);
-    render_braille_plot(
+    let lo = app.history.overview(row.name).unwrap_or(&empty);
+    let hi = app.history.overview(BE_UPPER_HISTORY).unwrap_or(&empty);
+    line(
         frame,
-        area,
-        BraillePlot {
-            title: row.name,
-            stats: vec![Span::styled(
-                format!(
-                    "Live {} │ Window avg {}",
-                    format_pct(row.value),
-                    format_pct(history.mean())
-                ),
-                Style::default().fg(row.color),
-            )],
-            history,
-            enabled: true,
-            color: row.color,
-            min_val: Some(0.0),
-            min_span: 2.0,
-            baseline: None,
-            axis_decimals: None,
-        },
+        take(&mut area, 1),
+        Line::styled(
+            format!(
+                "BE token stalls history (%)  │  Live {}  │  Mean {} – {}",
+                format_reading(row),
+                format_pct(lo.mean()),
+                format_pct(hi.mean())
+            ),
+            Theme::bright(),
+        ),
     );
+    if area.height == 0 || area.width < 8 {
+        return;
+    }
+    let axis = 7u16;
+    let width = usize::from(area.width - axis);
+    let n = lo.len().max(hi.len());
+    let skip = n.saturating_sub(width);
+    let x_offset = width.saturating_sub(n);
+    let lows = std::iter::repeat_n(None, n - lo.len())
+        .chain(lo.iter())
+        .skip(skip);
+    let highs = std::iter::repeat_n(None, n - hi.len())
+        .chain(hi.iter())
+        .skip(skip);
+    let samples: Vec<_> = lows
+        .zip(highs)
+        .map(|(l, h)| {
+            let l = pct(l);
+            let h = pct(h).filter(|h| l.is_none_or(|l| *h >= l));
+            (l, h)
+        })
+        .collect();
+    let has_data = samples.iter().any(|(l, h)| l.is_some() || h.is_some());
+    let project = |v: f64| ((1.0 - v / 100.0) * f64::from(area.height - 1)).round() as u16;
+    let mean = samples
+        .iter()
+        .filter_map(|(l, _)| *l)
+        .fold((0.0, 0usize), |(sum, n), v| (sum + v, n + 1));
+    let mean_y = (mean.1 > 0).then(|| project(mean.0 / mean.1 as f64));
+    let buf = frame.buffer_mut();
+    for y in 0..area.height {
+        let tick = if y == 0 {
+            Some(100)
+        } else if y == area.height - 1 {
+            Some(0)
+        } else if y == area.height / 2 {
+            Some(50)
+        } else {
+            None
+        };
+        if let Some(value) = tick {
+            let label = format!("{value:>6}");
+            for (i, c) in label.chars().enumerate() {
+                buf[(area.x + i as u16, area.y + y)]
+                    .set_char(c)
+                    .set_style(Theme::dim());
+            }
+        }
+        for x in 0..width {
+            let cell = &mut buf[(area.x + axis + x as u16, area.y + y)];
+            let (l, h) = x
+                .checked_sub(x_offset)
+                .and_then(|i| samples.get(i))
+                .copied()
+                .unwrap_or((None, None));
+            let (l, h) = (l.map(project), h.map(project));
+            if l == Some(y) {
+                cell.set_symbol("●").set_fg(row.color).set_bg(Theme::BG);
+            } else if h == Some(y) || l.zip(h).is_some_and(|(l, h)| y >= h && y < l) {
+                cell.set_symbol("▒").set_fg(row.color).set_bg(BE_BAND);
+            } else if mean_y == Some(y) {
+                cell.set_symbol("─").set_style(Theme::dim());
+            } else {
+                cell.set_symbol(" ").set_style(Theme::bg());
+            }
+        }
+    }
+    if !has_data {
+        line(
+            frame,
+            Rect::new(area.x + axis, area.y, area.width - axis, 1),
+            Line::styled("No measured history yet", Theme::dim()),
+        );
+    }
+}
+
+fn history(frame: &mut Frame, mut area: Rect, app: &App, row: Reading, fullscreen: bool) {
+    if area.is_empty() {
+        return;
+    }
+    let explanation = fullscreen || area.height >= 10;
+    if fullscreen {
+        line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(format!("{}  │  Esc: back", row.name), Theme::bright()),
+        );
+    }
+    let height = area.height.saturating_sub(u16::from(explanation));
+    let plot = take(&mut area, height);
+    if row.id == BE_ID {
+        backend_history(frame, plot, app, row);
+    } else {
+        let empty = RingBuffer::new(1);
+        let history = app.history.overview(row.name).unwrap_or(&empty);
+        render_braille_percent_plot(
+            frame,
+            plot,
+            BraillePlot {
+                title: row.name,
+                stats: vec![Span::styled(
+                    format!(
+                        "Live {}  │  Mean {}",
+                        format_reading(row),
+                        format_pct(history.mean())
+                    ),
+                    Style::default().fg(row.color),
+                )],
+                history,
+                enabled: true,
+                color: row.color,
+                min_val: Some(0.0),
+                min_span: 2.0,
+                baseline: None,
+                axis_decimals: None,
+            },
+        );
+        if history.iter().flatten().next().is_none() && plot.height > 1 {
+            line(
+                frame,
+                Rect::new(
+                    plot.x + 7.min(plot.width),
+                    plot.y + 1,
+                    plot.width.saturating_sub(7),
+                    1,
+                ),
+                Line::styled("No measured history yet", Theme::dim()),
+            );
+        }
+    }
+    if explanation {
+        line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(row.note, Theme::dim()),
+        );
+    }
+}
+
+pub(super) fn select_at(app: &mut App, area: Rect, y: u16) -> bool {
+    if app.overview_detail.is_some() {
+        return false;
+    }
+    let rows = readings(app);
+    let plan = layout(&rows, app.pipeline_selected, area.height);
+    let start = area.y.saturating_add(SLOT_HEIGHT + CYCLE_HEADER_HEIGHT);
+    let Some(i) = y
+        .checked_sub(start)
+        .map(usize::from)
+        .filter(|i| *i < plan.visible)
+    else {
+        return false;
+    };
+    if let Some(row) = rows.iter().filter(|r| r.enabled).nth(plan.offset + i) {
+        app.pipeline_selected = row.id;
+        true
+    } else {
+        false
+    }
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) -> bool {
@@ -517,272 +644,54 @@ pub fn handle_key(app: &mut App, key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) 
         return true;
     }
     let rows = readings(app);
-    let mut enabled = rows.iter().filter(|r| r.enabled);
-    let count = enabled.clone().count();
+    let enabled = || rows.iter().filter(|r| r.enabled);
+    let count = enabled().count();
     if count == 0 {
         return true;
     }
-    app.pipeline_selected = match key.code {
-        KeyCode::Up | KeyCode::Char('k') => app.pipeline_selected.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') => (app.pipeline_selected + 1).min(count - 1),
+    let rank = enabled()
+        .position(|r| r.id == app.pipeline_selected)
+        .unwrap_or(0);
+    let rank = match key.code {
+        KeyCode::Up | KeyCode::Char('k') => rank.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => (rank + 1).min(count - 1),
         KeyCode::Home => 0,
         KeyCode::End => count - 1,
-        _ => app.pipeline_selected.min(count - 1),
+        _ => rank,
     };
-    if key.code == KeyCode::Enter {
-        app.overview_detail = enabled.nth(app.pipeline_selected).map(|r| r.name);
+    if let Some(row) = enabled().nth(rank) {
+        app.pipeline_selected = row.id;
+        if key.code == KeyCode::Enter {
+            app.overview_detail = Some(row.name);
+        }
     }
     true
 }
 
-fn table_row(frame: &mut Frame, area: Rect, label: &'static str, color: Color, desc: String) {
-    line(
-        frame,
-        area,
-        Line::from(vec![
-            Span::styled(
-                format!("{label:<14}"),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(desc, Theme::dim()),
-        ]),
-    );
-}
-
-fn tables(frame: &mut Frame, area: Rect, app: &App) {
-    let (mut left, mut right) = if area.width >= 88 {
-        let half = area.width / 2;
-        // Restrict the dividing rule to the actual table rows.
-        let h = area.height.min(5);
-        for y in area.y..area.y + h {
-            frame.buffer_mut()[(area.x + half, y)]
-                .set_symbol("│")
-                .set_style(Theme::rule());
-        }
-        (
-            Rect::new(area.x, area.y, half.saturating_sub(1), h),
-            Rect::new(area.x + half + 2, area.y, area.width - half - 2, h),
-        )
-    } else {
-        let mut a = area;
-        let l = take(&mut a, 5);
-        (l, a)
-    };
-    line(
-        frame,
-        take(&mut left, 1),
-        Line::styled("VTUNE TMA VS ZEN 2 PMU REALITY", Theme::bright()),
-    );
-    for (label, color, desc) in [
-        ("Retiring", Theme::GREEN, "Exact 6-wide (C1 / 6*cyc)"),
-        ("Front-End", Theme::YELLOW, "A9 empty micro-op queue cycles"),
-        ("Bad Spec", Theme::MAGENTA, "Dispatched vs retired ops"),
-        ("Mem vs Core", Theme::RED, "LQ/SQ vs INT/AGU/FP; ROB stall"),
-    ] {
-        table_row(frame, take(&mut left, 1), label, color, desc.into());
-    }
-    line(
-        frame,
-        take(&mut right, 1),
-        Line::styled("ZEN 2 6-PMC COUNTER PACKING", Theme::bright()),
-    );
-    // Cache family-specific plans; the heading describes Zen 2 when no
-    // family has been discovered yet. Refresh on discovery or family change.
-    type PresetSummary = (u8, u8, u8, f64);
-    type CachedPlans = (u32, [PresetSummary; 3]);
-    thread_local! {
-        static PLANS: std::cell::Cell<Option<CachedPlans>> = const { std::cell::Cell::new(None) };
-    }
-    let family = app.cpu_family.unwrap_or(AMD_FAMILY_ZEN2);
-    let plans = PLANS.with(|cache| {
-        if let Some((_, plans)) = cache
-            .get()
-            .filter(|(cached_family, _)| *cached_family == family)
-        {
-            return plans;
-        }
-        let plans = [PresetId::Rtss, PresetId::Backend6q, PresetId::KitchenSink].map(|preset| {
-            let p = pack_core_pmcs_for_family(preset.packs(), Some(family))
-                .expect("canonical preset contains a nonempty selection");
-            (
-                p.core_slots,
-                p.capacity_slots,
-                p.mux_groups,
-                p.duty_cycle_pct,
-            )
-        });
-        cache.set(Some((family, plans)));
-        plans
-    });
-    for (i, (label, color)) in [
-        ("RTSS Overlay", Theme::CYAN),
-        ("Backend 6Q", Theme::RED),
-        ("Kitchen Sink", Theme::YELLOW),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (slots, cap, groups, duty) = plans[i];
-        table_row(
-            frame,
-            take(&mut right, 1),
-            label,
-            color,
-            format!("{slots}/{cap} slots · {groups} groups · {duty:.0}% duty"),
-        );
-    }
-    if let Some(p) = &app.pack_plan {
-        table_row(
-            frame,
-            take(&mut right, 1),
-            "Active plan",
-            Theme::FG,
-            format!(
-                "{}/{} slots · {} groups · {:.0}% duty",
-                p.core_slots, p.capacity_slots, p.mux_groups, p.duty_cycle_pct
-            ),
-        );
-    }
-}
-
 pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
-    let mut rows = readings(app);
+    let rows = readings(app);
     if let Some(row) = rows
         .iter()
         .find(|r| r.enabled && Some(r.name) == app.overview_detail)
     {
-        detail(frame, area, app, *row);
+        history(frame, area, app, *row, true);
         return;
     }
-    // Display-only hold; the detail history and raw PMU metrics stay unchanged.
-    let (spec_value, spec_held) = if rows[3].enabled && available(app) {
-        app.speculation_display()
-            .map_or((None, false), |(v, held)| (pct(Some(v)), held))
-    } else {
-        (None, false)
-    };
-    rows[3].value = spec_value;
-    if spec_held {
-        rows[3].color = HELD_SPEC;
-    }
-    line(
+    let plan = layout(&rows, app.pipeline_selected, area.height);
+    slot_budget(frame, take(&mut area, SLOT_HEIGHT), app);
+    cycles(
         frame,
-        take(&mut area, 1),
-        Line::styled("ZEN 2 MICROARCHITECTURE PIPE (uPipe)", Theme::bright()),
+        take(&mut area, CYCLE_HEADER_HEIGHT + plan.visible as u16),
+        &rows,
+        plan,
     );
-    line(
-        frame,
-        take(&mut area, 1),
-        Line::styled(
-            "Independent cycle/op rates, schematic geometry. BE bounds cover observed AE/AF only.",
-            Theme::dim(),
-        ),
-    );
-    let count = rows.iter().filter(|r| r.enabled).count();
-    let columns_count = if area.width >= 90 {
-        3
-    } else if area.width >= 66 {
-        2
+    if let Some(row) = rows.iter().find(|r| Some(r.id) == plan.selected) {
+        history(frame, area, app, *row, false);
     } else {
-        1
-    };
-    let queue_count = rows[4..].iter().filter(|r| r.enabled).count();
-    let gauge_rows = (queue_count as u16).div_ceil(columns_count);
-    // Place the two PMU tables immediately below the funnel, then the
-    // compact 6Q grid. FE/SPEC/BE values are already printed on the funnel;
-    // their selection appears in the 6Q header rather than another grid.
-    let table_height = if area.width >= 88 { 5 } else { 10 };
-    let reserved_tables = if area.height >= gauge_rows.max(1) + table_height + 9 {
-        table_height
-    } else {
-        0
-    };
-    let diagram_height = area
-        .height
-        .saturating_sub(gauge_rows.max(1) + 3 + reserved_tables)
-        .min(19);
-    if diagram_height >= 7 {
-        diagram(
-            frame,
-            take(&mut area, diagram_height),
-            app,
-            &rows,
-            spec_held,
-        );
-    }
-    render_h_rule(frame, take(&mut area, 1));
-    if reserved_tables > 0 {
-        tables(frame, take(&mut area, reserved_tables), app);
-        render_h_rule(frame, take(&mut area, 1));
-    }
-    let selected = app.pipeline_selected.min(count.saturating_sub(1));
-    let selected_pipeline = rows
-        .iter()
-        .filter(|r| r.enabled)
-        .nth(selected)
-        .filter(|r| rows[..4].iter().any(|p| p.name == r.name));
-    let selection = selected_pipeline.map(|r| {
-        format!(
-            "› {} {}",
-            r.short,
-            display_pct(r.value, spec_held && r.name == rows[3].name)
-        )
-    });
-    line(
-        frame,
-        take(&mut area, 1),
-        Line::styled(
-            if let Some(selection) = selection {
-                if area.width < 70 {
-                    format!("{selection} │ ↑↓/Enter")
-                } else {
-                    format!("{selection}  │  ↑↓ Select · Enter History")
-                }
-            } else if area.width >= 64 {
-                "6Q  │  ↑↓ Select · Enter History".into()
-            } else {
-                "6Q │ ↑↓ Select · Enter History".into()
-            },
-            Theme::bright(),
-        ),
-    );
-    if count == 0 {
         line(
             frame,
             take(&mut area, 1),
-            Line::styled("Enable Pipeline / Backend 6Q via m.", Theme::dim()),
-        );
-    } else if queue_count > 0 {
-        let queue_start = count - queue_count;
-        let selected_queue = selected.saturating_sub(queue_start);
-        let visible = usize::from(area.height.min(gauge_rows)) * usize::from(columns_count);
-        let offset = ((selected_queue + 1).saturating_sub(visible))
-            .div_ceil(usize::from(columns_count))
-            * usize::from(columns_count);
-        let grid = take(&mut area, gauge_rows);
-        for (i, row) in rows[4..]
-            .iter()
-            .filter(|r| r.enabled)
-            .enumerate()
-            .skip(offset)
-            .take(visible)
-        {
-            let slot = (i - offset) as u16;
-            let y = slot / columns_count;
-            let r = Rect::new(grid.x, grid.y + y, grid.width, 1);
-            gauge(
-                frame,
-                columns(r, columns_count, slot % columns_count),
-                *row,
-                queue_start + i == selected,
-            );
-        }
-    }
-    if count > 0 && queue_count == 0 {
-        line(
-            frame,
-            take(&mut area, 1),
-            Line::styled("Backend 6Q disabled; select its pack via m.", Theme::dim()),
+            Line::styled("Enable Pipeline Stalls / Backend 6Q via m.", Theme::dim()),
         );
     }
 }
@@ -795,9 +704,10 @@ mod tests {
     use zen2top_platform::core::{
         config::Zen2Config,
         metrics::{BackendQueues6, PipelineStalls, Retiring},
+        packs::PresetId,
     };
 
-    pub(super) fn fixture() -> App {
+    fn fixture() -> App {
         let mut app = App::new(AppInit {
             config: Zen2Config::default(),
             enabled_packs: PresetId::KitchenSink.packs().to_vec(),
@@ -813,6 +723,8 @@ mod tests {
             backend_lower_pct: Some(29.0),
             backend_upper_pct: Some(46.0),
             speculation_ops_pct: Some(31.0),
+            flush_slots_pct: Some(6.0),
+            undispatched_slots_pct: Some(80.0),
             ..Default::default()
         };
         m.backend_queues6 = BackendQueues6 {
@@ -829,220 +741,111 @@ mod tests {
             exact: true,
             valid: true,
         };
-        m.throughput.ipc = 0.7;
-        m.throughput.ipc_valid = true;
-        m.throughput.actual_cpi = 1.42;
-        m.throughput.actual_cpi_valid = true;
+        for i in 0..20 {
+            app.history.push_overview(&[
+                ("Frontend queue empty", Some(40.0 + f64::from(i % 5))),
+                ("Backend token stalls (lower)", Some(29.0)),
+                (BE_UPPER_HISTORY, Some(46.0)),
+            ]);
+        }
         app
     }
 
-    #[test]
-    fn pipeline_wide_snapshot_has_taper_and_resource_rows() {
-        let app = fixture();
-        let mut t = Terminal::new(TestBackend::new(140, 43)).unwrap();
-        t.draw(|f| render(f, f.area(), &app)).unwrap();
+    fn snapshot(app: &App, width: u16, height: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+        t.draw(|f| render(f, f.area(), app)).unwrap();
         let b = t.backend().buffer();
-        let lines: Vec<String> = (0..43)
-            .map(|y| (0..140).map(|x| b[(x, y)].symbol()).collect())
-            .collect();
-        let text = lines.join("\n");
-        for label in [
-            "FRONTEND DELIVERY",
-            "DISPATCH GATE / BACKEND",
-            "RETIRING (6-WIDE)",
-            "ROB",
-            "INT/AGU",
-            "FP sched",
-            "Load queue",
-            "Store queue",
-            "IntPRF",
-            "VTUNE TMA VS ZEN 2 PMU REALITY",
-            "ZEN 2 6-PMC COUNTER PACKING",
-        ] {
-            assert!(text.contains(label), "missing {label}:\n{text}");
-        }
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Kitchen Sink") && line.contains("35/36 slots")),
-            "{text}"
-        );
-        assert!(text.contains("Retiring 14.0%"), "{text}");
+        (0..height)
+            .map(|y| (0..width).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
-    fn pipeline_polygons_are_continuous_at_both_terminal_sizes() {
+    fn both_tracks_sorted_queues_and_history_fit_terminal_sizes() {
         let app = fixture();
-        let rows = readings(&app);
-        for (width, height) in [(100, 12), (140, 19)] {
-            let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
-            t.draw(|f| diagram(f, f.area(), &app, &rows, false))
-                .unwrap();
-            let b = t.backend().buffer();
-            let body = Rect::new(0, 1, width, height - 2);
-            let stage1 = stage_area(body, 0);
-            let stage2 = stage_area(body, 1);
-            let stage3 = stage_area(body, 2);
-            let half_color = |x, half: u16| {
-                let cell = &b[(x, body.y + half / 2)];
-                if half % 2 == 0 && cell.symbol() == "▀" {
-                    cell.fg
-                } else {
-                    cell.bg
-                }
-            };
-            assert_eq!(half_color(stage1.x, 0), Theme::YELLOW);
-            // The upstream and downstream bands meet with the same color
-            // on both sides of the dispatch boundary (no gray delivery body).
-            for half in 0..body.height * 2 {
-                let upstream = half_color(stage1.right() - 1, half);
-                let downstream = half_color(stage2.x, half);
-                match upstream {
-                    Theme::GREEN | Theme::RED | Theme::BLUE => assert_eq!(
-                        downstream, upstream,
-                        "disconnected band at half cell {half}"
-                    ),
-                    _ => assert_eq!(downstream, Theme::BG),
-                }
+        assert_eq!(app.pipeline_selected, BE_ID);
+        for (w, h) in [(100, 24), (100, 27), (140, 43)] {
+            let text = snapshot(&app, w, h);
+            for label in [
+                "TRACK 1",
+                "Retiring 14.0%",
+                "Flush est. 6.0%",
+                "Undispatched 80.0%",
+                "55% practical guide",
+                "TRACK 2",
+                "FE queue empty",
+                "BE token stalls",
+                "29.0–46.0%",
+                "ROB / retire",
+                "INT/AGU",
+                "FP scheduler",
+                "Load queue",
+                "Store queue",
+                "IntPRF",
+                "mux/scope mismatch",
+                "Mean",
+            ] {
+                assert!(text.contains(label), "missing {label} at {w}x{h}:\n{text}");
             }
-            let halves = |x, color| {
-                (body.y..body.bottom())
-                    .map(|y| {
-                        let cell = &b[(x, y)];
-                        if cell.symbol() == "▀" {
-                            usize::from(cell.fg == color) + usize::from(cell.bg == color)
-                        } else {
-                            2 * usize::from(cell.bg == color)
+            assert!(text.find("Load queue").unwrap() < text.find("Store queue").unwrap());
+            assert!(text.find("Store queue").unwrap() < text.find("INT/AGU").unwrap());
+            assert!(text.find("IntPRF").unwrap() < text.find("ROB / retire").unwrap());
+            assert!(text.find("ROB / retire").unwrap() < text.find("FP scheduler").unwrap());
+            assert!(text.contains("BE token stalls history (%)"));
+            assert!(text.lines().skip(15).any(|l| l.contains('▒')));
+        }
+    }
+
+    #[test]
+    fn tab2_all_histories_have_fixed_ticks_including_empty_and_fullscreen() {
+        let mut app = fixture();
+        for id in 0..8 {
+            app.pipeline_selected = id;
+            for fullscreen in [false, true] {
+                app.overview_detail = if fullscreen {
+                    readings(&app).iter().find(|r| r.id == id).map(|r| r.name)
+                } else {
+                    None
+                };
+                let text = snapshot(&app, 100, 27);
+                let ticks: Vec<_> = text
+                    .lines()
+                    .filter_map(|line| {
+                        let axis: String = line.chars().take(6).collect();
+                        match axis.trim() {
+                            "100" => Some(100),
+                            "50" => Some(50),
+                            "0" => Some(0),
+                            _ => None,
                         }
                     })
-                    .sum::<usize>()
-            };
-            for (stage, color) in [
-                (stage1, Theme::YELLOW),
-                (stage2, Theme::RED),
-                (stage2, Theme::BLUE),
-            ] {
-                assert!(halves(stage.x, color) > 0);
-                assert!(halves(stage.x, color) > halves(stage.right() - 2, color));
-                assert_eq!(halves(stage.right() - 1, color), 0);
-                let mut last = halves(stage.x, color);
-                for x in stage.x..stage.right() {
-                    let now = halves(x, color);
-                    assert!(now <= last, "taper grew at {x}");
-                    last = now;
-                }
-            }
-            for stage in [stage1, stage2, stage3] {
-                assert!((stage.x..stage.right()).all(|x| halves(x, Theme::GREEN) > 0));
-            }
-            assert!((stage1.x..stage1.right()).all(|x| halves(x, Theme::MAGENTA) > 0));
-            assert!(halves(stage1.right() - 1, Theme::MAGENTA) >= halves(stage1.x, Theme::MAGENTA));
-            for (label, color) in [
-                ("FE 44.0%", Theme::YELLOW),
-                ("Mem Q 56.0%", Theme::RED),
-                ("Core Q 32.0%", Theme::BLUE),
-                ("SPEC 31.0%", Theme::MAGENTA),
-                ("Retiring 14.0%", Theme::GREEN),
-            ] {
-                let found = (body.y..body.bottom()).any(|y| {
-                    let line: String = (0..width).map(|x| b[(x, y)].symbol()).collect();
-                    line.find(label).is_some_and(|start| {
-                        (start..start + label.len()).all(|x| b[(x as u16, y)].bg == color)
-                    })
-                });
-                assert!(found, "missing embedded label {label} at {width}x{height}");
-            }
-            assert!((body.y..body.bottom()).all(|y| (0..width).all(|x| b[(x, y)].symbol() != "░")));
-        }
-    }
-
-    #[test]
-    fn partial_resource_max_keeps_observed_pressure_and_includes_rob() {
-        let mut app = fixture();
-        let q = &mut app.snapshot.core_metrics.backend_queues6;
-        q.retire_pct = Some(78.0);
-        q.alu_pct = None;
-        q.store_queue_pct = None;
-        let mut t = Terminal::new(TestBackend::new(100, 12)).unwrap();
-        t.draw(|f| diagram(f, f.area(), &app, &readings(&app), false))
-            .unwrap();
-        let b = t.backend().buffer();
-        let text = (0..12)
-            .map(|y| (0..100).map(|x| b[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("Mem Q ≥56.0%"), "{text}");
-        assert!(text.contains("Core Q ≥78.0%"), "{text}");
-        assert!((1..10).any(|y| b[(0, y)].bg == Theme::RED));
-        assert!((1..10).any(|y| b[(0, y)].bg == Theme::BLUE));
-        assert_eq!(resource_max(&[None, None]), (None, true));
-        assert_eq!(band_color(Some(0.0), Theme::RED), PIPE);
-    }
-
-    #[test]
-    fn pipeline_unavailable_does_not_create_colored_values() {
-        let mut app = fixture();
-        app.no_pmu = true;
-        let rows = readings(&app);
-        let mut t = Terminal::new(TestBackend::new(100, 12)).unwrap();
-        t.draw(|f| diagram(f, f.area(), &app, &rows, false))
-            .unwrap();
-        let b = t.backend().buffer();
-        for y in 1..10 {
-            for x in 0..100 {
-                let cell = &b[(x, y)];
-                for color in [
-                    Theme::YELLOW,
-                    Theme::RED,
-                    Theme::BLUE,
-                    Theme::GREEN,
-                    Theme::MAGENTA,
-                ] {
-                    assert_ne!(cell.bg, color);
-                    if cell.symbol() == "▀" {
-                        assert_ne!(cell.fg, color);
-                    }
-                }
+                    .collect();
+                assert_eq!(ticks, [100, 50, 0], "{id} {fullscreen}: {text}");
             }
         }
-        assert!((1..10).any(|y| b[(5, y)].bg == PIPE));
     }
 
     #[test]
-    fn pipeline_normal_terminal_has_both_tables_and_selection() {
+    fn ranking_change_preserves_selected_metric_and_click_uses_display_order() {
         let mut app = fixture();
-        let mut t = Terminal::new(TestBackend::new(100, 27)).unwrap();
-        let mut cmds = Vec::new();
-        assert!(handle_key(
+        let area = Rect::new(0, 2, 100, 24);
+        assert!(select_at(
             &mut app,
-            KeyEvent::from(KeyCode::End),
-            &mut cmds
+            area,
+            area.y + SLOT_HEIGHT + CYCLE_HEADER_HEIGHT + 2
         ));
-        t.draw(|f| render(f, f.area(), &app)).unwrap();
-        let b = t.backend().buffer();
-        let text = (0..27)
-            .map(|y| (0..100).map(|x| b[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        for label in [
-            "VTUNE TMA VS ZEN 2 PMU REALITY",
-            "ZEN 2 6-PMC COUNTER PACKING",
-            "› IntPRF",
-        ] {
-            assert!(text.contains(label), "{label}: {text}");
-        }
-        assert!(
-            text.find("RETIRING (6-WIDE)").unwrap()
-                < text.find("VTUNE TMA VS ZEN 2 PMU REALITY").unwrap()
-        );
-        assert!(text.find("ZEN 2 6-PMC COUNTER PACKING").unwrap() < text.find("ROB").unwrap());
-        assert!(!text.contains("BE lo"), "{text}");
+        assert_eq!(app.pipeline_selected, 5);
+        app.snapshot.core_metrics.backend_queues6.load_queue_pct = Some(1.0);
+        let text = snapshot(&app, 100, 24);
+        assert!(text.contains("› Load queue"), "{text}");
+        let mut cmds = Vec::new();
         assert!(handle_key(
             &mut app,
             KeyEvent::from(KeyCode::Enter),
             &mut cmds
         ));
-        assert_eq!(app.overview_detail, Some("Integer physical register stall"));
+        assert_eq!(app.overview_detail, Some("Load queue stall"));
         assert!(handle_key(
             &mut app,
             KeyEvent::from(KeyCode::Esc),
@@ -1052,16 +855,44 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_small_snapshot_keeps_selected_resource_visible() {
+    fn backend_range_history_has_uncertainty_and_missing_budget_stays_unmeasured() {
         let mut app = fixture();
-        app.pipeline_selected = 9;
-        let mut t = Terminal::new(TestBackend::new(55, 16)).unwrap();
-        t.draw(|f| render(f, f.area(), &app)).unwrap();
-        let b = t.backend().buffer();
-        let text = (0..16)
-            .map(|y| (0..55).map(|x| b[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("› IntPRF"), "{text}");
+        app.pipeline_selected = BE_ID;
+        let text = snapshot(&app, 100, 24);
+        assert!(text.contains("BE token stalls history (%)"), "{text}");
+        assert!(text.contains("Mean 29.0% – 46.0%"), "{text}");
+        assert!(text.lines().skip(15).any(|l| l.contains('▒')), "{text}");
+        app.snapshot.core_metrics.pipeline_stalls.flush_slots_pct = None;
+        let text = snapshot(&app, 100, 24);
+        assert!(text.contains("Flush est. N/A"), "{text}");
+        assert!(text.contains("Undispatched N/A"), "{text}");
+        assert!(text.contains("Slot budget unmeasured"), "{text}");
+    }
+
+    #[test]
+    fn held_slot_budget_is_marked_and_does_not_infer_current_pressure() {
+        let mut app = fixture();
+        app.snapshot.pmu_held = true;
+        let text = snapshot(&app, 100, 24);
+        for label in [
+            "Dispatch ~1.20",
+            "Retiring ~14.0%",
+            "Flush est. ~6.0%",
+            "Undispatched ~80.0%",
+            "Held slot budget · awaiting coherent sample",
+        ] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
+        assert!(!text.contains("Frontend starvation dominates"), "{text}");
+        assert!(!text.contains("Mixed FE + BE pressure"), "{text}");
+    }
+
+    #[test]
+    fn small_terminal_keeps_selected_metric_and_history_visible() {
+        let mut app = fixture();
+        app.pipeline_selected = 4;
+        let text = snapshot(&app, 55, 16);
+        assert!(text.contains("› FP scheduler"), "{text}");
+        assert!(text.contains("FP scheduler stall"), "{text}");
     }
 }

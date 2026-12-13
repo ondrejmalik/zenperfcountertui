@@ -456,6 +456,9 @@ pub struct App {
     /// Presentation-only fallback for a temporarily invalid mux-scaled SPEC
     /// ratio: value, receipt time, and number of fresh invalid observations.
     last_valid_speculation: Option<(f64, Instant, u8)>,
+    /// Hold a complete, internally consistent slot budget, never combine a
+    /// previous flush percentage with a different sample's retiring rate.
+    last_valid_slot_budget: Option<((f64, f64, f64), Instant, u8)>,
     /// Keep the overview selection attached to a metric even when CPI sorting changes.
     pub overview_selected: Option<&'static str>,
     pub overview_detail: Option<&'static str>,
@@ -531,9 +534,10 @@ impl App {
             retain_history: true,
             history: MetricHistory::new(HISTORY_CAPACITY),
             last_valid_speculation: None,
+            last_valid_slot_budget: None,
             overview_selected: None,
             overview_detail: None,
-            pipeline_selected: 0,
+            pipeline_selected: super::tab_pipeline::BE_ID,
             stall_gear_lock: StallGearLock::Auto,
             core_scope: CoreScopeFilter::All,
             processes: Vec::new(),
@@ -602,7 +606,7 @@ impl App {
             .pipeline_stalls
             .speculation_ops_pct
         {
-            return Some((value, false));
+            return Some((value, self.snapshot.pmu_held));
         }
         if !Self::observed_spec_counts(&self.snapshot.core_counters) {
             return None;
@@ -621,7 +625,61 @@ impl App {
         counters.has_counter(CounterId::DecUops)
             && counters.has_counter(CounterId::OcUops)
             && counters.has_counter(CounterId::RetUops)
+            && [counters.dec_uops, counters.oc_uops, counters.ret_uops]
+                .into_iter()
+                .all(|v| v.is_finite() && v >= 0.0)
+            && (counters.dec_uops + counters.oc_uops).is_finite()
             && counters.dec_uops + counters.oc_uops > 0.0
+    }
+
+    fn observed_slot_budget(snap: &LiveSnapshot) -> Option<(f64, f64, f64)> {
+        let retiring = snap.core_metrics.retiring;
+        if !retiring.exact || !retiring.valid {
+            return None;
+        }
+        let pipeline = &snap.core_metrics.pipeline_stalls;
+        let values = (
+            retiring.pct,
+            pipeline.flush_slots_pct?,
+            pipeline.undispatched_slots_pct?,
+        );
+        if [values.0, values.1, values.2]
+            .into_iter()
+            .all(|v| v.is_finite() && (0.0..=100.0).contains(&v))
+            && (values.0 + values.1 + values.2 - 100.0).abs() <= 1e-6
+        {
+            Some(values)
+        } else {
+            None
+        }
+    }
+
+    /// Presentation-only complete slot budget: retiring, flush, undispatched,
+    /// held. Held values never enter exported metrics or graph history.
+    pub(super) fn slot_budget_display(&self) -> Option<(f64, f64, f64, bool)> {
+        if !self.has_pack(MetricPack::PipelineStalls)
+            || !self.has_pack(MetricPack::OpCacheDecode)
+            || !self.has_pack(MetricPack::ExactRetiring)
+            || self.snapshot.pmu_unavailable_reason.is_some()
+            || !self.accepts_live_snapshot()
+        {
+            return None;
+        }
+        if let Some((ret, flush, undisp)) = Self::observed_slot_budget(&self.snapshot) {
+            return Some((ret, flush, undisp, self.snapshot.pmu_held));
+        }
+        if !Self::observed_spec_counts(&self.snapshot.core_counters)
+            || !self.snapshot.core_metrics.retiring.valid
+            || !self.snapshot.core_metrics.retiring.exact
+        {
+            return None;
+        }
+        self.last_valid_slot_budget
+            .filter(|(_, at, gaps)| {
+                *gaps <= 2
+                    && at.elapsed() <= Duration::from_millis(self.interval_ms.saturating_mul(4))
+            })
+            .map(|((ret, flush, undisp), _, _)| (ret, flush, undisp, true))
     }
 
     fn observe_speculation(&mut self, snap: &LiveSnapshot) {
@@ -634,9 +692,26 @@ impl App {
                 && snap.observed_affinity_mask != self.affinity_mask)
         {
             self.last_valid_speculation = None;
+            self.last_valid_slot_budget = None;
+            return;
         }
         if self.no_pmu || snap.pmu_unavailable_reason.is_some() || snap.pmu_held {
             return;
+        }
+        if self.has_pack(MetricPack::PipelineStalls)
+            && self.has_pack(MetricPack::OpCacheDecode)
+            && self.has_pack(MetricPack::ExactRetiring)
+        {
+            if let Some(values) = Self::observed_slot_budget(snap) {
+                self.last_valid_slot_budget = Some((values, Instant::now(), 0));
+            } else if !Self::observed_spec_counts(&snap.core_counters)
+                || !snap.core_metrics.retiring.valid
+                || !snap.core_metrics.retiring.exact
+            {
+                self.last_valid_slot_budget = None;
+            } else if let Some((_, _, gaps)) = &mut self.last_valid_slot_budget {
+                *gaps = gaps.saturating_add(1);
+            }
         }
         if let Some(value) = snap.core_metrics.pipeline_stalls.speculation_ops_pct {
             if self.has_pack(MetricPack::PipelineStalls)
@@ -731,6 +806,7 @@ impl App {
         self.core_scope = scope;
         self.history = MetricHistory::new(HISTORY_CAPACITY);
         self.last_valid_speculation = None;
+        self.last_valid_slot_budget = None;
         self.snapshot.core_metrics = CoreMetrics::default();
         self.snapshot.core_counters = CoreCounters::default();
         self.sampling_changes_pending = self.sampling_changes_pending.saturating_add(1);
@@ -1081,9 +1157,10 @@ impl App {
         self.snapshot = LiveSnapshot::default();
         self.history = MetricHistory::new(HISTORY_CAPACITY);
         self.last_valid_speculation = None;
+        self.last_valid_slot_budget = None;
         self.overview_selected = None;
         self.overview_detail = None;
-        self.pipeline_selected = 0;
+        self.pipeline_selected = super::tab_pipeline::BE_ID;
         #[cfg(windows)]
         {
             self.affinity_dialog = None;
@@ -1627,6 +1704,11 @@ impl App {
         let body_x = usize::from(col.saturating_sub(body.x));
 
         match self.active_tab {
+            Tab::UPipe => {
+                if super::tab_pipeline::select_at(self, body, row) && double_click {
+                    return self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+            }
             Tab::Tlb => {
                 // Top charts occupy ~36% of body height (min 6) + 1 rule line.
                 let chart_h = if body.height >= 16 {

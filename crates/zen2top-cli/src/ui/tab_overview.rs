@@ -18,11 +18,15 @@ use zen2top_platform::core::{
 
 use super::{
     app::{App, TargetState, WorkerCommand},
-    braille::{render_braille_plot, render_cycle_pair, split_two_graphs, BraillePlot},
+    braille::{
+        render_braille_fixed_plot, render_braille_plot, render_cycle_pair, split_two_graphs,
+        BraillePlot,
+    },
     chrome::{
         delta_pct_style, format_delta_span, format_mib, format_rate, render_h_rule, severity_style,
         Theme,
     },
+    pipeline_bars::{render_opposing_stall_bar, render_slot_budget_bar, undispatched_cue},
     text_arena::{self, text},
 };
 
@@ -254,7 +258,7 @@ pub(super) fn pipeline_rows(app: &App) -> [PipelineRow; PIPELINE_METRIC_COUNT] {
             queues.retire_pct,
             queues_enabled,
             "",
-            "Cycles dispatch stalled on documented retirement tokens (AF/20); not ROB occupancy.",
+            "Cycles dispatch stalled on Matisse retirement tokens (AF/20); not ROB occupancy.",
         ),
         row(
             "Integer / AGU scheduler stall",
@@ -825,7 +829,7 @@ impl ExtraRow {
     }
 }
 
-fn overview_extra_rows(app: &App) -> [ExtraRow; 11] {
+fn overview_extra_rows(app: &App) -> [ExtraRow; 13] {
     let snap = &app.snapshot;
     let c = &snap.core_counters;
     let m = &snap.core_metrics;
@@ -963,6 +967,16 @@ fn overview_extra_rows(app: &App) -> [ExtraRow; 11] {
             "",
             "L1 and L2 hardware-prefetch share of counted DRAM fill events; not prefetch accuracy.",
         ),
+        row(
+            "Flushed slots", "%", m.pipeline_stalls.flush_slots_pct,
+            app.has_pack(MetricPack::PipelineStalls) && app.has_pack(MetricPack::OpCacheDecode) && app.has_pack(MetricPack::ExactRetiring),
+            "", "Dispatched minus retired ops divided by six slots per active cycle.",
+        ),
+        row(
+            "Undispatched slots", "%", m.pipeline_stalls.undispatched_slots_pct,
+            app.has_pack(MetricPack::PipelineStalls) && app.has_pack(MetricPack::OpCacheDecode) && app.has_pack(MetricPack::ExactRetiring),
+            "", "Unused dispatch capacity in the six-wide slot budget; causes are not exclusive.",
+        ),
     ]
 }
 
@@ -999,68 +1013,48 @@ fn render_kpis(
             row.live
                 .map_or("N/A", |v| text!(arena, "{}{v:.precision$}", row.prefix))
         };
-        let fe = pipeline[0];
-        let be = pipeline[1];
-        let (spec_value, spec_held) = app
-            .speculation_display()
-            .map_or((None, false), |(value, held)| (Some(value), held));
-        let spec_text = spec_value.map_or("N/A", |v| {
-            text!(arena, "{}{v:.1}%", if spec_held { "~" } else { "" })
-        });
+        let pct = |row: ExtraRow| {
+            row.live
+                .map_or("N/A", |v| text!(arena, "{}{v:.1}%", row.prefix))
+        };
+        let flush_label = app.slot_budget_display().map_or_else(
+            || pct(extra[11]),
+            |(_, flush, _, held)| text!(arena, "{}{flush:.1}%", if held { "~" } else { "" }),
+        );
         let mut spans = vec![
-            Span::styled(" CPI ", Theme::dim()),
+            Span::styled(" IPC ", Theme::dim()),
+            Span::styled(
+                fmt(extra[1], 2),
+                selected_style(app.overview_selected == Some(extra[1].name), Theme::GREEN),
+            ),
+            Span::styled("  CPI ", Theme::dim()),
             Span::styled(
                 fmt(extra[0], 2),
                 selected_style(app.overview_selected == Some(extra[0].name), Theme::CYAN),
             ),
-            Span::styled("  IPC ", Theme::dim()),
-            Span::styled(
-                fmt(extra[1], 2),
-                selected_style(app.overview_selected == Some(extra[1].name), Theme::FG),
-            ),
             Span::styled("  Ret ", Theme::dim()),
             Span::styled(
-                text!(
-                    arena,
-                    "{}{}",
-                    fmt(extra[2], 1),
-                    if extra[2].live.is_some() { "%" } else { "" }
-                ),
+                pct(extra[2]),
                 selected_style(app.overview_selected == Some(extra[2].name), Theme::GREEN),
             ),
+            Span::styled("  Flush ", Theme::dim()),
             Span::styled(
-                text!(arena, "  {} GHz", fmt(extra[3], 2)),
-                Theme::fg_style(),
+                flush_label,
+                selected_style(app.overview_selected == Some(extra[11].name), STALL_BR),
             ),
             Span::styled(
-                text!(
-                    arena,
-                    "  Active {}{}",
-                    fmt(extra[4], 0),
-                    if extra[4].live.is_some() { "%" } else { "" }
-                ),
+                text!(arena, " (raw disp {})", pipeline_value(arena, pipeline[3])),
                 Theme::dim(),
             ),
         ];
-        if area.width >= 85 {
-            let right = vec![
+        if area.width >= 90 {
+            spans.extend([
                 Span::styled(
-                    text!(arena, "FE {}", pipeline_value(arena, fe)),
-                    Theme::yellow(),
+                    text!(arena, "  {} GHz", fmt(extra[3], 2)),
+                    Theme::fg_style(),
                 ),
-                Span::styled(
-                    text!(arena, "  BE partial {}", pipeline_value(arena, be)),
-                    Style::default().fg(Theme::RED),
-                ),
-                Span::styled(
-                    text!(arena, "  SPEC ops {spec_text}"),
-                    Style::default().fg(Theme::MAGENTA),
-                ),
-            ];
-            let gap = usize::from(area.width)
-                .saturating_sub(spans_width(&spans) + spans_width(&right) + 1);
-            spans.push(Span::raw(" ".repeat(gap.max(1))));
-            spans.extend(right);
+                Span::styled(text!(arena, "  Active {}", pct(extra[4])), Theme::dim()),
+            ]);
         }
         text_line(frame, area, Line::from(spans));
     });
@@ -1123,85 +1117,107 @@ fn track_label(frame: &mut Frame, area: Rect, start: usize, label: &str, neutral
     }
 }
 
-fn render_measured(frame: &mut Frame, mut area: Rect, app: &App, p: &[PipelineRow]) {
+fn render_measured(frame: &mut Frame, mut area: Rect, p: &[PipelineRow]) {
     text_arena::with_text_arena(|arena| {
+        let top = p[PIPELINE_SUMMARY_LEN..]
+            .iter()
+            .filter_map(|row| row.live.map(|v| (row.short, v)))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let top = top.map_or("N/A", |(name, v)| {
+            if v == 0.0 {
+                "0.0%"
+            } else {
+                text!(arena, "{name} {v:.1}%")
+            }
+        });
+        let header = take(&mut area, 1);
+        text_line(
+            frame,
+            header,
+            Line::from(vec![
+                Span::styled(" STALLS observed  ", Theme::bright()),
+                Span::styled(
+                    text!(arena, "FE {}", pipeline_value(arena, p[0])),
+                    Style::default().fg(Color::Rgb(94, 196, 242)),
+                ),
+                Span::styled(
+                    text!(
+                        arena,
+                        "  BE {} {}",
+                        pipeline_value(arena, p[1]),
+                        pipeline_value(arena, p[2])
+                    ),
+                    Style::default().fg(STALL_DRAM),
+                ),
+                Span::styled(text!(arena, "  Top Q: {top}"), Theme::dim()),
+                Span::styled("  • overlap allowed", Theme::dim()),
+            ]),
+        );
+        render_opposing_stall_bar(frame, take(&mut area, 1), p[0].live, p[1].live, p[2].live);
+    });
+}
+
+fn render_slots(
+    frame: &mut Frame,
+    mut area: Rect,
+    extra: &[ExtraRow],
+    p: &[PipelineRow],
+    app: &App,
+) {
+    let (ret, flush, undisp, held) = app.slot_budget_display().map_or_else(
+        || {
+            (
+                extra[2]
+                    .live
+                    .filter(|_| app.snapshot.core_metrics.retiring.exact),
+                None,
+                None,
+                false,
+            )
+        },
+        |(ret, flush, undisp, held)| (Some(ret), Some(flush), Some(undisp), held),
+    );
+    let cue = if held {
+        "Held slot budget · awaiting coherent sample"
+    } else {
+        undispatched_cue(ret, undisp, p[0].live, p[1].live)
+    };
+    text_arena::with_text_arena(|arena| {
+        let fmt = |v: Option<f64>| {
+            v.map_or("N/A", |v| {
+                text!(arena, "{}{v:.1}%", if held { "~" } else { "" })
+            })
+        };
+        let ops = |v: Option<f64>| v.map_or("N/A", |v| text!(arena, "{:.2}", v * 0.06));
         text_line(
             frame,
             take(&mut area, 1),
             Line::from(vec![
-                Span::styled(" MEASURED STALLS ", Theme::bright()),
+                Span::styled(" 6-WIDE SLOTS  ", Theme::bright()),
+                Span::styled(text!(arena, "Ret {}", fmt(ret)), Theme::green()),
                 Span::styled(
-                    "(% cycles, Left=FE / Right=BE partial; 0..100%)",
-                    Theme::dim(),
+                    text!(arena, "  Flush {}", fmt(flush)),
+                    Style::default().fg(STALL_BR),
                 ),
+                Span::styled(text!(arena, "  Undispatched {}", fmt(undisp)), Theme::dim()),
+                Span::styled("  | 55% guide", Theme::dim()),
             ]),
         );
-        let bar = take(&mut area, 1);
-        let width = usize::from(bar.width);
-        if !bar.is_empty() {
-            let count = |v: Option<f64>| {
-                v.map_or(0, |v| (v * width as f64 / 100.0).round() as usize)
-                    .min(width)
-            };
-            let fe = count(p[0].live);
-            let be = count(p[1].live);
-            let hi = count(p[2].live).max(be);
-            for x in 0..width {
-                let in_fe = x < fe;
-                let from_right = width - 1 - x;
-                let (ch, fg, bg) = match (in_fe, from_right < be, from_right < hi) {
-                    (true, true, _) => ('▀', Theme::YELLOW, Theme::RED),
-                    (true, false, true) => ('▒', Theme::RED, Theme::YELLOW),
-                    (false, true, _) => (' ', Theme::BG, Theme::RED),
-                    (false, false, true) => ('▒', Theme::RED, STALL_TRACK_BG),
-                    (true, false, false) => (' ', Theme::BG, Theme::YELLOW),
-                    _ => (' ', Theme::FG_DIM, STALL_TRACK_BG),
-                };
-                frame.buffer_mut()[(bar.x + x as u16, bar.y)]
-                    .set_char(ch)
-                    .set_style(Style::default().fg(fg).bg(bg));
-            }
-            let fe_label = text!(arena, "FE {}", pipeline_value(arena, p[0]));
-            let be_label = text!(
-                arena,
-                "BE {} {}",
-                pipeline_value(arena, p[1]),
-                pipeline_value(arena, p[2])
-            );
-            let fl = fe_label.chars().count();
-            let bl = be_label.chars().count();
-            let fe_start = fe.saturating_sub(fl) / 2;
-            let be_start = width.saturating_sub(be.max(bl)) + be.saturating_sub(bl) / 2;
-            if fl + bl <= width {
-                let fe_start = fe_start.min(width.saturating_sub(bl + fl));
-                let be_start = be_start.max(fe_start + fl).min(width - bl);
-                track_label(frame, bar, fe_start, fe_label, Theme::YELLOW);
-                track_label(frame, bar, be_start, be_label, Theme::RED);
-            } else {
-                track_label(frame, bar, 0, fe_label, Theme::YELLOW);
-            }
-        }
-        let rail = take(&mut area, 1);
-        if !rail.is_empty() {
-            let (spec_value, spec_held) = app
-                .speculation_display()
-                .map_or((None, false), |(value, held)| (Some(value), held));
-            rate_track(frame, rail, spec_value, None, STALL_BR, true);
-            let spec_text = spec_value.map_or("N/A", |v| {
-                text!(arena, "{}{v:.1}%", if spec_held { "~" } else { "" })
-            });
-            let spec = text!(arena, "SPEC ops {spec_text}");
-            let start = usize::from(rail.width).saturating_sub(spec.chars().count());
-            let note = if p[0].enabled {
-                "Overlap allowed; BE observed bounds"
-            } else {
-                "m: enable PipelineStalls"
-            };
-            if note.len() < start {
-                track_label(frame, rail, 0, note, Theme::FG_DIM);
-            }
-            track_label(frame, rail, start, spec, STALL_BR);
-        }
+        render_slot_budget_bar(frame, take(&mut area, 1), ret, flush, held);
+        text_line(
+            frame,
+            take(&mut area, 1),
+            Line::styled(
+                text!(
+                    arena,
+                    " {cue}  │ Ret {} · Flush {} · Undisp {} ops/cyc",
+                    ops(ret),
+                    ops(flush),
+                    ops(undisp)
+                ),
+                Theme::dim(),
+            ),
+        );
     });
 }
 
@@ -1456,19 +1472,17 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
         2
     };
     let pair_height = if area.width >= 62 { 1 } else { 2 };
-    let verdict_height = 1;
-    let footer_height = 0;
-    let keep = selected_height + verdict_height + footer_height;
-    // Fixed height panels at both standard terminal sizes. Leave extra rows
-    // blank rather than stretching plots or exposing the source tables.
+    let keep = selected_height + 1;
     let rule_height = u16::from(total_height >= 21);
-    let graph_height = total_height
-        .saturating_sub(1 + 3 + 4 + pair_height + resource_height + keep + 3 * rule_height)
-        .min(5);
-    render_kpis(frame, take(&mut area, 1), app, &extra, &pipeline);
-    if rule_height > 0 {
-        render_h_rule(frame, take(&mut area, 1));
-    }
+    // Reserve the essential panels and at least ten graph rows (including
+    // headers) whenever the viewport permits. Optional legacy details must
+    // not consume that graph budget; they remain reachable via metric detail.
+    let fixed = 1 + 1 + rule_height + 3 + 2 + 3 + 1;
+    let extras = pair_height + resource_height;
+    const MIN_GRAPH_HEIGHT: u16 = 10;
+    let remaining = total_height.saturating_sub(fixed + keep);
+    let show_extras = remaining >= MIN_GRAPH_HEIGHT + extras;
+    let graph_height = remaining.saturating_sub(if show_extras { extras } else { 0 });
     if graph_height >= 2 {
         render_graphs(
             frame,
@@ -1478,61 +1492,67 @@ pub fn render(frame: &mut Frame, mut area: Rect, app: &App) {
             base_rates.as_ref(),
         );
     }
+    let h = area.height.saturating_sub(keep).min(1);
+    render_kpis(frame, take(&mut area, h), app, &extra, &pipeline);
+    let h = area.height.saturating_sub(keep).min(1);
+    render_model_summary(frame, take(&mut area, h), app, &stall_rows);
     if rule_height > 0 {
-        render_h_rule(frame, take(&mut area, 1));
+        let h = area.height.saturating_sub(keep).min(1);
+        render_h_rule(frame, take(&mut area, h));
     }
-    let measured_h = area.height.saturating_sub(keep).min(3);
-    render_measured(frame, take(&mut area, measured_h), app, &pipeline);
-
-    let pheight = area.height.saturating_sub(keep).min(4);
-    render_cpi_stack(frame, take(&mut area, pheight), app, &stall_rows, &extra);
-
-    let pairs = area.height.saturating_sub(keep).min(pair_height);
-    let mut pair_area = take(&mut area, pairs);
-    let op = uarch_rows
-        .iter()
-        .find(|r| r.name == "Op-Cache Hit %")
-        .and_then(|r| r.live);
-    let counters = &app.snapshot.core_counters;
-    let dram_mpki = extra[9].live.map(|_| {
-        (
-            mpki_of(counters, CounterId::DcDemDram, counters.dc_dem_dram),
-            mpki_of(counters, CounterId::DcHwpfDram, counters.dc_hwpf_dram)
-                .zip(mpki_of(counters, CounterId::L2PfDram, counters.l2_pf_dram))
-                .map(|(a, b)| a + b),
-        )
-    });
-    let (left, right) = if pair_area.width >= 62 {
-        split_two_graphs(frame, pair_area)
-    } else {
-        (take(&mut pair_area, 1), take(&mut pair_area, 1))
-    };
-    render_ratio(
-        frame,
-        left,
-        ("OpCache", "Legacy"),
-        op,
-        (STALL_L2I, Theme::BG_ROW_HI),
-        None,
-    );
-    render_ratio(
-        frame,
-        right,
-        ("DR Dem", "HWPF"),
-        extra[9].live,
-        (STALL_DRAM, Theme::BLUE),
-        dram_mpki,
-    );
-    if rule_height > 0 {
-        render_h_rule(frame, take(&mut area, 1));
+    let h = area.height.saturating_sub(keep).min(3);
+    render_cpi_stack(frame, take(&mut area, h), app, &stall_rows);
+    let h = area.height.saturating_sub(keep).min(2);
+    render_measured(frame, take(&mut area, h), &pipeline);
+    let h = area.height.saturating_sub(keep).min(3);
+    render_slots(frame, take(&mut area, h), &extra, &pipeline, app);
+    let h = area.height.saturating_sub(keep).min(1);
+    render_cache_strip(frame, take(&mut area, h), &extra);
+    if show_extras {
+        let pairs = area.height.saturating_sub(keep).min(pair_height);
+        let mut pair_area = take(&mut area, pairs);
+        let op = uarch_rows
+            .iter()
+            .find(|r| r.name == "Op-Cache Hit %")
+            .and_then(|r| r.live);
+        let counters = &app.snapshot.core_counters;
+        let dram_mpki = extra[9].live.map(|_| {
+            (
+                mpki_of(counters, CounterId::DcDemDram, counters.dc_dem_dram),
+                mpki_of(counters, CounterId::DcHwpfDram, counters.dc_hwpf_dram)
+                    .zip(mpki_of(counters, CounterId::L2PfDram, counters.l2_pf_dram))
+                    .map(|(a, b)| a + b),
+            )
+        });
+        let (left, right) = if pair_area.width >= 62 {
+            split_two_graphs(frame, pair_area)
+        } else {
+            (take(&mut pair_area, 1), take(&mut pair_area, 1))
+        };
+        render_ratio(
+            frame,
+            left,
+            ("OpCache", "Legacy"),
+            op,
+            (STALL_L2I, Theme::BG_ROW_HI),
+            None,
+        );
+        render_ratio(
+            frame,
+            right,
+            ("DR Dem", "HWPF"),
+            extra[9].live,
+            (STALL_DRAM, Theme::BLUE),
+            dram_mpki,
+        );
+        let rh = area.height.saturating_sub(keep).min(resource_height);
+        render_resources(
+            frame,
+            take(&mut area, rh),
+            app,
+            &pipeline[PIPELINE_SUMMARY_LEN..],
+        );
     }
-    let rh = area.height.saturating_sub(keep).min(resource_height);
-    render_resources(
-        frame,
-        take(&mut area, rh),
-        app,
-        &pipeline[PIPELINE_SUMMARY_LEN..],
-    );
     if let Some(metric) = selected {
         text_arena::with_text_arena(|arena| {
             let value = metric.live.map_or("N/A", |v| {
@@ -1620,7 +1640,15 @@ fn render_graphs(
         ipc_stats.push(Span::styled("N/A (No-PMU Win32-Only)", Theme::dim()));
     }
 
-    render_braille_plot(
+    let ipc_max = app
+        .history
+        .ipc
+        .iter()
+        .flatten()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .fold(1.5_f64, f64::max);
+    let ipc_max = (ipc_max * 2.0).ceil() / 2.0;
+    render_braille_fixed_plot(
         frame,
         left,
         BraillePlot {
@@ -1628,14 +1656,15 @@ fn render_graphs(
             stats: ipc_stats,
             history: &app.history.ipc,
             enabled: pmu,
-            color: ipc_color,
-            min_val: Some(0.4),
+            color: Theme::GREEN,
+            min_val: Some(0.0),
             min_span: 0.15,
             baseline: base
                 .and_then(|b| b.available.contains("ipc").then_some(b.ipc))
                 .filter(|_| pmu),
-            axis_decimals: Some(2),
+            axis_decimals: Some(1),
         },
+        (0.0, ipc_max),
     );
 
     text_arena::with_text_arena(|arena| {
@@ -1653,14 +1682,20 @@ fn render_graphs(
             right,
             history(fe),
             history(be),
+            history(pipeline[2]),
             vec![
                 Span::styled(
                     text!(arena, "FE {}", pipeline_value(arena, fe)),
-                    Theme::yellow(),
+                    Style::default().fg(Color::Rgb(94, 196, 242)),
                 ),
                 Span::styled("  ", Theme::dim()),
                 Span::styled(
-                    text!(arena, "BE {}", pipeline_value(arena, be)),
+                    text!(
+                        arena,
+                        "BE {} {}",
+                        pipeline_value(arena, be),
+                        pipeline_value(arena, pipeline[2])
+                    ),
                     Style::default().fg(Theme::RED),
                 ),
             ],
@@ -1808,13 +1843,7 @@ fn dominant_pressure(
 
 // Tier values share the same absolute CPI span. Percent labels are shares
 // of the observed model; absent tiers are never painted as measured zero.
-fn render_cpi_stack(
-    frame: &mut Frame,
-    mut area: Rect,
-    app: &App,
-    stall_rows: &[StallRow],
-    extra: &[ExtraRow],
-) {
+fn render_cpi_stack(frame: &mut Frame, mut area: Rect, app: &App, stall_rows: &[StallRow]) {
     if area.is_empty() {
         return;
     }
@@ -1839,6 +1868,15 @@ fn render_cpi_stack(
     let effective = gear.max(demand).max(0.01);
     let partial =
         values.iter().any(Option::is_some) && !app.snapshot.core_metrics.cpi_stack.modeled_complete;
+    let actual = &app.snapshot.core_metrics.cpi_stack;
+    let exc = observed(actual.actual_cpi_valid.then_some(actual.actual_cpi))
+        .filter(|_| values.iter().any(Option::is_some))
+        .filter(|a| !partial || total - a > 0.005)
+        .and_then(|a| checked_ratio((total - a).max(0.0) * 100.0, total))
+        .map_or_else(
+            || "Exc N/A".to_owned(),
+            |v| format!("Exc {}{v:.0}%", if partial { "≥" } else { "~" }),
+        );
     let group = |name, value, present| {
         if present {
             format!("{name} {:.0}% ({value:.2}c)", share(value))
@@ -1847,7 +1885,7 @@ fn render_cpi_stack(
         }
     };
     let mut left = vec![
-        Span::styled(" MISS PRESSURE ", Theme::bright()),
+        Span::styled(" PRESSURE ", Theme::bright()),
         Span::styled(
             group("FETCH", fetch, has(0..2)),
             Style::default().fg(STALL_L2I_MISS),
@@ -1856,6 +1894,7 @@ fn render_cpi_stack(
     if partial {
         left.push(Span::styled(" (partial)", Theme::dim()));
     }
+    left.push(Span::styled(format!("  {exc}"), Theme::dim()));
     let right = vec![
         Span::styled(
             group("DATA", data, has(2..5)),
@@ -1891,7 +1930,29 @@ fn render_cpi_stack(
             if start >= end || end > target.len() {
                 return;
             }
-            target[start..end].fill(BarCell::new(' ', Theme::BG, color, true));
+            let half_height = matches!(idx, 1 | 2);
+            let (fg, bg) = if half_height {
+                (color, STALL_TRACK_BG)
+            } else {
+                (Theme::BG, color)
+            };
+            if half_height {
+                // Terminal cells offer 50% rather than 58% height. Use the
+                // lower half block and alternate dim hatching for the L2 tiers.
+                for (offset, cell) in target[start..end].iter_mut().enumerate() {
+                    let shade = if offset % 2 == 0 {
+                        color
+                    } else {
+                        match color {
+                            Color::Rgb(r, g, b) => Color::Rgb(r / 2, g / 2, b / 2),
+                            _ => color,
+                        }
+                    };
+                    *cell = BarCell::new('▄', shade, bg, false);
+                }
+            } else {
+                target[start..end].fill(BarCell::new(' ', fg, bg, true));
+            }
             if let Some(value) = values[idx] {
                 let label = format!("{tag} {:.0}%", share(value));
                 let small = format!("{:.0}%", share(value));
@@ -1900,7 +1961,7 @@ fn render_cpi_stack(
                 } else {
                     &small
                 };
-                paint_centered_label(target, start, end - start, label, Theme::BG, color, true);
+                paint_centered_label(target, start, end - start, label, fg, bg, true);
             }
         };
     let mut track = vec![BarCell::new(' ', Theme::FG_DIM, STALL_TRACK_BG, false); width];
@@ -1966,9 +2027,10 @@ fn render_cpi_stack(
     if width - b_start < blabel.len() && tlabel.len() + blabel.len() < width {
         track_label(frame, rail, width - blabel.len(), &blabel, STALL_BR);
     }
+}
 
-    // One cache strip, preserving the actual observed L3 hit/miss geometry.
-    let strip = take(&mut area, 1);
+// One cache strip, preserving the actual observed L3 hit/miss geometry.
+fn render_cache_strip(frame: &mut Frame, strip: Rect, extra: &[ExtraRow]) {
     if strip.is_empty() {
         return;
     }
@@ -1978,9 +2040,9 @@ fn render_cpi_stack(
             |v| format!("{name} {v:.precision$}%"),
         )
     };
-    let left = format!(" 0 → {gear:.1}c  {}  ", fmt("L2i Hit", extra[5].live, 0));
+    let left = format!(" {}  ", fmt("L2i Hit", extra[5].live, 0));
     let right = format!(
-        "  {}  {}  {tlabel}  {blabel}",
+        "  {}  {}",
         fmt("L2d Hit", extra[7].live, 0),
         fmt("L1d Hit", extra[8].live, 1)
     );
@@ -2737,11 +2799,11 @@ mod tests {
         record_history(&mut app);
 
         let text = rows(&render_buf(&app, 140, 38)).join("\n");
-        assert!(text.contains("MEASURED STALLS"), "{text}");
+        assert!(text.contains("STALLS observed"), "{text}");
         assert!(text.contains("FE 0.0%"), "{text}");
         assert!(text.contains("BE ≥21.0% ≤35.0%"), "{text}");
         assert!(text.contains("≤35.0%"), "{text}");
-        assert!(text.contains("SPEC ops N/A"), "{text}");
+        assert!(text.contains("Flush N/A"), "{text}");
         assert!(!text.contains("STALL SOURCE"), "{text}");
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
         assert!(rows(&render_buf(&app, 140, 38))
@@ -2814,14 +2876,15 @@ mod tests {
                 .position(|line| line.contains(needle))
                 .unwrap_or_else(|| panic!("missing {needle}: {}", text.join("\n")))
         };
-        let measured = row("MEASURED STALLS");
-        let pressure = row("MISS PRESSURE");
+        let measured = row("STALLS observed");
+        let pressure = row("PRESSURE ");
         let resource = row("BACKEND RESOURCE PRESSURE");
-        assert!(row("FE / BE") < measured);
-        assert!(measured < pressure && pressure < row("OpCache") && row("OpCache") < resource);
+        assert!(row("FE / BE") < pressure);
+        assert!(pressure < measured && measured < row("6-WIDE SLOTS"));
+        assert!(row("6-WIDE SLOTS") < row("OpCache") && row("OpCache") < resource);
         let bar_y = (measured + 1) as u16;
         let half = buf.area.width / 2;
-        assert!((0..half).any(|x| buf[(x, bar_y)].bg == Theme::YELLOW));
+        assert!((0..half).any(|x| buf[(x, bar_y)].bg == Color::Rgb(94, 196, 242)));
         assert!((half..buf.area.width).any(|x| buf[(x, bar_y)].bg == Theme::RED));
         assert!((half..buf.area.width).any(|x| buf[(x, bar_y)].symbol() == "▒"));
         // The left load gauge is 50% red and the right ALU gauge 30% yellow.
@@ -2847,25 +2910,67 @@ mod tests {
         m.backend_lower_pct = Some(55.0);
         m.backend_upper_pct = Some(65.0);
         m.speculation_ops_pct = Some(10.0);
-        for (width, height) in [(100, 30), (140, 43)] {
+        for (width, height) in [(100, 27), (100, 30), (140, 43)] {
             let buffer = render_buf(&app, width, height);
             let text = rows(&buffer);
             let row =
                 |needle: &str| text.iter().position(|line| line.contains(needle)).unwrap() as u16;
-            let measured = row("MEASURED STALLS");
-            let pressure = row("MISS PRESSURE");
-            let resource = row("BACKEND RESOURCE PRESSURE");
-            assert_eq!(pressure, measured + 3);
-            assert!(pressure < row("OpCache") && row("OpCache") < resource);
-            assert!(text.join("\n").contains("Overlap allowed"));
+            let measured = row("STALLS observed");
+            let pressure = row("PRESSURE ");
+            assert_eq!(measured, pressure + 3);
+            assert!(measured < row("6-WIDE SLOTS"));
+            let headline = row("  CPI ");
+            assert!(headline - row("FE / BE") >= 10, "{}", text.join("\n"));
+            assert!(row("6-WIDE SLOTS") < row("L2i Hit"));
+            if height == 43 {
+                assert!(row("L2i Hit") < row("OpCache"));
+                assert!(row("OpCache") < row("BACKEND RESOURCE PRESSURE"));
+            } else {
+                assert!(!text
+                    .iter()
+                    .any(|line| line.contains("BACKEND RESOURCE PRESSURE")
+                        || line.contains("OpCache")));
+            }
+            assert!(text.join("\n").contains("overlap allowed"));
             assert!(!text.join("\n").contains("STALL SOURCE"));
             assert!(!text.join("\n").contains("MICRO-ARCH"));
             let y = measured + 1;
-            assert_eq!(buffer[(0, y)].bg, Theme::YELLOW);
+            assert_eq!(buffer[(0, y)].bg, Color::Rgb(94, 196, 242));
             assert_eq!(buffer[(width - 1, y)].bg, Theme::RED);
-            assert!((0..width).any(|x| buffer[(x, y)].symbol() == "▀"));
-            assert_eq!(buffer[(width - 1, measured + 2)].bg, STALL_BR);
+            assert!((0..width).any(|x| buffer[(x, y)].bg == Theme::MAGENTA));
+            assert!(text.join("\n").contains("Unmeasured"));
         }
+    }
+
+    #[test]
+    fn narrow_overview_prioritizes_graphs_and_keeps_hidden_resources_reachable() {
+        let mut app = app();
+        app.enabled_packs = PresetId::KitchenSink.packs().to_vec();
+        app.set_cpu_family(None);
+        app.snapshot.core_metrics.backend_queues6.store_queue_pct = Some(42.0);
+        record_history(&mut app);
+        app.overview_selected = Some("Store queue stall");
+
+        for (width, height) in [(100, 27), (58, 31)] {
+            let text = rows(&render_buf(&app, width, height));
+            let row = |needle: &str| {
+                text.iter()
+                    .position(|line| line.contains(needle))
+                    .unwrap_or_else(|| panic!("missing {needle}: {}", text.join("\n")))
+            };
+            assert!(row("  CPI ") - row("FE / BE") >= 10);
+            assert!(row("PRESSURE ") < row("STALLS observed"));
+            assert!(row("STALLS observed") < row("6-WIDE SLOTS"));
+            assert!(row("6-WIDE SLOTS") < row("L2i Hit"));
+            assert!(row("L2i Hit") < row("Store queue stall"));
+            assert!(!text
+                .iter()
+                .any(|line| line.contains("BACKEND RESOURCE PRESSURE")));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let detail = rows(&render_buf(&app, 58, 31)).join("\n");
+        assert!(detail.contains("Store queue stall history (%)"), "{detail}");
+        assert!(detail.contains("Live 42.000 %"), "{detail}");
     }
 
     #[test]
@@ -2966,7 +3071,7 @@ mod tests {
         let text = rows(&buf);
         let top_y = text
             .iter()
-            .position(|row| row.contains("MISS PRESSURE"))
+            .position(|row| row.contains(" PRESSURE "))
             .unwrap() as u16
             + 1;
         let ctrl_y = top_y + 1;
@@ -2974,7 +3079,12 @@ mod tests {
         // Top row of 2-row main bar has deep outer walls only: Gold L3+ left, Orange L3 + Rose DRAM right.
         let mut top_colors = Vec::new();
         for x in 0..buf.area.width {
-            let bg = buf[(x, top_y)].bg;
+            let cell = &buf[(x, top_y)];
+            let bg = if [STALL_L2I, STALL_L2D].contains(&cell.fg) {
+                cell.fg
+            } else {
+                cell.bg
+            };
             if [STALL_L2I_MISS, STALL_L2I, STALL_L2D, STALL_LLC, STALL_DRAM].contains(&bg)
                 && top_colors.last() != Some(&bg)
             {

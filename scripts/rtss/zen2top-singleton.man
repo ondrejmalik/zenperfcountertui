@@ -409,6 +409,16 @@
               <counterAttribute name="displayAsReal" />
             </counterAttributes>
           </counter>
+          <counter id="82" uri="zen2top.PerfCounters.Singleton.PMU_pipeline_flush_slots_pct" symbol="ZEN2TOP_SINGLETON_PMU_pipeline_flush_slots_pct" name="PMU_pipeline_flush_slots_pct" nameID="428" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="430" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
+          <counter id="83" uri="zen2top.PerfCounters.Singleton.PMU_pipeline_undispatched_slots_pct" symbol="ZEN2TOP_SINGLETON_PMU_pipeline_undispatched_slots_pct" name="PMU_pipeline_undispatched_slots_pct" nameID="432" description="Current value in the metric's named unit, stored as value times 1000; raw 1099511627776 means unavailable." descriptionID="434" type="perf_counter_large_rawcount" detailLevel="standard" defaultScale="-3">
+            <counterAttributes>
+              <counterAttribute name="displayAsReal" />
+            </counterAttributes>
+          </counter>
         </counterSet>
       </provider>
     </counters>

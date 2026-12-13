@@ -233,6 +233,8 @@ fn pipeline_report_keeps_independent_cycle_and_operation_proxies() {
     assert_eq!(stalls.backend_lower_pct, Some(70.0));
     assert_eq!(stalls.backend_upper_pct, Some(100.0));
     assert_eq!(stalls.speculation_ops_pct, Some(20.0));
+    assert!((stalls.flush_slots_pct.unwrap() - 100.0 / 30.0).abs() < 1e-9);
+    assert!((stalls.undispatched_slots_pct.unwrap() - 500.0 / 6.0).abs() < 1e-9);
     assert_eq!(report.summary.backend_queues6.load_queue_pct, None);
     assert_eq!(
         report.summary.raw_cumulative_counters.be_stall_ae,

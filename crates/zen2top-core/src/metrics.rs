@@ -628,8 +628,9 @@ impl StallStackTracker {
     }
 }
 
-/// Independent Zen 2 pipeline cycle and operation proxies. These are not
-/// exclusive categories or a normalized top-down slot partition.
+/// Independent Zen 2 pipeline cycle and operation proxies, plus a six-wide
+/// operation-count budget. Cycle proxies cannot partition undispatched slots
+/// into exclusive frontend/backend causes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct PipelineStalls {
     /// Cycles with an empty micro-op queue (A9), relative to measured cycles.
@@ -644,6 +645,13 @@ pub struct PipelineStalls {
     /// Dispatched minus retired ops, divided by dispatched ops. This is
     /// an operation-count proxy; it is not mispredicted cycles or slot loss.
     pub speculation_ops_pct: Option<f64>,
+    /// Dispatched minus retired ops, relative to six slots per measured cycle.
+    /// This is a count-derived estimate, not directly measured flush slots.
+    #[serde(default)]
+    pub flush_slots_pct: Option<f64>,
+    /// Unused dispatch capacity, relative to six slots per measured cycle.
+    #[serde(default)]
+    pub undispatched_slots_pct: Option<f64>,
 }
 
 /// Independent fractions of cycles in which a dispatch group stalls on a
@@ -682,14 +690,29 @@ pub fn compute_pipeline_stalls(c: &CoreCounters) -> PipelineStalls {
     let backend_ae_pct = stall_cycle_pct(c, CounterId::BeStallAe, c.be_stall_ae);
     let backend_af_pct = stall_cycle_pct(c, CounterId::BeStallAfAll, c.be_stall_af_all);
     let bounds = backend_ae_pct.zip(backend_af_pct);
-    let speculation_ops_pct = observed_count(c, CounterId::DecUops, c.dec_uops)
+    let ops = observed_count(c, CounterId::DecUops, c.dec_uops)
         .zip(observed_count(c, CounterId::OcUops, c.oc_uops))
         .zip(observed_count(c, CounterId::RetUops, c.ret_uops))
-        .and_then(|((decoder, opcache), retired)| {
-            let dispatched = decoder + opcache;
-            // Counts can differ because operations cross the sample boundary
-            // or C1 includes assists. A negative excess is not a measured zero.
-            checked_ratio((dispatched - retired) * 100.0, dispatched)
+        .map(|((decoder, opcache), retired)| (decoder + opcache, retired))
+        .filter(|(dispatched, retired)| dispatched.is_finite() && dispatched >= retired);
+    // Counts can differ because operations cross the sample boundary or C1
+    // includes assists. A negative excess is not a measured zero.
+    let speculation_ops_pct = ops.and_then(|(dispatched, retired)| {
+        checked_ratio((dispatched - retired) * 100.0, dispatched)
+    });
+    let slot_budget = ops
+        .zip(effective_cycles(c))
+        .and_then(|((dispatched, retired), cycles)| {
+            let capacity = ZEN2_RETIRE_WIDTH * cycles;
+            // Validate at the requested aggregate scope, never clamp an
+            // inconsistent operation count into an apparent measured share.
+            if !capacity.is_finite() || capacity <= 0.0 || dispatched > capacity {
+                return None;
+            }
+            Some((
+                (dispatched - retired) / capacity * 100.0,
+                (capacity - dispatched) / capacity * 100.0,
+            ))
         });
     PipelineStalls {
         frontend_pct,
@@ -698,6 +721,8 @@ pub fn compute_pipeline_stalls(c: &CoreCounters) -> PipelineStalls {
         backend_ae_pct,
         backend_af_pct,
         speculation_ops_pct,
+        flush_slots_pct: slot_budget.map(|(flush, _)| flush),
+        undispatched_slots_pct: slot_budget.map(|(_, undispatched)| undispatched),
     }
 }
 
@@ -761,6 +786,8 @@ pub fn compute_core_metrics(
             let mut stalls = compute_pipeline_stalls(c);
             if !active(MetricPack::OpCacheDecode) || !active(MetricPack::ExactRetiring) {
                 stalls.speculation_ops_pct = None;
+                stalls.flush_slots_pct = None;
+                stalls.undispatched_slots_pct = None;
             }
             stalls
         } else {

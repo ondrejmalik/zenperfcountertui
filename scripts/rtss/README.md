@@ -19,6 +19,9 @@ Tools, are required. The script discovers the installed tools automatically.
 # Once, from an elevated PowerShell:
 .\scripts\rtss\manage.ps1 Install
 
+# Update an existing registration after a zen2top schema change (close zen2top first):
+.\scripts\rtss\manage.ps1 Upgrade
+
 # Optional: remove this provider's registration, also elevated.
 .\scripts\rtss\manage.ps1 Uninstall
 ```
@@ -26,13 +29,15 @@ Tools, are required. The script discovers the installed tools automatically.
 The build produces `target/rtss-singleton/zen2top-singleton.dll`. Install
 copies the manifest and resource-only DLL into
 `%ProgramFiles%\zen2top\rtss-singleton` and registers the manifest using native
-`lodctr.exe`. The resource location is independent of the checkout. Updating
-an already registered manifest requires `Uninstall` followed by `Install`.
+`lodctr.exe`. The resource location is independent of the checkout. Use
+`Upgrade` for an already registered manifest.
 Uninstall uses only this provider's GUID and leaves the resource files in
-place. Neither action modifies RTSS profiles or layouts.
+place. Upgrade builds resources before unregistering the previous provider,
+backs up its installed files and restores them if registration fails.
+None of these actions modifies RTSS profiles or layouts.
 
 The registration stays installed even when zen2top is not running. Check it
-with `typeperf -q zen2topMetrics`, which should list all 81 named counters.
+with `typeperf -q zen2topMetrics`, which should list all 83 named counters.
 No zen2top service or startup task is needed.
 
 ## Run zen2top
@@ -132,9 +137,12 @@ statistics.
 The pipeline counters describe sampled dispatch evidence rather than native
 Top-Down slots. FE and BE are percentages of cycles; BE is a lower/upper
 bound for the monitored token-stall events only, and both bounds require
-both source counters. SPEC is a separate percentage of ops. They do not
-form an additive 100% stack. The six measured resource-pressure counters
-are independent percentages of cycles (overlap is possible), not queue
+both source counters. `PMU_pipeline_speculation_ops_pct` retains the raw
+dispatched-operation denominator. `PMU_pipeline_flush_slots_pct` and
+`PMU_pipeline_undispatched_slots_pct` use six slots per measured cycle;
+both require valid dispatched and retired operation counts and cycle capacity.
+FE/BE cycle percentages do not form an additive slot stack. The six measured
+resource-pressure counters are independent percentages of cycles (overlap is possible), not queue
 occupancy. The ROB counter remains unavailable without a validated event.
 DRAM demand and HWPF shares use demand, DC HWPF and L2 HWPF DRAM events;
 both shares are unavailable if any of the three counters is missing or

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <iterator>
 #include <string>
 
 #pragma warning(push)
@@ -22,9 +23,11 @@ namespace {
 
 constexpr wchar_t kMappingName[] = L"Local\\zen2top-traffic-monitor-v1";
 constexpr wchar_t kPipelineMappingName[] = L"Local\\zen2top-traffic-monitor-v1-pipeline";
+constexpr wchar_t kSlotsMappingName[] = L"Local\\zen2top-traffic-monitor-v1-pipeline-slots";
 constexpr uint32_t kShmMagic = 0x5A32544Du; // "Z2TM"
 constexpr uint32_t kShmVersion = 2u;
 constexpr uint32_t kPipelineShmVersion = 3u;
+constexpr uint32_t kSlotsShmVersion = 4u;
 
 constexpr uint32_t kFlagActive = 1u << 0;
 constexpr uint32_t kFlagPmuHeld = 1u << 1;
@@ -100,6 +103,24 @@ static_assert(offsetof(PipelineTelemetry, backend_lower_pct) == 40, "backend low
 static_assert(offsetof(PipelineTelemetry, backend_upper_pct) == 48, "backend upper offset must match Rust ABI");
 static_assert(offsetof(PipelineTelemetry, speculation_pct) == 56, "speculation offset must match Rust ABI");
 
+struct SlotTelemetry {
+    PipelineTelemetry pressure;
+    double retiring_slots_pct;
+    double flush_slots_pct;
+    double undispatched_slots_pct;
+    double queue_pct[7];
+};
+static_assert(sizeof(SlotTelemetry) == 144, "SlotTelemetry size must match Rust ABI");
+static_assert(offsetof(SlotTelemetry, pressure) == 0, "pressure prefix");
+static_assert(offsetof(SlotTelemetry, retiring_slots_pct) == 64, "retiring slots offset");
+static_assert(offsetof(SlotTelemetry, flush_slots_pct) == 72, "flush slots offset");
+static_assert(offsetof(SlotTelemetry, undispatched_slots_pct) == 80, "undispatched slots offset");
+static_assert(offsetof(SlotTelemetry, queue_pct) == 88, "queue offset");
+
+template<typename Payload>
+const Payload& Header(const Payload& payload) { return payload; }
+const PipelineTelemetry& Header(const SlotTelemetry& payload) { return payload.pressure; }
+
 inline bool IsValidMetric(double v) {
     return std::isfinite(v) && v >= 0.0;
 }
@@ -120,7 +141,7 @@ public:
             return false;
         }
         for (int attempt = 0; attempt < 4; ++attempt) {
-            const uint32_t s1 = *reinterpret_cast<const volatile uint32_t*>(&view_->seq);
+            const uint32_t s1 = *reinterpret_cast<const volatile uint32_t*>(&Header(*view_).seq);
             MemoryBarrier();
             if ((s1 & 1u) != 0u) {
                 continue;
@@ -128,23 +149,24 @@ public:
             Payload copy{};
             std::memcpy(&copy, view_, sizeof(copy));
             MemoryBarrier();
-            const uint32_t s2 = *reinterpret_cast<const volatile uint32_t*>(&view_->seq);
+            const uint32_t s2 = *reinterpret_cast<const volatile uint32_t*>(&Header(*view_).seq);
             if (s1 != s2) {
                 continue;
             }
-            if (copy.magic != kShmMagic || copy.version != version_) {
+            const auto& header = Header(copy);
+            if (header.magic != kShmMagic || header.version != version_) {
                 Close();
                 return false;
             }
-            if ((copy.flags & kFlagActive) == 0u) {
+            if ((header.flags & kFlagActive) == 0u) {
                 Close();
                 return false;
             }
             const uint64_t now = GetTickCount64();
             const uint64_t max_age_ms = std::max<uint64_t>(
-                static_cast<uint64_t>(copy.interval_ms) * 6ull,
+                static_cast<uint64_t>(header.interval_ms) * 6ull,
                 8000ull);
-            if (now >= copy.heartbeat_ms && (now - copy.heartbeat_ms) > max_age_ms) {
+            if (now >= header.heartbeat_ms && (now - header.heartbeat_ms) > max_age_ms) {
                 Close();
                 return false;
             }
@@ -203,6 +225,51 @@ constexpr COLORREF kColorDtlb = RGB(0x9A, 0xE6, 0x6E);
 constexpr COLORREF kColorBr = RGB(0xB3, 0x88, 0xFF);
 constexpr COLORREF kColorGhostFetch = RGB(0xA5, 0xF3, 0xFC);
 constexpr COLORREF kColorGhostData = RGB(0xFE, 0xCD, 0xD3);
+constexpr COLORREF kColorBackend = RGB(0xE0, 0x64, 0x64);
+constexpr COLORREF kColorBackendUpper = RGB(0xE0, 0x8C, 0x2E);
+constexpr COLORREF kColorBackendStripe = RGB(0x66, 0x32, 0x28);
+constexpr COLORREF kColorCollision = RGB(0xB3, 0x88, 0xFF);
+constexpr COLORREF kColorCollisionStripe = RGB(0x51, 0x2B, 0x6B);
+constexpr COLORREF kColorRetiring = RGB(0x7E, 0xE8, 0xB8);
+constexpr COLORREF kColorFlush = RGB(0xB3, 0x80, 0xD6);
+
+void FillSolid(HDC dc, int l, int t, int r, int b, COLORREF color) {
+    if (r <= l || b <= t) return;
+    RECT rc{l, t, r, b};
+    HBRUSH brush = CreateSolidBrush(color);
+    if (brush != nullptr) {
+        FillRect(dc, &rc, brush);
+        DeleteObject(brush);
+    }
+}
+
+void FillHatched(HDC dc, int l, int t, int r, int b, COLORREF fill, COLORREF stripe) {
+    FillSolid(dc, l, t, r, b, fill);
+    for (int py = t; py < b; ++py) {
+        for (int px = l; px < r; ++px) {
+            if (((px - l) + (py - t)) % 4 == 0) SetPixelV(dc, px, py, stripe);
+        }
+    }
+}
+
+// Both 104x24 native items share the same 2..102 x 3..21 outer frame.
+struct BarFrame {
+    int left, top, right, bottom;
+    int l, t, r, b, main_b, rail_t;
+    BarFrame(int x, int y, int w, int h) {
+        const int bar_h = std::min(h - 2, std::max(9, h * 75 / 100));
+        left = x + 2;
+        right = x + w - 2;
+        top = y + (h - bar_h) / 2;
+        bottom = top + bar_h;
+        l = left + 1;
+        r = right - 1;
+        t = top + 1;
+        b = bottom - 1;
+        main_b = b - (b - t >= 9 ? 3 : 2) - 1;
+        rail_t = main_b + 1;
+    }
+};
 
 class StallStackItem final : public IPluginItem {
 public:
@@ -226,9 +293,11 @@ public:
         dtlb_ = IsValidMetric(data->cpi_dtlb) ? data->cpi_dtlb : 0.0;
         br_ = IsValidMetric(data->cpi_br) ? data->cpi_br : 0.0;
 
-        const double total = f_l3p_ + f_l2_ + d_l2_ + d_l3_ + d_dr_ + itlb_ + dtlb_ + br_;
-        has_data_ = (total > 1e-9);
-        partial_ = (data->flags & kFlagPartialModel) != 0u;
+        const double tiers[] = {data->cpi_l2im, data->cpi_l2i, data->cpi_l2d,
+            data->cpi_l3d, data->cpi_dram, data->cpi_itlb, data->cpi_dtlb, data->cpi_br};
+        const auto known = std::count_if(std::begin(tiers), std::end(tiers), IsValidMetric);
+        has_data_ = known > 0;
+        partial_ = known > 0 && known < 8;
 
         const double fetch_cpi = f_l3p_ + f_l2_;
         const double data_cpi = d_l2_ + d_l3_ + d_dr_;
@@ -255,16 +324,15 @@ public:
 
     void DrawItem(void* hDC, int x, int y, int w, int h, bool dark_mode) override {
         HDC dc = static_cast<HDC>(hDC);
-        if (dc == nullptr || w <= 6 || h <= 6) {
+        if (dc == nullptr || w < 12 || h < 9) {
             return;
         }
 
-        const int pad_x = 2;
-        const int bar_h = std::clamp((h * 72) / 100, 12, std::max(12, h - 2));
-        const int bar_top = y + (h - bar_h) / 2;
-        const int bar_left = x + pad_x;
-        const int bar_right = x + w - pad_x;
-        const int bar_bottom = bar_top + bar_h;
+        const BarFrame frame(x, y, w, h);
+        const int bar_top = frame.top;
+        const int bar_left = frame.left;
+        const int bar_right = frame.right;
+        const int bar_bottom = frame.bottom;
         if (bar_right - bar_left < 8) {
             return;
         }
@@ -287,31 +355,13 @@ public:
         const COLORREF idle_color = dark_mode ? RGB(74, 80, 94) : RGB(166, 172, 184);
 
         auto fill_solid = [dc](int l, int t, int r, int b, COLORREF color) {
-            if (r <= l || b <= t) {
-                return;
-            }
-            RECT rc{l, t, r, b};
-            HBRUSH brush = CreateSolidBrush(color);
-            if (brush != nullptr) {
-                FillRect(dc, &rc, brush);
-                DeleteObject(brush);
-            }
+            FillSolid(dc, l, t, r, b, color);
         };
 
         // 4px-period 45-degree diagonal hatch (75% bright L2 fill + 25% dark contrast stripe)
         // drawn directly with SetPixelV so it stays bright and crisp at 5-6px taskbar height.
-        auto fill_hatched = [dc, &fill_solid](int l, int t, int r, int b, COLORREF fill_color, COLORREF stripe_color) {
-            if (r <= l || b <= t) {
-                return;
-            }
-            fill_solid(l, t, r, b, fill_color);
-            for (int py = t; py < b; ++py) {
-                for (int px = l; px < r; ++px) {
-                    if (((px - l) + (py - t)) % 4 == 0) {
-                        SetPixelV(dc, px, py, stripe_color);
-                    }
-                }
-            }
+        auto fill_hatched = [dc](int l, int t, int r, int b, COLORREF fill_color, COLORREF stripe_color) {
+            FillHatched(dc, l, t, r, b, fill_color, stripe_color);
         };
 
         fill_solid(bar_left, bar_top, bar_right, bar_bottom, border_color);
@@ -326,11 +376,10 @@ public:
         }
 
         // Split into top Main Opposing Bar (~72%) + 1px hairline + bottom Fused Control Rail (2..3px).
-        const int ctrl_h = (inner_h >= 9) ? 3 : 2;
         const int main_t = inner_t;
-        const int main_b = inner_b - ctrl_h - 1;
+        const int main_b = frame.main_b;
         const int main_h = main_b - main_t;
-        const int ctrl_t = main_b + 1;
+        const int ctrl_t = frame.rail_t;
         const int ctrl_b = inner_b;
 
         fill_solid(inner_l, main_t, inner_r, main_b, track_color);
@@ -381,7 +430,7 @@ public:
         const int w_d_l3 = std::min(to_px(d_l3_), w_data - w_d_dr);
         const int w_d_l2 = w_data - w_d_dr - w_d_l3;
 
-        const int spill_h = std::clamp((main_h * 58) / 100, 4, main_h);
+        const int spill_h = std::clamp((main_h * 58) / 100, 1, main_h);
         const int half_t = main_b - spill_h;
 
         // Left-anchored FETCH: Gold L3+ full height on outer left wall, Cyan L2 half-height hatched inner.
@@ -447,9 +496,9 @@ private:
 
 class PipelineStallsItem final : public IPluginItem {
 public:
-    void Update(const PipelineTelemetry* data) {
+    void Update(const PipelineTelemetry* data, const SlotTelemetry* slots = nullptr) {
         const double missing = std::numeric_limits<double>::quiet_NaN();
-        frontend_ = lower_ = upper_ = speculation_ = missing;
+        frontend_ = lower_ = upper_ = retiring_ = flush_ = undispatched_ = missing;
         if (data != nullptr && (data->flags & kFlagPmuHeld) == 0u) {
             frontend_ = data->frontend_pct;
             lower_ = data->backend_lower_pct;
@@ -457,7 +506,11 @@ public:
                 && data->backend_upper_pct >= lower_) {
                 upper_ = data->backend_upper_pct;
             }
-            speculation_ = data->speculation_pct;
+            if (slots != nullptr) {
+                retiring_ = slots->retiring_slots_pct;
+                flush_ = slots->flush_slots_pct;
+                undispatched_ = slots->undispatched_slots_pct;
+            }
         }
     }
 
@@ -474,73 +527,80 @@ public:
         if (dc == nullptr || w < 12 || h < 9) {
             return;
         }
-        const int bar_h = std::min(h - 2, std::max(9, h * 72 / 100));
-        const int left = x + 2;
-        const int right = x + w - 2;
-        const int top = y + (h - bar_h) / 2;
-        const int bottom = top + bar_h;
+        const BarFrame frame(x, y, w, h);
         const COLORREF border = dark_mode ? RGB(92, 98, 114) : RGB(132, 138, 152);
-        const COLORREF track = dark_mode ? RGB(29, 34, 43) : RGB(222, 226, 232);
-        const COLORREF unavailable = dark_mode ? RGB(112, 120, 136) : RGB(128, 136, 152);
-        const COLORREF frontend_color = kColorFetchL2;
-        const COLORREF backend_color = kColorDataL3;
-        const COLORREF speculation_color = kColorBr;
+        const COLORREF track = dark_mode ? RGB(20, 24, 32) : RGB(220, 224, 234);
+        const COLORREF divider = dark_mode ? RGB(42, 48, 60) : RGB(178, 184, 198);
+        const COLORREF unavailable = dark_mode ? RGB(74, 80, 94) : RGB(166, 172, 184);
         auto fill = [dc](int l, int t, int r, int b, COLORREF color) {
-            if (r <= l || b <= t) {
-                return;
-            }
-            RECT rc{l, t, r, b};
-            HBRUSH brush = CreateSolidBrush(color);
-            if (brush != nullptr) {
-                FillRect(dc, &rc, brush);
-                DeleteObject(brush);
-            }
+            FillSolid(dc, l, t, r, b, color);
         };
-        fill(left, top, right, bottom, border);
-        const int l = left + 1;
-        const int r = right - 1;
+        fill(frame.left, frame.top, frame.right, frame.bottom, border);
+        const int l = frame.l;
+        const int r = frame.r;
         const int width = r - l;
-        const int inner_top = top + 1;
-        const int inner_bottom = bottom - 1;
-        // FE and observed BE resource stalls each have an independent 0..100% rail.
-        // The shaded extension bounds only the observed AE/AF union, not complete BE.
-        const int spec_h = std::max(1, (inner_bottom - inner_top) / 5);
-        const int spec_top = inner_bottom - spec_h;
-        const int fe_bottom = inner_top + (spec_top - inner_top - 2) / 2;
-        const int be_top = fe_bottom + 1;
-        const int be_bottom = spec_top - 1;
+        const int t = frame.t;
+        const int b = frame.main_b;
+        if (width <= 4 || b <= t) return;
+        fill(l, t, r, b, track);
+        fill(l, b, r, frame.rail_t, divider);
+        fill(l, frame.rail_t, r, frame.b, track);
         auto pixels = [width](double pct) {
-            return std::clamp(static_cast<int>(std::llround(pct * width / 100.0)), 0, width);
+            return IsValidPct(pct)
+                ? std::clamp(static_cast<int>(std::llround(pct * width / 100.0)), 0, width)
+                : 0;
         };
-        auto rail = [&](int t, int b, double pct, double upper, COLORREF color) {
-            fill(l, t, r, b, track);
-            if (!IsValidPct(pct)) {
-                // Dashed neutral rail distinguishes missing/stale from measured zero.
-                for (int px = l + 1; px < r; px += 5) {
-                    fill(px, t, std::min(px + 2, r), b, unavailable);
-                }
-                return;
+        auto dash = [&](int left, int top, int right, int bottom) {
+            for (int px = left; px < right; px += 5) {
+                fill(px, top, std::min(px + 2, right), bottom, unavailable);
             }
-            const int solid = pixels(pct);
-            if (IsValidPct(upper) && upper >= pct) {
-                const int limit = pixels(upper);
-                for (int px = l + solid; px < l + limit; px += 2) {
-                    fill(px, t, px + 1, b, color);
-                }
-            }
-            fill(l, t, l + solid, b, color);
         };
-        const double missing = std::numeric_limits<double>::quiet_NaN();
-        rail(inner_top, fe_bottom, frontend_, missing, frontend_color);
-        rail(be_top, be_bottom, lower_, upper_, backend_color);
-        rail(spec_top, inner_bottom, speculation_, missing, speculation_color);
+
+        // Independent cycle proxies oppose each other on a common 0..100%
+        // ruler. Intersection is graphical overlap, not measured causality.
+        const int fe_end = l + pixels(frontend_);
+        const int lo_start = r - pixels(lower_);
+        const int hi_start = IsValidPct(upper_) ? r - pixels(upper_) : lo_start;
+        fill(l, t, fe_end, b, kColorFetchL2);
+        FillHatched(dc, hi_start, t, lo_start, b, kColorBackendUpper, kColorBackendStripe);
+        fill(lo_start, t, r, b, kColorBackend);
+        // Dark purple stripes on cyan distinguish the uncertain extension.
+        FillHatched(dc, hi_start, t, std::min(lo_start, fe_end), b,
+            kColorFetchL2, kColorCollisionStripe);
+        FillHatched(dc, lo_start, t, fe_end, b, kColorCollision, kColorCollisionStripe);
+        if (!IsValidPct(frontend_) && !IsValidPct(lower_)) {
+            dash(l, t + (b - t) / 2, r, std::min(b, t + (b - t) / 2 + 2));
+        } else {
+            if (!IsValidPct(frontend_)) dash(l, t, l + width / 2, t + 1);
+            if (!IsValidPct(lower_)) dash(r - width / 2, t, r, t + 1);
+        }
+
+        // A separate slot-budget rail: exact C1 retirement and excess
+        // dispatch loss. An empty remainder is meaningful only if valid.
+        const int rt = frame.rail_t;
+        const int rb = frame.b;
+        if (IsValidPct(retiring_)) {
+            const int ret_end = l + pixels(retiring_);
+            fill(l, rt, ret_end, rb, kColorRetiring);
+            if (IsValidPct(flush_) && retiring_ + flush_ <= 100.000001) {
+                const int flush_end = l + pixels(std::min(100.0, retiring_ + flush_));
+                fill(ret_end, rt, flush_end, rb, kColorFlush);
+                if (!IsValidPct(undispatched_)) dash(flush_end, rt, r, rb);
+            } else {
+                dash(ret_end, rt, r, rb);
+            }
+        } else {
+            dash(l, rt, r, rb);
+        }
     }
 
 private:
     double frontend_{std::numeric_limits<double>::quiet_NaN()};
     double lower_{std::numeric_limits<double>::quiet_NaN()};
     double upper_{std::numeric_limits<double>::quiet_NaN()};
-    double speculation_{std::numeric_limits<double>::quiet_NaN()};
+    double retiring_{std::numeric_limits<double>::quiet_NaN()};
+    double flush_{std::numeric_limits<double>::quiet_NaN()};
+    double undispatched_{std::numeric_limits<double>::quiet_NaN()};
 };
 
 class TextMetricItem final : public IPluginItem {
@@ -567,10 +627,11 @@ private:
 
 std::wstring FormatFixed(double value, const wchar_t* fmt) {
     if (!IsValidMetric(value)) {
-        return L"--";
+        return L"N/A";
     }
     wchar_t buf[64]{};
-    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), fmt, value);
+    // Avoid the CRT invalid-parameter path even for an extreme finite sample.
+    if (_snwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, value) < 0) return L"N/A";
     return buf;
 }
 
@@ -604,6 +665,56 @@ std::wstring DominantGroupLabel(const SharedTelemetry& d) {
         }
     }
     return best->label;
+}
+
+// TrafficMonitor concatenates plugin and host tooltips in an MFC control
+// with a 1024-character limit (upstream issue #2413). Leave most of that
+// budget to the host and other plugins; never return an unbounded string.
+constexpr size_t kTooltipLimit = 320;
+
+std::wstring BuildTooltip(const SharedTelemetry& d, const PipelineTelemetry* pipeline,
+                          const SlotTelemetry* slots) {
+    const auto pct = [](double v) { return FormatFixed(v, L"%.1f%%"); };
+    const auto num = [](double v) { return FormatFixed(v, L"%.2f"); };
+    std::wstring tip = L"zen2top";
+    if ((d.flags & kFlagPmuHeld) != 0u) tip += L" [held]";
+    if ((d.flags & kFlagPartialModel) != 0u) tip += L" [partial]";
+    // Append complete lines only, prioritizing the current pipeline budget.
+    const auto line = [&tip](const std::wstring& text) {
+        if (tip.size() + 2 + text.size() <= kTooltipLimit) tip += L"\r\n" + text;
+    };
+    line(L"IPC " + num(d.ipc) + L" CPI " + num(d.cpi) + L" GHz " + num(d.eff_ghz));
+    if (pipeline != nullptr && (pipeline->flags & kFlagPmuHeld) == 0u) {
+        line(L"FE " + pct(pipeline->frontend_pct)
+            + L" BE* " + pct(pipeline->backend_lower_pct)
+            + L"-" + pct(pipeline->backend_upper_pct)
+            + L" SPEC ops " + pct(pipeline->speculation_pct));
+    } else {
+        line(L"FE / BE* / SPEC: N/A");
+    }
+    if (slots != nullptr && (slots->pressure.flags & kFlagPmuHeld) == 0u) {
+        line(L"Slots: Ret " + pct(slots->retiring_slots_pct)
+            + L" Fl " + pct(slots->flush_slots_pct)
+            + L" U " + pct(slots->undispatched_slots_pct));
+        const wchar_t* labels[] = {L"ROB", L"ALU", L"FP", L"LQ", L"SQ", L"PRF", L"Int misc"};
+        size_t best = 7;
+        for (size_t i = 0; i < 7; ++i) {
+            if (IsValidPct(slots->queue_pct[i])
+                && (best == 7 || slots->queue_pct[i] > slots->queue_pct[best])) best = i;
+        }
+        if (best != 7) line(L"Top Q: " + std::wstring(labels[best]) + L" " + pct(slots->queue_pct[best]));
+    } else {
+        line(L"Slots: N/A");
+    }
+    const double fetch = d.cpi_l2i + d.cpi_l2im;
+    const double data = d.cpi_l2d + d.cpi_l3d + d.cpi_dram;
+    const double tlb = d.cpi_itlb + d.cpi_dtlb;
+    line(L"Modeled CPI: F " + num(fetch) + L" D " + num(data)
+        + L" TLB " + num(tlb) + L" BR " + num(d.cpi_br)
+        + L" (gear " + FormatFixed(d.stall_gear_ceiling, L"%.1f") + L")");
+    line(L"L1D " + pct(d.l1d_hit_pct) + L" L2D " + pct(d.l2d_hit_pct)
+        + L" L3 " + pct(d.l3_hit_pct));
+    return tip;
 }
 
 class Zen2TopPlugin final : public ITMPlugin {
@@ -650,6 +761,7 @@ public:
         if (!reader_.Read(data)) {
             item_stalls_.Update(nullptr);
             pipeline_reader_.Close();
+            slots_reader_.Close();
             item_pipeline_.Update(nullptr);
             item_ipc_.SetUnavailable();
             item_l3_hit_.SetUnavailable();
@@ -669,10 +781,14 @@ public:
 
         item_stalls_.Update(&data);
         PipelineTelemetry pipeline{};
+        SlotTelemetry slots{};
         // Ignore an extension from an old producer when the legacy mapping has
         // been restarted or replaced by an older executable.
-        const bool has_pipeline = pipeline_reader_.Read(pipeline) && pipeline.pid == data.pid;
-        item_pipeline_.Update(has_pipeline ? &pipeline : nullptr);
+        const bool has_slots = slots_reader_.Read(slots) && slots.pressure.pid == data.pid;
+        const bool has_pipeline = has_slots ||
+            (pipeline_reader_.Read(pipeline) && pipeline.pid == data.pid);
+        if (has_slots) pipeline = slots.pressure;
+        item_pipeline_.Update(has_pipeline ? &pipeline : nullptr, has_slots ? &slots : nullptr);
         item_ipc_.SetValue(FormatFixed(data.ipc, L"%.2f"));
         item_l3_hit_.SetValue(FormatFixed(data.l3_hit_pct, L"%.1f%%"));
         item_cpi_.SetValue(FormatFixed(data.cpi, L"%.2f"));
@@ -686,7 +802,7 @@ public:
         item_eff_ghz_.SetValue(FormatFixed(data.eff_ghz, L"%.2f"));
         item_bound_.SetValue(DominantGroupLabel(data));
 
-        BuildTooltip(data, has_pipeline ? &pipeline : nullptr);
+        tooltip_ = BuildTooltip(data, has_pipeline ? &pipeline : nullptr, has_slots ? &slots : nullptr);
     }
 
     const wchar_t* GetInfo(PluginInfoIndex index) override {
@@ -700,7 +816,7 @@ public:
             case TMI_COPYRIGHT:
                 return L"zen2top";
             case TMI_VERSION:
-                return L"1.1.0";
+                return L"1.2.1";
             case TMI_URL:
                 return L"https://github.com/ondrejmalik/zenperfcountertui";
             default:
@@ -711,85 +827,9 @@ public:
     const wchar_t* GetTooltipInfo() override { return tooltip_.c_str(); }
 
 private:
-    void BuildTooltip(const SharedTelemetry& d, const PipelineTelemetry* pipeline) {
-        std::wstring tip = L"zen2top PMU";
-        if ((d.flags & kFlagPmuHeld) != 0u) {
-            tip += L" [held]";
-        }
-        if ((d.flags & kFlagPartialModel) != 0u) {
-            tip += L" [partial]";
-        }
-        tip += L"\r\nIPC: " + FormatFixed(d.ipc, L"%.2f")
-            + L"  CPI: " + FormatFixed(d.cpi, L"%.2f")
-            + L"  GHz: " + FormatFixed(d.eff_ghz, L"%.2f")
-            + L"  Ret: " + FormatFixed(d.retiring_pct, L"%.0f%%");
-        tip += L"\r\nL1D: " + FormatFixed(d.l1d_hit_pct, L"%.1f%%")
-            + L"  L2D: " + FormatFixed(d.l2d_hit_pct, L"%.1f%%")
-            + L"  L3: " + FormatFixed(d.l3_hit_pct, L"%.1f%%")
-            + L"  OpC: " + FormatFixed(d.opcache_hit_pct, L"%.0f%%");
-
-        const double br = IsValidMetric(d.cpi_br) ? d.cpi_br : 0.0;
-        const double itlb = IsValidMetric(d.cpi_itlb) ? d.cpi_itlb : 0.0;
-        const double dtlb = IsValidMetric(d.cpi_dtlb) ? d.cpi_dtlb : 0.0;
-        const double l2i = IsValidMetric(d.cpi_l2i) ? d.cpi_l2i : 0.0;
-        const double l2im = IsValidMetric(d.cpi_l2im) ? d.cpi_l2im : 0.0;
-        const double l2d = IsValidMetric(d.cpi_l2d) ? d.cpi_l2d : 0.0;
-        const double l3d = IsValidMetric(d.cpi_l3d) ? d.cpi_l3d : 0.0;
-        const double dram = IsValidMetric(d.cpi_dram) ? d.cpi_dram : 0.0;
-        const double total = br + itlb + dtlb + l2i + l2im + l2d + l3d + dram;
-        if (total > 1e-9) {
-            const double fetch = l2i + l2im;
-            const double data = l2d + l3d + dram;
-            const double tlb = itlb + dtlb;
-            const double demand = std::max(fetch + data, tlb + br);
-            const double gear = (IsValidMetric(d.stall_gear_ceiling) && d.stall_gear_ceiling > 0.0)
-                ? d.stall_gear_ceiling
-                : ((demand <= 0.92) ? 1.0 : 2.5);
-            wchar_t line[256]{};
-            std::swprintf(
-                line,
-                sizeof(line) / sizeof(line[0]),
-                L"\r\nStalls: %.2fc [%.1fc%ls]"
-                L"\r\nFETCH %.2fc (%.0f%%): L3+ %.0f%%  L2 %.0f%%  (L2i Hit %ls)"
-                L"\r\nDATA  %.2fc (%.0f%%): L2 %.0f%%  L3 %.0f%%  DR %.0f%%  (L2d Hit %ls)"
-                L"\r\nTLB   %.2fc (%.0f%%): i %.0f%%  d %.0f%%  |  BR %.2fc (%.0f%%)",
-                total,
-                gear,
-                (demand > gear) ? L"!" : L"",
-                fetch,
-                (fetch / total) * 100.0,
-                (l2im / total) * 100.0,
-                (l2i / total) * 100.0,
-                FormatFixed(d.l2i_hit_pct, L"%.0f%%").c_str(),
-                data,
-                (data / total) * 100.0,
-                (l2d / total) * 100.0,
-                (l3d / total) * 100.0,
-                (dram / total) * 100.0,
-                FormatFixed(d.l2d_hit_pct, L"%.0f%%").c_str(),
-                tlb,
-                (tlb / total) * 100.0,
-                (itlb / total) * 100.0,
-                (dtlb / total) * 100.0,
-                br,
-                (br / total) * 100.0);
-            tip += line;
-        }
-        tip += L"\r\nPipeline proxy (independent 0-100% rails):";
-        if (pipeline == nullptr || (pipeline->flags & kFlagPmuHeld) != 0u) {
-            tip += L"\r\nFE / partial BE / SPEC: unavailable or stale";
-        } else {
-            tip += L"\r\nFE: " + FormatFixed(pipeline->frontend_pct, L"%.1f%%")
-                + L"\r\nPartial BE observed resource stalls: lower " + FormatFixed(pipeline->backend_lower_pct, L"%.1f%%")
-                + L"  AE/AF union upper " + FormatFixed(pipeline->backend_upper_pct, L"%.1f%%")
-                + L"\r\nBE bounds cover observed AE/AF events only, not complete BE."
-                + L"\r\nSPEC proxy: " + FormatFixed(pipeline->speculation_pct, L"%.1f%%");
-        }
-        tooltip_ = std::move(tip);
-    }
-
     SharedMemoryReader<SharedTelemetry> reader_{kMappingName, kShmVersion};
     SharedMemoryReader<PipelineTelemetry> pipeline_reader_{kPipelineMappingName, kPipelineShmVersion};
+    SharedMemoryReader<SlotTelemetry> slots_reader_{kSlotsMappingName, kSlotsShmVersion};
     StallStackItem item_stalls_;
     PipelineStallsItem item_pipeline_;
     TextMetricItem item_ipc_;

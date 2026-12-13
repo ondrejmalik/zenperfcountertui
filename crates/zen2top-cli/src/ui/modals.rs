@@ -1656,6 +1656,14 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " MPKI = misses per 1,000 retired instructions.",
             " Ret% = retiring macro-ops relative to 6-wide capacity;",
             " '~' indicates an estimate, exact needs Retiring pack.",
+            " Flush slots = (dispatch − retired ops) / (6 × cycles).",
+            " Undispatched = 100% − Ret − Flush; exact op packs required.",
+            " SPEC = excess dispatched ops / dispatched ops, not cycles.",
+            " A9 FE and AE/AF BE are overlapping cycle rates, not a slot partition.",
+            " Purple stall rail collision is graphical, not measured joint stalls.",
+            " BE range: max(AE, AF) to min(100%, AE + AF); mux can skew.",
+            " 6Q bars are independent resource stall rates, not occupancy.",
+            " ~55% slot marker is a workload guide, not a hardware limit.",
             " CCX = core complex; SMT = simultaneous multithreading.",
             " TLB = translation lookaside buffer; HWPF = hardware prefetch.",
             " STLF = store-to-load forwarding; PMC = performance monitoring counter.",
@@ -1686,7 +1694,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " c  Toggle CCX/SMT strip (click CCX/P#/C##; [/] Core; {/} or ←/→ CPU; C CCX; 0 All)",
             " Space  Pause/resume where not used by current tab",
             " ↑/↓  Navigate rows",
-            " Overview/uPipe: ↑/↓ select; Enter detail; Esc back; 2/v uPipe; s Sources; g scale.",
+            " Overview/uPipe: ↑/↓ or click select; Enter detail; Esc; 2/v uPipe; s Sources; g scale.",
             " u  Open PMC contention warning when locked",
             " TLB: Space/Enter or U propose IFEO change; Y confirms; r refresh.",
             " Threads: Enter/l lock PMU filter to thread's CPU; a affinity; R revert.",
@@ -2170,12 +2178,18 @@ mod help_eviction_tests {
         }
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.help_tab, 3);
-        let glossary = buffer(&app);
+        let mut glossary = buffer(&app);
+        for _ in 0..help_lines(&app).len().saturating_sub(3) {
+            press(&mut app, KeyCode::Down);
+            glossary.push_str(&buffer(&app));
+        }
         assert!(glossary.contains("Glossary"));
         assert!(glossary.contains("MPKI = misses per 1,000 retired instructions"));
         assert!(glossary.contains("modeled CPI tiers are not normalized"));
         assert!(glossary.contains("OoO/MLP"));
         assert!(glossary.contains("Amdahl estimated gain"));
+        assert!(glossary.contains("Flush slots"));
+        assert!(glossary.contains("not measured joint stalls"));
         assert!(!glossary.contains("0x43"));
         app.config.latencies.dram_fallback = 237.5;
         press(&mut app, KeyCode::Tab);
