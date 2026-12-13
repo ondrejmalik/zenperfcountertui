@@ -1,22 +1,28 @@
 # Example RTSS overlay layouts
 
 Load one of the `.ovl` files through OverlayEditor > Layouts > Load.
+Keep the accompanying `zen2top-prototype.png` in the same directory: it
+contains the shared panel background and native diagonal-hatch sprites.
 Run `zen2top --rtss` (which defaults to the `rtss` preset containing
 overlay stall-stack, decode, retiring and pipeline counters; optionally pass `--smooth 1..20`
 for counter-weighted rolling smoothing) and configure
 the Windows performance counter provider as described in
 [the RTSS setup guide](../README.md).
 
-- `zen2top_boxed_overlay.ovl`: edge panels (`116x152` hardware left, `184x194` pipeline right).
-- `minimal_centered_overlay_side_by_side.ovl`: top-centered (`434x194`) side-by-side hardware and pipeline.
-- `minimal_centered_overlay_cache_levels.ovl`: top-centered (`232x280`) stacked hardware, pipeline, decode and frametime.
-- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`232x332`) with an additional 2x3 independent resource-pressure grid (LQ, INT, SQ, FP, ROB, PRF).
+- `zen2top_boxed_overlay.ovl`: edge panels (`116x152` hardware left, `356x348` pipeline right).
+- `minimal_centered_overlay_side_by_side.ovl`: top-centered (`596x348`) side-by-side hardware and pipeline.
+- `minimal_centered_overlay_cache_levels.ovl`: top-centered (`356x435`) stacked hardware, pipeline, decode and frametime.
+- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`356x495`) with an additional 2x3 independent resource-pressure grid (LQ, INT, SQ, FP, ROB, PRF).
 
-All layouts follow the prototype's layout: real CPI, IPC, retiring and FPS
-in the header, STALLS above PRESSURE, a separate slot rail below the pressure
-and TLB/BR rails, and two numeric columns for FETCH and DATA. STALLS uses a
+All layouts share the same 356x348 reference panel: real CPI, IPC, retiring
+and FPS in the header, FE and BE* labels above the 15px STALLS rail,
+FETCH/M/DATA labels above the 24px pressure rail, a 7px TLB/BR rail,
+and a separate 5px slot rail with labels above it. Below the divider
+are four aligned pairs of colored tier names and right-aligned values,
+followed by the labeled 7px DRAM demand/HWPF rail. STALLS uses a
 shared full-width 0–100% cycle scale. Cyan FE grows from the left; BE* grows
-from the right with the lower bound in bright red and upper bound in dark red.
+from the right with the lower bound in bright red and the uncertain
+extension in diagonal dark-red hatching.
 Purple marks the geometric intersection of the opposing ranges; the dimmer
 extension uses the BE upper bound. This intersection does not measure actual
 simultaneous events. BE* describes only the monitored backend resources.
@@ -26,13 +32,15 @@ The slot rail shows retiring in green and flushed slots in purple, followed
 by unused dispatch capacity. A dim green fill marks estimated retiring if
 the measured slot budget is unavailable. The raw dispatched-operation
 percentage is displayed beside the slot-normalized flush percentage; these
-are different denominators. U is the unused dispatch-slot percentage.
+are different denominators. The undispatched remainder is left empty.
+Flush is drawn as a purple dispatched prefix with the exact retiring
+prefix drawn over it in green.
 Missing values are shown as --, not zero. HELD marks the previous PMU sample;
 NO PMU means the publisher reports no available PMU data.
 
 PRESSURE retains the Opposing Bookends model, M (modeled demand CPI, the larger
 of FETCH + DATA and TLB + BR), gear and separate TLB/BR rail. L2 contributions
-occupy the bottom 58% of the pressure rail with clipped vertical stripes;
+occupy the bottom 58% of the pressure rail with clipped diagonal stripes;
 L3/DRAM retain full height. CPI and M are
 cycles per retired instruction; the pressure * indicates partial model coverage.
 The numeric rows show modeled shares, and the final paired bar shows the DRAM
@@ -44,15 +52,20 @@ Use the `rtss` or `kitchen-sink` preset for both the pipeline and 6Q sources, or
 sources are expected on narrower presets. The ROB value follows the active
 family-specific PMU catalog (AF/20 on the validated Matisse host) and represents
 retire-token stalls, not occupancy. See the [hardware evidence](../../../docs/benchmarks/dispatch-mask-validation.md).
-Reinstall the updated singleton provider before running the new binary.
+Upgrade the singleton provider if the installed counter schema predates
+the slot-budget counters. The visual reflow itself requires no new counters.
 
 These user-supplied layouts use the `zen2topMetrics` singleton provider.
-Source names, IDs, formulas and non-zen2top sources are preserved; hardware,
-decode and frametime layers are retained. Keep the unused
+Existing PMU counter names and IDs, validity handling and non-zen2top
+sources are preserved; hardware, decode and frametime layers are retained.
+The reflow replaces obsolete per-stripe formula sources with shared
+sprites and native clipping masks. Keep the unused
 `zen2top PDH keepalive` source so RTSS can invalidate stale readings when
 zen2top stops. Use `zen2top --rtss --headless` to publish without opening the
 TUI.
 
 They may also require MSI Afterburner hardware sources, the Monocraft Nerd
-Font, and machine-specific source selection. Live rendering is not covered
-by CI.
+Font, and machine-specific source selection. The layout generator
+`python scripts/rtss/reflow-prototype.py` is repeatable and the static
+geometry/source tests run with `python scripts/test_rtss_overlay_prototype.py`.
+CI does not launch a live RTSS renderer.

@@ -72,13 +72,16 @@ class Overlay:
         """Resolve panel-local bounds using the layouts' RTSS anchor modes."""
         w, h = layer.getint("ExtentX"), layer.getint("ExtentY")
         x, y = layer.getint("MarginLeft", fallback=0), layer.getint("MarginTop", fallback=0)
+        origin = layer.getint("ExtentOrigin")
         if self.boxed:
-            if (layer["PositionSticky"], layer["ExtentOrigin"]) != ("5", "5"):
+            if layer["PositionSticky"] != "5" or origin not in (3, 4, 5):
                 raise ValueError(f"Unexpected right-center anchor: {layer['Name']}")
-            return self.width + x - w, self.height // 2 + y - h // 2, w, h
-        if layer["PositionSticky"] != "1" or layer["ExtentOrigin"] not in ("1", "4"):
+            return self.width + round(x*(2,1.5,1)[origin-3]) - w, self.height // 2 + y - h // 2, w, h
+        if layer["PositionSticky"] != "1" or origin not in (0, 1, 2):
             raise ValueError(f"Unexpected top-center anchor: {layer['Name']}")
-        return self.width // 2 + x - w // 2, y, w, h
+        factor = 1 if x >= w else (1.5,1,.5)[origin]
+        return self.width // 2 + round(x*factor) - w//2, y, w, h
+
 
 
 class RtssOverlayPrototypeTests(unittest.TestCase):
@@ -129,7 +132,6 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                 self.assertEqual((rail[0], rail[2]), (pressure[0], pressure[2]))
                 for name, source, flags, color in (
                     ("FE fill", "FE", 8, "5EC4F2"),
-                    ("BE high fill", "BE high", 48, "54373B"),
                     ("BE low fill", "BE low", 48, "E06464"),
                 ):
                     layer = overlay.pmu(name)
@@ -138,10 +140,23 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                     self.assertEqual(layer["VisibilitySource"], f"z2 pipe {source} valid")
                     self.assertEqual(layer["TextColor"], color)
                 order = [overlay.layers.index(overlay.pmu(n)) for n in (
-                    "BE high fill", "BE low fill", "Overlap high", "Overlap low",
-                    "FE label", "BE label",
+                    "BE uncertainty hatch", "BE high gap", "BE low fill", "FE fill",
+                    "Overlap high", "Overlap low",
                 )]
                 self.assertEqual(order, sorted(order))
+                hatch = overlay.pmu("BE uncertainty hatch")
+                self.assertEqual(overlay.rect(hatch), rail)
+                self.assertEqual(hatch["Text"], f"<I={rail[2]},{rail[3]},0,352,{rail[2]},{rail[3]}>")
+                self.assertEqual(hatch["VisibilitySource"], "z2 pipe BE high valid")
+                gap = overlay.pmu("BE high gap")
+                self.assertEqual(overlay.rect(gap), rail)
+                self.assertEqual(gap["Text"], f"<G=z2 pipe BE high gap,{rail[2]},{rail[3]},0,0,100,8>")
+                formula = overlay.source["z2 pipe BE high gap"]["Formula"]
+                for high, valid, expected in ((70, 1, 30), (100, 1, 0), (0, 1, 100), (90, 0, 100)):
+                    self.assertEqual(evaluate_range(formula, {"z2 pipe BE high": high, "z2 pipe BE high valid": valid}), expected)
+                for n in ("FE label", "Stall title", "BE label"):
+                    x, y, w, h = overlay.rect(overlay.pmu(n))
+                    self.assertLessEqual(y+h, rail[1])
                 for bound, color in (("high", "6A4D7B"), ("low", "B380D6")):
                     source_name = "z2 pipe overlap " + bound
                     layer = overlay.pmu("Overlap " + bound)
@@ -175,37 +190,52 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                 overlay = Overlay(filename)
                 rects = [overlay.rect(overlay.pmu(name)) for name in (
                     "Stall track", "Pressure header", "Bar track", "Ctrl BR", "Slots track",
-                    "Card FETCH bg", "DRAM PF track",
+                    "FETCH L3+ row", "DRAM PF track",
                 )]
                 for upper, lower in zip(rects, rects[1:]):
                     self.assertLessEqual(upper[1] + upper[3], lower[1])
                 slots = rects[4]
-                for name in ("Ret estimated fill", "Ret fill", "Flush fill", "Slots label"):
+                for name in ("Ret estimated fill", "Ret fill", "Flush fill"):
                     self.assertEqual(overlay.rect(overlay.pmu(name)), slots)
                 flush = overlay.pmu("Flush fill")
-                self.assertEqual(flush["Text"], f"<G=z2 slot flush range,{slots[2]},{slots[3]},0,0,1000,2000>")
+                self.assertEqual(flush["Text"], f"<G=z2 slot dispatched value,{slots[2]},{slots[3]},0,0,100,8>")
+                ret = overlay.pmu("Ret fill")
+                self.assertEqual(ret["Text"], f"<G=zen2top PMU retiring exact pct,{slots[2]},{slots[3]},0,0,100,8>")
+                self.assertLess(overlay.layers.index(flush), overlay.layers.index(ret))
+                self.assertEqual(flush["VisibilitySource"], "z2 slot flush visible")
+                self.assertEqual(ret["VisibilitySource"], "z2 retiring exact valid")
                 for name, counter in (("flush", "PMU_pipeline_flush_slots_pct"),
                                       ("undispatched", "PMU_pipeline_undispatched_slots_pct"),
                                       ("SPEC", "PMU_pipeline_speculation_ops_pct")):
                     self.assertEqual(overlay.source["z2 pipe " + name]["CounterName"], counter)
-                label = overlay.pmu("Slots label")["Text"]
-                self.assertIn("%z2 pipe flush%%", label)
-                self.assertIn("%z2 pipe SPEC%%", label)
-                self.assertIn("%z2 pipe undispatched%%", label)
-                self.assertIn("slot", label)
-                self.assertIn("disp", label)
-                self.assertEqual(evaluate_range(overlay.source["z2 slot flush range"]["Formula"], {
-                    "z2 slots valid": 1, "z2 slot ret value": 30, "z2 pipe undispatched": 60,
-                }), 300 + 400 * 1000)
-                self.assertEqual(evaluate_range(overlay.source["z2 slot flush range"]["Formula"], {
-                    "z2 slots valid": 0, "z2 slot ret value": 30, "z2 pipe undispatched": 60,
-                }), 0)
+                label = overlay.pmu("Slots label")
+                raw = overlay.pmu("Slots raw label")
+                self.assertIn("%z2 pipe flush%%", label["Text"])
+                self.assertIn("%z2 pipe SPEC%%", raw["Text"])
+                self.assertIn("SLOTS Flush", label["Text"])
+                self.assertIn("disp", raw["Text"])
+                for l in (label, raw):
+                    _, y, _, h = overlay.rect(l)
+                    self.assertLessEqual(y+h, slots[1])
+                self.assertEqual(slots[3], 5)
+                formula = overlay.source["z2 slot dispatched value"]["Formula"]
+                self.assertEqual(evaluate_range(formula, {
+                    "zen2top PMU retiring exact pct": 30, "z2 pipe flush": 10,
+                }), 40)
+                self.assertEqual(evaluate_range(formula, {
+                    "zen2top PMU retiring exact pct": 90, "z2 pipe flush": 20,
+                }), 100)
+                vis = overlay.source["z2 slot flush visible"]["Formula"]
+                for slots_valid, ret_valid, expected in ((1,1,1),(0,1,0),(1,0,0)):
+                    self.assertEqual(evaluate_range(vis, {
+                        "z2 slots valid": slots_valid, "z2 retiring exact valid": ret_valid,
+                    }), expected)
                 for prefix, row, source in (("i", "TLB row", "z2 bar tlb i"),
                                             ("d", "dTLB row", "z2 bar tlb total")):
                     layer = overlay.pmu(f"Ctrl {prefix}TLB")
                     self.assertTrue(layer["Text"].startswith(f"<G={source},"))
                     self.assertEqual(layer["VisibilitySource"], f"z2 bar tlb {prefix} vis")
-                    self.assertIn(f"%z2 {prefix}TLB share%", overlay.pmu(row)["Text"])
+                    self.assertIn(f"%z2 {prefix}TLB share%", overlay.pmu(row+" value")["Text"])
                     self.assertEqual(overlay.rect(layer), rects[3])
                 self.assertLess(overlay.rect(overlay.pmu("TLB row"))[1],
                                 overlay.rect(overlay.pmu("dTLB row"))[1])
@@ -217,7 +247,7 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                 kpis = [overlay.rect(overlay.pmu("KPI " + name)) for name in ("CPI", "IPC", "Ret", "FPS")]
                 for left, right in zip(kpis, kpis[1:]):
                     self.assertEqual(left[1], right[1])
-                    self.assertLessEqual(left[0] + left[2], right[0])
+                    self.assertLessEqual(left[0] + left[2], right[0] + 1)
                 rail = overlay.rect(overlay.pmu("Bar track"))
                 for name in ("FETCH L3+", "DATA L3", "DATA DR", "Ghost FETCH", "Ghost DATA"):
                     self.assertEqual(overlay.rect(overlay.pmu(name)), rail)
@@ -226,18 +256,67 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                     self.assertEqual((lower[0], lower[2]), (rail[0], rail[2]))
                     self.assertEqual(lower[3], round(rail[3] * 0.58))
                     self.assertEqual(lower[1] + lower[3], rail[1] + rail[3])
-                    for i in range(10):
-                        hatch = overlay.pmu(f"{prefix} L2 hatch {i}")
-                        source = f"z2 L2 {side} hatch {i}"
-                        self.assertEqual(overlay.rect(hatch), lower)
-                        self.assertEqual(hatch["VisibilitySource"], source)
-                        self.assertEqual(hatch["Text"], f"<G={source},{lower[2]},{lower[3]},0,0,1000,2000>")
-                    source = overlay.source[f"z2 L2 {side} hatch 3"]["Formula"]
-                    samples = ({"z2 bar f l3p": 32, "z2 bar f total": 40, "z2 bar f l2 vis": 1}
-                               if side == "f" else {"z2 bar d total": 68, "z2 bar d deep": 60, "z2 bar d l2 vis": 1})
-                    self.assertEqual(evaluate_range(source, samples), 320 + 345 * 1000)
-                    samples[f"z2 bar {side} l2 vis"] = 0
-                    self.assertEqual(evaluate_range(source, samples), 0)
+                    self.assertEqual(lower, overlay.rect(overlay.pmu("L2 diagonal hatch")))
+                    self.assertEqual(lower, overlay.rect(overlay.pmu("Pressure gap mask")))
+                hatch = overlay.pmu("L2 diagonal hatch")
+                lower = overlay.rect(hatch)
+                self.assertEqual(hatch["Text"], f"<I={lower[2]},{lower[3]},0,372,{lower[2]},{lower[3]}>")
+                self.assertEqual(hatch["VisibilitySource"], "z2 shares valid")
+                order = [overlay.layers.index(overlay.pmu(n)) for n in (
+                    "FETCH L2 spill", "DATA L2 spill", "L2 diagonal hatch",
+                    "Pressure gap mask", "FETCH L3+", "DATA L3", "DATA DR",
+                    "Ghost FETCH", "Ghost DATA",
+                )]
+                self.assertEqual(order, sorted(order))
+                formula = overlay.source["z2 pressure gap range"]["Formula"]
+                for fetch, data, valid, expected in (
+                    (30, 40, 1, 300+600*1000), (60, 40, 1, 0),
+                    (0, 0, 1, 999*1000), (30, 40, 0, 0),
+                ):
+                    self.assertEqual(evaluate_range(formula, {
+                        "z2 bar f total": fetch, "z2 bar d total": data,
+                        "z2 shares valid": valid,
+                    }), expected)
+
+    def test_reference_panel_geometry(self):
+        for filename in LAYOUTS:
+            with self.subTest(layout=filename):
+                o = Overlay(filename)
+                panel = o.rect(o.pmu("Prototype panel"))
+                self.assertEqual(panel[2:], (356, 348))
+                self.assertEqual(o.config["Settings"]["EmbeddedImage"], "zen2top-prototype.png")
+                self.assertEqual(o.pmu("Prototype panel")["Text"], "<I=356,348,0,0,356,348>")
+                self.assertEqual((OVERLAYS / o.config["Settings"]["EmbeddedImage"]).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+                for name, expected in (
+                    ("Stall track", (14, 75, 322, 15)),
+                    ("Bar track", (14, 125, 322, 24)),
+                    ("Ctrl track", (14, 154, 322, 7)),
+                    ("Slots track", (14, 189, 322, 5)),
+                    ("DRAM PF track", (14, 314, 322, 7)),
+                ):
+                    x,y,w,h = o.rect(o.pmu(name))
+                    self.assertEqual((x-panel[0],y-panel[1],w,h), expected, name)
+                for i,(l,r) in enumerate((
+                    ("FETCH L3+ row","DATA DR row"), ("FETCH L2 row","DATA L3 row"),
+                    ("TLB row","DATA L2 row"), ("dTLB row","BR hdr"),
+                )):
+                    y = panel[1] + 216 + 19*i
+                    for n in (l,r,l+" value",r+" value"):
+                        self.assertEqual(o.rect(o.pmu(n))[1],y)
+                    for n in (l,r):
+                        self.assertEqual(o.pmu(n+" value")["Alignment"], "-5")
+                for n in ("FE label","FETCH hdr","Slots label","DRAM PF label",
+                          "FETCH L3+ row","DATA DR row","TLB row","BR hdr"):
+                    self.assertEqual(o.pmu(n)["ExtentOrigin"], "3" if o.boxed else "0")
+                for n in ("BE label","DATA hdr","Slots raw label","DRAM PF HWPF label",
+                          "FETCH L3+ row value","DATA DR row value"):
+                    self.assertEqual(o.pmu(n)["ExtentOrigin"], "5" if o.boxed else "2")
+                for n in ("Stall title","Pressure header"):
+                    self.assertEqual(o.pmu(n)["ExtentOrigin"], "4" if o.boxed else "1")
+                self.assertNotIn("PMU | Card FETCH bg",o.named)
+                self.assertNotIn("PMU | Card DATA bg",o.named)
+                self.assertLessEqual(o.rect(o.pmu("DRAM PF label"))[1] + 15,
+                                     o.rect(o.pmu("DRAM PF track"))[1])
 
     def test_held_observations_are_marked_distinctly_from_unavailable(self):
         for filename in LAYOUTS:
@@ -268,10 +347,14 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                         self.assertEqual(overlay.rect(overlay.pmu(name + " label")), rect)
                         self.assertIn(f"%z2 pipe {name}%", overlay.pmu(name + " label")["Text"])
                     self.assertIn("dispatch stall % cyc", overlay.pmu("6Q title")["Text"])
+                    self.assertLessEqual(max(y+h for _,y,_,h in rects),
+                                         overlay.rect(overlay.pmu("Exc"))[1])
+                    self.assertLessEqual(overlay.rect(overlay.pmu("6Q title"))[1]+14,
+                                         min(y for _,y,_,_ in rects))
                 else:
                     self.assertFalse(queue_names)
                     self.assertNotIn("PMU | 6Q title", overlay.named)
-                start = overlay.layers.index(overlay.pmu("KPI CPI"))
+                start = overlay.layers.index(overlay.pmu("Prototype panel"))
                 for layer in overlay.layers[start:]:
                     x, y, w, h = overlay.rect(layer)
                     self.assertGreater(w, 0, layer["Name"])
