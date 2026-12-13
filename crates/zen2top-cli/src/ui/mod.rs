@@ -6,6 +6,7 @@ pub mod chrome;
 pub mod modals;
 #[cfg(all(windows, zen2top_pgo_training))]
 pub(crate) mod pgo_training;
+mod pipeline_bars;
 #[cfg(windows)]
 pub(super) mod rtss_metrics;
 pub mod tab_advisor;
@@ -3478,6 +3479,10 @@ mod tests {
         snap.core_metrics.pipeline_stalls.speculation_ops_pct = Some(10.0);
         app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
         assert_eq!(app.speculation_display(), Some((10.0, false)));
+        snap.pmu_held = true;
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+        assert_eq!(app.speculation_display(), Some((10.0, true)));
+        snap.pmu_held = false;
         snap.core_counters.ret_uops = 101.0;
         snap.core_metrics.pipeline_stalls.speculation_ops_pct = None;
         for _ in 0..2 {
@@ -3500,6 +3505,55 @@ mod tests {
         let _ = app.apply_core_scope(CoreScopeFilter::LogicalCpu(0));
         app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap)));
         assert_eq!(app.speculation_display(), None);
+    }
+
+    #[test]
+    fn slot_display_holds_entire_budget_not_a_stale_flush_on_new_retiring() {
+        let mut app = App::new(AppInit {
+            config: Zen2Config::default(),
+            enabled_packs: PresetId::KitchenSink.packs().to_vec(),
+            no_pmu: false,
+            interval_ms: 500,
+            target: TargetState::SystemWide,
+            logical_cpus: Some(12),
+            active_baseline: None,
+        });
+        let mut snap = LiveSnapshot::default();
+        snap.core_counters.present = [CounterId::DecUops, CounterId::OcUops, CounterId::RetUops]
+            .into_iter()
+            .collect();
+        snap.core_counters.dec_uops = 25.0;
+        snap.core_counters.oc_uops = 75.0;
+        snap.core_counters.ret_uops = 90.0;
+        snap.core_metrics.retiring = zen2top_platform::core::metrics::Retiring {
+            pct: 15.0,
+            exact: true,
+            valid: true,
+        };
+        snap.core_metrics.pipeline_stalls.flush_slots_pct = Some(5.0 / 3.0);
+        snap.core_metrics.pipeline_stalls.undispatched_slots_pct = Some(250.0 / 3.0);
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+        assert_eq!(
+            app.slot_budget_display(),
+            Some((15.0, 5.0 / 3.0, 250.0 / 3.0, false))
+        );
+        snap.core_metrics.retiring.pct = 20.0;
+        snap.core_counters.ret_uops = 120.0;
+        snap.core_metrics.pipeline_stalls.flush_slots_pct = None;
+        snap.core_metrics.pipeline_stalls.undispatched_slots_pct = None;
+        for _ in 0..2 {
+            app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap.clone())));
+            assert_eq!(
+                app.slot_budget_display(),
+                Some((15.0, 5.0 / 3.0, 250.0 / 3.0, true))
+            );
+        }
+        assert_eq!(
+            app.snapshot.core_metrics.pipeline_stalls.flush_slots_pct,
+            None
+        );
+        app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snap)));
+        assert_eq!(app.slot_budget_display(), None);
     }
 
     fn render_lines(app: &App, width: u16, height: u16) -> Vec<String> {

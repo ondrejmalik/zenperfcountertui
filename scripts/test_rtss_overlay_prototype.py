@@ -4,7 +4,9 @@ This checks RTSS layer geometry and source bindings, not the live renderer.
 It requires neither RTSS nor a checkout of an earlier layout.
 """
 
+import ast
 import configparser
+import operator
 from pathlib import Path
 import re
 import unittest
@@ -20,6 +22,33 @@ LAYOUTS = (
 QUEUES = ("LQ", "ALU", "SQ", "FP", "ROB", "PRF")
 
 
+def evaluate_range(formula, samples):
+    """Evaluate the arithmetic subset of the RTSS packed-range formulas.
+
+    This tests the shipped formula's endpoints without loading RTSS; it is
+    not a general implementation of the OverlayEditor expression engine.
+    """
+    expr = re.sub(r'"([^"]+)"', lambda m: str(samples[m[1]]), formula)
+    root = ast.parse(expr.replace("if(", "choose("), mode="eval")
+    functions = {"choose": lambda c, yes, no: yes if c else no,
+                 "min": min, "max": max, "round": round}
+    operations = {ast.Add: operator.add, ast.Sub: operator.sub,
+                  ast.Mult: operator.mul, ast.Gt: operator.gt}
+
+    def visit(node):
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Call):
+            return functions[node.func.id](*(visit(arg) for arg in node.args))
+        if isinstance(node, ast.BinOp):
+            return operations[type(node.op)](visit(node.left), visit(node.right))
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            return operations[type(node.ops[0])](visit(node.left), visit(node.comparators[0]))
+        raise ValueError(f"Unsupported expression {ast.dump(node)}")
+
+    return visit(root.body)
+
+
 class Overlay:
     def __init__(self, filename):
         self.config = configparser.ConfigParser(interpolation=None)
@@ -29,6 +58,7 @@ class Overlay:
         self.config.read_string((OVERLAYS / filename).read_bytes().decode("latin-1"))
         self.layers = [self.config[s] for s in self.config.sections() if s.startswith("Layer")]
         self.sources = [self.config[s] for s in self.config.sections() if s.startswith("Source")]
+        self.source = {s["Name"]: s for s in self.sources}
         self.named = {layer["Name"]: layer for layer in self.layers if layer["Name"]}
         self.boxed = filename == "zen2top_boxed_overlay.ovl"
         panel = self.layers[1 if self.boxed else 0]
@@ -90,35 +120,51 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                             if key.endswith("Source"):
                                 self.assertIn(value, sources, section)
 
-    def test_paired_stalls_are_independent_and_opposing(self):
+    def test_full_width_stalls_and_geometric_overlap(self):
         for filename in LAYOUTS:
             with self.subTest(layout=filename):
                 overlay = Overlay(filename)
-                left = overlay.rect(overlay.pmu("FE track"))
-                right = overlay.rect(overlay.pmu("BE track"))
+                rail = overlay.rect(overlay.pmu("Stall track"))
                 pressure = overlay.rect(overlay.pmu("Bar track"))
-                self.assertEqual(left[1:], right[1:])  # Same y, width and height.
-                self.assertGreaterEqual(right[0], left[0] + left[2])
-                self.assertEqual(left[0], pressure[0])
-                self.assertEqual(right[0] + right[2], pressure[0] + pressure[2])
-                for name, source, flags, rect in (
-                    ("FE fill", "FE", 8, left),
-                    ("BE high fill", "BE high", 48, right),
-                    ("BE low fill", "BE low", 48, right),
+                self.assertEqual((rail[0], rail[2]), (pressure[0], pressure[2]))
+                for name, source, flags, color in (
+                    ("FE fill", "FE", 8, "5EC4F2"),
+                    ("BE high fill", "BE high", 48, "54373B"),
+                    ("BE low fill", "BE low", 48, "E06464"),
                 ):
                     layer = overlay.pmu(name)
-                    self.assertEqual(overlay.rect(layer), rect)
-                    self.assertEqual(layer["Text"], f"<G=z2 pipe {source},{rect[2]},{rect[3]},0,0,100,{flags}>")
+                    self.assertEqual(overlay.rect(layer), rail)
+                    self.assertEqual(layer["Text"], f"<G=z2 pipe {source},{rail[2]},{rail[3]},0,0,100,{flags}>")
                     self.assertEqual(layer["VisibilitySource"], f"z2 pipe {source} valid")
-                # The bright lower bound must be painted on top of the upper bound.
-                self.assertLess(overlay.layers.index(overlay.pmu("BE high fill")),
-                                overlay.layers.index(overlay.pmu("BE low fill")))
+                    self.assertEqual(layer["TextColor"], color)
+                order = [overlay.layers.index(overlay.pmu(n)) for n in (
+                    "BE high fill", "BE low fill", "Overlap high", "Overlap low",
+                    "FE label", "BE label",
+                )]
+                self.assertEqual(order, sorted(order))
+                for bound, color in (("high", "6A4D7B"), ("low", "B380D6")):
+                    source_name = "z2 pipe overlap " + bound
+                    layer = overlay.pmu("Overlap " + bound)
+                    self.assertEqual(overlay.rect(layer), rail)
+                    self.assertEqual(layer["Text"], f"<G={source_name},{rail[2]},{rail[3]},0,0,1000,2000>")
+                    self.assertEqual(layer["TextColor"], color)
+                    self.assertEqual(layer["VisibilitySource"], source_name)
+                    formula = overlay.source[source_name]["Formula"]
+                    for fe, be, fe_valid, be_valid, expected in (
+                        (20, 50, 1, 1, 0), (50, 50, 1, 1, 0),
+                        (70, 60, 1, 1, 400 + 700 * 1000),
+                        (70, 60, 0, 1, 0), (70, 60, 1, 0, 0),
+                        (100, 100, 1, 1, 999 * 1000),
+                    ):
+                        samples = {"z2 pipe FE": fe, "z2 pipe BE " + bound: be,
+                                   "z2 pipe FE valid": fe_valid, "z2 pipe BE " + bound + " valid": be_valid}
+                        self.assertEqual(evaluate_range(formula, samples), expected)
                 for source_name, counter in (
                     ("FE", "PMU_pipeline_frontend_stall_pct"),
                     ("BE low", "PMU_pipeline_backend_stall_lower_bound_pct"),
                     ("BE high", "PMU_pipeline_backend_stall_upper_bound_pct"),
                 ):
-                    source = next(s for s in overlay.sources if s["Name"] == "z2 pipe " + source_name)
+                    source = overlay.source["z2 pipe " + source_name]
                     self.assertEqual(source["CounterName"], counter)
                     self.assertEqual(source["ObjectName"], "zen2topMetrics")
                     self.assertEqual(source["Formula"], "x / (1000 * (x < 1099511627776.0))")
@@ -128,24 +174,83 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
             with self.subTest(layout=filename):
                 overlay = Overlay(filename)
                 rects = [overlay.rect(overlay.pmu(name)) for name in (
-                    "FE track", "SPEC track", "Pressure header", "Bar track", "Ctrl BR",
+                    "Stall track", "Pressure header", "Bar track", "Ctrl BR", "Slots track",
                     "Card FETCH bg", "DRAM PF track",
                 )]
                 for upper, lower in zip(rects, rects[1:]):
                     self.assertLessEqual(upper[1] + upper[3], lower[1])
-                spec = overlay.pmu("SPEC fill")
-                self.assertEqual(overlay.rect(spec), rects[1])
-                self.assertEqual(spec["Text"], f"<G=z2 pipe SPEC,{rects[1][2]},{rects[1][3]},0,0,100,48>")
-                self.assertIn("SPEC ops", overlay.pmu("SPEC label")["Text"])
+                slots = rects[4]
+                for name in ("Ret estimated fill", "Ret fill", "Flush fill", "Slots label"):
+                    self.assertEqual(overlay.rect(overlay.pmu(name)), slots)
+                flush = overlay.pmu("Flush fill")
+                self.assertEqual(flush["Text"], f"<G=z2 slot flush range,{slots[2]},{slots[3]},0,0,1000,2000>")
+                for name, counter in (("flush", "PMU_pipeline_flush_slots_pct"),
+                                      ("undispatched", "PMU_pipeline_undispatched_slots_pct"),
+                                      ("SPEC", "PMU_pipeline_speculation_ops_pct")):
+                    self.assertEqual(overlay.source["z2 pipe " + name]["CounterName"], counter)
+                label = overlay.pmu("Slots label")["Text"]
+                self.assertIn("%z2 pipe flush%%", label)
+                self.assertIn("%z2 pipe SPEC%%", label)
+                self.assertIn("%z2 pipe undispatched%%", label)
+                self.assertIn("slot", label)
+                self.assertIn("disp", label)
+                self.assertEqual(evaluate_range(overlay.source["z2 slot flush range"]["Formula"], {
+                    "z2 slots valid": 1, "z2 slot ret value": 30, "z2 pipe undispatched": 60,
+                }), 300 + 400 * 1000)
+                self.assertEqual(evaluate_range(overlay.source["z2 slot flush range"]["Formula"], {
+                    "z2 slots valid": 0, "z2 slot ret value": 30, "z2 pipe undispatched": 60,
+                }), 0)
                 for prefix, row, source in (("i", "TLB row", "z2 bar tlb i"),
                                             ("d", "dTLB row", "z2 bar tlb total")):
                     layer = overlay.pmu(f"Ctrl {prefix}TLB")
                     self.assertTrue(layer["Text"].startswith(f"<G={source},"))
                     self.assertEqual(layer["VisibilitySource"], f"z2 bar tlb {prefix} vis")
                     self.assertIn(f"%z2 {prefix}TLB share%", overlay.pmu(row)["Text"])
-                    self.assertEqual(overlay.rect(layer), rects[4])
+                    self.assertEqual(overlay.rect(layer), rects[3])
                 self.assertLess(overlay.rect(overlay.pmu("TLB row"))[1],
                                 overlay.rect(overlay.pmu("dTLB row"))[1])
+
+    def test_pressure_l2_hatching_and_kpi_order(self):
+        for filename in LAYOUTS:
+            with self.subTest(layout=filename):
+                overlay = Overlay(filename)
+                kpis = [overlay.rect(overlay.pmu("KPI " + name)) for name in ("CPI", "IPC", "Ret", "FPS")]
+                for left, right in zip(kpis, kpis[1:]):
+                    self.assertEqual(left[1], right[1])
+                    self.assertLessEqual(left[0] + left[2], right[0])
+                rail = overlay.rect(overlay.pmu("Bar track"))
+                for name in ("FETCH L3+", "DATA L3", "DATA DR", "Ghost FETCH", "Ghost DATA"):
+                    self.assertEqual(overlay.rect(overlay.pmu(name)), rail)
+                for side, prefix in (("f", "FETCH"), ("d", "DATA")):
+                    lower = overlay.rect(overlay.pmu(prefix + " L2 spill"))
+                    self.assertEqual((lower[0], lower[2]), (rail[0], rail[2]))
+                    self.assertEqual(lower[3], round(rail[3] * 0.58))
+                    self.assertEqual(lower[1] + lower[3], rail[1] + rail[3])
+                    for i in range(10):
+                        hatch = overlay.pmu(f"{prefix} L2 hatch {i}")
+                        source = f"z2 L2 {side} hatch {i}"
+                        self.assertEqual(overlay.rect(hatch), lower)
+                        self.assertEqual(hatch["VisibilitySource"], source)
+                        self.assertEqual(hatch["Text"], f"<G={source},{lower[2]},{lower[3]},0,0,1000,2000>")
+                    source = overlay.source[f"z2 L2 {side} hatch 3"]["Formula"]
+                    samples = ({"z2 bar f l3p": 32, "z2 bar f total": 40, "z2 bar f l2 vis": 1}
+                               if side == "f" else {"z2 bar d total": 68, "z2 bar d deep": 60, "z2 bar d l2 vis": 1})
+                    self.assertEqual(evaluate_range(source, samples), 320 + 345 * 1000)
+                    samples[f"z2 bar {side} l2 vis"] = 0
+                    self.assertEqual(evaluate_range(source, samples), 0)
+
+    def test_held_observations_are_marked_distinctly_from_unavailable(self):
+        for filename in LAYOUTS:
+            with self.subTest(layout=filename):
+                overlay = Overlay(filename)
+                held = overlay.source["z2 PMU held"]
+                self.assertEqual(held["CounterName"], "PMU_held")
+                self.assertEqual(held["Formula"], "x / (1000 * (x < 1099511627776.0))")
+                self.assertEqual(overlay.source["z2 PMU available"]["Formula"],
+                                 '(validate("z2 PMU held"))')
+                title = overlay.pmu("Stall title")["Text"]
+                self.assertIn("<IF z2 PMU held> <C=E5BC66>HELD<C><IF>", title)
+                self.assertIn("<IF !z2 PMU available> <C=8E99AA>NO PMU<C><IF>", title)
 
     def test_queue_grid_and_panel_bounds(self):
         for filename in LAYOUTS:

@@ -668,6 +668,14 @@ pub fn map_pmu_diagnostics(
             r.pipeline_stalls.speculation_ops_pct,
         ),
         (
+            "pipeline.flush_slots_pct",
+            r.pipeline_stalls.flush_slots_pct,
+        ),
+        (
+            "pipeline.undispatched_slots_pct",
+            r.pipeline_stalls.undispatched_slots_pct,
+        ),
+        (
             "backend_queues6.int_misc_pct",
             r.backend_queues6.int_misc_pct,
         ),
@@ -1258,6 +1266,14 @@ fn collect_pmu<B: PmuBackend>(
         (
             "pipeline.speculation_ops_pct",
             metrics.pipeline_stalls.speculation_ops_pct.is_some(),
+        ),
+        (
+            "pipeline.flush_slots_pct",
+            metrics.pipeline_stalls.flush_slots_pct.is_some(),
+        ),
+        (
+            "pipeline.undispatched_slots_pct",
+            metrics.pipeline_stalls.undispatched_slots_pct.is_some(),
         ),
         (
             "backend_queues6.retire_pct",

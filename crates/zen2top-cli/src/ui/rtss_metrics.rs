@@ -145,6 +145,14 @@ pub(super) fn values(snapshot: &LiveSnapshot) -> Vec<(&'static str, Option<f64>)
             "PMU_queue_int_misc_pressure_pct",
             core.backend_queues6.int_misc_pct,
         ),
+        (
+            "PMU_pipeline_flush_slots_pct",
+            core.pipeline_stalls.flush_slots_pct,
+        ),
+        (
+            "PMU_pipeline_undispatched_slots_pct",
+            core.pipeline_stalls.undispatched_slots_pct,
+        ),
     ];
     let usr = measured("cpu_usr_pct", os.cpu_usr_pct).and_then(observed);
     let sys = measured("cpu_sys_pct", os.cpu_sys_pct).and_then(observed);
@@ -552,6 +560,8 @@ mod tests {
         snapshot.core_metrics.pipeline_stalls.frontend_pct = Some(0.0);
         snapshot.core_metrics.pipeline_stalls.backend_lower_pct = Some(32.0);
         snapshot.core_metrics.pipeline_stalls.speculation_ops_pct = Some(7.5);
+        snapshot.core_metrics.pipeline_stalls.flush_slots_pct = Some(3.0);
+        snapshot.core_metrics.pipeline_stalls.undispatched_slots_pct = Some(60.0);
         snapshot.core_metrics.backend_queues6.int_misc_pct = Some(19.0);
         snapshot.core_metrics.backend_queues6.load_queue_pct = Some(45.0);
         let v = metrics(&snapshot);
@@ -559,6 +569,8 @@ mod tests {
         assert_eq!(v["PMU_pipeline_backend_stall_lower_bound_pct"], Some(32.0));
         assert_eq!(v["PMU_pipeline_backend_stall_upper_bound_pct"], None);
         assert_eq!(v["PMU_pipeline_speculation_ops_pct"], Some(7.5));
+        assert_eq!(v["PMU_pipeline_flush_slots_pct"], Some(3.0));
+        assert_eq!(v["PMU_pipeline_undispatched_slots_pct"], Some(60.0));
         assert_eq!(v["PMU_queue_int_misc_pressure_pct"], Some(19.0));
         assert_eq!(v["PMU_queue_load_pressure_pct"], Some(45.0));
         assert_eq!(v["PMU_queue_rob_pressure_pct"], None);
@@ -571,6 +583,8 @@ mod tests {
         snapshot.pmu_unavailable_reason = Some("collection stopped".into());
         let v = metrics(&snapshot);
         assert_eq!(v["PMU_pipeline_frontend_stall_pct"], None);
+        assert_eq!(v["PMU_pipeline_flush_slots_pct"], None);
+        assert_eq!(v["PMU_pipeline_undispatched_slots_pct"], None);
         assert_eq!(v["PMU_queue_int_misc_pressure_pct"], None);
         assert_eq!(v["PMU_held"], None);
     }

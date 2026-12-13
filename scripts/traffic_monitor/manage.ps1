@@ -5,7 +5,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Build', 'Install', 'Uninstall')]
+    [ValidateSet('Build', 'Test', 'Install', 'Uninstall')]
     [string] $Action = 'Build',
 
     [string] $TrafficMonitorDir = "$env:ProgramFiles\TrafficMonitor",
@@ -112,6 +112,19 @@ function Build-Plugin {
         )
         Remove-Item -LiteralPath $objFile, $libFile, $expFile -ErrorAction SilentlyContinue
         Write-Host "Built $outDll"
+        if ($Action -eq 'Test') {
+            $testExe = Join-Path $buildDir 'test_geometry.exe'
+            $testObj = Join-Path $buildDir 'test_geometry.obj'
+            Invoke-Checked $cl @(
+                '/nologo', '/std:c++17', '/O2', '/MT', '/EHsc', '/W4', '/WX',
+                '/DUNICODE', '/D_UNICODE', "/I$PSScriptRoot", "/Fo$testObj",
+                (Join-Path $PSScriptRoot 'test_geometry.cpp'),
+                '/link', '/MACHINE:X64', "/OUT:$testExe",
+                'kernel32.lib', 'user32.lib', 'gdi32.lib'
+            )
+            Invoke-Checked $testExe @()
+            Remove-Item -LiteralPath $testObj, $testExe, (Join-Path $buildDir 'test_geometry.lib'), (Join-Path $buildDir 'test_geometry.exp') -ErrorAction SilentlyContinue
+        }
         return $outDll
     } finally {
         $env:INCLUDE = $oldInclude
@@ -182,6 +195,9 @@ function Set-RtssTrafficMonitorExclusion {
 
 switch ($Action) {
     'Build' {
+        $null = Build-Plugin
+    }
+    'Test' {
         $null = Build-Plugin
     }
     'Install' {

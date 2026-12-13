@@ -180,6 +180,7 @@ pub fn bottom_hint(app: &App) -> &'static str {
         }
         Tab::Memory | Tab::Threads | Tab::Profiler => "/ Filter │ s Sort │ Enter Attach",
         Tab::Overview => "↑↓ Select │ Enter Detail",
+        Tab::UPipe if app.overview_detail.is_some() => "Esc Back",
         Tab::UPipe => "↑↓ Select │ Enter Detail │ Esc Back",
         Tab::Cache => "v +CPI │ M Fast Preset │ Space Pause │ d Detach",
     }

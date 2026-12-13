@@ -494,6 +494,8 @@ impl RawCumulativeCounters {
                 let mut stalls = compute_pipeline_stalls(&pipeline_counters);
                 if !has_pack(MetricPack::OpCacheDecode) || !has_pack(MetricPack::ExactRetiring) {
                     stalls.speculation_ops_pct = None;
+                    stalls.flush_slots_pct = None;
+                    stalls.undispatched_slots_pct = None;
                 }
                 stalls
             } else {
@@ -870,6 +872,18 @@ pub fn compare_baselines(baseline: &BaselineSnapshot, current: &BaselineSnapshot
             "Dispatched Op Excess %",
             b.pipeline_stalls.speculation_ops_pct,
             c.pipeline_stalls.speculation_ops_pct,
+        ),
+        (
+            "pipeline.flush_slots_pct",
+            "Estimated Flush Slots %",
+            b.pipeline_stalls.flush_slots_pct,
+            c.pipeline_stalls.flush_slots_pct,
+        ),
+        (
+            "pipeline.undispatched_slots_pct",
+            "Undispatched Slots %",
+            b.pipeline_stalls.undispatched_slots_pct,
+            c.pipeline_stalls.undispatched_slots_pct,
         ),
         (
             "backend_queues6.int_misc_pct",

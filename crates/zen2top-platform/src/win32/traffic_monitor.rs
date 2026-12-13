@@ -18,6 +18,9 @@ pub const SHM_VERSION: u32 = 2;
 // has its own mapping so an old reader cannot pin an undersized mapping.
 const PIPELINE_MAPPING_SUFFIX: &str = "-pipeline";
 pub const PIPELINE_SHM_VERSION: u32 = 3;
+// Separate mapping keeps a running v3 reader from pinning an undersized view.
+const SLOTS_MAPPING_SUFFIX: &str = "-pipeline-slots";
+pub const SLOTS_SHM_VERSION: u32 = 4;
 
 pub const FLAG_ACTIVE: u32 = 1 << 0;
 pub const FLAG_PMU_HELD: u32 = 1 << 1;
@@ -258,6 +261,54 @@ impl PipelineTelemetry {
     }
 }
 
+/// v4 extension. Pressure is independent of the slot budget. NaN encodes
+/// unavailable readings, including stale observations and unavailable queues.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SlotTelemetry {
+    pub pressure: PipelineTelemetry,
+    pub retiring_slots_pct: f64,
+    pub flush_slots_pct: f64,
+    pub undispatched_slots_pct: f64,
+    // ROB, ALU, FP, LQ, SQ, PRF, integer miscellaneous.
+    pub queue_pct: [f64; 7],
+}
+
+impl SlotTelemetry {
+    fn from_values(values: &[(&str, Option<f64>)], mut pressure: PipelineTelemetry) -> Self {
+        pressure.version = SLOTS_SHM_VERSION;
+        let mut out = Self {
+            pressure,
+            retiring_slots_pct: f64::NAN,
+            flush_slots_pct: f64::NAN,
+            undispatched_slots_pct: f64::NAN,
+            queue_pct: [f64::NAN; 7],
+        };
+        if pressure.flags & FLAG_PMU_HELD != 0 {
+            return out;
+        }
+        for &(name, raw) in values {
+            let value = raw
+                .filter(|v| (0.0..=100.0).contains(v))
+                .unwrap_or(f64::NAN);
+            match name {
+                "PMU_retiring_exact_pct" => out.retiring_slots_pct = value,
+                "PMU_pipeline_flush_slots_pct" => out.flush_slots_pct = value,
+                "PMU_pipeline_undispatched_slots_pct" => out.undispatched_slots_pct = value,
+                "PMU_queue_rob_pressure_pct" => out.queue_pct[0] = value,
+                "PMU_queue_int_sched_pressure_pct" => out.queue_pct[1] = value,
+                "PMU_queue_fp_sched_pressure_pct" => out.queue_pct[2] = value,
+                "PMU_queue_load_pressure_pct" => out.queue_pct[3] = value,
+                "PMU_queue_store_pressure_pct" => out.queue_pct[4] = value,
+                "PMU_queue_prf_pressure_pct" => out.queue_pct[5] = value,
+                "PMU_queue_int_misc_pressure_pct" => out.queue_pct[6] = value,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 // SAFETY: Signatures match Windows SDK kernel32 APIs.
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -407,6 +458,7 @@ pub struct Publisher {
     // Drop the guard last, after both views have been unmapped.
     legacy: MappedTelemetry<SharedTelemetry>,
     pipeline: MappedTelemetry<PipelineTelemetry>,
+    slots: MappedTelemetry<SlotTelemetry>,
     _guard: SafeHandle,
     seq: u32,
     pid: u32,
@@ -423,9 +475,11 @@ impl Publisher {
         let legacy = MappedTelemetry::create(mapping_name)?;
         let pipeline =
             MappedTelemetry::create(&format!("{mapping_name}{PIPELINE_MAPPING_SUFFIX}"))?;
+        let slots = MappedTelemetry::create(&format!("{mapping_name}{SLOTS_MAPPING_SUFFIX}"))?;
         let mut publisher = Self {
             legacy,
             pipeline,
+            slots,
             _guard: guard,
             seq: 0,
             pid: std::process::id(),
@@ -433,41 +487,47 @@ impl Publisher {
         };
         let initial =
             SharedTelemetry::unavailable(publisher.pid, publisher.interval_ms, tick_ms(), true);
-        publisher.write_payload(initial, PipelineTelemetry::from_values(&[], &initial));
+        publisher.write_payload(initial, &[]);
         Ok(publisher)
     }
 
     pub fn publish(&mut self, values: &[(&str, Option<f64>)], interval_ms: u32) -> Result<()> {
         self.interval_ms = interval_ms;
         let payload = SharedTelemetry::from_values(values, self.pid, interval_ms, tick_ms());
-        let pipeline = PipelineTelemetry::from_values(values, &payload);
-        self.write_payload(payload, pipeline);
+        self.write_payload(payload, values);
         Ok(())
     }
 
-    fn write_payload(&mut self, mut payload: SharedTelemetry, mut pipeline: PipelineTelemetry) {
+    fn write_payload(&mut self, mut payload: SharedTelemetry, values: &[(&str, Option<f64>)]) {
+        let mut pipeline = PipelineTelemetry::from_values(values, &payload);
+        let mut slots = SlotTelemetry::from_values(values, pipeline);
         let odd_seq = self.seq.wrapping_add(1) | 1;
         let even_seq = odd_seq.wrapping_add(1);
         let ptr = self.legacy.view.as_ptr();
         let pipeline_ptr = self.pipeline.view.as_ptr();
+        let slots_ptr = self.slots.view.as_ptr();
         // SAFETY: Mapped view is owned for writing by this exclusive publisher; write seq odd first.
         unsafe {
             ptr::write_volatile(ptr::addr_of_mut!((*ptr).seq), odd_seq);
             ptr::write_volatile(ptr::addr_of_mut!((*pipeline_ptr).seq), odd_seq);
+            ptr::write_volatile(ptr::addr_of_mut!((*slots_ptr).pressure.seq), odd_seq);
         }
         fence(Ordering::Release);
         payload.seq = odd_seq;
         pipeline.seq = odd_seq;
-        // SAFETY: Both views cover their respective structs and are page-aligned.
+        slots.pressure.seq = odd_seq;
+        // SAFETY: All views cover their respective structs and are page-aligned.
         unsafe {
             ptr::write_volatile(ptr, payload);
             ptr::write_volatile(pipeline_ptr, pipeline);
+            ptr::write_volatile(slots_ptr, slots);
         }
         fence(Ordering::Release);
         // SAFETY: Publish completed snapshot by advancing seq to the next even number.
         unsafe {
             ptr::write_volatile(ptr::addr_of_mut!((*ptr).seq), even_seq);
             ptr::write_volatile(ptr::addr_of_mut!((*pipeline_ptr).seq), even_seq);
+            ptr::write_volatile(ptr::addr_of_mut!((*slots_ptr).pressure.seq), even_seq);
         }
         self.seq = even_seq;
     }
@@ -476,7 +536,7 @@ impl Publisher {
 impl Drop for Publisher {
     fn drop(&mut self) {
         let inactive = SharedTelemetry::unavailable(self.pid, self.interval_ms, tick_ms(), false);
-        self.write_payload(inactive, PipelineTelemetry::from_values(&[], &inactive));
+        self.write_payload(inactive, &[]);
     }
 }
 
@@ -550,6 +610,49 @@ mod tests {
             48
         );
         assert_eq!(std::mem::offset_of!(PipelineTelemetry, speculation_pct), 56);
+        assert_eq!(std::mem::size_of::<SlotTelemetry>(), 144);
+        assert_eq!(std::mem::offset_of!(SlotTelemetry, pressure), 0);
+        assert_eq!(std::mem::offset_of!(SlotTelemetry, retiring_slots_pct), 64);
+        assert_eq!(std::mem::offset_of!(SlotTelemetry, flush_slots_pct), 72);
+        assert_eq!(
+            std::mem::offset_of!(SlotTelemetry, undispatched_slots_pct),
+            80
+        );
+        assert_eq!(std::mem::offset_of!(SlotTelemetry, queue_pct), 88);
+    }
+
+    #[test]
+    fn slot_extension_preserves_exact_retirement_and_missing_or_held_values() {
+        let values = [
+            ("PMU_retiring_exact_pct", Some(40.0)),
+            ("PMU_retiring_estimated_pct", Some(45.0)),
+            ("PMU_pipeline_flush_slots_pct", Some(0.0)),
+            ("PMU_pipeline_undispatched_slots_pct", Some(60.0)),
+            ("PMU_pipeline_speculation_ops_pct", Some(17.0)),
+            ("PMU_queue_rob_pressure_pct", Some(30.0)),
+            ("PMU_queue_int_misc_pressure_pct", Some(101.0)),
+        ];
+        let legacy = SharedTelemetry::from_values(&values, 123, 250, 9999);
+        let pressure = PipelineTelemetry::from_values(&values, &legacy);
+        let slots = SlotTelemetry::from_values(&values, pressure);
+        assert_eq!(slots.pressure.version, SLOTS_SHM_VERSION);
+        assert_eq!(pressure.version, PIPELINE_SHM_VERSION);
+        assert_eq!(slots.pressure.speculation_pct, 17.0);
+        assert_eq!(slots.retiring_slots_pct, 40.0);
+        assert_eq!(slots.flush_slots_pct, 0.0);
+        assert_eq!(slots.undispatched_slots_pct, 60.0);
+        assert_eq!(slots.queue_pct[0], 30.0);
+        assert!(slots.queue_pct[1..].iter().all(|v| v.is_nan()));
+        let estimated = SlotTelemetry::from_values(&values[1..2], pressure);
+        assert!(estimated.retiring_slots_pct.is_nan());
+        assert!(estimated.flush_slots_pct.is_nan());
+        let held = SharedTelemetry::from_values(&[("PMU_held", Some(1.0))], 123, 250, 9999);
+        let held_slots =
+            SlotTelemetry::from_values(&values, PipelineTelemetry::from_values(&values, &held));
+        assert!(held_slots.retiring_slots_pct.is_nan());
+        assert!(held_slots.flush_slots_pct.is_nan());
+        assert!(held_slots.undispatched_slots_pct.is_nan());
+        assert!(held_slots.queue_pct.iter().all(|v| v.is_nan()));
     }
 
     #[test]
@@ -647,6 +750,11 @@ mod tests {
         assert!(initial.ipc.is_nan());
         let pipeline_mapping = format!("{mapping}{PIPELINE_MAPPING_SUFFIX}");
         let initial_pipeline = read_shared::<PipelineTelemetry>(&pipeline_mapping).unwrap();
+        let slots_mapping = format!("{mapping}{SLOTS_MAPPING_SUFFIX}");
+        let initial_slots = read_shared::<SlotTelemetry>(&slots_mapping).unwrap();
+        assert_eq!(initial_slots.pressure.version, SLOTS_SHM_VERSION);
+        assert_eq!(initial_slots.pressure.seq, initial.seq);
+        assert!(initial_slots.retiring_slots_pct.is_nan());
         assert_eq!(initial_pipeline.version, PIPELINE_SHM_VERSION);
         assert_eq!(initial_pipeline.seq, initial.seq);
         assert!(initial_pipeline.frontend_pct.is_nan());
@@ -659,6 +767,9 @@ mod tests {
                 ("PMU_pipeline_frontend_stall_pct", Some(80.0)),
                 ("PMU_pipeline_backend_stall_lower_bound_pct", Some(75.0)),
                 ("PMU_pipeline_backend_stall_upper_bound_pct", Some(95.0)),
+                ("PMU_retiring_exact_pct", Some(32.0)),
+                ("PMU_pipeline_flush_slots_pct", Some(8.0)),
+                ("PMU_pipeline_undispatched_slots_pct", Some(60.0)),
             ],
             300,
         )
@@ -679,6 +790,12 @@ mod tests {
         assert_eq!(pipeline_live.backend_lower_pct, 75.0);
         assert_eq!(pipeline_live.backend_upper_pct, 95.0);
         assert!(pipeline_live.speculation_pct.is_nan());
+        let slots_live = read_shared::<SlotTelemetry>(&slots_mapping).unwrap();
+        assert_eq!(slots_live.pressure.seq, live.seq);
+        assert_eq!(slots_live.pressure.heartbeat_ms, live.heartbeat_ms);
+        assert_eq!(slots_live.retiring_slots_pct, 32.0);
+        assert_eq!(slots_live.flush_slots_pct, 8.0);
+        assert_eq!(slots_live.undispatched_slots_pct, 60.0);
 
         // Hold an extra reader handle open across drop so we can observe the inactive marker.
         let wide_name = wide(&mapping);
@@ -692,6 +809,11 @@ mod tests {
             unsafe { OpenFileMappingW(FILE_MAP_READ, 0, pipeline_wide.as_ptr()) };
         // SAFETY: Handle is owned and closed on drop.
         let _pipeline_keep = unsafe { SafeHandle::from_raw_owned(pipeline_keep_raw) }.unwrap();
+        let slots_wide = wide(&slots_mapping);
+        // SAFETY: Valid NUL-terminated mapping name.
+        let slots_keep_raw = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, slots_wide.as_ptr()) };
+        // SAFETY: Handle is owned and closed on drop.
+        let _slots_keep = unsafe { SafeHandle::from_raw_owned(slots_keep_raw) }.unwrap();
 
         drop(pub1);
 
@@ -704,5 +826,9 @@ mod tests {
         assert_eq!(closed_pipeline.seq, closed.seq);
         assert_eq!(closed_pipeline.flags & FLAG_ACTIVE, 0);
         assert!(closed_pipeline.frontend_pct.is_nan());
+        let closed_slots = read_shared::<SlotTelemetry>(&slots_mapping).unwrap();
+        assert_eq!(closed_slots.pressure.seq, closed.seq);
+        assert_eq!(closed_slots.pressure.flags & FLAG_ACTIVE, 0);
+        assert!(closed_slots.retiring_slots_pct.is_nan());
     }
 }

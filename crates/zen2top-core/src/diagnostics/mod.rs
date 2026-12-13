@@ -285,6 +285,14 @@ impl DiagnosticInput {
         {
             return false;
         }
+        if matches!(
+            name,
+            "pipeline.flush_slots_pct" | "pipeline.undispatched_slots_pct"
+        ) && (!self.has_pack(MetricPack::OpCacheDecode)
+            || !self.has_pack(MetricPack::ExactRetiring))
+        {
+            return false;
+        }
         let value = match name {
             "pipeline.frontend_pct" => self.pipeline_stalls.frontend_pct.unwrap_or(f64::NAN),
             "pipeline.backend_lower_pct" => {
@@ -298,6 +306,11 @@ impl DiagnosticInput {
             "pipeline.speculation_ops_pct" => {
                 self.pipeline_stalls.speculation_ops_pct.unwrap_or(f64::NAN)
             }
+            "pipeline.flush_slots_pct" => self.pipeline_stalls.flush_slots_pct.unwrap_or(f64::NAN),
+            "pipeline.undispatched_slots_pct" => self
+                .pipeline_stalls
+                .undispatched_slots_pct
+                .unwrap_or(f64::NAN),
             "backend_queues6.retire_pct" => self.backend_queues6.retire_pct.unwrap_or(f64::NAN),
             "backend_queues6.int_misc_pct" => self.backend_queues6.int_misc_pct.unwrap_or(f64::NAN),
             "backend_queues6.alu_pct" => self.backend_queues6.alu_pct.unwrap_or(f64::NAN),

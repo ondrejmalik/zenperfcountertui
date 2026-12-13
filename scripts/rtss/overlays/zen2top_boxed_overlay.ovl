@@ -12,9 +12,9 @@ LockUserSettings=0
 EmbeddedImage=Overlay-BG.png
 PingAddr=
 [General]
-Sources=145
+Sources=178
 Tables=1
-Layers=79
+Layers=103
 [Source0]
 Name=Framerate
 Units=FPS
@@ -1264,7 +1264,7 @@ Dynamic=1
 [Source139]
 Name=z2 pipe SPEC
 Units=%
-Format=%.0f
+Format=%.1f
 Formula=x / (1000 * (x < 1099511627776.0))
 Provider=PerfCounter
 ObjectName=zen2topMetrics
@@ -1311,6 +1311,303 @@ Name=z2 pipe DR HWPF valid
 Units=
 Format=%.0f
 Formula=(validate("z2 pipe DR HWPF"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source145]
+Name=z2 pipe overlap high
+Units=
+Format=%.0f
+Formula=(if(("z2 pipe FE valid"*"z2 pipe BE high valid")*(min(999,max(0,round(10*"z2 pipe FE")))>min(999,max(0,round(1000-10*"z2 pipe BE high")))),min(999,max(0,round(1000-10*"z2 pipe BE high")))+min(999,max(0,round(10*"z2 pipe FE")))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source146]
+Name=z2 pipe overlap low
+Units=
+Format=%.0f
+Formula=(if(("z2 pipe FE valid"*"z2 pipe BE low valid")*(min(999,max(0,round(10*"z2 pipe FE")))>min(999,max(0,round(1000-10*"z2 pipe BE low")))),min(999,max(0,round(1000-10*"z2 pipe BE low")))+min(999,max(0,round(10*"z2 pipe FE")))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source147]
+Name=z2 pipe flush
+Units=%
+Format=%.1f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_pipeline_flush_slots_pct
+Dynamic=1
+[Source148]
+Name=z2 pipe flush valid
+Units=
+Format=%.0f
+Formula=(validate("z2 pipe flush"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source149]
+Name=z2 pipe undispatched
+Units=%
+Format=%.1f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_pipeline_undispatched_slots_pct
+Dynamic=1
+[Source150]
+Name=z2 pipe undispatched valid
+Units=
+Format=%.0f
+Formula=(validate("z2 pipe undispatched"))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source151]
+Name=z2 slots valid
+Units=
+Format=%.0f
+Formula=("z2 pipe flush valid"*"z2 pipe undispatched valid")
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source152]
+Name=z2 slot ret value
+Units=
+Format=%.0f
+Formula=(if("z2 slots valid",max(0,100-"z2 pipe flush"-"z2 pipe undispatched"),if("z2 retiring exact valid","zen2top PMU retiring exact pct",if("z2 retiring estimated valid","zen2top PMU retiring estimated pct",0))))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source153]
+Name=z2 slot ret exact vis
+Units=
+Format=%.0f
+Formula=(("z2 slots valid"+"z2 retiring exact valid")>0)
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source154]
+Name=z2 slot ret estimate vis
+Units=
+Format=%.0f
+Formula=((1-"z2 slot ret exact vis")*"z2 retiring estimated valid")
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source155]
+Name=z2 slot flush range
+Units=
+Format=%.0f
+Formula=(if(("z2 slots valid")*(min(999,max(0,round(1000-10*"z2 pipe undispatched")))>min(999,max(0,round(10*"z2 slot ret value")))),min(999,max(0,round(10*"z2 slot ret value")))+min(999,max(0,round(1000-10*"z2 pipe undispatched")))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source156]
+Name=z2 L2 f hatch 0
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(45,10*"z2 bar f total"))))>min(999,max(0,round(max(10,10*"z2 bar f l3p"))))),min(999,max(0,round(max(10,10*"z2 bar f l3p"))))+min(999,max(0,round(min(45,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source157]
+Name=z2 L2 f hatch 1
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(145,10*"z2 bar f total"))))>min(999,max(0,round(max(110,10*"z2 bar f l3p"))))),min(999,max(0,round(max(110,10*"z2 bar f l3p"))))+min(999,max(0,round(min(145,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source158]
+Name=z2 L2 f hatch 2
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(245,10*"z2 bar f total"))))>min(999,max(0,round(max(210,10*"z2 bar f l3p"))))),min(999,max(0,round(max(210,10*"z2 bar f l3p"))))+min(999,max(0,round(min(245,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source159]
+Name=z2 L2 f hatch 3
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(345,10*"z2 bar f total"))))>min(999,max(0,round(max(310,10*"z2 bar f l3p"))))),min(999,max(0,round(max(310,10*"z2 bar f l3p"))))+min(999,max(0,round(min(345,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source160]
+Name=z2 L2 f hatch 4
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(445,10*"z2 bar f total"))))>min(999,max(0,round(max(410,10*"z2 bar f l3p"))))),min(999,max(0,round(max(410,10*"z2 bar f l3p"))))+min(999,max(0,round(min(445,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source161]
+Name=z2 L2 f hatch 5
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(545,10*"z2 bar f total"))))>min(999,max(0,round(max(510,10*"z2 bar f l3p"))))),min(999,max(0,round(max(510,10*"z2 bar f l3p"))))+min(999,max(0,round(min(545,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source162]
+Name=z2 L2 f hatch 6
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(645,10*"z2 bar f total"))))>min(999,max(0,round(max(610,10*"z2 bar f l3p"))))),min(999,max(0,round(max(610,10*"z2 bar f l3p"))))+min(999,max(0,round(min(645,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source163]
+Name=z2 L2 f hatch 7
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(745,10*"z2 bar f total"))))>min(999,max(0,round(max(710,10*"z2 bar f l3p"))))),min(999,max(0,round(max(710,10*"z2 bar f l3p"))))+min(999,max(0,round(min(745,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source164]
+Name=z2 L2 f hatch 8
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(845,10*"z2 bar f total"))))>min(999,max(0,round(max(810,10*"z2 bar f l3p"))))),min(999,max(0,round(max(810,10*"z2 bar f l3p"))))+min(999,max(0,round(min(845,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source165]
+Name=z2 L2 f hatch 9
+Units=
+Format=%.0f
+Formula=(if(("z2 bar f l2 vis")*(min(999,max(0,round(min(945,10*"z2 bar f total"))))>min(999,max(0,round(max(910,10*"z2 bar f l3p"))))),min(999,max(0,round(max(910,10*"z2 bar f l3p"))))+min(999,max(0,round(min(945,10*"z2 bar f total"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source166]
+Name=z2 L2 d hatch 0
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(45,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(10,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(10,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(45,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source167]
+Name=z2 L2 d hatch 1
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(145,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(110,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(110,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(145,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source168]
+Name=z2 L2 d hatch 2
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(245,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(210,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(210,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(245,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source169]
+Name=z2 L2 d hatch 3
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(345,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(310,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(310,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(345,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source170]
+Name=z2 L2 d hatch 4
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(445,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(410,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(410,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(445,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source171]
+Name=z2 L2 d hatch 5
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(545,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(510,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(510,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(545,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source172]
+Name=z2 L2 d hatch 6
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(645,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(610,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(610,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(645,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source173]
+Name=z2 L2 d hatch 7
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(745,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(710,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(710,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(745,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source174]
+Name=z2 L2 d hatch 8
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(845,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(810,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(810,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(845,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source175]
+Name=z2 L2 d hatch 9
+Units=
+Format=%.0f
+Formula=(if(("z2 bar d l2 vis")*(min(999,max(0,round(min(945,1000-10*"z2 bar d deep"))))>min(999,max(0,round(max(910,1000-10*"z2 bar d total"))))),min(999,max(0,round(max(910,1000-10*"z2 bar d total"))))+min(999,max(0,round(min(945,1000-10*"z2 bar d deep"))))*1000,0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_CPI
+Dynamic=1
+[Source176]
+Name=z2 PMU held
+Units=
+Format=%.0f
+Formula=x / (1000 * (x < 1099511627776.0))
+Provider=PerfCounter
+ObjectName=zen2topMetrics
+CounterName=PMU_held
+Dynamic=1
+[Source177]
+Name=z2 PMU available
+Units=
+Format=%.0f
+Formula=(validate("z2 PMU held"))
 Provider=PerfCounter
 ObjectName=zen2topMetrics
 CounterName=PMU_CPI
@@ -1553,38 +1850,49 @@ TextColor=00FF00
 Name=PMU | KPI CPI
 Text=<C=8EC2F5>CPI<C> <IF z2 actual CPI valid>%z2 actual CPI%<ELSE>--<IF>
 TextColor=FFFFFF
-Size=94
-ExtentX=57
+Size=72
+ExtentX=43
 ExtentY=12
 PositionSticky=5
 ExtentOrigin=5
-MarginLeft=-121
+MarginLeft=-135
 MarginTop=-87
 [Layer22]
 Name=PMU | KPI IPC
 Text=IPC <IF z2 IPC valid>%z2 IPC%<ELSE>--<IF>
 TextColor=FFFFFF
-Size=94
-ExtentX=57
+Size=72
+ExtentX=43
 ExtentY=12
 PositionSticky=5
 ExtentOrigin=5
-MarginLeft=-64
+MarginLeft=-92
 MarginTop=-87
 [Layer23]
 Name=PMU | KPI Ret
 Text=<C=99D9A9>Ret<C> <IF z2 retiring exact valid>%zen2top PMU retiring exact pct%%<IF><IF z2 retiring estimated valid>~%zen2top PMU retiring estimated pct%%<IF><IF !z2 retiring valid>--<IF>
 TextColor=FFFFFF
-Size=94
-ExtentX=58
+Size=72
+ExtentX=43
+ExtentY=12
+PositionSticky=5
+ExtentOrigin=5
+MarginLeft=-49
+MarginTop=-87
+[Layer24]
+Name=PMU | KPI FPS
+Text=FPS <FR>
+TextColor=FFFFFF
+Size=72
+ExtentX=43
 ExtentY=12
 PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-6
 MarginTop=-87
-[Layer24]
+[Layer25]
 Name=PMU | Stall title
-Text=STALLS % cyc | 100% ea
+Text=STALLS % cyc<IF z2 PMU held> <C=E5BC66>HELD<C><IF><IF !z2 PMU available> <C=8E99AA>NO PMU<C><IF>
 TextColor=8E99AA
 Size=90
 ExtentX=172
@@ -1593,21 +1901,11 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-6
 MarginTop=-74
-[Layer25]
-Name=PMU | FE track
-Text=<G=z2 full,85,15,0,0,100,8>
-TextColor=212631
-ExtentX=85
-ExtentY=15
-PositionSticky=5
-ExtentOrigin=5
-MarginLeft=-93
-MarginTop=-61
 [Layer26]
-Name=PMU | BE track
-Text=<G=z2 full,85,15,0,0,100,8>
+Name=PMU | Stall track
+Text=<G=z2 full,172,15,0,0,100,8>
 TextColor=212631
-ExtentX=85
+ExtentX=172
 ExtentY=15
 PositionSticky=5
 ExtentOrigin=5
@@ -1615,21 +1913,21 @@ MarginLeft=-6
 MarginTop=-61
 [Layer27]
 Name=PMU | FE fill
-Text=<G=z2 pipe FE,85,15,0,0,100,8>
-TextColor=9B7735
+Text=<G=z2 pipe FE,172,15,0,0,100,8>
+TextColor=5EC4F2
 VisibilitySource=z2 pipe FE valid
-ExtentX=85
+ExtentX=172
 ExtentY=15
 PositionSticky=5
 ExtentOrigin=5
-MarginLeft=-93
+MarginLeft=-6
 MarginTop=-61
 [Layer28]
 Name=PMU | BE high fill
-Text=<G=z2 pipe BE high,85,15,0,0,100,48>
+Text=<G=z2 pipe BE high,172,15,0,0,100,48>
 TextColor=54373B
 VisibilitySource=z2 pipe BE high valid
-ExtentX=85
+ExtentX=172
 ExtentY=15
 PositionSticky=5
 ExtentOrigin=5
@@ -1637,19 +1935,41 @@ MarginLeft=-6
 MarginTop=-61
 [Layer29]
 Name=PMU | BE low fill
-Text=<G=z2 pipe BE low,85,15,0,0,100,48>
-TextColor=A74B4B
+Text=<G=z2 pipe BE low,172,15,0,0,100,48>
+TextColor=E06464
 VisibilitySource=z2 pipe BE low valid
-ExtentX=85
+ExtentX=172
 ExtentY=15
 PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-6
 MarginTop=-61
 [Layer30]
+Name=PMU | Overlap high
+Text=<G=z2 pipe overlap high,172,15,0,0,1000,2000>
+TextColor=6A4D7B
+ExtentX=172
+ExtentY=15
+PositionSticky=5
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-61
+VisibilitySource=z2 pipe overlap high
+[Layer31]
+Name=PMU | Overlap low
+Text=<G=z2 pipe overlap low,172,15,0,0,1000,2000>
+TextColor=B380D6
+ExtentX=172
+ExtentY=15
+PositionSticky=5
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-61
+VisibilitySource=z2 pipe overlap low
+[Layer32]
 Name=PMU | FE label
 Text=FE <IF z2 pipe FE valid>%z2 pipe FE%%<ELSE>--<IF>
-TextColor=FFE1A0
+TextColor=D5F4FF
 Size=90
 ExtentX=85
 ExtentY=11
@@ -1657,7 +1977,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-93
 MarginTop=-61
-[Layer31]
+[Layer33]
 Name=PMU | BE label
 Text=BE* <IF z2 pipe BE low valid>%z2 pipe BE low%<ELSE>--<IF>-<IF z2 pipe BE high valid>%z2 pipe BE high%%<ELSE>--<IF>
 TextColor=FFD2D2
@@ -1668,39 +1988,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-6
 MarginTop=-61
-[Layer32]
-Name=PMU | SPEC track
-Text=<G=z2 full,172,11,0,0,100,8>
-TextColor=212631
-ExtentX=172
-ExtentY=11
-PositionSticky=5
-ExtentOrigin=5
-MarginLeft=-6
-MarginTop=-46
-[Layer33]
-Name=PMU | SPEC fill
-Text=<G=z2 pipe SPEC,172,11,0,0,100,48>
-TextColor=795299
-VisibilitySource=z2 pipe SPEC valid
-ExtentX=172
-ExtentY=11
-PositionSticky=5
-ExtentOrigin=5
-MarginLeft=-6
-MarginTop=-46
 [Layer34]
-Name=PMU | SPEC label
-Text=SPEC ops <IF z2 pipe SPEC valid>%z2 pipe SPEC%%<ELSE>--<IF>
-TextColor=E5C5F8
-Size=90
-ExtentX=172
-ExtentY=11
-PositionSticky=5
-ExtentOrigin=5
-MarginLeft=-6
-MarginTop=-46
-[Layer35]
 Name=PMU | Pressure header
 Text=<A=8>PRESSURE<IF z2 partial model>*<IF> <C=CDD6E0> M<IF z2 modeled valid>%z2 demand cpi%<ELSE>--<IF><C><A><A=-6><IF z2 gear fast><C=6EE7B7>1.0c<C><IF><IF z2 gear heavy><C=94A3B8>%z2 gear ceiling%c<C><IF><IF z2 gear clipped><C=FDA4AF>%z2 gear ceiling%c!<C><IF><A>
 TextColor=8E99AA
@@ -1710,8 +1998,8 @@ ExtentY=12
 PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-32
-[Layer36]
+MarginTop=-45
+[Layer35]
 Name=PMU | Bar border idle
 Text=<G=z2 full,174,17,0,0,100,8>
 PositionSticky=5
@@ -1719,10 +2007,10 @@ ExtentX=174
 ExtentY=17
 ExtentOrigin=5
 MarginLeft=-5
-MarginTop=-17
+MarginTop=-30
 TextColor=384252
 VisibilitySource=z2 no stall shares
-[Layer37]
+[Layer36]
 Name=PMU | Bar border fast
 Text=<G=z2 full,174,17,0,0,100,8>
 PositionSticky=5
@@ -1730,10 +2018,10 @@ ExtentX=174
 ExtentY=17
 ExtentOrigin=5
 MarginLeft=-5
-MarginTop=-17
+MarginTop=-30
 TextColor=2EA87E
 VisibilitySource=z2 gear fast
-[Layer38]
+[Layer37]
 Name=PMU | Bar border heavy
 Text=<G=z2 full,174,17,0,0,100,8>
 PositionSticky=5
@@ -1741,10 +2029,10 @@ ExtentX=174
 ExtentY=17
 ExtentOrigin=5
 MarginLeft=-5
-MarginTop=-17
+MarginTop=-30
 TextColor=3E4859
 VisibilitySource=z2 gear heavy
-[Layer39]
+[Layer38]
 Name=PMU | Bar border clipped
 Text=<G=z2 full,174,17,0,0,100,8>
 PositionSticky=5
@@ -1752,10 +2040,10 @@ ExtentX=174
 ExtentY=17
 ExtentOrigin=5
 MarginLeft=-5
-MarginTop=-17
+MarginTop=-30
 TextColor=E84A5F
 VisibilitySource=z2 gear clipped
-[Layer40]
+[Layer39]
 Name=PMU | Bar track
 Text=<G=z2 full,172,15,0,0,100,8>
 PositionSticky=5
@@ -1763,9 +2051,9 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=070A0F
-[Layer41]
+[Layer40]
 Name=PMU | Tick 25
 Text=<G=z2 tick 25,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1773,10 +2061,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=222B38
 VisibilitySource=z2 gear fast
-[Layer42]
+[Layer41]
 Name=PMU | Tick 50
 Text=<G=z2 tick 50,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1784,10 +2072,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=323E50
 VisibilitySource=z2 gear fast
-[Layer43]
+[Layer42]
 Name=PMU | Tick 75
 Text=<G=z2 tick 75,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1795,10 +2083,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=222B38
 VisibilitySource=z2 gear fast
-[Layer44]
+[Layer43]
 Name=PMU | Tick 20
 Text=<G=z2 tick 20,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1806,10 +2094,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=222B38
 VisibilitySource=z2 gear heavy
-[Layer45]
+[Layer44]
 Name=PMU | Tick 40
 Text=<G=z2 tick 40,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1817,10 +2105,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=2B3647
 VisibilitySource=z2 gear heavy
-[Layer46]
+[Layer45]
 Name=PMU | Tick 60
 Text=<G=z2 tick 60,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1828,10 +2116,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=2B3647
 VisibilitySource=z2 gear heavy
-[Layer47]
+[Layer46]
 Name=PMU | Tick 80
 Text=<G=z2 tick 80,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1839,21 +2127,21 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=222B38
 VisibilitySource=z2 gear heavy
-[Layer48]
+[Layer47]
 Name=PMU | FETCH L2 spill
-Text=<G=z2 bar f total,172,15,0,0,100,8>
+Text=<G=z2 bar f total,172,9,0,0,100,8>
 PositionSticky=5
 ExtentX=172
-ExtentY=15
+ExtentY=9
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
-TextColor=5EC4F2
+MarginTop=-27
+TextColor=2F657D
 VisibilitySource=z2 bar f l2 vis
-[Layer49]
+[Layer48]
 Name=PMU | FETCH L3+
 Text=<G=z2 bar f l3p,172,15,0,0,100,8>
 PositionSticky=5
@@ -1861,21 +2149,131 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=F0C46C
 VisibilitySource=z2 bar f l3p vis
-[Layer50]
-Name=PMU | DATA L2 spill
-Text=<G=z2 bar d total,172,15,0,0,100,48>
+[Layer49]
+Name=PMU | FETCH L2 hatch 0
+Text=<G=z2 L2 f hatch 0,172,9,0,0,1000,2000>
 PositionSticky=5
 ExtentX=172
-ExtentY=15
+ExtentY=9
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
-TextColor=7EE8B8
-VisibilitySource=z2 bar d l2 vis
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 0
+[Layer50]
+Name=PMU | FETCH L2 hatch 1
+Text=<G=z2 L2 f hatch 1,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 1
 [Layer51]
+Name=PMU | FETCH L2 hatch 2
+Text=<G=z2 L2 f hatch 2,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 2
+[Layer52]
+Name=PMU | FETCH L2 hatch 3
+Text=<G=z2 L2 f hatch 3,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 3
+[Layer53]
+Name=PMU | FETCH L2 hatch 4
+Text=<G=z2 L2 f hatch 4,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 4
+[Layer54]
+Name=PMU | FETCH L2 hatch 5
+Text=<G=z2 L2 f hatch 5,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 5
+[Layer55]
+Name=PMU | FETCH L2 hatch 6
+Text=<G=z2 L2 f hatch 6,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 6
+[Layer56]
+Name=PMU | FETCH L2 hatch 7
+Text=<G=z2 L2 f hatch 7,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 7
+[Layer57]
+Name=PMU | FETCH L2 hatch 8
+Text=<G=z2 L2 f hatch 8,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 8
+[Layer58]
+Name=PMU | FETCH L2 hatch 9
+Text=<G=z2 L2 f hatch 9,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=5EC4F2
+VisibilitySource=z2 L2 f hatch 9
+[Layer59]
+Name=PMU | DATA L2 spill
+Text=<G=z2 bar d total,172,9,0,0,100,48>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=366A58
+VisibilitySource=z2 bar d l2 vis
+[Layer60]
 Name=PMU | DATA L3
 Text=<G=z2 bar d deep,172,15,0,0,100,48>
 PositionSticky=5
@@ -1883,10 +2281,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=E08C2E
 VisibilitySource=z2 bar d l3 vis
-[Layer52]
+[Layer61]
 Name=PMU | DATA DR
 Text=<G=z2 bar d dr,172,15,0,0,100,48>
 PositionSticky=5
@@ -1894,10 +2292,120 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=E05757
 VisibilitySource=z2 bar d dr vis
-[Layer53]
+[Layer62]
+Name=PMU | DATA L2 hatch 0
+Text=<G=z2 L2 d hatch 0,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 0
+[Layer63]
+Name=PMU | DATA L2 hatch 1
+Text=<G=z2 L2 d hatch 1,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 1
+[Layer64]
+Name=PMU | DATA L2 hatch 2
+Text=<G=z2 L2 d hatch 2,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 2
+[Layer65]
+Name=PMU | DATA L2 hatch 3
+Text=<G=z2 L2 d hatch 3,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 3
+[Layer66]
+Name=PMU | DATA L2 hatch 4
+Text=<G=z2 L2 d hatch 4,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 4
+[Layer67]
+Name=PMU | DATA L2 hatch 5
+Text=<G=z2 L2 d hatch 5,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 5
+[Layer68]
+Name=PMU | DATA L2 hatch 6
+Text=<G=z2 L2 d hatch 6,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 6
+[Layer69]
+Name=PMU | DATA L2 hatch 7
+Text=<G=z2 L2 d hatch 7,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 7
+[Layer70]
+Name=PMU | DATA L2 hatch 8
+Text=<G=z2 L2 d hatch 8,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 8
+[Layer71]
+Name=PMU | DATA L2 hatch 9
+Text=<G=z2 L2 d hatch 9,172,9,0,0,1000,2000>
+PositionSticky=5
+ExtentX=172
+ExtentY=9
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-27
+TextColor=7EE8B8
+VisibilitySource=z2 L2 d hatch 9
+[Layer72]
 Name=PMU | Ghost FETCH
 Text=<G=z2 ghost f range,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1905,10 +2413,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=A5F3FC
 VisibilitySource=z2 ghost f vis
-[Layer54]
+[Layer73]
 Name=PMU | Ghost DATA
 Text=<G=z2 ghost d range,172,15,0,0,1000,2000>
 PositionSticky=5
@@ -1916,10 +2424,10 @@ ExtentX=172
 ExtentY=15
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=FECDD3
 VisibilitySource=z2 ghost d vis
-[Layer55]
+[Layer74]
 Name=PMU | No stall data
 Text=<IF z2 modeled valid>0%<IF><IF !z2 modeled valid>--<IF>
 PositionSticky=5
@@ -1927,11 +2435,11 @@ ExtentX=172
 ExtentY=11
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-17
+MarginTop=-30
 TextColor=6E7889
 Size=86
 VisibilitySource=z2 no stall shares
-[Layer56]
+[Layer75]
 Name=PMU | Ctrl border
 Text=<G=z2 full,174,12,0,0,100,8>
 PositionSticky=5
@@ -1939,9 +2447,9 @@ ExtentX=174
 ExtentY=12
 ExtentOrigin=5
 MarginLeft=-5
-MarginTop=-1
+MarginTop=-14
 TextColor=2B3340
-[Layer57]
+[Layer76]
 Name=PMU | Ctrl track
 Text=<G=z2 full,172,10,0,0,100,8>
 PositionSticky=5
@@ -1949,9 +2457,9 @@ ExtentX=172
 ExtentY=10
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-1
+MarginTop=-14
 TextColor=070A0F
-[Layer58]
+[Layer77]
 Name=PMU | Ctrl dTLB
 Text=<G=z2 bar tlb total,172,10,0,0,100,8>
 PositionSticky=5
@@ -1959,10 +2467,10 @@ ExtentX=172
 ExtentY=10
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-1
+MarginTop=-14
 TextColor=9AE66E
 VisibilitySource=z2 bar tlb d vis
-[Layer59]
+[Layer78]
 Name=PMU | Ctrl iTLB
 Text=<G=z2 bar tlb i,172,10,0,0,100,8>
 PositionSticky=5
@@ -1970,10 +2478,10 @@ ExtentX=172
 ExtentY=10
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-1
+MarginTop=-14
 TextColor=4FD1C5
 VisibilitySource=z2 bar tlb i vis
-[Layer60]
+[Layer79]
 Name=PMU | Ctrl BR
 Text=<G=z2 bar br,172,10,0,0,100,48>
 PositionSticky=5
@@ -1981,10 +2489,64 @@ ExtentX=172
 ExtentY=10
 ExtentOrigin=5
 MarginLeft=-6
-MarginTop=-1
+MarginTop=-14
 TextColor=B388FF
 VisibilitySource=z2 bar br vis
-[Layer61]
+[Layer80]
+Name=PMU | Slots track
+Text=<G=z2 full,172,11,0,0,100,8>
+TextColor=212631
+ExtentX=172
+ExtentY=11
+PositionSticky=5
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-2
+[Layer81]
+Name=PMU | Ret estimated fill
+Text=<G=z2 slot ret value,172,11,0,0,100,8>
+TextColor=3C5D49
+ExtentX=172
+ExtentY=11
+PositionSticky=5
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-2
+VisibilitySource=z2 slot ret estimate vis
+[Layer82]
+Name=PMU | Ret fill
+Text=<G=z2 slot ret value,172,11,0,0,100,8>
+TextColor=78BB8B
+ExtentX=172
+ExtentY=11
+PositionSticky=5
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-2
+VisibilitySource=z2 slot ret exact vis
+[Layer83]
+Name=PMU | Flush fill
+Text=<G=z2 slot flush range,172,11,0,0,1000,2000>
+TextColor=B380D6
+ExtentX=172
+ExtentY=11
+PositionSticky=5
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-2
+VisibilitySource=z2 slot flush range
+[Layer84]
+Name=PMU | Slots label
+Text=F <IF z2 pipe flush valid>%z2 pipe flush%%<ELSE>--<IF> slot / <IF z2 pipe SPEC valid>%z2 pipe SPEC%%<ELSE>--<IF> disp U<IF z2 pipe undispatched valid>%z2 pipe undispatched%%<ELSE>--<IF>
+TextColor=E5C5F8
+Size=72
+ExtentX=172
+ExtentY=11
+PositionSticky=5
+ExtentOrigin=5
+MarginLeft=-6
+MarginTop=-2
+[Layer85]
 Name=PMU | Card FETCH bg
 Text=<G=z2 full,84,67,0,0,100,8>
 TextColor=171D28
@@ -1994,7 +2556,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-94
 MarginTop=41
-[Layer62]
+[Layer86]
 Name=PMU | Card FETCH accent
 Text=<G=z2 full,84,2,0,0,100,8>
 TextColor=F0C46C
@@ -2004,7 +2566,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-94
 MarginTop=9
-[Layer63]
+[Layer87]
 Name=PMU | FETCH hdr
 Text=<C=F0C46C>FETCH<C> <IF z2 fetch valid>%z2 fetch share%%<ELSE>--<IF>
 PositionSticky=5
@@ -2015,7 +2577,7 @@ MarginLeft=-94
 MarginTop=17
 TextColor=FFFFFF
 Size=108
-[Layer64]
+[Layer88]
 Name=PMU | Card DATA bg
 Text=<G=z2 full,84,67,0,0,100,8>
 TextColor=171D28
@@ -2025,7 +2587,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-6
 MarginTop=41
-[Layer65]
+[Layer89]
 Name=PMU | Card DATA accent
 Text=<G=z2 full,84,2,0,0,100,8>
 TextColor=E05757
@@ -2035,7 +2597,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-6
 MarginTop=9
-[Layer66]
+[Layer90]
 Name=PMU | DATA hdr
 Text=<C=E05757>DATA<C> <IF z2 data valid>%z2 data share%%<ELSE>--<IF>
 PositionSticky=5
@@ -2046,7 +2608,7 @@ MarginLeft=-6
 MarginTop=17
 TextColor=FFFFFF
 Size=108
-[Layer67]
+[Layer91]
 Name=PMU | FETCH L3+ row
 Text=<C=F0C46C><A=6>L3+<A><C><A=-7><IF z2 L3I share valid>%z2 L3I share%%<ELSE>--<IF><A>
 PositionSticky=5
@@ -2057,7 +2619,7 @@ MarginLeft=-94
 MarginTop=29
 TextColor=D6DEE8
 Size=92
-[Layer68]
+[Layer92]
 Name=PMU | FETCH L2 row
 Text=<C=5EC4F2><A=6>L2<A><C><A=-7><IF z2 L2I share valid>%z2 L2I share%%<ELSE>--<IF><A>
 PositionSticky=5
@@ -2068,7 +2630,7 @@ MarginLeft=-94
 MarginTop=39
 TextColor=D6DEE8
 Size=92
-[Layer69]
+[Layer93]
 Name=PMU | DATA DR row
 Text=<C=E05757><A=6>DR<A><C><A=-7><IF z2 DRAM share valid>%z2 DRAM share%%<ELSE>--<IF><A>
 PositionSticky=5
@@ -2079,7 +2641,7 @@ MarginLeft=-6
 MarginTop=29
 TextColor=D6DEE8
 Size=92
-[Layer70]
+[Layer94]
 Name=PMU | DATA L3 row
 Text=<C=E08C2E><A=6>L3<A><C><A=-7><IF z2 L3 share valid>%z2 L3 share%%<ELSE>--<IF><A>
 PositionSticky=5
@@ -2090,7 +2652,7 @@ MarginLeft=-6
 MarginTop=39
 TextColor=D6DEE8
 Size=92
-[Layer71]
+[Layer95]
 Name=PMU | DATA L2 row
 Text=<C=7EE8B8><A=6>L2<A><C><A=-7><IF z2 L2D share valid>%z2 L2D share%%<ELSE>--<IF><A>
 PositionSticky=5
@@ -2101,7 +2663,7 @@ MarginLeft=-6
 MarginTop=49
 TextColor=D6DEE8
 Size=92
-[Layer72]
+[Layer96]
 Name=PMU | TLB row
 Text=<C=4FD1C5>iTLB<C> <IF z2 iTLB share valid>%z2 iTLB share%%<ELSE>--<IF>
 TextColor=FFFFFF
@@ -2112,7 +2674,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-94
 MarginTop=53
-[Layer73]
+[Layer97]
 Name=PMU | dTLB row
 Text=<C=9AE66E>dTLB<C> <IF z2 dTLB share valid>%z2 dTLB share%%<ELSE>--<IF>
 TextColor=FFFFFF
@@ -2123,7 +2685,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-94
 MarginTop=65
-[Layer74]
+[Layer98]
 Name=PMU | BR hdr
 Text=<C=B388FF>BR<C> <IF z2 Br share valid>%z2 Br share%%<ELSE>--<IF>
 TextColor=FFFFFF
@@ -2134,7 +2696,7 @@ PositionSticky=5
 ExtentOrigin=5
 MarginLeft=-6
 MarginTop=63
-[Layer75]
+[Layer99]
 Name=PMU | DRAM PF track
 Text=<G=z2 full,172,15,0,0,100,8>
 PositionSticky=5
@@ -2144,7 +2706,7 @@ ExtentOrigin=5
 MarginLeft=-6
 MarginTop=85
 TextColor=171D28
-[Layer76]
+[Layer100]
 Name=PMU | DR demand fill
 Text=<G=z2 pipe DR demand,172,15,0,0,100,8>
 PositionSticky=5
@@ -2155,7 +2717,7 @@ MarginLeft=-6
 MarginTop=85
 TextColor=86484A
 VisibilitySource=z2 pipe DR demand valid
-[Layer77]
+[Layer101]
 Name=PMU | DR HWPF fill
 Text=<G=z2 pipe DR HWPF,172,15,0,0,100,48>
 PositionSticky=5
@@ -2166,7 +2728,7 @@ MarginLeft=-6
 MarginTop=85
 TextColor=365D83
 VisibilitySource=z2 pipe DR HWPF valid
-[Layer78]
+[Layer102]
 Name=PMU | DRAM PF label
 Text= DR <IF z2 pipe DR demand valid>%z2 pipe DR demand%%<ELSE>--<IF> HWPF <IF z2 pipe DR HWPF valid>%z2 pipe DR HWPF%%<ELSE>--<IF>
 PositionSticky=5

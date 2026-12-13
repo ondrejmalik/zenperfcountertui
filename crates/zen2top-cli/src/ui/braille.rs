@@ -20,6 +20,7 @@ const BRAILLE_BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0
 const MAX_RETAINED_PLOT_CELLS: usize = 64 * 1024;
 thread_local! {
     static PLOT_CELLS: RefCell<Vec<[u8; 2]>> = const { RefCell::new(Vec::new()) };
+    static CYCLE_CELLS: RefCell<Vec<[u8; 3]>> = const { RefCell::new(Vec::new()) };
 }
 
 pub struct BraillePlot<'a> {
@@ -72,6 +73,36 @@ fn format_axis(value: f64, decimals: Option<usize>) -> String {
 
 /// Renders a borderless 1-line header + Y-axis + connected 2x4 Unicode Braille line plot.
 pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>) {
+    render_braille_plot_impl(frame, area, plot, None);
+}
+
+/// Percentage history on a fixed 0..100 scale, including when observations
+/// are missing. Other plots retain their original adaptive axis.
+pub(super) fn render_braille_percent_plot(
+    frame: &mut Frame,
+    area: Rect,
+    mut plot: BraillePlot<'_>,
+) {
+    plot.axis_decimals = Some(0);
+    render_braille_fixed_plot(frame, area, plot, (0.0, 100.0));
+}
+
+/// Render on caller-defined bounds without padding or sample-dependent scaling.
+pub(super) fn render_braille_fixed_plot(
+    frame: &mut Frame,
+    area: Rect,
+    plot: BraillePlot<'_>,
+    bounds: (f64, f64),
+) {
+    render_braille_plot_impl(frame, area, plot, Some(bounds));
+}
+
+fn render_braille_plot_impl(
+    frame: &mut Frame,
+    area: Rect,
+    plot: BraillePlot<'_>,
+    fixed_bounds: Option<(f64, f64)>,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -99,7 +130,11 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
     let samples = || {
         plot.history.iter().skip(skip).map(|v| {
             if plot.enabled {
-                v.filter(|x| x.is_finite() && *x >= 0.0)
+                v.filter(|x| {
+                    x.is_finite()
+                        && *x >= 0.0
+                        && fixed_bounds.is_none_or(|(lo, hi)| (lo..=hi).contains(x))
+                })
             } else {
                 None
             }
@@ -117,21 +152,26 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
         average += (value - average) / count as f64;
     }
     let has_data = data_min.is_finite() && data_max.is_finite();
-    if !has_data {
+    if !has_data && fixed_bounds.is_none() {
         return;
     }
 
-    let baseline = plot.baseline.filter(|b| b.is_finite() && *b >= 0.0);
-    let mut min_val = plot.min_val.unwrap_or(data_min).min(data_min);
-    let mut max_val = data_max;
-    if let Some(b) = baseline {
-        min_val = min_val.min(b);
-        max_val = max_val.max(b);
-    }
-    let min_span = plot.min_span.max(0.05);
-    let pad = ((max_val - min_val) * 0.14).max(min_span);
-    let lo = (min_val - pad * 0.5).max(0.0);
-    let hi = max_val + pad;
+    let baseline = plot.baseline.filter(|b| {
+        b.is_finite() && *b >= 0.0 && fixed_bounds.is_none_or(|(lo, hi)| (lo..=hi).contains(b))
+    });
+    let (lo, hi) = if let Some(bounds) = fixed_bounds {
+        bounds
+    } else {
+        let mut min_val = plot.min_val.unwrap_or(data_min).min(data_min);
+        let mut max_val = data_max;
+        if let Some(b) = baseline {
+            min_val = min_val.min(b);
+            max_val = max_val.max(b);
+        }
+        let min_span = plot.min_span.max(0.05);
+        let pad = ((max_val - min_val) * 0.14).max(min_span);
+        ((min_val - pad * 0.5).max(0.0), max_val + pad)
+    };
     let span = (hi - lo).max(1e-6);
     // The rolling reference uses only valid samples in the visible window.
     let average_norm = ((average - lo) / span).clamp(0.0, 1.0);
@@ -190,9 +230,10 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
         let base_style = Theme::muted().bg(Theme::BG);
         let average_style = Theme::dim().bg(Theme::BG);
         let axis_style = Theme::muted().bg(Theme::BG);
-        let hi_label = format_axis(hi, plot.axis_decimals);
-        let mid_label = format_axis((hi + lo) * 0.5, plot.axis_decimals);
-        let lo_label = format_axis(lo, plot.axis_decimals);
+        let decimals = plot.axis_decimals;
+        let hi_label = format_axis(hi, decimals);
+        let mid_label = format_axis((hi + lo) * 0.5, decimals);
+        let lo_label = format_axis(lo, decimals);
         let mid_row = rows / 2;
 
         let buf = frame.buffer_mut();
@@ -234,7 +275,7 @@ pub fn render_braille_plot(frame: &mut Frame, area: Rect, plot: BraillePlot<'_>)
                         char::from_u32(0x2800 + u32::from(m | b)).unwrap_or(' '),
                         series_style,
                     )
-                } else if r == average_row {
+                } else if has_data && r == average_row {
                     // A reference must not add series-colored dots through missing samples.
                     (
                         char::from_u32(0x2800 + u32::from(average_mask | b)).unwrap_or(' '),
@@ -267,6 +308,7 @@ pub(super) fn render_cycle_pair(
     area: Rect,
     frontend: Option<&RingBuffer>,
     backend: Option<&RingBuffer>,
+    backend_upper: Option<&RingBuffer>,
     stats: Vec<Span<'_>>,
 ) {
     if area.is_empty() {
@@ -285,9 +327,30 @@ pub(super) fn render_cycle_pair(
     let cols = usize::from(area.width - 4);
     let pix_w = cols * 2;
     let pix_h = rows * 4;
-    PLOT_CELLS.with_borrow_mut(|grid| {
+    CYCLE_CELLS.with_borrow_mut(|grid| {
         grid.clear();
-        grid.resize(rows * cols, [0; 2]);
+        grid.resize(rows * cols, [0; 3]);
+        // Fill only the measured interval between paired, valid bounds.
+        // Right-align histories so absent samples never shift one series.
+        if let (Some(lo), Some(hi)) = (backend, backend_upper) {
+            let n = lo.len().min(hi.len()).min(pix_w);
+            for (i, (l, h)) in lo
+                .iter()
+                .skip(lo.len() - n)
+                .zip(hi.iter().skip(hi.len() - n))
+                .enumerate()
+            {
+                if let (Some(l), Some(h)) = (l, h) {
+                    if (0.0..=100.0).contains(&l) && (l..=100.0).contains(&h) {
+                        let x = pix_w - n + i;
+                        let py = |v: f64| ((1.0 - v / 100.0) * (pix_h - 1) as f64).round() as usize;
+                        for y in py(h)..py(l) {
+                            grid[(y / 4) * cols + x / 2][2] |= BRAILLE_BITS[y & 3][x & 1];
+                        }
+                    }
+                }
+            }
+        }
         for (plane, history) in [frontend, backend].into_iter().enumerate() {
             let Some(history) = history else { continue };
             let skip = history.len().saturating_sub(pix_w);
@@ -338,17 +401,17 @@ pub(super) fn render_cycle_pair(
                     .set_style(Theme::dim());
             }
             for col in 0..cols {
-                let [fe, be] = grid[row * cols + col];
-                let color = match (fe != 0, be != 0) {
-                    (true, true) => Theme::MAGENTA,
-                    (true, false) => Theme::YELLOW,
-                    (false, true) => Theme::RED,
-                    _ => Theme::FG_DIM,
+                let [fe, be, band] = grid[row * cols + col];
+                let (color, dots) = match (fe != 0, be != 0) {
+                    (true, true) => (Color::Rgb(179, 128, 214), fe | be),
+                    (true, false) => (Color::Rgb(94, 196, 242), fe),
+                    (false, true) => (Color::Rgb(224, 100, 100), be),
+                    _ => (Color::Rgb(100, 54, 60), band),
                 };
-                let ch = if fe | be == 0 {
+                let ch = if dots == 0 {
                     ' '
                 } else {
-                    char::from_u32(0x2800 + u32::from(fe | be)).unwrap_or(' ')
+                    char::from_u32(0x2800 + u32::from(dots)).unwrap_or(' ')
                 };
                 buf[(body.x + 4 + col as u16, y)]
                     .set_char(ch)
@@ -382,6 +445,80 @@ fn render_plot_header(frame: &mut Frame, area: Rect, title: &str, stats: Vec<Spa
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn cycle_pair_has_fixed_scale_and_does_not_invent_uncertainty_at_gaps() {
+        let mut fe = RingBuffer::new(8);
+        let mut lo = RingBuffer::new(8);
+        let mut hi = RingBuffer::new(8);
+        for (f, l, h) in [
+            (Some(75.0), Some(25.0), Some(50.0)),
+            (Some(75.0), Some(25.0), Some(50.0)),
+            (None, None, Some(99.0)),
+            (None, None, Some(99.0)),
+            (Some(25.0), Some(25.0), Some(50.0)),
+            (Some(25.0), Some(25.0), Some(50.0)),
+        ] {
+            fe.push_observation(f);
+            lo.push_observation(l);
+            hi.push_observation(h);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(20, 9)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_cycle_pair(frame, frame.area(), Some(&fe), Some(&lo), Some(&hi), vec![])
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let has = |x, color| (1..9).any(|y| buf[(x, y)].fg == color && buf[(x, y)].symbol() != " ");
+        assert!(has(17, Color::Rgb(94, 196, 242)));
+        assert!(has(17, Color::Rgb(224, 100, 100)));
+        assert!(has(17, Color::Rgb(100, 54, 60)));
+        assert!((1..9).all(|y| buf[(18, y)].symbol() == " "));
+        assert!(has(19, Color::Rgb(179, 128, 214)));
+        assert_eq!(buf[(0, 1)].symbol(), "1");
+        assert_eq!(buf[(2, 8)].symbol(), "0");
+    }
+
+    #[test]
+    fn percentage_plot_keeps_fixed_axis_and_missing_samples() {
+        let mut hist = RingBuffer::new(8);
+        hist.push(25.0);
+        hist.push(25.0);
+        hist.push_observation(None);
+        hist.push_observation(None);
+        hist.push(25.0);
+        hist.push(25.0);
+        let mut terminal = Terminal::new(TestBackend::new(20, 9)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_braille_percent_plot(
+                    frame,
+                    frame.area(),
+                    BraillePlot {
+                        title: "Rate",
+                        stats: vec![],
+                        history: &hist,
+                        enabled: true,
+                        color: Theme::GREEN,
+                        min_val: Some(0.0),
+                        min_span: 2.0,
+                        baseline: None,
+                        axis_decimals: None,
+                    },
+                );
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let axis = |y| (0..6).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(axis(1).trim(), "100");
+        assert_eq!(axis(5).trim(), "50");
+        assert_eq!(axis(8).trim(), "0");
+        assert!((1..6).all(|y| (7..20).all(|x| buf[(x, y)].fg != Theme::GREEN)));
+        assert!((1..9).all(|y| buf[(18, y)].fg != Theme::GREEN));
+        assert!((1..9).any(|y| buf[(18, y)].fg == Theme::FG_DIM));
+        assert!((6..9).any(|y| buf[(19, y)].fg == Theme::GREEN));
+    }
 
     #[test]
     fn braille_plot_interpolates_lines_and_leaves_missing_columns_blank() {
