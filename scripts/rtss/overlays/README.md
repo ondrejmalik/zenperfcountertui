@@ -9,19 +9,19 @@ for counter-weighted rolling smoothing) and configure
 the Windows performance counter provider as described in
 [the RTSS setup guide](../README.md).
 
-- `zen2top_boxed_overlay.ovl`: edge panels (`184x150` hardware left, `284x264` pipeline right).
-- `minimal_centered_overlay_side_by_side.ovl`: top-centered (`476x264`) side-by-side hardware and pipeline.
-- `minimal_centered_overlay_cache_levels.ovl`: top-centered (`284x436`) stacked hardware, pipeline, decode and frametime.
-- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`284x496`) with an additional 2x3 independent resource-pressure grid (LQ, INT, SQ, FP, ROB, PRF).
+- `zen2top_boxed_overlay.ovl`: edge panels (`148x126` hardware left, `220x204` pipeline right).
+- `minimal_centered_overlay_side_by_side.ovl`: top-centered (`376x204`) side-by-side hardware and pipeline.
+- `minimal_centered_overlay_cache_levels.ovl`: top-centered (`220x352`) stacked hardware, pipeline, decode and frametime.
+- `minimal_centered_overlay_cache_levels_6q.ovl`: stacked variant (`220x408`) with an additional 2x3 independent resource-pressure grid (LQ, INT, SQ, FP, ROB, PRF).
 
-All layouts share the compact 284x264 pipeline panel: real CPI and IPC
-in the header, FE and BE* labels above the 12px STALLS rail,
-FETCH/M/DATA labels above the 19px pressure rail, a 5px TLB/BR rail,
-and a separate 5px slot rail with RET, Flush and raw SPEC labels above it.
+All layouts share the compact 220x204 pipeline panel: real CPI and IPC
+in the header, FE and BE* labels above the 10px STALLS rail,
+FETCH/M/DATA labels above the 15px pressure rail, a 4px TLB/BR rail,
+and a separate 4px slot rail with RET, Flush and raw SPEC labels above it.
 The sole FPS readout is on the hardware panel. Both panels and the optional
 footer use the same rounded, 85%-opaque background and compact typography. Below the divider
 are four aligned pairs of colored tier names and right-aligned values,
-followed by the labeled 6px DRAM demand/HWPF rail. STALLS uses a
+followed by the labeled 5px DRAM demand/HWPF rail. STALLS uses a
 shared full-width 0–100% cycle scale. Cyan FE grows from the left; BE* grows
 from the right with the lower bound in bright red and the uncertain
 extension in diagonal dark-red hatching.
@@ -43,7 +43,7 @@ NO PMU means the publisher reports no available PMU data.
 
 PRESSURE retains the Opposing Bookends model, M (modeled demand CPI, the larger
 of FETCH + DATA and TLB + BR), gear and separate TLB/BR rail. L2 contributions
-occupy the bottom 58% of the pressure rail with clipped diagonal stripes;
+occupy the bottom approximately 58% of the pressure rail with clipped diagonal stripes;
 L3/DRAM retain full height. CPI and M are
 cycles per retired instruction; the pressure * indicates partial model coverage.
 The numeric rows show modeled shares, and the final paired bar shows the DRAM

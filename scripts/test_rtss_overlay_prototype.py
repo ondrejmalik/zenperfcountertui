@@ -224,7 +224,7 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                 for l in (ret_label, label, raw):
                     _, y, _, h = overlay.rect(l)
                     self.assertLessEqual(y+h, slots[1])
-                self.assertEqual(slots[3], 5)
+                self.assertEqual(slots[3], 4)
                 formula = overlay.source["z2 slot dispatched value"]["Formula"]
                 self.assertEqual(evaluate_range(formula, {
                     "zen2top PMU retiring exact pct": 30, "z2 pipe flush": 10,
@@ -290,16 +290,16 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
             with self.subTest(layout=filename):
                 o = Overlay(filename)
                 panel = o.rect(o.pmu("Prototype panel"))
-                self.assertEqual(panel[2:], (284, 264))
+                self.assertEqual(panel[2:], (220, 204))
                 self.assertEqual(o.config["Settings"]["EmbeddedImage"], "zen2top-prototype.png")
-                self.assertEqual(o.pmu("Prototype panel")["Text"], "<I=284,264,0,0,284,264>")
+                self.assertEqual(o.pmu("Prototype panel")["Text"], "<I=220,204,0,0,220,204>")
                 self.assertEqual((OVERLAYS / o.config["Settings"]["EmbeddedImage"]).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
                 for name, expected in (
-                    ("Stall track", (10, 52, 264, 12)),
-                    ("Bar track", (10, 88, 264, 19)),
-                    ("Ctrl track", (10, 111, 264, 5)),
-                    ("Slots track", (10, 140, 264, 5)),
-                    ("DRAM PF track", (10, 245, 264, 6)),
+                    ("Stall track", (8, 42, 204, 10)),
+                    ("Bar track", (8, 74, 204, 15)),
+                    ("Ctrl track", (8, 92, 204, 4)),
+                    ("Slots track", (8, 114, 204, 4)),
+                    ("DRAM PF track", (8, 191, 204, 5)),
                 ):
                     x,y,w,h = o.rect(o.pmu(name))
                     self.assertEqual((x-panel[0],y-panel[1],w,h), expected, name)
@@ -307,7 +307,7 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                     ("FETCH L3+ row","DATA DR row"), ("FETCH L2 row","DATA L3 row"),
                     ("TLB row","DATA L2 row"), ("dTLB row","BR hdr"),
                 )):
-                    y = panel[1] + 164 + 15*i
+                    y = panel[1] + 124 + 12*i
                     for n in (l,r,l+" value",r+" value"):
                         self.assertEqual(o.rect(o.pmu(n))[1],y)
                     for n in (l,r):
@@ -321,7 +321,7 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                 for n in ("KPI IPC","BE label","DATA hdr","Slots raw label",
                           "DRAM PF HWPF label","DATA DR row value"):
                     x,y,w,h = o.rect(o.pmu(n))
-                    self.assertLessEqual(abs(x+w-(panel[0]+panel[2]-10)),1,n)
+                    self.assertLessEqual(abs(x+w-(panel[0]+panel[2]-8)),1,n)
                 for n in ("Stall title","Pressure header","Slots label"):
                     self.assertEqual(o.pmu(n)["ExtentOrigin"], "4" if o.boxed else "1")
                 self.assertNotIn("PMU | KPI FPS",o.named)
@@ -334,7 +334,7 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                     self.assertIn("Hardware | "+name,o.named)
                 self.assertNotIn("PMU | Card FETCH bg",o.named)
                 self.assertNotIn("PMU | Card DATA bg",o.named)
-                self.assertLessEqual(o.rect(o.pmu("DRAM PF label"))[1] + 13,
+                self.assertLessEqual(o.rect(o.pmu("DRAM PF label"))[1] + 11,
                                      o.rect(o.pmu("DRAM PF track"))[1])
 
     def test_shared_translucent_panel_texture(self):
@@ -370,8 +370,14 @@ class RtssOverlayPrototypeTests(unittest.TestCase):
                 self.assertEqual(overlay.source["z2 PMU available"]["Formula"],
                                  '(validate("z2 PMU held"))')
                 title = overlay.pmu("Stall title")["Text"]
-                self.assertIn("<IF z2 PMU held> <C=E5BC66>HELD<C><IF>", title)
-                self.assertIn("<IF !z2 PMU available> <C=8E99AA>NO PMU<C><IF>", title)
+                self.assertIn("<IF z2 PMU held><C=E5BC66>HELD<C>", title)
+                self.assertIn("<IF !z2 PMU available><C=8E99AA>NO PMU<C><IF>", title)
+                self.assertIn("<IF z2 PMU fresh>STALL % CYC<IF>", title)
+                formula = overlay.source["z2 PMU fresh"]["Formula"]
+                for available, held, expected in ((1,0,1),(1,1,0),(0,0,0)):
+                    self.assertEqual(evaluate_range(formula, {
+                        "z2 PMU available": available, "z2 PMU held": held,
+                    }), expected)
 
     def test_queue_grid_and_panel_bounds(self):
         for filename in LAYOUTS:
