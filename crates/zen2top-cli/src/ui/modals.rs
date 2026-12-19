@@ -1698,8 +1698,8 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
             " u  Open PMC contention warning when locked",
             " TLB: Space/Enter or U propose IFEO change; Y confirms; r refresh.",
             " Threads: Enter/l lock PMU filter to thread's CPU; a affinity; R revert.",
-            " ?  Help     Esc  Close modal     q  Quit",
-            " Ctrl+C  Quit from any screen",
+            " Profiler: e ETW; o On/Off; v Flat/Tree; t Scope; f IBS; M Mode; l 5/10s; s Focus; r Clear; / Filter.",
+            " ?  Help     Esc  Close modal     q / Ctrl+C  Quit",
         ],
     };
     rows.extend(entries.iter().map(|entry| Line::from(*entry)));

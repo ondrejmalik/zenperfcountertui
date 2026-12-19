@@ -210,6 +210,10 @@ impl fmt::Display for EtwStartError {
             Self::ThreadSpawnFailed { message } => {
                 write!(f, "failed to spawn ETW consumer thread: {message}")
             }
+            Self::OsError { code: 170 } => write!(
+                f,
+                "ETW kernel profiler resource busy (ERROR_BUSY; another profiler or system logger may hold the profile source)"
+            ),
             Self::OsError { code } => {
                 write!(f, "StartTraceW failed with Win32 error {code}")
             }
@@ -1850,7 +1854,10 @@ impl<Ops: SessionControlOps> EtwProfiler<Ops> {
 
 impl<Ops: SessionControlOps> Drop for EtwProfiler<Ops> {
     fn drop(&mut self) {
-        self.stop();
+        if let Some(mut running) = self.running.take() {
+            running.shutdown();
+        }
+        self.status = EtwProfilerStatus::Idle;
     }
 }
 

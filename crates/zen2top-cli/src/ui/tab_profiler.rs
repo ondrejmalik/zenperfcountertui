@@ -655,8 +655,7 @@ fn render_unified(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let target_line =
-        build_target_summary_line(arena, app, snapshot, etw_present && ibs_present);
+    let target_line = build_target_summary_line(arena, app, snapshot, etw_present && ibs_present);
     if area.height == 2 {
         frame.render_widget(
             Paragraph::new(vec![header_line, target_line]).style(Theme::bg()),
@@ -793,7 +792,12 @@ fn build_unified_header_line<'a>(
         ("DEGRADED", Theme::yellow())
     } else if let Some(report) = &app.ibs_burst.last_report {
         (
-            text!(arena, "{} ({}s)", report.kind.short_label(), report.clamped_duration_sec),
+            text!(
+                arena,
+                "{} ({}s)",
+                report.kind.short_label(),
+                report.clamped_duration_sec
+            ),
             Theme::fg_style(),
         )
     } else {
@@ -843,12 +847,18 @@ fn render_idle_guide(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     if app.target.is_attached() {
         lines.push(Line::from(vec![
             Span::styled(" Live ETW On/Off-CPU", Theme::bright()),
-            Span::styled(" │ e Start (zero PMCs) · o On/Off · v Flat/Tree · t Scope", Theme::dim()),
+            Span::styled(
+                " │ e Start (zero PMCs) · o On/Off · v Flat/Tree · t Scope",
+                Theme::dim(),
+            ),
         ]));
     } else {
         lines.push(Line::from(vec![
             Span::styled(" Live ETW On/Off-CPU", Theme::bright()),
-            Span::styled(" │ Attach a target process (p) then press e (zero PMCs)", Theme::dim()),
+            Span::styled(
+                " │ Attach a target process (p) then press e (zero PMCs)",
+                Theme::dim(),
+            ),
         ]));
     }
     if lines.len() < max_rows {
@@ -1389,7 +1399,10 @@ fn render_on_cpu_flat_table<'a>(
         "  "
     };
     lines.push(Line::styled(
-        text!(arena, "{prefix} Self%   Samples  Tier  Module              Function"),
+        text!(
+            arena,
+            "{prefix} Self%   Samples  Tier  Module              Function"
+        ),
         Theme::dim(),
     ));
     let max_data = body_rows.saturating_sub(1);
@@ -2340,5 +2353,43 @@ mod tests {
         ));
         assert!(app.ibs_burst.last_report.is_none());
         assert_eq!(cmds, vec![WorkerCommand::ClearEtwProfiler]);
+    }
+
+    #[test]
+    fn target_change_resets_both_etw_and_ibs_state_cleanly() {
+        let mut app = make_app(TargetState::Attached {
+            pid: 4321,
+            name: "engine.exe".into(),
+        });
+        app.apply_worker_event(WorkerEvent::EtwProfilerUpdated(Box::new(
+            populated_snapshot(),
+        )));
+        app.apply_worker_event(WorkerEvent::HardwareBurstFinished(Box::new(
+            CoordinatedBurstOutcome {
+                report: Ok(populated_ibs_report(Some(4321))),
+                degradation: None,
+                pcm_was_running: true,
+                pcm_resumed: true,
+                pcm_resume_error: None,
+            },
+        )));
+        assert_eq!(app.profiler_ui.focus, ProfilerFocus::Ibs);
+        assert!(app.snapshot.profiler.is_some());
+        assert!(app.ibs_burst.last_report.is_some());
+
+        app.apply_worker_event(WorkerEvent::TargetChanged {
+            target: TargetState::Attached {
+                pid: 9999,
+                name: "other.exe".into(),
+            },
+            affinity_mask: None,
+            ifeo_target: None,
+        });
+        assert!(!app.profiler_ui.etw_active);
+        assert!(app.snapshot.profiler.is_none());
+        assert!(app.ibs_burst.active.is_none());
+        assert!(app.ibs_burst.last_report.is_none());
+        assert!(app.burst_remaining.is_none());
+        assert_eq!(app.profiler_ui.focus, ProfilerFocus::Etw);
     }
 }

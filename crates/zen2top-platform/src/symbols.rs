@@ -221,6 +221,7 @@ pub trait SymbolResolver: Send + Sync {
 pub struct TieredSymbolResolver {
     modules: HashMap<String, RegisteredModule>,
     module_ranges: Vec<(u64, u64, String)>,
+    module_max_end: Vec<u64>,
     sidecar: HashMap<String, RangeIndex<SidecarSymbolEntry>>,
 }
 
@@ -296,6 +297,13 @@ impl TieredSymbolResolver {
         }
         self.module_ranges
             .sort_unstable_by_key(|(base, _, _)| *base);
+        self.module_max_end.clear();
+        self.module_max_end.reserve(self.module_ranges.len());
+        let mut max_end = 0u64;
+        for &(_, end, _) in &self.module_ranges {
+            max_end = max_end.max(end);
+            self.module_max_end.push(max_end);
+        }
     }
 
     pub fn register_module(&mut self, m: ModuleSymbols) {
@@ -325,6 +333,12 @@ impl TieredSymbolResolver {
 
     pub fn has_module(&self, name: &str) -> bool {
         self.modules.contains_key(&module_key(name))
+    }
+
+    pub fn has_module_at(&self, name: &str, base_addr: u64) -> bool {
+        self.modules
+            .get(&module_key(name))
+            .is_some_and(|m| m.base_addr == base_addr)
     }
 
     pub fn load_sidecar_json(&mut self, json: &str) -> anyhow::Result<usize> {
@@ -771,7 +785,11 @@ impl SymbolResolver for TieredSymbolResolver {
         let idx = self
             .module_ranges
             .partition_point(|(base, _, _)| *base <= va);
-        for (base, end, key) in self.module_ranges[..idx].iter().rev() {
+        for index in (0..idx).rev() {
+            if self.module_max_end[index] <= va {
+                break;
+            }
+            let (base, end, key) = &self.module_ranges[index];
             if va < *end {
                 if let Some(m) = self.modules.get(key) {
                     return self.resolve(&m.name, u32::try_from(va - *base).unwrap_or(u32::MAX));

@@ -198,6 +198,11 @@ impl PmuSample {
         }
     }
 
+    pub fn validated_l3_lat_ns(&self) -> Option<f64> {
+        let row = &self.validated.as_ref()?.l3.total;
+        (row.lat_ns_valid && row.lat_ns.is_finite() && row.lat_ns >= 0.0).then_some(row.lat_ns)
+    }
+
     pub fn effective_interval_ms(&self) -> u64 {
         self.interval_ms
             .filter(|&ms| ms > 0)

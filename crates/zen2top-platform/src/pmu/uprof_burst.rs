@@ -494,7 +494,6 @@ pub fn build_report_args(
         session_dir.as_os_str().to_os_string(),
         "--view".into(),
         "all".into(),
-        "--show-percentage".into(),
         "--show-sample-count".into(),
         "--cutoff".into(),
         cutoff.max(1).to_string().into(),
@@ -786,6 +785,8 @@ pub fn classify_cli_failure(phase: &str, status: ExitStatus, log: &str) -> anyho
         || lower.contains("failed to attach")
         || lower.contains("target process terminated")
         || lower.contains("process does not exist")
+        || lower.contains("could not profile the given process")
+        || lower.contains("not alive")
     {
         return BurstError::new(BurstDegradationReason::TargetExited(snippet)).into();
     }
@@ -989,12 +990,28 @@ pub fn parse_uprof_cli_report(
             continue;
         }
 
-        let module = map
+        let explicit_module = map
             .module
             .and_then(|idx| fields.get(idx))
             .map(|s| basename_of_module(s.trim()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "<unknown>".to_string());
+            .filter(|s| !s.is_empty());
+
+        // AMDuProfCLI 6.0 `HOTTEST FUNCTIONS` omits a separate `Module` column and encodes
+        // `module!symbol` directly inside `FUNCTION`. Split cleanly when no Module column exists.
+        let (resolved_function, module) = match explicit_module {
+            Some(m) => (func_name.to_owned(), m),
+            None => match func_name.split_once('!') {
+                Some((mod_part, sym_part))
+                    if !mod_part.trim().is_empty() && !sym_part.trim().is_empty() =>
+                {
+                    (
+                        sym_part.trim().to_owned(),
+                        basename_of_module(mod_part.trim()),
+                    )
+                }
+                _ => (func_name.to_owned(), "<unknown>".to_string()),
+            },
+        };
 
         let dc_misses = map.dc_misses.and_then(|i| parse_u64_field(fields.get(i)));
         let dram_local = map.dram_local.and_then(|i| parse_u64_field(fields.get(i)));
@@ -1060,7 +1077,7 @@ pub fn parse_uprof_cli_report(
         }
 
         hot_functions.push(IbsHotFunction {
-            function: func_name.to_owned(),
+            function: resolved_function,
             module,
             metrics: IbsStallMetrics {
                 samples: primary_samples,

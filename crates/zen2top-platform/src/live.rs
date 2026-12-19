@@ -1556,6 +1556,12 @@ pub fn collect_live_pmu_session_ms<B: PmuBackend, M: TargetMonitor>(
                     last_timestamp = Some(sample.timestamp_ms);
                     elapsed_ms = span;
 
+                    if let Some(os) = sampler.as_deref_mut() {
+                        if let Some(lat_ns) = sample.validated_l3_lat_ns() {
+                            os.set_latest_dram_lat_ns(Some(lat_ns));
+                        }
+                    }
+
                     // For synchronous/mock backends (zero poll delay) that emit samples faster
                     // than real time, sample OS on each received sample; for live backends,
                     // concurrent periodic ticks already advance OS sampling once per interval.
@@ -2064,28 +2070,51 @@ impl LiveEtwProfiler {
     }
 }
 
-/// Builds a [`crate::symbols::TieredSymbolResolver`] seeded with the target PID's
-/// currently loaded modules. Degrades gracefully on access denial (`AG-10`).
+/// Builds a [`crate::symbols::TieredSymbolResolver`] populated with full 4-tier
+/// symbols (PDB > PE Export > `.zen2sym.json` > PE `.pdata`) for `pid`.
+/// Degrades gracefully on access denial, missing PDBs, or non-Windows hosts (`AG-10`).
 pub fn build_target_symbol_resolver(pid: u32) -> crate::symbols::TieredSymbolResolver {
-    let mut resolver = crate::symbols::TieredSymbolResolver::new();
     #[cfg(windows)]
     {
-        if let Ok(modules) = crate::win32::modules::enumerate_modules(pid) {
-            for module in modules {
-                resolver.register_module(crate::symbols::ModuleSymbols {
-                    name: module.name.to_string_lossy().into_owned(),
-                    base_addr: module.base_address as u64,
-                    size_bytes: u64::from(module.size_bytes),
-                    ..Default::default()
-                });
-            }
-        }
+        crate::symbols::TieredSymbolResolver::from_pid(
+            pid,
+            &crate::symbols::SymbolLoadOptions::default(),
+        )
+        .0
     }
     #[cfg(not(windows))]
     {
         let _ = pid;
+        crate::symbols::TieredSymbolResolver::new()
     }
-    resolver
+}
+
+/// Registers any dynamically loaded ETW `ImageLoad` modules not yet present at their
+/// current base address into `resolver` using full 4-tier loading. Returns the count
+/// of newly registered modules.
+pub fn sync_observed_modules_into_resolver(
+    observed: &[crate::etw::ObservedModule],
+    resolver: &mut crate::symbols::TieredSymbolResolver,
+    options: &crate::symbols::SymbolLoadOptions,
+) -> usize {
+    let mut added = 0usize;
+    for module in observed {
+        if module.name.is_empty() || module.base_addr == 0 {
+            continue;
+        }
+        if resolver.has_module_at(&module.name, module.base_addr) {
+            continue;
+        }
+        resolver.register_image_load(
+            &module.name,
+            Path::new(&module.path),
+            module.base_addr,
+            module.size_bytes,
+            options,
+        );
+        added += 1;
+    }
+    added
 }
 
 #[cfg(windows)]

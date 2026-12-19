@@ -1056,6 +1056,8 @@ impl App {
                 self.affinity_mask = affinity_mask;
                 self.ifeo.set_target(ifeo_target);
                 self.target_transition_pending = false;
+                self.burst_remaining = None;
+                self.ibs_burst.reset_for_target_change();
                 self.reset_target_observations();
                 if self.open_modal == Some(ModalKind::IfeoConfirm) {
                     self.open_modal = None;
@@ -1176,6 +1178,9 @@ impl App {
             WorkerEvent::HardwareBurstFinished(outcome) => {
                 self.burst_remaining = None;
                 let summary = self.ibs_burst.apply_finished(*outcome);
+                if self.ibs_burst.hot_function_count() > 0 {
+                    self.profiler_ui.focus = tab_profiler::ProfilerFocus::Ibs;
+                }
                 self.set_status(summary);
             }
             WorkerEvent::StatusNotice(msg) => {
@@ -1225,6 +1230,8 @@ impl App {
         }) {
             self.ifeo.set_target(None);
             self.target_transition_pending = true;
+            self.burst_remaining = None;
+            self.ibs_burst.reset_for_target_change();
             self.reset_target_observations();
             if self.open_modal == Some(ModalKind::IfeoConfirm) {
                 self.open_modal = None;

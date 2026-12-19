@@ -21,8 +21,8 @@ use zen2top_platform::{
     headless_host::{attach_target, outputs_alias, resolve_launch_path, spawn_child},
     live::{
         collect_live_pmu_session_ms, discover_topology, discover_uprof_pcm,
-        run_live_no_pmu_loop_ms, LivePmuLoopOutcome, LiveWin32Sampler, PollPolicy,
-        ReplayPmuBackend, RetainedTarget,
+        run_live_no_pmu_loop_ms, sync_observed_modules_into_resolver, LiveEtwProfiler,
+        LivePmuLoopOutcome, LiveWin32Sampler, PollPolicy, ReplayPmuBackend, RetainedTarget,
     },
     pmu::{contention::PmcContentionReport, uprof::UprofBackend, PmuCoordinator},
     symbols::{SymbolLoadOptions, SymbolResolver, TieredSymbolResolver},
@@ -194,7 +194,11 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             let _ = live_resolver.populate_from_pid(pid, &SymbolLoadOptions::default());
         }
     }
-    let resolver_ref = resolver.as_ref().map(|r| r as &dyn SymbolResolver);
+    let mut live_etw_profiler = if req.include_profiler && !req.target_missing_or_exited {
+        req.target_pid.map(LiveEtwProfiler::start_for_pid)
+    } else {
+        None
+    };
     let mut win32_sampler = LiveWin32Sampler::new(discovered);
     #[cfg(windows)]
     let allocator_inspector = (!req.target_missing_or_exited)
@@ -211,7 +215,24 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     #[cfg(not(windows))]
     let allocator_ref: Option<&dyn AllocatorInspector> = None;
 
+    let finalize_live_etw = |etw: &mut Option<LiveEtwProfiler>,
+                             resolver: &mut Option<TieredSymbolResolver>,
+                             req: &mut CaptureRequest| {
+        if let Some(mut session) = etw.take() {
+            session.stop();
+            let live_resolver = resolver.get_or_insert_with(TieredSymbolResolver::new);
+            let _ = sync_observed_modules_into_resolver(
+                &session.observed_modules(),
+                live_resolver,
+                &SymbolLoadOptions::default(),
+            );
+            let snap = session.snapshot(live_resolver);
+            req.apply_profiler_snapshot(&snap);
+        }
+    };
+
     let (code, mut report) = if req.target_missing_or_exited {
+        let resolver_ref = resolver.as_ref().map(|r| r as &dyn SymbolResolver);
         run_headless_capture::<ReplayPmuBackend>(&req, None, None, resolver_ref)?
     } else if req.no_pmu {
         let outcome = run_live_no_pmu_loop_ms(
@@ -220,6 +241,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
             duration,
             interval_ms,
         )?;
+        finalize_live_etw(&mut live_etw_profiler, &mut resolver, &mut req);
         let win32_result = win32_sampler.finalize();
         req.win32_etw = win32_result.win32_etw;
         req.avg_c0_override_pct = win32_result.avg_c0_override_pct;
@@ -230,6 +252,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         req.target_missing_or_exited = outcome.target_missing_or_exited;
         req.target_exited_early = outcome.target_exited_early;
         // Inspect live allocator before terminating any launched child.
+        let resolver_ref = resolver.as_ref().map(|r| r as &dyn SymbolResolver);
         let (code, mut report) =
             run_headless_capture::<ReplayPmuBackend>(&req, None, allocator_ref, resolver_ref)?;
         // Preserve actual wall elapsed time while sample_count counts only completed intervals.
@@ -253,7 +276,9 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                 report: contention_report,
                 ..
             } => {
+                drop(live_etw_profiler.take());
                 req.contention = Some(contention_report);
+                let resolver_ref = resolver.as_ref().map(|r| r as &dyn SymbolResolver);
                 run_headless_capture::<ReplayPmuBackend>(&req, None, allocator_ref, resolver_ref)?
             }
             LivePmuLoopOutcome::Completed {
@@ -264,6 +289,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                 target_exited_early,
                 ..
             } => {
+                finalize_live_etw(&mut live_etw_profiler, &mut resolver, &mut req);
                 let win32_result = win32_sampler.finalize();
                 req.win32_etw = win32_result.win32_etw;
                 req.avg_c0_override_pct = win32_result.avg_c0_override_pct;
@@ -274,6 +300,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
                 req.target_missing_or_exited = target_missing_or_exited;
                 req.target_exited_early = target_exited_early;
                 let mut replay = PmuCoordinator::new(ReplayPmuBackend::new(samples));
+                let resolver_ref = resolver.as_ref().map(|r| r as &dyn SymbolResolver);
                 run_headless_capture(
                     &req,
                     (!req.target_missing_or_exited).then_some(&mut replay),

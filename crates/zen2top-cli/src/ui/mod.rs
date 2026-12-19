@@ -75,8 +75,8 @@ use zen2top_platform::{
     headless_host::attach_target,
     live::{
         build_target_symbol_resolver, discover_topology, discover_uprof_cli, discover_uprof_pcm,
-        run_coordinated_ibs_burst, CoordinatedBurstOutcome, DiscoveredTopology, LiveEtwProfiler,
-        LiveWin32Sampler, RetainedTarget,
+        run_coordinated_ibs_burst, sync_observed_modules_into_resolver, CoordinatedBurstOutcome,
+        DiscoveredTopology, LiveEtwProfiler, LiveWin32Sampler, RetainedTarget,
     },
     pmu::{
         contention::{EvictionDecision, EvictionPromptState},
@@ -84,7 +84,7 @@ use zen2top_platform::{
         uprof_burst::{BurstDegradationReason, BurstProgress},
         BurstRequest, PmuBackend, PmuCoordinator, PmuSample, SAMPLING_INTERVALS_MS,
     },
-    symbols::TieredSymbolResolver,
+    symbols::{SymbolLoadOptions, TieredSymbolResolver},
 };
 
 use self::{
@@ -1169,6 +1169,11 @@ impl EtwProfilerWorker {
             if session.status().is_running() {
                 session.stop();
                 let resolver = self.resolver.get_or_insert_with(TieredSymbolResolver::new);
+                let _ = sync_observed_modules_into_resolver(
+                    &session.observed_modules(),
+                    resolver,
+                    &SymbolLoadOptions::default(),
+                );
                 let snap = session.snapshot(resolver);
                 self.cached_snapshot = Some(snap.clone());
                 self.cached_generation = generation;
@@ -1244,6 +1249,11 @@ impl EtwProfilerWorker {
                     .is_none_or(|at| at.elapsed() >= ETW_PROFILER_REFRESH_INTERVAL);
                 if stale {
                     let resolver = self.resolver.get_or_insert_with(TieredSymbolResolver::new);
+                    let _ = sync_observed_modules_into_resolver(
+                        &session.observed_modules(),
+                        resolver,
+                        &SymbolLoadOptions::default(),
+                    );
                     let snap = session.snapshot(resolver);
                     self.cached_snapshot = Some(snap);
                     self.last_snapshot_at = Some(Instant::now());
@@ -2509,6 +2519,7 @@ impl WorkerState {
     fn publish_target_change(&mut self, target: TargetState) {
         self.reset_baseline_window("target changed");
         self.etw_profiler.stop_and_reset();
+        self.cancel_and_join_hardware_burst(true);
         self.cached_allocator_report = None;
         self.baseline_ifeo_summary = if target.is_attached() {
             "IFEO unavailable".into()
@@ -2941,6 +2952,16 @@ fn telemetry_worker_loop(
             }
         }
 
+        sampler.set_latest_dram_lat_ns(
+            (!state.no_pmu)
+                .then(|| {
+                    state
+                        .cached_pmu
+                        .as_ref()
+                        .and_then(|cached| cached.l3_lat_ns)
+                })
+                .flatten(),
+        );
         let sampled_os = sampler.sample_interval(state.retained_target.as_ref(), elapsed);
         if let Some(target) = state.retained_target.as_ref() {
             let now = Instant::now();
