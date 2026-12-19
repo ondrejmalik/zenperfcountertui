@@ -66,11 +66,27 @@ pub struct VaMapBreakdown {
 pub struct PresentEtwSummary {
     pub fps: f64,
     pub frametime_avg_ms: f64,
+    pub frametime_p50_ms: f64,
+    pub frametime_p95_ms: f64,
     pub frametime_p99_ms: f64,
     pub frametime_p999_ms: f64,
+    pub fps_1pct_low: f64,
+    pub fps_01pct_low: f64,
     pub flip_mode: String,
     pub composed_flip_pct: Option<f64>,
     pub spike_correlations: Vec<(u64, f64, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
+}
+
+impl PresentEtwSummary {
+    /// Constructs a degraded, zero-data summary reporting why Present ETW is unavailable.
+    pub fn degraded(reason: impl Into<String>) -> Self {
+        Self {
+            degraded_reason: Some(reason.into()),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -457,7 +473,11 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             disk_read_iops: win32.disk_read_iops,
             top_wait_reason: win32.top_wait_reason.clone(),
             composed_flip_pct: os_window_aligned
-                .then_some(win32.composed_flip_pct)
+                .then_some(
+                    win32
+                        .composed_flip_pct
+                        .or(win32.present_etw.composed_flip_pct),
+                )
                 .flatten(),
             config: req.config.clone(),
             enabled_packs: plan.effective_packs.clone(),

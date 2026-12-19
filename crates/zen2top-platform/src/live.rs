@@ -238,6 +238,7 @@ pub struct LiveWin32Sampler {
     has_lock_memory_privilege: Option<bool>,
     va_snapshot: Option<VaSnapshot>,
     present_etw: Option<crate::headless::PresentEtwSummary>,
+    latest_dram_lat_ns: Option<f64>,
 }
 
 impl LiveWin32Sampler {
@@ -290,7 +291,13 @@ impl LiveWin32Sampler {
             has_lock_memory_privilege: None,
             va_snapshot: None,
             present_etw: None,
+            latest_dram_lat_ns: None,
         }
+    }
+
+    /// Updates the most recent live PMU DRAM/L3 miss latency (ns) for 1-second spike correlation.
+    pub fn set_latest_dram_lat_ns(&mut self, lat_ns: Option<f64>) {
+        self.latest_dram_lat_ns = lat_ns.filter(|v| v.is_finite() && *v >= 0.0);
     }
 
     pub fn topology(&self) -> &DiscoveredTopology {
@@ -456,6 +463,7 @@ impl LiveWin32Sampler {
 
     #[cfg(windows)]
     fn sample_interval_windows(&mut self, target: Option<&RetainedTarget>, elapsed: Duration) {
+        let mut interval_hot_dpc_irq: Option<f64> = None;
         if let Ok(usages) = self.native.sys_perf.sample_reused() {
             for usage in usages {
                 if let Some(&logical_id) = self
@@ -463,6 +471,12 @@ impl LiveWin32Sampler {
                     .group_cpu_to_logical
                     .get(&(usage.group, usage.processor))
                 {
+                    let c0 = (100.0 - usage.idle_pct).clamp(0.0, 100.0);
+                    if c0 >= 60.0 {
+                        let dpc_irq = (usage.dpc_pct + usage.irq_pct).clamp(0.0, 100.0);
+                        interval_hot_dpc_irq =
+                            Some(interval_hot_dpc_irq.map_or(dpc_irq, |prev| prev.max(dpc_irq)));
+                    }
                     let entry = self.cpu_accums.entry(logical_id).or_default();
                     entry.idle_sum += usage.idle_pct;
                     entry.kernel_sum += usage.kernel_pct;
@@ -474,18 +488,22 @@ impl LiveWin32Sampler {
             }
         }
 
+        let mut interval_gpu_pct = None;
         if let Some(gpu_pct) = self.native.gpu.sample() {
             if gpu_pct.is_finite() && (0.0..=100.0).contains(&gpu_pct) {
                 self.gpu_sum += gpu_pct;
                 self.gpu_count += 1;
+                interval_gpu_pct = Some(gpu_pct);
             }
         }
 
+        let mut interval_hard_pf = None;
         if let Some(page_reads) = self.native.page_reads.as_mut() {
             if let Ok(rate) = page_reads.sample() {
                 if rate.is_finite() && rate >= 0.0 {
                     self.hard_fault_sum += rate;
                     self.hard_fault_count += 1;
+                    interval_hard_pf = Some(rate);
                 }
             }
         }
@@ -510,8 +528,23 @@ impl LiveWin32Sampler {
                 let (os_info, thread_stats) = self
                     .native
                     .sample_target_process_and_threads(target.pid, elapsed);
+                let prev_soft_delta = self.soft_fault_delta;
+                let prev_soft_secs = self.soft_fault_elapsed_sec;
                 self.record_target_memory_with_os_info(target, os_info);
+                let dt_soft = self.soft_fault_elapsed_sec - prev_soft_secs;
+                let interval_soft_pf = (dt_soft > 0.0).then(|| {
+                    self.soft_fault_delta.saturating_sub(prev_soft_delta) as f64 / dt_soft
+                });
+
+                let mut interval_disk_read_mb_s = None;
+                let mut interval_disk_write_mb_s = None;
                 if let Some(io_delta) = self.native.sample_target_io(&target.inner) {
+                    if io_delta.elapsed_sec > 0.0 {
+                        interval_disk_read_mb_s =
+                            Some((io_delta.read_bytes / io_delta.elapsed_sec) / MB);
+                        interval_disk_write_mb_s =
+                            Some((io_delta.write_bytes / io_delta.elapsed_sec) / MB);
+                    }
                     self.io_read_bytes += io_delta.read_bytes;
                     self.io_read_ops += io_delta.read_ops;
                     self.io_write_bytes += io_delta.write_bytes;
@@ -519,11 +552,25 @@ impl LiveWin32Sampler {
                     self.io_elapsed_sec += io_delta.elapsed_sec;
                     self.io_intervals += 1;
                 }
+
+                let mut interval_ctx_sw = None;
+                let mut interval_sync_wait = None;
                 if let Some(thread_stats) = thread_stats {
                     if let Some((ctx_delta, secs)) = thread_stats.ctx_switches {
+                        if secs > 0.0 {
+                            interval_ctx_sw = Some(ctx_delta as f64 / secs);
+                        }
                         self.ctx_sw_total = self.ctx_sw_total.saturating_add(ctx_delta);
                         self.ctx_elapsed_sec += secs;
                         self.ctx_intervals += 1;
+                    }
+                    if thread_stats.observed_threads > 0 {
+                        interval_sync_wait = Some(
+                            (thread_stats.sync_waiting_threads as f64
+                                / thread_stats.observed_threads as f64
+                                * 100.0)
+                                .clamp(0.0, 100.0),
+                        );
                     }
                     self.thread_obs_total += thread_stats.observed_threads;
                     self.thread_sync_wait_obs += thread_stats.sync_waiting_threads;
@@ -531,10 +578,29 @@ impl LiveWin32Sampler {
                         *self.wait_reason_counts.entry(reason).or_insert(0) += count;
                     }
                 }
-                self.present_etw = self.native.sample_present_etw(Some(target.pid));
+
+                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                let mut telemetry = crate::win32::present_etw::SpikeTelemetrySample::from_interval(
+                    crate::win32::present_etw::qpc_now_ms(),
+                    elapsed_ms,
+                );
+                telemetry.max_hot_core_dpc_irq_pct = interval_hot_dpc_irq;
+                telemetry.gpu_3d_pct = interval_gpu_pct;
+                telemetry.hard_page_faults_per_sec = interval_hard_pf;
+                telemetry.soft_page_faults_per_sec = interval_soft_pf;
+                telemetry.ctx_sw_per_sec = interval_ctx_sw;
+                telemetry.sync_wait_pct = interval_sync_wait;
+                telemetry.disk_read_mb_s = interval_disk_read_mb_s;
+                telemetry.disk_write_mb_s = interval_disk_write_mb_s;
+                telemetry.dram_lat_ns = self.latest_dram_lat_ns;
+                self.present_etw = self
+                    .native
+                    .sample_present_etw(Some(target.pid), Some(telemetry));
+            } else {
+                self.present_etw = self.native.sample_present_etw(None, None);
             }
         } else {
-            self.present_etw = self.native.sample_present_etw(None);
+            self.present_etw = self.native.sample_present_etw(None, None);
         }
     }
 
@@ -744,14 +810,20 @@ impl LiveWin32Sampler {
 
             if let Some(present) = &self.present_etw {
                 win32.present_etw = present.clone();
-                win32.composed_flip_pct = present.composed_flip_pct;
-                if present.fps.is_finite() && present.fps > 0.0 {
-                    win32.available_metrics.push("fps".into());
-                    win32.available_metrics.push("frametime_avg_ms".into());
-                    win32.available_metrics.push("frametime_spikes".into());
-                }
-                if !present.flip_mode.is_empty() {
-                    win32.available_metrics.push("flip_mode".into());
+                if present.degraded_reason.is_none() {
+                    win32.composed_flip_pct = present.composed_flip_pct;
+                    if present.fps.is_finite() && present.fps > 0.0 {
+                        win32.available_metrics.push("fps".into());
+                        win32.available_metrics.push("frametime_avg_ms".into());
+                        win32.available_metrics.push("frametime_p50_ms".into());
+                        win32.available_metrics.push("frametime_p95_ms".into());
+                        win32.available_metrics.push("frametime_p99_ms".into());
+                        win32.available_metrics.push("frametime_p999_ms".into());
+                        win32.available_metrics.push("frametime_spikes".into());
+                    }
+                    if !present.flip_mode.is_empty() {
+                        win32.available_metrics.push("flip_mode".into());
+                    }
                 }
             }
 
@@ -2131,7 +2203,12 @@ mod native {
         pub(super) thread_sampler: ThreadSampler,
         thread_samples: Vec<ThreadSummarySample>,
         prev_io: Option<(IoCounters, Instant)>,
-        present_etw: Option<Option<crate::win32::present_etw::PresentEtwMonitor>>,
+        present_etw: Option<
+            Result<
+                crate::win32::present_etw::PresentEtwMonitor,
+                crate::win32::present_etw::PresentEtwError,
+            >,
+        >,
     }
 
     impl NativeSamplerState {
@@ -2150,15 +2227,27 @@ mod native {
         pub(super) fn sample_present_etw(
             &mut self,
             pid: Option<u32>,
+            telemetry: Option<crate::win32::present_etw::SpikeTelemetrySample>,
         ) -> Option<crate::headless::PresentEtwSummary> {
             let Some(pid) = pid else {
                 self.present_etw = None;
                 return None;
             };
-            let mon = self
+            let state = self
                 .present_etw
-                .get_or_insert_with(crate::win32::present_etw::PresentEtwMonitor::start);
-            mon.as_ref().and_then(|m| m.snapshot(Some(pid)))
+                .get_or_insert_with(crate::win32::present_etw::PresentEtwMonitor::start_checked);
+            match state {
+                Ok(mon) => {
+                    mon.set_target_pid(Some(pid));
+                    if let Some(sample) = telemetry {
+                        mon.record_telemetry_sample(sample);
+                    }
+                    mon.snapshot(Some(pid))
+                }
+                Err(err) => Some(crate::headless::PresentEtwSummary::degraded(
+                    err.to_string(),
+                )),
+            }
         }
 
         pub(super) fn begin(&mut self, target: Option<&RetainedTarget>) {
@@ -2172,7 +2261,7 @@ mod native {
                     let _ = self
                         .thread_sampler
                         .sample_process_and_summary_into(target.pid, &mut self.thread_samples);
-                    let _ = self.sample_present_etw(Some(target.pid));
+                    let _ = self.sample_present_etw(Some(target.pid), None);
                 }
             }
         }
