@@ -27,7 +27,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Once,
+        Arc, Once,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -74,13 +74,15 @@ use zen2top_platform::{
     headless::map_pmu_diagnostics,
     headless_host::attach_target,
     live::{
-        build_target_symbol_resolver, discover_topology, discover_uprof_pcm, DiscoveredTopology,
-        LiveEtwProfiler, LiveWin32Sampler, RetainedTarget,
+        build_target_symbol_resolver, discover_topology, discover_uprof_cli, discover_uprof_pcm,
+        run_coordinated_ibs_burst, CoordinatedBurstOutcome, DiscoveredTopology, LiveEtwProfiler,
+        LiveWin32Sampler, RetainedTarget,
     },
     pmu::{
         contention::{EvictionDecision, EvictionPromptState},
         uprof::UprofBackend,
-        PmuBackend, PmuCoordinator, PmuSample, SAMPLING_INTERVALS_MS,
+        uprof_burst::{BurstDegradationReason, BurstProgress},
+        BurstRequest, PmuBackend, PmuCoordinator, PmuSample, SAMPLING_INTERVALS_MS,
     },
     symbols::TieredSymbolResolver,
 };
@@ -1252,6 +1254,18 @@ impl EtwProfilerWorker {
     }
 }
 
+struct BurstThreadCompletion {
+    coordinator: Option<PmuCoordinator<UprofBackend>>,
+    outcome: CoordinatedBurstOutcome,
+}
+
+struct ActiveHardwareBurst {
+    cancel: Arc<AtomicBool>,
+    progress_rx: Receiver<BurstProgress>,
+    done_rx: Receiver<BurstThreadCompletion>,
+    handle: Option<JoinHandle<()>>,
+}
+
 struct WorkerState {
     config: Zen2Config,
     topology: DiscoveredTopology,
@@ -1283,6 +1297,7 @@ struct WorkerState {
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
     etw_profiler: EtwProfilerWorker,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
+    active_burst: Option<ActiveHardwareBurst>,
     pmu_smooth_buf: VecDeque<RawPmuWindow>,
     smooth_core: ParsedCoreCsv,
     smooth_l3: ParsedL3Csv,
@@ -1339,6 +1354,7 @@ impl WorkerState {
             thread_affinities: std::collections::HashMap::new(),
             etw_profiler: EtwProfilerWorker::default(),
             coordinator: None,
+            active_burst: None,
             pmu_smooth_buf: VecDeque::with_capacity(usize::from(MAX_SMOOTH_SAMPLES)),
             smooth_core: ParsedCoreCsv::default(),
             smooth_l3: ParsedL3Csv::default(),
@@ -1371,6 +1387,171 @@ impl WorkerState {
         }
         self.coordinator = None;
         Ok(())
+    }
+
+    fn start_hardware_burst(&mut self, req: BurstRequest) {
+        if self.active_burst.is_some() {
+            self.critical_events.push_back(WorkerEvent::StatusNotice(
+                "Hardware burst already in progress (Esc to cancel).".into(),
+            ));
+            return;
+        }
+        if self.pmc_locked {
+            self.critical_events
+                .push_back(WorkerEvent::HardwareBurstFinished(Box::new(
+                    CoordinatedBurstOutcome {
+                        report: Err(
+                            "PMCs are locked by another profiler; press u to unlock before burst."
+                                .into(),
+                        ),
+                        degradation: Some(BurstDegradationReason::PmcContention(
+                            "PMC hardware locked".into(),
+                        )),
+                        pcm_was_running: false,
+                        pcm_resumed: false,
+                        pcm_resume_error: None,
+                    },
+                )));
+            return;
+        }
+
+        let pcm_hint = self
+            .coordinator
+            .as_ref()
+            .map(|coord| coord.backend().executable().to_path_buf());
+        let cli_exe = match discover_uprof_cli(pcm_hint.as_deref()) {
+            Ok(path) => path,
+            Err(err) => {
+                let message = format!("{err:#}");
+                self.critical_events
+                    .push_back(WorkerEvent::HardwareBurstFinished(Box::new(
+                        CoordinatedBurstOutcome {
+                            report: Err(message.clone()),
+                            degradation: Some(BurstDegradationReason::BinaryNotFound(message)),
+                            pcm_was_running: false,
+                            pcm_resumed: false,
+                            pcm_resume_error: None,
+                        },
+                    )));
+                return;
+            }
+        };
+
+        // Move exclusive PmuCoordinator ownership to the burst thread so live PCM
+        // polling and AMDuProfCLI can never execute concurrently (AG-08).
+        self.reset_baseline_window("hardware burst paused live PCM");
+        self.pmc_polling = false;
+        self.recovery_sample = None;
+        let mut coordinator = self.coordinator.take();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let (progress_tx, progress_rx) = mpsc::sync_channel::<BurstProgress>(16);
+        let (done_tx, done_rx) = mpsc::sync_channel::<BurstThreadCompletion>(1);
+        let handle = thread::spawn(move || {
+            let outcome = run_coordinated_ibs_burst(
+                coordinator.as_mut(),
+                cli_exe,
+                &req,
+                Some(cancel_thread),
+                Some(Box::new(move |progress| {
+                    let _ = progress_tx.try_send(progress);
+                })),
+            );
+            let _ = done_tx.send(BurstThreadCompletion {
+                coordinator,
+                outcome,
+            });
+        });
+
+        self.active_burst = Some(ActiveHardwareBurst {
+            cancel,
+            progress_rx,
+            done_rx,
+            handle: Some(handle),
+        });
+    }
+
+    fn cancel_hardware_burst(&mut self) {
+        if let Some(burst) = &self.active_burst {
+            burst.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn complete_hardware_burst(&mut self, completion: BurstThreadCompletion) {
+        self.coordinator = completion.coordinator;
+        self.baseline_not_before_ms = epoch_ms();
+        if let Some(resume_err) = &completion.outcome.pcm_resume_error {
+            self.record_pmc_failure(anyhow::anyhow!("{resume_err}"), "PMU post-burst resume");
+        } else if !self.no_pmu
+            && self
+                .coordinator
+                .as_ref()
+                .is_some_and(|coord| coord.backend().is_running())
+        {
+            self.pmc_polling = true;
+            self.pmu_unavailable_reason = None;
+        }
+        self.critical_events
+            .push_back(WorkerEvent::HardwareBurstFinished(Box::new(
+                completion.outcome,
+            )));
+    }
+
+    fn poll_hardware_burst(&mut self, event_tx: &SyncSender<WorkerEvent>) {
+        let Some(burst) = self.active_burst.as_mut() else {
+            return;
+        };
+        while let Ok(progress) = burst.progress_rx.try_recv() {
+            let _ = event_tx.try_send(WorkerEvent::HardwareBurstProgress(progress));
+        }
+        match burst.done_rx.try_recv() {
+            Ok(completion) => {
+                if let Some(mut finished) = self.active_burst.take() {
+                    if let Some(handle) = finished.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
+                self.complete_hardware_burst(completion);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(mut finished) = self.active_burst.take() {
+                    if let Some(handle) = finished.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
+                self.critical_events
+                    .push_back(WorkerEvent::HardwareBurstFinished(Box::new(
+                        CoordinatedBurstOutcome {
+                            report: Err("Hardware burst worker terminated unexpectedly.".into()),
+                            degradation: Some(BurstDegradationReason::UnsupportedOrFailed(
+                                "burst worker disconnected".into(),
+                            )),
+                            pcm_was_running: false,
+                            pcm_resumed: false,
+                            pcm_resume_error: None,
+                        },
+                    )));
+            }
+        }
+    }
+
+    fn cancel_and_join_hardware_burst(&mut self, emit_event: bool) {
+        let Some(mut burst) = self.active_burst.take() else {
+            return;
+        };
+        burst.cancel.store(true, Ordering::Release);
+        if let Some(handle) = burst.handle.take() {
+            let _ = handle.join();
+        }
+        if let Ok(completion) = burst.done_rx.try_recv() {
+            if emit_event {
+                self.complete_hardware_burst(completion);
+            } else {
+                self.coordinator = completion.coordinator;
+            }
+        }
     }
 
     /// Packing constructs event strings and bin vectors. The selection and
@@ -2571,6 +2752,7 @@ fn telemetry_worker_loop(
     let mut pending_pmu: VecDeque<PmuSample> = VecDeque::new();
 
     loop {
+        state.poll_hardware_burst(&event_tx);
         if !state.flush_critical_events(&event_tx) {
             break;
         }
@@ -2610,6 +2792,8 @@ fn telemetry_worker_loop(
                         | WorkerCommand::CancelTimedBaseline
                         | WorkerCommand::LoadBaseline(_)
                         | WorkerCommand::ClearBaseline
+                        | WorkerCommand::StartHardwareBurst(_)
+                        | WorkerCommand::CancelHardwareBurst
                         | WorkerCommand::RunCalibration
                         | WorkerCommand::ToggleEtwProfiler
                         | WorkerCommand::ClearEtwProfiler
@@ -2811,7 +2995,10 @@ fn telemetry_worker_loop(
         } else if sampled_os {
             state.sample_count += 1;
             state.elapsed_sec += elapsed.as_secs_f64();
-            let pmu_held = !state.no_pmu && (state.cached_pmu.is_some() || state.pmc_polling);
+            let pmu_held = !state.no_pmu
+                && (state.cached_pmu.is_some()
+                    || state.pmc_polling
+                    || state.active_burst.is_some());
             fill_live_snapshot(&mut state, win32_result, None, pmu_held, &mut snapshot);
             // A snapshot must never overtake a pending attachment change or
             // registry result, even if the UI freed a slot during sampling.
@@ -2840,6 +3027,7 @@ fn telemetry_worker_loop(
     }
 
     state.etw_profiler.stop_and_reset();
+    state.cancel_and_join_hardware_burst(false);
     #[cfg(windows)]
     for error in state.restore_thread_affinities() {
         eprintln!("Affinity sandbox cleanup: {error}");
@@ -2873,6 +3061,7 @@ fn handle_worker_command(
         }
         WorkerCommand::SetInterval(interval) => {
             if SAMPLING_INTERVALS_MS.contains(&interval) {
+                state.cancel_and_join_hardware_burst(true);
                 state.reset_baseline_window("sampling interval changed");
                 state.sample_count = 0;
                 state.elapsed_sec = 0.0;
@@ -2904,6 +3093,7 @@ fn handle_worker_command(
             no_pmu,
             interval_ms,
         } => {
+            state.cancel_and_join_hardware_burst(true);
             state.enabled_packs = packs;
             state.no_pmu = no_pmu;
             state.interval_ms = interval_ms;
@@ -2941,6 +3131,12 @@ fn handle_worker_command(
         }
         WorkerCommand::ResetWindow => {
             state.reset_window();
+        }
+        WorkerCommand::StartHardwareBurst(req) => {
+            state.start_hardware_burst(req);
+        }
+        WorkerCommand::CancelHardwareBurst => {
+            state.cancel_hardware_burst();
         }
         WorkerCommand::RunCalibration => {
             match zen2top_platform::live::run_calibrate(None, None, &mut io::sink()) {

@@ -1,5 +1,5 @@
-//! Tab 7 dual-engine profiler view: live zero-PMC ETW On-CPU / Off-CPU profiler
-//! (`G-21`) with a clean integration seam for on-demand AMDuProfCLI IBS bursts (`G-23`).
+//! Tab 7/8 dual-engine profiler view: live zero-PMC ETW On-CPU / Off-CPU profiler
+//! (`G-21`) unified with on-demand serialized `AMDuProfCLI` IBS/stall bursts (`G-23`).
 //!
 //! Strictly borderless (`docs/ARCHITECTURE_RULES.md` §5.1 / `AG-06`): zero nested
 //! cards, zero pill soup, zero raw hex prefixes in headers, and zero fabricated rows.
@@ -18,6 +18,14 @@ use ratatui::{
 use zen2top_platform::{
     etw::{CallTreeNode, EtwProfilerStatus, ProfilerSnapshot},
     headless::{OffCpuWaitEntry, ProfilerFunctionEntry},
+    live::CoordinatedBurstOutcome,
+    pmu::{
+        uprof_burst::{
+            clamp_burst_duration, BurstPhase, BurstProgress, IbsBurstReport, IbsHotFunction,
+            DEFAULT_BURST_DURATION_SEC, MAX_BURST_DURATION_SEC, MIN_BURST_DURATION_SEC,
+        },
+        BurstKind, BurstRequest,
+    },
     symbols::SymbolTier,
 };
 
@@ -99,12 +107,37 @@ impl FrameScope {
     }
 }
 
-/// Encapsulated UI state for Tab 7 ETW profiling (kept separate from future IBS burst state).
+/// Active keyboard scroll focus when both ETW and IBS panes have content (`s` switches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProfilerFocus {
+    #[default]
+    Etw,
+    Ibs,
+}
+
+impl ProfilerFocus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Etw => "ETW",
+            Self::Ibs => "IBS",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Etw => Self::Ibs,
+            Self::Ibs => Self::Etw,
+        }
+    }
+}
+
+/// Encapsulated UI state for Tab 7 ETW profiling and pane focus.
 #[derive(Debug, Clone, Default)]
 pub struct ProfilerUiState {
     pub domain: ProfilerDomain,
     pub layout: ProfilerLayout,
     pub scope: FrameScope,
+    pub focus: ProfilerFocus,
     pub etw_active: bool,
     pub filter_active: bool,
     pub filter_query: String,
@@ -123,6 +156,113 @@ impl ProfilerUiState {
         self.filter_query.clear();
         self.selected_row = 0;
         self.collapsed_nodes.clear();
+        self.focus = ProfilerFocus::Etw;
+    }
+}
+
+/// Encapsulated UI state for on-demand `AMDuProfCLI` IBS / hardware-stall bursts.
+#[derive(Debug, Clone)]
+pub struct IbsBurstUiState {
+    pub selected_kind: BurstKind,
+    pub duration_sec: u64,
+    pub active: Option<BurstProgress>,
+    pub last_report: Option<IbsBurstReport>,
+    pub last_error: Option<String>,
+    pub last_pcm_note: Option<String>,
+    pub selected_row: usize,
+}
+
+impl Default for IbsBurstUiState {
+    fn default() -> Self {
+        Self {
+            selected_kind: BurstKind::IbsOp,
+            duration_sec: DEFAULT_BURST_DURATION_SEC,
+            active: None,
+            last_report: None,
+            last_error: None,
+            last_pcm_note: None,
+            selected_row: 0,
+        }
+    }
+}
+
+impl IbsBurstUiState {
+    pub fn cycle_kind(&mut self) -> BurstKind {
+        self.selected_kind = self.selected_kind.next();
+        self.selected_kind
+    }
+
+    pub fn toggle_duration(&mut self) -> u64 {
+        self.duration_sec = if self.duration_sec <= MIN_BURST_DURATION_SEC {
+            MAX_BURST_DURATION_SEC
+        } else {
+            MIN_BURST_DURATION_SEC
+        };
+        self.duration_sec
+    }
+
+    pub fn apply_progress(&mut self, progress: BurstProgress) {
+        self.active = Some(progress);
+        self.last_error = None;
+    }
+
+    pub fn apply_finished(&mut self, outcome: CoordinatedBurstOutcome) -> String {
+        self.active = None;
+        self.selected_row = 0;
+        self.last_pcm_note = if let Some(err) = &outcome.pcm_resume_error {
+            Some(format!("PCM resume failed: {err}"))
+        } else if outcome.pcm_was_running && outcome.pcm_resumed {
+            Some("Live PCM resumed".to_owned())
+        } else {
+            None
+        };
+
+        match outcome.report {
+            Ok(report) => {
+                let summary = report.to_burst_result().summary;
+                self.last_error = None;
+                self.last_report = Some(report);
+                if let Some(err) = outcome.pcm_resume_error {
+                    format!("{summary} (PCM resume warning: {err})")
+                } else if outcome.pcm_was_running && outcome.pcm_resumed {
+                    format!("{summary}; live PCM resumed.")
+                } else {
+                    summary
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                if let Some(resume_err) = outcome.pcm_resume_error {
+                    format!("{err}; PCM resume also failed: {resume_err}")
+                } else if outcome.pcm_was_running && outcome.pcm_resumed {
+                    format!("{err} (live PCM resumed)")
+                } else {
+                    err
+                }
+            }
+        }
+    }
+
+    pub fn clear_results(&mut self) {
+        self.last_report = None;
+        self.last_error = None;
+        self.last_pcm_note = None;
+        self.selected_row = 0;
+    }
+
+    pub fn reset_for_target_change(&mut self) {
+        self.active = None;
+        self.clear_results();
+    }
+
+    pub fn has_content(&self) -> bool {
+        self.active.is_some() || self.last_error.is_some() || self.last_report.is_some()
+    }
+
+    pub fn hot_function_count(&self) -> usize {
+        self.last_report
+            .as_ref()
+            .map_or(0, |report| report.hot_functions.len())
     }
 }
 
@@ -134,19 +274,135 @@ struct VisibleTreeRow<'a> {
     node: &'a CallTreeNode,
 }
 
-/// Handles Tab 7 keyboard events. Returns `true` when the key is consumed.
+fn has_etw_content(app: &App) -> bool {
+    app.snapshot.profiler.as_ref().is_some_and(|s| {
+        s.status.is_running()
+            || s.status.degraded_reason().is_some()
+            || s.on_cpu_samples > 0
+            || s.off_cpu_events > 0
+    })
+}
+
+fn effective_focus(app: &App) -> ProfilerFocus {
+    let etw_rows = visible_row_count(app);
+    let ibs_rows = app.ibs_burst.hot_function_count();
+    match (etw_rows > 0, ibs_rows > 0) {
+        (true, true) => app.profiler_ui.focus,
+        (true, false) => ProfilerFocus::Etw,
+        (false, true) => ProfilerFocus::Ibs,
+        (false, false) => {
+            if app.ibs_burst.has_content() && !has_etw_content(app) {
+                ProfilerFocus::Ibs
+            } else {
+                app.profiler_ui.focus
+            }
+        }
+    }
+}
+
+/// Handles unified Tab 7/8 keyboard events. Returns `true` when the key is consumed.
+///
+/// Keybinding contract (conflict-free across ETW + IBS):
+/// - `e`: toggle live zero-PMC ETW profiler (attached PID)
+/// - `o`: toggle ETW On-CPU / Off-CPU domain
+/// - `v`: toggle ETW Flat / Call Tree layout
+/// - `t`: toggle ETW All / User frame scope
+/// - `/`: inline filter (ETW rows)
+/// - `f`: run on-demand serialized AMDuProfCLI IBS/stall burst
+/// - `M`: cycle IBS burst mode (IBS Op / DRAM-L3 / Branch / L2 TLB)
+/// - `l`: toggle IBS burst duration (5s / 10s)
+/// - `s`: switch scroll focus between ETW and IBS panes when both have content
+/// - `r`: clear profiler samples and completed IBS burst results
+/// - `j`/`k` (`Down`/`Up`): scroll the active/focused pane
+/// - `Enter`/`Left`/`Right`: collapse/expand selected call-tree node (ETW Call Tree)
+/// - `Esc`: cancel filter input -> cancel active IBS burst -> clear active filter
 pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
     if app.profiler_ui.filter_active {
         return handle_filter_key(app, key);
     }
+
+    match key.code {
+        KeyCode::Char('r') => {
+            let had_etw = app.snapshot.profiler.is_some()
+                || app.profiler_ui.etw_active
+                || app.target.is_attached();
+            let had_ibs = app.ibs_burst.last_report.is_some() || app.ibs_burst.last_error.is_some();
+            app.profiler_ui.selected_row = 0;
+            app.profiler_ui.collapsed_nodes.clear();
+            app.profiler_ui.filter_query.clear();
+            app.ibs_burst.clear_results();
+            if had_etw {
+                cmds.push(WorkerCommand::ClearEtwProfiler);
+            }
+            let notice = match (had_etw, had_ibs) {
+                (true, true) => "Cleared ETW profiler samples and hardware burst results.",
+                (false, true) => "Cleared hardware burst results.",
+                _ => "Clearing ETW profiler samples...",
+            };
+            app.set_status(notice);
+            return true;
+        }
+        KeyCode::Char('s') => {
+            if has_etw_content(app) && app.ibs_burst.has_content() {
+                app.profiler_ui.focus = app.profiler_ui.focus.toggle();
+                app.set_status(format!(
+                    "Profiler scroll focus: {}",
+                    app.profiler_ui.focus.label()
+                ));
+                return true;
+            }
+            return false;
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            match effective_focus(app) {
+                ProfilerFocus::Etw => {
+                    let count = visible_row_count(app);
+                    if count > 0 {
+                        app.profiler_ui.selected_row =
+                            (app.profiler_ui.selected_row + 1).min(count.saturating_sub(1));
+                    }
+                }
+                ProfilerFocus::Ibs => {
+                    let count = app.ibs_burst.hot_function_count();
+                    if count > 0 {
+                        app.ibs_burst.selected_row =
+                            (app.ibs_burst.selected_row + 1).min(count.saturating_sub(1));
+                    }
+                }
+            }
+            return true;
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            match effective_focus(app) {
+                ProfilerFocus::Etw => {
+                    app.profiler_ui.selected_row = app.profiler_ui.selected_row.saturating_sub(1);
+                }
+                ProfilerFocus::Ibs => {
+                    app.ibs_burst.selected_row = app.ibs_burst.selected_row.saturating_sub(1);
+                }
+            }
+            return true;
+        }
+        KeyCode::Esc => {
+            if app.ibs_burst.active.is_some() {
+                app.set_status("Cancelling hardware burst and resuming live PCM...");
+                cmds.push(WorkerCommand::CancelHardwareBurst);
+                return true;
+            }
+            if !app.profiler_ui.filter_query.is_empty() {
+                app.profiler_ui.filter_query.clear();
+                app.profiler_ui.selected_row = 0;
+                return true;
+            }
+            return false;
+        }
+        _ => {}
+    }
+
     if handle_etw_key(app, key, cmds) {
         return true;
     }
-    if key.code == KeyCode::Char('f') {
-        app.set_status("AMDuProfCLI IBS burst (f) awaits IBS integration.");
-        return true;
-    }
-    false
+    handle_ibs_burst_key(app, key, cmds)
 }
 
 fn handle_filter_key(app: &mut App, key: KeyEvent) -> bool {
@@ -186,6 +442,7 @@ pub fn handle_etw_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand
                 app.set_status("Attach a target process (p) before starting ETW profiler.");
                 return true;
             }
+            app.profiler_ui.focus = ProfilerFocus::Etw;
             cmds.push(WorkerCommand::ToggleEtwProfiler);
             let msg = if app.profiler_ui.etw_active {
                 "Stopping live ETW profiler..."
@@ -196,12 +453,14 @@ pub fn handle_etw_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand
             true
         }
         KeyCode::Char('o') => {
+            app.profiler_ui.focus = ProfilerFocus::Etw;
             app.profiler_ui.domain = app.profiler_ui.domain.toggle();
             app.profiler_ui.selected_row = 0;
             app.set_status(format!("Profiler view: {}", app.profiler_ui.domain.label()));
             true
         }
         KeyCode::Char('v') => {
+            app.profiler_ui.focus = ProfilerFocus::Etw;
             app.profiler_ui.layout = app.profiler_ui.layout.toggle();
             app.profiler_ui.selected_row = 0;
             app.set_status(format!(
@@ -211,6 +470,7 @@ pub fn handle_etw_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand
             true
         }
         KeyCode::Char('t') => {
+            app.profiler_ui.focus = ProfilerFocus::Etw;
             app.profiler_ui.scope = app.profiler_ui.scope.toggle();
             app.profiler_ui.selected_row = 0;
             app.set_status(format!(
@@ -219,33 +479,91 @@ pub fn handle_etw_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand
             ));
             true
         }
-        KeyCode::Char('r') => {
-            app.profiler_ui.selected_row = 0;
-            app.profiler_ui.collapsed_nodes.clear();
-            cmds.push(WorkerCommand::ClearEtwProfiler);
-            app.set_status("Clearing ETW profiler samples...");
-            true
-        }
         KeyCode::Char('/') => {
+            app.profiler_ui.focus = ProfilerFocus::Etw;
             app.profiler_ui.filter_active = true;
             true
         }
-        KeyCode::Char('j') | KeyCode::Down => {
-            let count = visible_row_count(app);
-            if count > 0 {
-                app.profiler_ui.selected_row =
-                    (app.profiler_ui.selected_row + 1).min(count.saturating_sub(1));
-            }
-            true
-        }
-        KeyCode::Char('k') | KeyCode::Up => {
-            app.profiler_ui.selected_row = app.profiler_ui.selected_row.saturating_sub(1);
-            true
-        }
         KeyCode::Enter | KeyCode::Right | KeyCode::Left
-            if app.profiler_ui.layout == ProfilerLayout::CallTree =>
+            if app.profiler_ui.layout == ProfilerLayout::CallTree
+                && effective_focus(app) == ProfilerFocus::Etw =>
         {
             toggle_selected_tree_node(app, key.code);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Handles IBS/stall hardware burst controls on Tab 7/8.
+pub fn handle_ibs_burst_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
+    match key.code {
+        KeyCode::Char('f') => {
+            if app.ibs_burst.active.is_some() {
+                app.set_status("Hardware burst already running (Esc to cancel).");
+                return true;
+            }
+            if app.contention.is_some() {
+                app.set_status("PMCs locked by another profiler; press u to unlock before burst.");
+                return true;
+            }
+            let pid = match &app.target {
+                TargetState::Attached { pid, .. } => Some(*pid),
+                TargetState::Waiting { name } => {
+                    app.set_status(format!(
+                        "Waiting for {name}; attach or detach (d) before running a burst."
+                    ));
+                    return true;
+                }
+                TargetState::SystemWide => None,
+            };
+            let duration_sec = clamp_burst_duration(app.ibs_burst.duration_sec);
+            let kind = app.ibs_burst.selected_kind;
+            app.profiler_ui.focus = ProfilerFocus::Ibs;
+            app.ibs_burst.apply_progress(BurstProgress {
+                kind,
+                phase: BurstPhase::PausingPcm,
+                duration_sec,
+                elapsed_sec: 0,
+                remaining_sec: duration_sec,
+                pid,
+            });
+            app.burst_remaining = Some((
+                format!(
+                    "{} ({})",
+                    kind.short_label(),
+                    BurstPhase::PausingPcm.label()
+                ),
+                duration_sec,
+            ));
+            let scope = pid.map_or_else(|| "system-wide".to_owned(), |p| format!("PID {p}"));
+            app.set_status(format!(
+                "Starting {} burst ({duration_sec}s, {scope}); pausing live PCM...",
+                kind.short_label()
+            ));
+            cmds.push(WorkerCommand::StartHardwareBurst(BurstRequest {
+                kind,
+                pid,
+                duration_sec,
+            }));
+            true
+        }
+        KeyCode::Char('M') => {
+            if app.ibs_burst.active.is_some() {
+                app.set_status("Cannot change burst mode while burst is running.");
+                return true;
+            }
+            let next = app.ibs_burst.cycle_kind();
+            app.set_status(format!("Hardware burst mode: {}", next.label()));
+            true
+        }
+        KeyCode::Char('l') => {
+            if app.ibs_burst.active.is_some() {
+                app.set_status("Cannot change burst duration while burst is running.");
+                return true;
+            }
+            let secs = app.ibs_burst.toggle_duration();
+            app.set_status(format!("Hardware burst duration: {secs}s"));
             true
         }
         _ => false,
@@ -317,83 +635,587 @@ fn visible_row_count(app: &App) -> usize {
     }
 }
 
+/// Unified Tab 7/8 borderless renderer combining ETW On/Off-CPU and IBS Hardware Burst.
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    with_text_arena(|arena| render_etw_section(arena, frame, area, app));
+    with_text_arena(|arena| render_unified(arena, frame, area, app));
 }
 
-/// Modular Tab 7 ETW rendering entry point so IBS burst results (`#98`) can share
-/// or split the Tab 7 body cleanly during integration.
+fn render_unified(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let snapshot = app.snapshot.profiler.as_ref();
+    let etw_present = has_etw_content(app);
+    let ibs_present = app.ibs_burst.has_content();
+
+    let header_line = build_unified_header_line(arena, app, snapshot, area.width);
+    if area.height == 1 {
+        frame.render_widget(Paragraph::new(vec![header_line]).style(Theme::bg()), area);
+        return;
+    }
+
+    let target_line =
+        build_target_summary_line(arena, app, snapshot, etw_present && ibs_present);
+    if area.height == 2 {
+        frame.render_widget(
+            Paragraph::new(vec![header_line, target_line]).style(Theme::bg()),
+            area,
+        );
+        return;
+    }
+
+    let header_area = Rect::new(area.x, area.y, area.width, 2);
+    frame.render_widget(
+        Paragraph::new(vec![header_line, target_line]).style(Theme::bg()),
+        header_area,
+    );
+
+    let (body_y, body_h) = if area.height >= 4 {
+        render_h_rule(frame, Rect::new(area.x, area.y + 2, area.width, 1));
+        (area.y + 3, area.height - 3)
+    } else {
+        (area.y + 2, area.height - 2)
+    };
+    let body = Rect::new(area.x, body_y, area.width, body_h);
+    if body.height == 0 {
+        return;
+    }
+
+    match (etw_present, ibs_present) {
+        (false, false) => render_idle_guide(arena, frame, body, app),
+        (true, false) => {
+            if body.height >= 8 {
+                let etw_h = body.height - 2;
+                render_etw_section(
+                    arena,
+                    frame,
+                    Rect::new(body.x, body.y, body.width, etw_h),
+                    app,
+                );
+                render_h_rule(frame, Rect::new(body.x, body.y + etw_h, body.width, 1));
+                render_compact_ibs_strip(
+                    arena,
+                    frame,
+                    Rect::new(body.x, body.y + etw_h + 1, body.width, 1),
+                    app,
+                );
+            } else {
+                render_etw_section(arena, frame, body, app);
+            }
+        }
+        (false, true) => {
+            if body.height >= 8 && app.ibs_burst.active.is_none() {
+                let ibs_h = body.height - 2;
+                render_ibs_burst_section(
+                    arena,
+                    frame,
+                    Rect::new(body.x, body.y, body.width, ibs_h),
+                    app,
+                );
+                render_h_rule(frame, Rect::new(body.x, body.y + ibs_h, body.width, 1));
+                render_compact_etw_strip(
+                    arena,
+                    frame,
+                    Rect::new(body.x, body.y + ibs_h + 1, body.width, 1),
+                    app,
+                );
+            } else {
+                render_ibs_burst_section(arena, frame, body, app);
+            }
+        }
+        (true, true) => {
+            if body.height < 8 {
+                if app.ibs_burst.active.is_some() || effective_focus(app) == ProfilerFocus::Ibs {
+                    render_ibs_burst_section(arena, frame, body, app);
+                } else {
+                    render_etw_section(arena, frame, body, app);
+                }
+            } else if app.ibs_burst.active.is_some() {
+                // Active burst countdown pinned at top, live ETW continues below.
+                let ibs_h = 2u16.min(body.height.saturating_sub(4));
+                let etw_h = body.height - ibs_h - 1;
+                render_ibs_burst_section(
+                    arena,
+                    frame,
+                    Rect::new(body.x, body.y, body.width, ibs_h),
+                    app,
+                );
+                render_h_rule(frame, Rect::new(body.x, body.y + ibs_h, body.width, 1));
+                render_etw_section(
+                    arena,
+                    frame,
+                    Rect::new(body.x, body.y + ibs_h + 1, body.width, etw_h),
+                    app,
+                );
+            } else {
+                let usable = body.height - 1;
+                let etw_h = ((u32::from(usable) * 55) / 100).max(4) as u16;
+                let etw_h = etw_h.min(usable.saturating_sub(3));
+                let ibs_h = usable - etw_h;
+                render_etw_section(
+                    arena,
+                    frame,
+                    Rect::new(body.x, body.y, body.width, etw_h),
+                    app,
+                );
+                render_h_rule(frame, Rect::new(body.x, body.y + etw_h, body.width, 1));
+                render_ibs_burst_section(
+                    arena,
+                    frame,
+                    Rect::new(body.x, body.y + etw_h + 1, body.width, ibs_h),
+                    app,
+                );
+            }
+        }
+    }
+}
+
+fn build_unified_header_line<'a>(
+    arena: &'a Bump,
+    app: &'a App,
+    snapshot: Option<&'a ProfilerSnapshot>,
+    width: u16,
+) -> Line<'a> {
+    let status = snapshot.map_or(&EtwProfilerStatus::Idle, |s| &s.status);
+    let (etw_label, etw_style) = match status {
+        EtwProfilerStatus::Running => ("CAPTURING", Theme::green()),
+        EtwProfilerStatus::Degraded { .. } => ("DEGRADED", Theme::red()),
+        EtwProfilerStatus::Idle => ("IDLE", Theme::dim()),
+    };
+
+    let (ibs_label, ibs_style) = if let Some(progress) = &app.ibs_burst.active {
+        (
+            text!(arena, "ACTIVE {}s", progress.remaining_sec),
+            Theme::cyan(),
+        )
+    } else if app.ibs_burst.last_error.is_some() {
+        ("DEGRADED", Theme::yellow())
+    } else if let Some(report) = &app.ibs_burst.last_report {
+        (
+            text!(arena, "{} ({}s)", report.kind.short_label(), report.clamped_duration_sec),
+            Theme::fg_style(),
+        )
+    } else {
+        (
+            text!(
+                arena,
+                "{} {}s",
+                app.ibs_burst.selected_kind.short_label(),
+                app.ibs_burst.duration_sec
+            ),
+            Theme::dim(),
+        )
+    };
+
+    if width >= 78 {
+        let domain = app.profiler_ui.domain.label();
+        let layout = app.profiler_ui.layout.label();
+        let scope = app.profiler_ui.scope.label();
+        Line::from(vec![
+            Span::styled(" Profiler │ ETW: ", Theme::bright()),
+            Span::styled(etw_label, etw_style),
+            Span::styled(
+                text!(arena, " ({domain} {layout} {scope}) │ IBS: "),
+                Theme::fg_style(),
+            ),
+            Span::styled(ibs_label, ibs_style),
+        ])
+    } else if width >= 40 {
+        Line::from(vec![
+            Span::styled(" Profiler │ ETW ", Theme::bright()),
+            Span::styled(etw_label, etw_style),
+            Span::styled(" │ IBS ", Theme::fg_style()),
+            Span::styled(ibs_label, ibs_style),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" Prof ", Theme::bright()),
+            Span::styled(etw_label, etw_style),
+        ])
+    }
+}
+
+fn render_idle_guide(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let max_rows = usize::from(area.height);
+
+    if app.target.is_attached() {
+        lines.push(Line::from(vec![
+            Span::styled(" Live ETW On/Off-CPU", Theme::bright()),
+            Span::styled(" │ e Start (zero PMCs) · o On/Off · v Flat/Tree · t Scope", Theme::dim()),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(" Live ETW On/Off-CPU", Theme::bright()),
+            Span::styled(" │ Attach a target process (p) then press e (zero PMCs)", Theme::dim()),
+        ]));
+    }
+    if lines.len() < max_rows {
+        lines.push(Line::styled(
+            "   On-CPU: SampledProfile + StackWalk hotspots and call trees",
+            Theme::dim(),
+        ));
+    }
+    if lines.len() < max_rows {
+        lines.push(Line::styled(
+            "   Off-CPU: CSwitch wait durations and ReadyThread waker attribution",
+            Theme::dim(),
+        ));
+    }
+    if lines.len() + 2 <= max_rows {
+        lines.push(Line::default());
+    }
+    if lines.len() < max_rows {
+        lines.push(Line::from(vec![
+            Span::styled(" AMDuProfCLI Hardware Burst", Theme::bright()),
+            Span::styled(
+                text!(
+                    arena,
+                    " │ Mode: {} ({}s) │ f Run · M Mode · l 5/10s",
+                    app.ibs_burst.selected_kind.label(),
+                    app.ibs_burst.duration_sec
+                ),
+                Theme::fg_style(),
+            ),
+        ]));
+    }
+    if lines.len() < max_rows {
+        lines.push(Line::styled(
+            "   Serialized via PmuCoordinator (live PCM pauses and resumes automatically).",
+            Theme::dim(),
+        ));
+    }
+    if lines.len() < max_rows {
+        lines.push(Line::styled(
+            "   Load latency, cache misses, branch mispredicts, and L2 TLB walks.",
+            Theme::dim(),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+}
+
+fn render_compact_ibs_strip(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
+    let line = Line::from(vec![
+        Span::styled(" IBS Burst ", Theme::bright()),
+        Span::styled(
+            text!(
+                arena,
+                "│ {} ({}s) │ f Run · M Mode · l 5/10s",
+                app.ibs_burst.selected_kind.label(),
+                app.ibs_burst.duration_sec
+            ),
+            Theme::dim(),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(vec![line]).style(Theme::bg()), area);
+}
+
+fn render_compact_etw_strip(_arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
+    let hint = if app.target.is_attached() {
+        "│ IDLE │ e Start (zero PMCs) · o On/Off · v Flat/Tree"
+    } else {
+        "│ IDLE │ p Attach process, then e Start (zero PMCs)"
+    };
+    let line = Line::from(vec![
+        Span::styled(" ETW Profiler ", Theme::bright()),
+        Span::styled(hint, Theme::dim()),
+    ]);
+    frame.render_widget(Paragraph::new(vec![line]).style(Theme::bg()), area);
+}
+
+/// Modular Tab 7 ETW body renderer (renders ETW status, flat table, or call tree in `area`).
 pub fn render_etw_section(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
 
     let snapshot = app.snapshot.profiler.as_ref();
-    let status = snapshot.map_or(&EtwProfilerStatus::Idle, |s| &s.status);
-    let (status_label, status_style) = match status {
-        EtwProfilerStatus::Running => ("CAPTURING", Theme::green()),
-        EtwProfilerStatus::Degraded { .. } => ("DEGRADED", Theme::red()),
-        EtwProfilerStatus::Idle => ("IDLE", Theme::dim()),
-    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    render_etw_body(
+        arena,
+        app,
+        snapshot,
+        area.width,
+        usize::from(area.height),
+        &mut lines,
+    );
+    frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+}
 
-    let header_line = if area.width >= 56 {
-        let domain = app.profiler_ui.domain.label();
-        let layout = app.profiler_ui.layout.label();
-        let scope = app.profiler_ui.scope.label();
-        let action = if status.is_running() {
-            "e Stop"
-        } else {
-            "e Start"
-        };
-        Line::from(vec![
-            Span::styled(" Profiler │ ETW: ", Theme::bright()),
-            Span::styled(status_label, status_style),
+/// Renders the self-contained IBS/hardware-stall burst status and hot-function attribution table.
+///
+/// Follows §5.1 (`AG-06`): borderless monochrome-first layout, zero raw PMC hex codes,
+/// zero nested boxes, and zero empty `--` walls.
+pub fn render_ibs_burst_section(arena: &Bump, frame: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let state = &app.ibs_burst;
+    let mut lines: Vec<Line<'_>> = Vec::new();
+
+    if let Some(progress) = &state.active {
+        let scope = progress
+            .pid
+            .map_or_else(|| "system-wide".to_owned(), |p| format!("PID {p}"));
+        lines.push(Line::from(vec![
+            Span::styled(" ACTIVE ", Theme::cyan()),
             Span::styled(
-                text!(arena, " │ {domain} │ {layout} │ {scope} │ {action}"),
+                text!(
+                    arena,
+                    "{} ({}s, {scope}) │ {} · {}s remaining │ Esc cancel",
+                    progress.kind.label(),
+                    progress.duration_sec,
+                    progress.phase.label(),
+                    progress.remaining_sec
+                ),
+                Theme::bright(),
+            ),
+        ]));
+        if area.height >= 2 {
+            lines.push(Line::styled(
+                " Live AMDuProfPcm is paused via PmuCoordinator and will resume automatically.",
+                Theme::dim(),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+        return;
+    }
+
+    if let Some(error) = &state.last_error {
+        lines.push(Line::from(vec![
+            Span::styled(" Burst degraded: ", Theme::yellow()),
+            Span::styled(error.as_str(), Theme::fg_style()),
+        ]));
+        if let Some(note) = &state.last_pcm_note {
+            lines.push(Line::styled(text!(arena, " {note}"), Theme::dim()));
+        }
+        if area.height >= 3 {
+            lines.push(Line::styled(
+                " Press f to retry, M to change mode, or l to toggle 5s/10s.",
+                Theme::dim(),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+        return;
+    }
+
+    let Some(report) = &state.last_report else {
+        lines.push(Line::from(vec![
+            Span::styled(" AMDuProfCLI Hardware Burst ", Theme::bright()),
+            Span::styled(
+                text!(
+                    arena,
+                    "│ Mode: {} │ Duration: {}s",
+                    state.selected_kind.label(),
+                    state.duration_sec
+                ),
                 Theme::fg_style(),
             ),
-        ])
-    } else if area.width >= 26 {
-        Line::from(vec![
-            Span::styled(" Profiler │ ", Theme::bright()),
-            Span::styled(status_label, status_style),
-            Span::styled(
-                text!(arena, " │ {}", app.profiler_ui.domain.label()),
+        ]));
+        if area.height >= 2 {
+            lines.push(Line::styled(
+                " Press f to run a serialized 5-10s IBS/stall burst (live PCM pauses and resumes).",
                 Theme::dim(),
-            ),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(" ETW ", Theme::bright()),
-            Span::styled(status_label, status_style),
-        ])
+            ));
+        }
+        if area.height >= 3 {
+            lines.push(Line::styled(
+                " Captures hot functions with load latency, cache misses, branch mispredicts, and L2 TLB walks.",
+                Theme::dim(),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
+        return;
     };
 
-    let mut lines: Vec<Line<'_>> = vec![header_line];
+    // Completed report summary header
+    let scope = report
+        .pid
+        .map_or_else(|| "System-Wide".to_owned(), |p| format!("PID {p}"));
+    let mut summary_parts = vec![
+        format!(
+            "{} ({}s, {scope})",
+            report.kind.short_label(),
+            report.clamped_duration_sec
+        ),
+        format!("{} samples", report.total_samples),
+    ];
+    if let Some(lat) = report.aggregate.avg_load_latency_cyc {
+        summary_parts.push(format!("LdLat {lat:.0}c"));
+    }
+    if let Some(dc) = report.aggregate.dc_misses {
+        summary_parts.push(format!("DC {dc}"));
+    }
+    if let Some(dram) = report.aggregate.dram_fills {
+        summary_parts.push(format!("DRAM {dram}"));
+    }
+    if let Some(br) = report.aggregate.branch_mispredicts {
+        summary_parts.push(format!("BrMisp {br}"));
+    }
+    if let Some(tlb) = report.aggregate.dtlb_l2_misses {
+        summary_parts.push(format!("dTLB {tlb}"));
+    }
+    if let Some(itlb) = report.aggregate.itlb_l2_misses {
+        summary_parts.push(format!("iTLB {itlb}"));
+    }
+    if let Some(note) = &state.last_pcm_note {
+        summary_parts.push(note.clone());
+    }
+    let focus_tag = if has_etw_content(app) && effective_focus(app) == ProfilerFocus::Ibs {
+        "▸ "
+    } else {
+        " "
+    };
+    lines.push(Line::styled(
+        text!(arena, "{focus_tag}{}", summary_parts.join(" │ ")),
+        Theme::bright(),
+    ));
 
-    if area.height == 1 {
+    if report.hot_functions.is_empty() {
+        for warn in &report.warnings {
+            lines.push(Line::styled(text!(arena, " {warn}"), Theme::yellow()));
+        }
+        if report.warnings.is_empty() {
+            lines.push(Line::styled(
+                " No hot functions reported for this burst window.",
+                Theme::dim(),
+            ));
+        }
         frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
         return;
     }
 
-    lines.push(build_target_summary_line(arena, app, snapshot));
-
-    if area.height == 2 {
+    if area.height < 3 {
         frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
         return;
     }
 
-    let has_rule = area.height >= 4;
-    if has_rule {
-        lines.push(Line::default()); // Placeholder overwritten by render_h_rule below.
-    }
+    let show_stall_col = has_any_stall_detail(&report.hot_functions);
+    let width = usize::from(area.width);
+    let stall_w = if show_stall_col && width >= 72 { 24 } else { 0 };
+    let mod_w = if width >= 54 { 16 } else { 0 };
+    let fixed_w = 3
+        + 8
+        + 7
+        + mod_w
+        + stall_w
+        + if mod_w > 0 { 2 } else { 0 }
+        + if stall_w > 0 { 2 } else { 0 };
+    let fn_w = width.saturating_sub(fixed_w).max(12);
 
-    let body_rows = usize::from(area.height).saturating_sub(if has_rule { 3 } else { 2 });
-    render_etw_body(arena, app, snapshot, area.width, body_rows, &mut lines);
+    let header_row = format_table_header(arena, fn_w, mod_w, stall_w);
+    lines.push(Line::styled(header_row, Theme::dim()));
+
+    let visible_rows = usize::from(area.height).saturating_sub(2);
+    let ibs_focused = effective_focus(app) == ProfilerFocus::Ibs;
+    let selected = state
+        .selected_row
+        .min(report.hot_functions.len().saturating_sub(1));
+    let scroll = selected.saturating_sub(visible_rows.saturating_sub(1));
+
+    for (idx, func) in report
+        .hot_functions
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_rows)
+    {
+        let is_selected = ibs_focused && idx == selected;
+        let marker = if idx == 0 {
+            ">>"
+        } else if is_selected {
+            " >"
+        } else {
+            "  "
+        };
+        let fn_col = truncate_cell(&func.function, fn_w);
+        let mod_col = if mod_w > 0 {
+            truncate_cell(&func.module, mod_w)
+        } else {
+            String::new()
+        };
+        let stall_col = if stall_w > 0 {
+            truncate_cell(&format_stall_summary(func), stall_w)
+        } else {
+            String::new()
+        };
+        let row_str = if mod_w > 0 && stall_w > 0 {
+            text!(
+                arena,
+                "{marker} {fn_col:<fn_w$}  {mod_col:<mod_w$} {:>7} {:>5.1}%  {stall_col}",
+                func.metrics.samples,
+                func.metrics.sample_pct
+            )
+        } else if mod_w > 0 {
+            text!(
+                arena,
+                "{marker} {fn_col:<fn_w$}  {mod_col:<mod_w$} {:>7} {:>5.1}%",
+                func.metrics.samples,
+                func.metrics.sample_pct
+            )
+        } else {
+            text!(
+                arena,
+                "{marker} {fn_col:<fn_w$} {:>7} {:>5.1}%",
+                func.metrics.samples,
+                func.metrics.sample_pct
+            )
+        };
+        let style = if is_selected {
+            Theme::selected()
+        } else if idx == 0 {
+            Theme::row_hi()
+        } else {
+            Theme::fg_style()
+        };
+        lines.push(Line::styled(row_str, style));
+    }
 
     frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
-    if has_rule {
-        render_h_rule(frame, Rect::new(area.x, area.y + 2, area.width, 1));
+}
+
+fn has_any_stall_detail(rows: &[IbsHotFunction]) -> bool {
+    rows.iter().any(|row| {
+        let m = &row.metrics;
+        m.avg_load_latency_cyc.is_some()
+            || m.dc_misses.is_some()
+            || m.dram_fills.is_some()
+            || m.branch_mispredicts.is_some()
+            || m.dtlb_l2_misses.is_some()
+            || m.itlb_l2_misses.is_some()
+    })
+}
+
+fn format_table_header(arena: &Bump, fn_w: usize, mod_w: usize, stall_w: usize) -> &str {
+    if mod_w > 0 && stall_w > 0 {
+        text!(
+            arena,
+            "   {:<fn_w$}  {:<mod_w$} {:>7} {:>6}  {}",
+            "Function",
+            "Module",
+            "Samples",
+            "Share",
+            "Stall Attribution"
+        )
+    } else if mod_w > 0 {
+        text!(
+            arena,
+            "   {:<fn_w$}  {:<mod_w$} {:>7} {:>6}",
+            "Function",
+            "Module",
+            "Samples",
+            "Share"
+        )
+    } else {
+        text!(
+            arena,
+            "   {:<fn_w$} {:>7} {:>6}",
+            "Function",
+            "Samples",
+            "Share"
+        )
     }
 }
 
@@ -401,6 +1223,7 @@ fn build_target_summary_line<'a>(
     arena: &'a Bump,
     app: &'a App,
     snapshot: Option<&'a ProfilerSnapshot>,
+    dual_active: bool,
 ) -> Line<'a> {
     let mut spans: Vec<Span<'a>> = match &app.target {
         TargetState::Attached { pid, name } => vec![Span::styled(
@@ -414,7 +1237,7 @@ fn build_target_summary_line<'a>(
             )]
         }
         TargetState::SystemWide => {
-            vec![Span::styled(" No target (p to attach)", Theme::dim())]
+            vec![Span::styled(" System-Wide (p to attach PID)", Theme::dim())]
         }
     };
 
@@ -443,6 +1266,13 @@ fn build_target_summary_line<'a>(
                 ));
             }
         }
+    }
+
+    if dual_active {
+        spans.push(Span::styled(
+            text!(arena, " │ Focus: {} (s)", effective_focus(app).label()),
+            Theme::dim(),
+        ));
     }
 
     if app.profiler_ui.filter_active {
@@ -520,24 +1350,6 @@ fn render_etw_body<'a>(
                 Span::styled(" Live ETW On/Off-CPU", Theme::bright()),
                 Span::styled(" (e to start, zero PMCs)", Theme::dim()),
             ]));
-            if body_rows >= 2 {
-                lines.push(Line::styled(
-                    "   On-CPU: SampledProfile + StackWalk hotspots and call trees",
-                    Theme::dim(),
-                ));
-            }
-            if body_rows >= 3 {
-                lines.push(Line::styled(
-                    "   Off-CPU: CSwitch wait durations and ReadyThread waker attribution",
-                    Theme::dim(),
-                ));
-            }
-            if body_rows >= 4 {
-                lines.push(Line::from(vec![
-                    Span::styled(" AMDuProfCLI IBS burst", Theme::bright()),
-                    Span::styled(" (f on-demand hardware stall burst)", Theme::dim()),
-                ]));
-            }
         }
         return;
     }
@@ -571,8 +1383,13 @@ fn render_on_cpu_flat_table<'a>(
         app.profiler_ui.scope,
         &app.profiler_ui.filter_query,
     );
+    let prefix = if app.ibs_burst.has_content() && effective_focus(app) == ProfilerFocus::Etw {
+        "▸ "
+    } else {
+        "  "
+    };
     lines.push(Line::styled(
-        "   Self%   Samples  Tier  Module              Function",
+        text!(arena, "{prefix} Self%   Samples  Tier  Module              Function"),
         Theme::dim(),
     ));
     let max_data = body_rows.saturating_sub(1);
@@ -586,11 +1403,12 @@ fn render_on_cpu_flat_table<'a>(
         ));
         return;
     }
+    let etw_focused = effective_focus(app) == ProfilerFocus::Etw;
     let selected = app.profiler_ui.selected_row.min(entries.len() - 1);
     let start = selected.saturating_sub(max_data.saturating_sub(1));
     let fn_budget = usize::from(width).saturating_sub(46).max(12);
     for (idx, entry) in entries.iter().enumerate().skip(start).take(max_data) {
-        let is_sel = idx == selected;
+        let is_sel = etw_focused && idx == selected;
         let marker = if is_sel { ">>" } else { "  " };
         let pct_style = if is_sel {
             Theme::selected()
@@ -609,8 +1427,8 @@ fn render_on_cpu_flat_table<'a>(
         } else {
             Theme::dim()
         };
-        let module = truncate_str(&entry.module, 18);
-        let func = truncate_str(&entry.name, fn_budget);
+        let module = truncate_cell(&entry.module, 18);
+        let func = truncate_cell(&entry.name, fn_budget);
         lines.push(Line::from(vec![
             Span::styled(text!(arena, " {marker}"), pct_style),
             Span::styled(text!(arena, "{:6.1}%", entry.self_pct), pct_style),
@@ -635,8 +1453,16 @@ fn render_off_cpu_flat_table<'a>(
         app.profiler_ui.scope,
         &app.profiler_ui.filter_query,
     );
+    let prefix = if app.ibs_burst.has_content() && effective_focus(app) == ProfilerFocus::Etw {
+        "▸"
+    } else {
+        " "
+    };
     lines.push(Line::styled(
-        "  Blocked ms   Wakes  Top Waker           Module            Function",
+        text!(
+            arena,
+            "{prefix} Blocked ms   Wakes  Top Waker           Module            Function"
+        ),
         Theme::dim(),
     ));
     let max_data = body_rows.saturating_sub(1);
@@ -650,11 +1476,12 @@ fn render_off_cpu_flat_table<'a>(
         ));
         return;
     }
+    let etw_focused = effective_focus(app) == ProfilerFocus::Etw;
     let selected = app.profiler_ui.selected_row.min(entries.len() - 1);
     let start = selected.saturating_sub(max_data.saturating_sub(1));
     let fn_budget = usize::from(width).saturating_sub(62).max(12);
     for (idx, entry) in entries.iter().enumerate().skip(start).take(max_data) {
-        let is_sel = idx == selected;
+        let is_sel = etw_focused && idx == selected;
         let marker = if is_sel { ">>" } else { "  " };
         let ms_style = if is_sel {
             Theme::selected()
@@ -673,9 +1500,9 @@ fn render_off_cpu_flat_table<'a>(
         } else {
             Theme::dim()
         };
-        let waker = truncate_str(entry.top_waker.as_deref().unwrap_or("unattributed"), 18);
-        let module = truncate_str(&entry.module, 16);
-        let func = truncate_str(&entry.name, fn_budget);
+        let waker = truncate_cell(entry.top_waker.as_deref().unwrap_or("unattributed"), 18);
+        let module = truncate_cell(&entry.module, 16);
+        let func = truncate_cell(&entry.name, fn_budget);
         lines.push(Line::from(vec![
             Span::styled(text!(arena, " {marker}"), ms_style),
             Span::styled(text!(arena, "{:9.1}ms", entry.blocked_ms), ms_style),
@@ -706,7 +1533,15 @@ fn render_call_tree<'a>(
         ProfilerDomain::OnCpu => "Total%   Self%   Samples  Call Tree",
         ProfilerDomain::OffCpu => "Total%   Self%  Blocked   Call Tree",
     };
-    lines.push(Line::styled(text!(arena, "   {metric_col}"), Theme::dim()));
+    let prefix = if app.ibs_burst.has_content() && effective_focus(app) == ProfilerFocus::Etw {
+        "▸ "
+    } else {
+        "  "
+    };
+    lines.push(Line::styled(
+        text!(arena, "{prefix} {metric_col}"),
+        Theme::dim(),
+    ));
     let max_data = body_rows.saturating_sub(1);
     if max_data == 0 {
         return;
@@ -718,10 +1553,11 @@ fn render_call_tree<'a>(
         ));
         return;
     }
+    let etw_focused = effective_focus(app) == ProfilerFocus::Etw;
     let selected = app.profiler_ui.selected_row.min(rows.len() - 1);
     let start = selected.saturating_sub(max_data.saturating_sub(1));
     for (idx, row) in rows.iter().enumerate().skip(start).take(max_data) {
-        let is_sel = idx == selected;
+        let is_sel = etw_focused && idx == selected;
         let marker = if is_sel { ">>" } else { "  " };
         let pct_style: Style = if is_sel {
             Theme::selected()
@@ -754,8 +1590,8 @@ fn render_call_tree<'a>(
             ProfilerDomain::OffCpu => text!(arena, "{:6.1}ms", row.node.total_value),
         };
         let name_budget = usize::from(width).saturating_sub(30 + indent_len).max(12);
-        let label = truncate_str(&row.node.name, name_budget);
-        let mod_label = truncate_str(&row.node.module, 16);
+        let label = truncate_cell(&row.node.name, name_budget);
+        let mod_label = truncate_cell(&row.node.module, 16);
         lines.push(Line::from(vec![
             Span::styled(text!(arena, " {marker}"), pct_style),
             Span::styled(text!(arena, "{:5.1}%", row.node.total_pct), pct_style),
@@ -902,14 +1738,45 @@ fn tier_tag(tier: SymbolTier) -> &'static str {
     }
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_owned();
+fn format_stall_summary(func: &IbsHotFunction) -> String {
+    let m = &func.metrics;
+    let mut parts = Vec::new();
+    if let Some(lat) = m.avg_load_latency_cyc {
+        parts.push(format!("{lat:.0}c ld"));
+    }
+    if let Some(dram) = m.dram_fills.filter(|&v| v > 0) {
+        parts.push(format!("DRAM:{dram}"));
+    } else if let Some(dc) = m.dc_misses.filter(|&v| v > 0) {
+        parts.push(format!("DC:{dc}"));
+    }
+    if let Some(br) = m.branch_mispredicts.filter(|&v| v > 0) {
+        if let Some(pct) = m.branch_mispredict_pct {
+            parts.push(format!("Br:{br} ({pct:.1}%)"));
+        } else {
+            parts.push(format!("Br:{br}"));
+        }
+    }
+    if let Some(dtlb) = m.dtlb_l2_misses.filter(|&v| v > 0) {
+        parts.push(format!("dTLB:{dtlb}"));
+    }
+    if let Some(itlb) = m.itlb_l2_misses.filter(|&v| v > 0) {
+        parts.push(format!("iTLB:{itlb}"));
+    }
+    parts.join(" ")
+}
+
+fn truncate_cell(value: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_owned();
     }
     if max_chars <= 1 {
-        return s.chars().take(max_chars).collect();
+        return value.chars().take(max_chars).collect();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
+    let mut out: String = value.chars().take(max_chars - 1).collect();
     out.push('…');
     out
 }
@@ -917,10 +1784,12 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::app::{AppInit, Tab};
+    use crate::ui::app::{AppInit, StatusBanner, Tab, WorkerEvent};
     use crossterm::event::KeyModifiers;
     use ratatui::{backend::TestBackend, Terminal};
-    use zen2top_platform::{core::config::Zen2Config, headless::ProfilerSummary};
+    use zen2top_platform::{
+        core::config::Zen2Config, headless::ProfilerSummary, pmu::uprof_burst::IbsStallMetrics,
+    };
 
     fn make_app(target: TargetState) -> App {
         let mut app = App::new(AppInit {
@@ -1026,30 +1895,77 @@ mod tests {
         }
     }
 
+    fn populated_ibs_report(pid: Option<u32>) -> IbsBurstReport {
+        IbsBurstReport {
+            kind: BurstKind::IbsOp,
+            pid,
+            requested_duration_sec: 5,
+            clamped_duration_sec: 5,
+            elapsed_sec: 5.1,
+            total_samples: 1000,
+            hot_functions: vec![
+                IbsHotFunction {
+                    function: "physics::chase_pointers".into(),
+                    module: "sim.exe".into(),
+                    metrics: IbsStallMetrics {
+                        samples: 700,
+                        sample_pct: 70.0,
+                        dc_misses: Some(500),
+                        dram_fills: Some(320),
+                        avg_load_latency_cyc: Some(214.0),
+                        ..Default::default()
+                    },
+                },
+                IbsHotFunction {
+                    function: "ai::eval_branch".into(),
+                    module: "sim.exe".into(),
+                    metrics: IbsStallMetrics {
+                        samples: 300,
+                        sample_pct: 30.0,
+                        branch_mispredicts: Some(120),
+                        branch_mispredict_pct: Some(18.5),
+                        ..Default::default()
+                    },
+                },
+            ],
+            aggregate: IbsStallMetrics {
+                samples: 1000,
+                sample_pct: 100.0,
+                dc_misses: Some(500),
+                dram_fills: Some(320),
+                branch_mispredicts: Some(120),
+                avg_load_latency_cyc: Some(214.0),
+                ..Default::default()
+            },
+            warnings: Vec::new(),
+        }
+    }
+
     #[test]
-    fn idle_attached_view_is_borderless_and_never_fabricates_samples() {
+    fn idle_attached_view_is_borderless_and_shows_both_engines() {
         let app = make_app(TargetState::Attached {
             pid: 4321,
             name: "fixture.exe".into(),
         });
-        let text = render_text(&app, 90, 12);
+        let text = render_text(&app, 96, 12);
         for expected in [
             "ETW: IDLE",
             "On-CPU",
             "Flat",
+            "IBS: IBS Op 5s",
             "PID 4321 │ fixture.exe",
             "Live ETW On/Off-CPU",
-            "AMDuProfCLI IBS burst",
+            "AMDuProfCLI Hardware Burst",
         ] {
             assert!(text.contains(expected), "{text}");
         }
-        for forbidden in ["0.0%", "--", "┌", "┐", "└", "┘"] {
+        for forbidden in ["0.0%", "--", "┌", "┐", "└", "┘", "0x"] {
             assert!(!text.contains(forbidden), "{text}");
         }
     }
 
     #[test]
-    fn degraded_state_renders_honest_reason_without_synthetic_rows() {
+    fn degraded_etw_state_renders_honest_reason_without_synthetic_rows() {
         let mut app = make_app(TargetState::Attached {
             pid: 4321,
             name: "fixture.exe".into(),
@@ -1067,7 +1983,7 @@ mod tests {
     }
 
     #[test]
-    fn populated_views_toggle_on_off_cpu_flat_tree_scope_and_filter() {
+    fn populated_etw_views_toggle_on_off_cpu_flat_tree_scope_and_filter() {
         let mut app = make_app(TargetState::Attached {
             pid: 4321,
             name: "engine.exe".into(),
@@ -1075,7 +1991,6 @@ mod tests {
         app.snapshot.profiler = Some(populated_snapshot());
         app.profiler_ui.etw_active = true;
 
-        // 1. Default On-CPU Flat table shows both user and kernel rows.
         let flat_on = render_text(&app, 100, 12);
         assert!(flat_on.contains("CAPTURING"), "{flat_on}");
         assert!(flat_on.contains("simulate_physics"), "{flat_on}");
@@ -1083,7 +1998,6 @@ mod tests {
         assert!(flat_on.contains("kernel!0xFFFFF8001234"), "{flat_on}");
         assert!(!flat_on.contains("┌"), "{flat_on}");
 
-        // 2. Scope toggle (`t`) filters out kernel frames in User-Only mode.
         let mut cmds = Vec::new();
         assert!(handle_key(
             &mut app,
@@ -1095,7 +2009,6 @@ mod tests {
         assert!(user_only.contains("simulate_physics"), "{user_only}");
         assert!(!user_only.contains("kernel!0xFFFFF8001234"), "{user_only}");
 
-        // 3. Layout toggle (`v`) switches to Call Tree and Enter collapses branch.
         assert!(handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
@@ -1119,7 +2032,6 @@ mod tests {
             "{tree_collapsed}"
         );
 
-        // 4. Domain toggle (`o`) + Flat (`v`) shows Off-CPU waits and waker.
         assert!(handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
@@ -1136,7 +2048,6 @@ mod tests {
         assert!(flat_off.contains("142.5ms"), "{flat_off}");
         assert!(flat_off.contains("worker_unlock"), "{flat_off}");
 
-        // 5. `e` and `r` emit worker commands when attached.
         assert!(handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
@@ -1157,6 +2068,106 @@ mod tests {
     }
 
     #[test]
+    fn f_key_triggers_clamped_burst_command_and_mode_duration_cycle() {
+        let mut app = make_app(TargetState::Attached {
+            pid: 4242,
+            name: "bench.exe".into(),
+        });
+        let mut cmds = Vec::new();
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert_eq!(app.ibs_burst.selected_kind, BurstKind::DramL3);
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert_eq!(app.ibs_burst.duration_sec, 10);
+        assert!(cmds.is_empty());
+
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert_eq!(
+            cmds,
+            vec![WorkerCommand::StartHardwareBurst(BurstRequest {
+                kind: BurstKind::DramL3,
+                pid: Some(4242),
+                duration_sec: 10,
+            })]
+        );
+        assert!(app.ibs_burst.active.is_some());
+        assert!(app.burst_remaining.is_some());
+
+        cmds.clear();
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert!(cmds.is_empty());
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert_eq!(cmds, vec![WorkerCommand::CancelHardwareBurst]);
+    }
+
+    #[test]
+    fn completed_ibs_report_renders_hot_functions_and_stall_attribution() {
+        let mut app = make_app(TargetState::Attached {
+            pid: 777,
+            name: "sim.exe".into(),
+        });
+        app.ibs_burst.apply_finished(CoordinatedBurstOutcome {
+            report: Ok(populated_ibs_report(Some(777))),
+            degradation: None,
+            pcm_was_running: true,
+            pcm_resumed: true,
+            pcm_resume_error: None,
+        });
+
+        let text = render_text(&app, 110, 12);
+        for expected in [
+            "IBS Op (5s, PID 777)",
+            "1000 samples",
+            "LdLat 214c",
+            "Live PCM resumed",
+            ">> physics::chase_pointers",
+            "214c ld DRAM:320",
+            "ai::eval_branch",
+            "Br:120 (18.5%)",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        for forbidden in ["┌", "┐", "└", "┘", "0x"] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+    }
+
+    #[test]
+    fn degraded_burst_renders_honest_error_and_pcm_resume_note() {
+        let mut app = make_app(TargetState::SystemWide);
+        app.ibs_burst.apply_finished(CoordinatedBurstOutcome {
+            report: Err("AMDuProfCLI unavailable: not found".into()),
+            degradation: None,
+            pcm_was_running: true,
+            pcm_resumed: true,
+            pcm_resume_error: None,
+        });
+        let text = render_text(&app, 80, 10);
+        assert!(text.contains("Burst degraded:"), "{text}");
+        assert!(text.contains("AMDuProfCLI unavailable"), "{text}");
+        assert!(text.contains("Live PCM resumed"), "{text}");
+    }
+
+    #[test]
     fn detached_e_key_refuses_capture_and_narrow_viewports_stay_safe() {
         let mut app = make_app(TargetState::SystemWide);
         let mut cmds = Vec::new();
@@ -1171,7 +2182,7 @@ mod tests {
             .as_deref()
             .is_some_and(|m| m.contains("Attach a target")));
 
-        for (w, h) in [(16, 1), (24, 2), (30, 4)] {
+        for (w, h) in [(12, 1), (24, 2), (24, 3), (32, 4), (60, 8)] {
             let rendered = render_text(&app, w, h);
             assert!(!rendered.is_empty());
         }
@@ -1179,8 +2190,6 @@ mod tests {
 
     #[test]
     fn inline_filter_intercepts_global_keys_and_target_change_resets_profiler() {
-        use crate::ui::app::WorkerEvent;
-
         let mut app = make_app(TargetState::Attached {
             pid: 4321,
             name: "engine.exe".into(),
@@ -1191,7 +2200,6 @@ mod tests {
         assert!(app.profiler_ui.etw_active);
         assert!(app.snapshot.profiler.is_some());
 
-        // Enter filter mode via `/` and type 'q' (must NOT quit!).
         let cmds = app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         assert!(cmds.is_empty());
         assert!(app.profiler_ui.filter_active);
@@ -1201,7 +2209,6 @@ mod tests {
         assert!(!app.should_quit);
         assert_eq!(app.profiler_ui.filter_query, "q");
 
-        // Confirm filter with Enter, then clear with Esc.
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.profiler_ui.filter_active);
         assert_eq!(app.profiler_ui.filter_query, "q");
@@ -1209,7 +2216,6 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.profiler_ui.filter_query.is_empty());
 
-        // Target change resets ETW active state and discards old target's snapshot.
         app.apply_worker_event(WorkerEvent::TargetChanged {
             target: TargetState::SystemWide,
             affinity_mask: None,
@@ -1217,5 +2223,122 @@ mod tests {
         });
         assert!(!app.profiler_ui.etw_active);
         assert!(app.snapshot.profiler.is_none());
+    }
+
+    #[test]
+    fn worker_events_update_status_banner_and_esc_cancels_active_burst() {
+        let mut app = make_app(TargetState::Attached {
+            pid: 1111,
+            name: "app.exe".into(),
+        });
+        app.apply_worker_event(WorkerEvent::HardwareBurstProgress(BurstProgress {
+            kind: BurstKind::IbsOp,
+            phase: BurstPhase::Collecting,
+            duration_sec: 5,
+            elapsed_sec: 2,
+            remaining_sec: 3,
+            pid: Some(1111),
+        }));
+        assert!(matches!(
+            app.status_banner(),
+            Some(StatusBanner::BurstActive {
+                remaining_sec: 3,
+                ..
+            })
+        ));
+        let active_text = render_text(&app, 90, 10);
+        assert!(active_text.contains("ACTIVE"), "{active_text}");
+        assert!(active_text.contains("3s remaining"), "{active_text}");
+
+        let cmds = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(cmds, vec![WorkerCommand::CancelHardwareBurst]);
+
+        app.apply_worker_event(WorkerEvent::HardwareBurstFinished(Box::new(
+            CoordinatedBurstOutcome {
+                report: Ok(IbsBurstReport {
+                    kind: BurstKind::IbsOp,
+                    pid: Some(1111),
+                    requested_duration_sec: 5,
+                    clamped_duration_sec: 5,
+                    elapsed_sec: 5.0,
+                    total_samples: 0,
+                    hot_functions: Vec::new(),
+                    aggregate: IbsStallMetrics::default(),
+                    warnings: vec!["AMDuProfCLI burst collected 0 samples".into()],
+                }),
+                degradation: None,
+                pcm_was_running: true,
+                pcm_resumed: true,
+                pcm_resume_error: None,
+            },
+        )));
+        assert!(app.status_banner().is_none());
+        let done_text = render_text(&app, 90, 10);
+        assert!(done_text.contains("0 samples"), "{done_text}");
+        assert!(done_text.contains("Live PCM resumed"), "{done_text}");
+    }
+
+    #[test]
+    fn unified_dual_pane_renders_both_etw_and_ibs_and_switches_scroll_focus() {
+        let mut app = make_app(TargetState::Attached {
+            pid: 4321,
+            name: "engine.exe".into(),
+        });
+        app.apply_worker_event(WorkerEvent::EtwProfilerUpdated(Box::new(
+            populated_snapshot(),
+        )));
+        app.ibs_burst.apply_finished(CoordinatedBurstOutcome {
+            report: Ok(populated_ibs_report(Some(4321))),
+            degradation: None,
+            pcm_was_running: true,
+            pcm_resumed: true,
+            pcm_resume_error: None,
+        });
+
+        let text = render_text(&app, 110, 18);
+        for expected in [
+            "ETW: CAPTURING",
+            "simulate_physics",
+            "IBS Op (5s, PID 4321)",
+            "physics::chase_pointers",
+            "Focus: ETW (s)",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        for forbidden in ["┌", "┐", "└", "┘", "--"] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+
+        // Scroll ETW down, switch focus to IBS via `s`, scroll IBS down, then `r` clears both.
+        let mut cmds = Vec::new();
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert_eq!(app.profiler_ui.selected_row, 1);
+        assert_eq!(app.ibs_burst.selected_row, 0);
+
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert_eq!(app.profiler_ui.focus, ProfilerFocus::Ibs);
+
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert_eq!(app.ibs_burst.selected_row, 1);
+
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert!(app.ibs_burst.last_report.is_none());
+        assert_eq!(cmds, vec![WorkerCommand::ClearEtwProfiler]);
     }
 }

@@ -34,6 +34,9 @@ use crate::{
 /// Environment variable override for locating `AMDuProfPcm.exe`.
 pub const UPROF_PCM_ENV_VAR: &str = "ZEN2TOP_UPROF_PCM";
 
+/// Environment variable override for locating `AMDuProfCLI.exe`.
+pub use crate::pmu::uprof_burst::UPROF_CLI_ENV_VAR;
+
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MB: f64 = 1_000_000.0;
@@ -1129,6 +1132,226 @@ pub fn discover_uprof_pcm_in(
         "AMDuProfPcm.exe not found in {UPROF_PCM_ENV_VAR}, PATH, or %ProgramFiles%\\AMD\\AMDuProf*\\bin. \
          Install AMD uProf, set {UPROF_PCM_ENV_VAR}, or run with --no-pmu."
     )
+}
+
+/// Discovers `AMDuProfCLI.exe` via `ZEN2TOP_UPROF_CLI`, sibling directory of `AMDuProfPcm.exe`,
+/// `PATH`, and standard Program Files paths. Pure Rust filesystem checks (zero PowerShell spawns).
+pub fn discover_uprof_cli(pcm_hint: Option<&Path>) -> Result<PathBuf> {
+    let env_override = env::var_os(UPROF_CLI_ENV_VAR);
+    let path_env = env::var_os("PATH");
+    let mut program_files = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = env::var_os(var).filter(|v| !v.is_empty()) {
+            program_files.push(PathBuf::from(dir));
+        }
+    }
+    discover_uprof_cli_in(
+        env_override.as_deref(),
+        pcm_hint,
+        path_env.as_deref(),
+        &program_files,
+    )
+}
+
+/// Pure, testable discovery seam for `AMDuProfCLI.exe`.
+pub fn discover_uprof_cli_in(
+    env_override: Option<&OsStr>,
+    pcm_hint: Option<&Path>,
+    path_env: Option<&OsStr>,
+    program_files_dirs: &[PathBuf],
+) -> Result<PathBuf> {
+    if let Some(override_val) = env_override.filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(override_val);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        bail!(
+            "{UPROF_CLI_ENV_VAR} points to {} which does not exist or is not a file. \
+             Set {UPROF_CLI_ENV_VAR} to a valid AMDuProfCLI.exe path.",
+            candidate.display()
+        );
+    }
+
+    let names: &[&str] = if cfg!(windows) {
+        &["AMDuProfCLI.exe"]
+    } else {
+        &["AMDuProfCLI.exe", "AMDuProfCLI"]
+    };
+
+    if let Some(parent) = pcm_hint.and_then(Path::parent) {
+        for name in names {
+            let sibling = parent.join(name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
+    if let Some(paths) = path_env {
+        for dir in env::split_paths(paths).filter(|p| !p.as_os_str().is_empty()) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    let mut install_dirs = Vec::new();
+    for root in program_files_dirs {
+        let amd_dir = root.join("AMD");
+        let Ok(entries) = fs::read_dir(&amd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let lossy = file_name.to_string_lossy();
+            if lossy.to_ascii_lowercase().starts_with("amduprof") {
+                install_dirs.push(entry.path());
+            }
+        }
+    }
+    install_dirs.sort_by(|a, b| b.cmp(a));
+    for dir in install_dirs {
+        for rel in [Path::new("bin"), Path::new("")] {
+            for name in names {
+                let candidate = dir.join(rel).join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    bail!(
+        "AMDuProfCLI.exe not found in {UPROF_CLI_ENV_VAR}, PATH, or %ProgramFiles%\\AMD\\AMDuProf*\\bin. \
+         Install AMD uProf or set {UPROF_CLI_ENV_VAR}."
+    )
+}
+
+/// Outcome of an on-demand `AMDuProfCLI` hardware burst serialized through [`PmuCoordinator`].
+#[derive(Debug, Clone)]
+pub struct CoordinatedBurstOutcome {
+    pub report: std::result::Result<crate::pmu::uprof_burst::IbsBurstReport, String>,
+    pub degradation: Option<crate::pmu::uprof_burst::BurstDegradationReason>,
+    pub pcm_was_running: bool,
+    pub pcm_resumed: bool,
+    pub pcm_resume_error: Option<String>,
+}
+
+/// Runs a bounded 5–10s `AMDuProfCLI` IBS/stall burst strictly serialized through
+/// an optional [`PmuCoordinator`] so `AMDuProfPcm` is always stopped before collection
+/// and resumed after both success and error/cancel paths (`AG-08`, `G-23`).
+pub fn run_coordinated_ibs_burst<B: PmuBackend>(
+    coordinator: Option<&mut PmuCoordinator<B>>,
+    cli_executable: PathBuf,
+    req: &crate::pmu::BurstRequest,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    mut progress: Option<Box<dyn FnMut(crate::pmu::uprof_burst::BurstProgress) + Send>>,
+) -> CoordinatedBurstOutcome {
+    use crate::pmu::{
+        uprof_burst::{
+            clamp_burst_duration, extract_burst_degradation, BurstPhase, BurstProgress,
+            UprofBurstRunner,
+        },
+        BurstRunner,
+    };
+
+    let clamped = clamp_burst_duration(req.duration_sec);
+    let pcm_was_running = coordinator
+        .as_ref()
+        .is_some_and(|coord| coord.backend().is_running());
+
+    if pcm_was_running {
+        if let Some(cb) = progress.as_mut() {
+            cb(BurstProgress {
+                kind: req.kind,
+                phase: BurstPhase::PausingPcm,
+                duration_sec: clamped,
+                elapsed_sec: 0,
+                remaining_sec: clamped,
+                pid: req.pid,
+            });
+        }
+    }
+
+    let mut runner = UprofBurstRunner::new(cli_executable);
+    if let Some(flag) = cancel {
+        runner = runner.with_cancel(flag);
+    }
+    if let Some(cb) = progress {
+        runner = runner.with_progress(cb);
+    }
+
+    match coordinator {
+        Some(coord) => {
+            let run_res = coord.run_coordinated_burst(&mut runner, req);
+            let pcm_resume_error = coord.last_resume_error().map(str::to_owned);
+            let pcm_resumed =
+                pcm_was_running && coord.backend().is_running() && pcm_resume_error.is_none();
+            let parsed_report = runner.take_last_report();
+            match (run_res, parsed_report) {
+                (Ok(_), Some(report)) => CoordinatedBurstOutcome {
+                    report: Ok(report),
+                    degradation: None,
+                    pcm_was_running,
+                    pcm_resumed,
+                    pcm_resume_error,
+                },
+                (Ok(_), None) => CoordinatedBurstOutcome {
+                    report: Err("AMDuProfCLI burst completed without producing a report".into()),
+                    degradation: None,
+                    pcm_was_running,
+                    pcm_resumed,
+                    pcm_resume_error,
+                },
+                (Err(_), Some(report)) => {
+                    // Burst captured real data, but resuming AMDuProfPcm failed; surface both honestly.
+                    CoordinatedBurstOutcome {
+                        report: Ok(report),
+                        degradation: None,
+                        pcm_was_running,
+                        pcm_resumed,
+                        pcm_resume_error: pcm_resume_error
+                            .or_else(|| Some("Primary PMU resume failed after burst".into())),
+                    }
+                }
+                (Err(err), None) => CoordinatedBurstOutcome {
+                    degradation: extract_burst_degradation(&err),
+                    report: Err(format!("{err:#}")),
+                    pcm_was_running,
+                    pcm_resumed,
+                    pcm_resume_error,
+                },
+            }
+        }
+        None => match runner.run_burst(req) {
+            Ok(_) => match runner.take_last_report() {
+                Some(report) => CoordinatedBurstOutcome {
+                    report: Ok(report),
+                    degradation: None,
+                    pcm_was_running: false,
+                    pcm_resumed: false,
+                    pcm_resume_error: None,
+                },
+                None => CoordinatedBurstOutcome {
+                    report: Err("AMDuProfCLI burst completed without producing a report".into()),
+                    degradation: None,
+                    pcm_was_running: false,
+                    pcm_resumed: false,
+                    pcm_resume_error: None,
+                },
+            },
+            Err(err) => CoordinatedBurstOutcome {
+                degradation: extract_burst_degradation(&err),
+                report: Err(format!("{err:#}")),
+                pcm_was_running: false,
+                pcm_resumed: false,
+                pcm_resume_error: None,
+            },
+        },
+    }
 }
 
 /// Structured contention error usable across both live and mock PMU backends.

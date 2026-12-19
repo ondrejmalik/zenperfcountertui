@@ -18,9 +18,12 @@ use zen2top_platform::{
     },
     etw::ProfilerSnapshot,
     headless::Win32EtwSummary,
+    live::CoordinatedBurstOutcome,
     pmu::{
         contention::{EvictionPromptState, PmcContentionReport},
-        recommended_sampling_interval_ms, sampling_interval_available, SAMPLING_INTERVALS_MS,
+        recommended_sampling_interval_ms, sampling_interval_available,
+        uprof_burst::BurstProgress,
+        BurstRequest, SAMPLING_INTERVALS_MS,
     },
 };
 
@@ -350,6 +353,8 @@ pub enum WorkerCommand {
         identity: zen2top_platform::win32::threads::ThreadIdentity,
         generation: u64,
     },
+    StartHardwareBurst(BurstRequest),
+    CancelHardwareBurst,
     RunCalibration,
     ToggleEtwProfiler,
     ClearEtwProfiler,
@@ -397,6 +402,8 @@ pub enum WorkerEvent {
         summary: String,
     },
     EtwProfilerUpdated(Box<ProfilerSnapshot>),
+    HardwareBurstProgress(BurstProgress),
+    HardwareBurstFinished(Box<CoordinatedBurstOutcome>),
     StatusNotice(String),
 }
 
@@ -454,6 +461,7 @@ pub struct App {
     pub baseline_note: String,
     pub baseline_note_editing: bool,
     pub burst_remaining: Option<(String, u64)>,
+    pub ibs_burst: tab_profiler::IbsBurstUiState,
     pub snapshot: LiveSnapshot,
     pub(super) snapshot_recycle: Option<std::sync::mpsc::SyncSender<Box<LiveSnapshot>>>,
     pub(super) retain_history: bool,
@@ -535,6 +543,7 @@ impl App {
             baseline_note: String::new(),
             baseline_note_editing: false,
             burst_remaining: None,
+            ibs_burst: tab_profiler::IbsBurstUiState::default(),
             snapshot: LiveSnapshot::default(),
             snapshot_recycle: None,
             retain_history: true,
@@ -1153,6 +1162,22 @@ impl App {
                     self.snapshot.profiler = Some(*profiler);
                 }
             }
+            WorkerEvent::HardwareBurstProgress(progress) => {
+                self.burst_remaining = Some((
+                    format!(
+                        "{} ({})",
+                        progress.kind.short_label(),
+                        progress.phase.label()
+                    ),
+                    progress.remaining_sec,
+                ));
+                self.ibs_burst.apply_progress(progress);
+            }
+            WorkerEvent::HardwareBurstFinished(outcome) => {
+                self.burst_remaining = None;
+                let summary = self.ibs_burst.apply_finished(*outcome);
+                self.set_status(summary);
+            }
             WorkerEvent::StatusNotice(msg) => {
                 self.set_status(msg);
             }
@@ -1440,6 +1465,11 @@ impl App {
                 return cmds;
             }
             KeyCode::Esc => {
+                if self.active_tab == Tab::Profiler && self.ibs_burst.active.is_some() {
+                    self.set_status("Cancelling hardware burst and resuming live PCM...");
+                    cmds.push(WorkerCommand::CancelHardwareBurst);
+                    return cmds;
+                }
                 if matches!(self.active_tab, Tab::Overview | Tab::UPipe)
                     && self.overview_detail.take().is_some()
                 {

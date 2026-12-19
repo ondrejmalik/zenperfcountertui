@@ -182,6 +182,11 @@ impl UprofBackend {
         self
     }
 
+    /// Returns the configured `AMDuProfPcm` executable path.
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
     fn effective_run_duration(&self) -> u64 {
         collection_duration_for(self.log_interval_ms, self.requested_duration_sec)
     }
