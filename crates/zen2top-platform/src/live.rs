@@ -1790,6 +1790,81 @@ where
     })
 }
 
+/// Live zero-PMC kernel ETW profiler wrapper with RAII session teardown and
+/// graceful degradation when unprivileged or conflicted (`G-21`, `AG-09`, `AG-10`).
+pub struct LiveEtwProfiler {
+    inner: crate::etw::EtwProfiler,
+}
+
+impl LiveEtwProfiler {
+    /// Starts live ETW profiling for `pid` using default bounded limits (~20k nodes).
+    pub fn start_for_pid(pid: u32) -> Self {
+        Self::start_with_config(crate::etw::EtwProfilerConfig::for_pid(pid))
+    }
+
+    /// Starts live ETW profiling with explicit bounds/configuration.
+    pub fn start_with_config(config: crate::etw::EtwProfilerConfig) -> Self {
+        Self {
+            inner: crate::etw::EtwProfiler::start_live(config),
+        }
+    }
+
+    pub fn status(&self) -> &crate::etw::EtwProfilerStatus {
+        self.inner.status()
+    }
+
+    pub fn target_pid(&self) -> u32 {
+        self.inner.target_pid()
+    }
+
+    pub fn session_name(&self) -> Option<&str> {
+        self.inner.session_name()
+    }
+
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    pub fn stop(&mut self) {
+        self.inner.stop();
+    }
+
+    pub fn snapshot(
+        &mut self,
+        resolver: &dyn crate::symbols::SymbolResolver,
+    ) -> crate::etw::ProfilerSnapshot {
+        self.inner.snapshot(resolver)
+    }
+
+    pub fn observed_modules(&self) -> Vec<crate::etw::ObservedModule> {
+        self.inner.observed_modules()
+    }
+}
+
+/// Builds a [`crate::symbols::TieredSymbolResolver`] seeded with the target PID's
+/// currently loaded modules. Degrades gracefully on access denial (`AG-10`).
+pub fn build_target_symbol_resolver(pid: u32) -> crate::symbols::TieredSymbolResolver {
+    let mut resolver = crate::symbols::TieredSymbolResolver::new();
+    #[cfg(windows)]
+    {
+        if let Ok(modules) = crate::win32::modules::enumerate_modules(pid) {
+            for module in modules {
+                resolver.register_module(crate::symbols::ModuleSymbols {
+                    name: module.name.to_string_lossy().into_owned(),
+                    base_addr: module.base_address as u64,
+                    size_bytes: u64::from(module.size_bytes),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+    resolver
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;

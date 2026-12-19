@@ -70,16 +70,19 @@ use zen2top_platform::{
         packs::{pack_core_pmcs_for_family, MetricPack, PackPlan},
         HeadlessExitCode,
     },
+    etw::{EtwProfilerStatus, ProfilerSnapshot},
     headless::map_pmu_diagnostics,
     headless_host::attach_target,
     live::{
-        discover_topology, discover_uprof_pcm, DiscoveredTopology, LiveWin32Sampler, RetainedTarget,
+        build_target_symbol_resolver, discover_topology, discover_uprof_pcm, DiscoveredTopology,
+        LiveEtwProfiler, LiveWin32Sampler, RetainedTarget,
     },
     pmu::{
         contention::{EvictionDecision, EvictionPromptState},
         uprof::UprofBackend,
         PmuBackend, PmuCoordinator, PmuSample, SAMPLING_INTERVALS_MS,
     },
+    symbols::TieredSymbolResolver,
 };
 
 use self::{
@@ -104,6 +107,7 @@ const ALLOCATOR_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const TUI_VA_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 #[cfg(windows)]
 const TUI_THREAD_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const ETW_PROFILER_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const WORKER_CHANNEL_BOUND: usize = 32;
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1134,6 +1138,120 @@ struct CpuInterruptAccum {
     count: u64,
 }
 
+#[derive(Default)]
+struct EtwProfilerWorker {
+    session: Option<LiveEtwProfiler>,
+    resolver: Option<TieredSymbolResolver>,
+    last_snapshot_at: Option<Instant>,
+    cached_snapshot: Option<ProfilerSnapshot>,
+    cached_generation: u64,
+}
+
+impl EtwProfilerWorker {
+    fn stop_and_reset(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            session.stop();
+        }
+        self.resolver = None;
+        self.last_snapshot_at = None;
+        self.cached_snapshot = None;
+    }
+
+    fn toggle(
+        &mut self,
+        target: Option<&RetainedTarget>,
+        generation: u64,
+        critical_events: &mut VecDeque<WorkerEvent>,
+    ) {
+        if let Some(session) = self.session.as_mut() {
+            if session.status().is_running() {
+                session.stop();
+                let resolver = self.resolver.get_or_insert_with(TieredSymbolResolver::new);
+                let snap = session.snapshot(resolver);
+                self.cached_snapshot = Some(snap.clone());
+                self.cached_generation = generation;
+                self.last_snapshot_at = Some(Instant::now());
+                critical_events.push_back(WorkerEvent::EtwProfilerUpdated(Box::new(snap)));
+                critical_events.push_back(WorkerEvent::StatusNotice(
+                    "ETW profiler stopped; samples retained (r to clear).".into(),
+                ));
+                return;
+            }
+        }
+
+        let Some(target) = target else {
+            critical_events.push_back(WorkerEvent::StatusNotice(
+                "Attach a target process (p) before starting ETW profiler.".into(),
+            ));
+            return;
+        };
+        if !target.is_alive().unwrap_or(false) {
+            critical_events.push_back(WorkerEvent::StatusNotice(
+                "Target process exited; cannot start ETW profiler.".into(),
+            ));
+            return;
+        }
+
+        let pid = target.pid();
+        let resolver = build_target_symbol_resolver(pid);
+        let mut session = LiveEtwProfiler::start_for_pid(pid);
+        let snap = session.snapshot(&resolver);
+        let notice = match session.status() {
+            EtwProfilerStatus::Running => {
+                "ETW profiler started (zero-PMC SampledProfile/CSwitch/StackWalk).".to_owned()
+            }
+            EtwProfilerStatus::Degraded { reason } => {
+                format!("ETW profiler degraded: {reason}")
+            }
+            EtwProfilerStatus::Idle => "ETW profiler idle.".to_owned(),
+        };
+        self.session = Some(session);
+        self.resolver = Some(resolver);
+        self.cached_snapshot = Some(snap.clone());
+        self.cached_generation = generation;
+        self.last_snapshot_at = Some(Instant::now());
+        critical_events.push_back(WorkerEvent::EtwProfilerUpdated(Box::new(snap)));
+        critical_events.push_back(WorkerEvent::StatusNotice(notice));
+    }
+
+    fn clear(&mut self, generation: u64, critical_events: &mut VecDeque<WorkerEvent>) {
+        if let Some(session) = self.session.as_mut() {
+            session.clear();
+            let resolver = self.resolver.get_or_insert_with(TieredSymbolResolver::new);
+            let snap = session.snapshot(resolver);
+            self.cached_snapshot = Some(snap.clone());
+            self.cached_generation = generation;
+            self.last_snapshot_at = Some(Instant::now());
+            critical_events.push_back(WorkerEvent::EtwProfilerUpdated(Box::new(snap)));
+        } else {
+            self.cached_snapshot = None;
+        }
+        critical_events.push_back(WorkerEvent::StatusNotice(
+            "Cleared ETW profiler samples.".into(),
+        ));
+    }
+
+    fn snapshot_throttled(&mut self, generation: u64) -> Option<ProfilerSnapshot> {
+        if self.cached_generation != generation {
+            return None;
+        }
+        if let Some(session) = self.session.as_mut() {
+            if session.status().is_running() {
+                let stale = self
+                    .last_snapshot_at
+                    .is_none_or(|at| at.elapsed() >= ETW_PROFILER_REFRESH_INTERVAL);
+                if stale {
+                    let resolver = self.resolver.get_or_insert_with(TieredSymbolResolver::new);
+                    let snap = session.snapshot(resolver);
+                    self.cached_snapshot = Some(snap);
+                    self.last_snapshot_at = Some(Instant::now());
+                }
+            }
+        }
+        self.cached_snapshot.clone()
+    }
+}
+
 struct WorkerState {
     config: Zen2Config,
     topology: DiscoveredTopology,
@@ -1163,6 +1281,7 @@ struct WorkerState {
     cached_thread_view: tab_threads::ThreadView,
     #[cfg(windows)]
     thread_affinities: std::collections::HashMap<ThreadIdentity, ThreadAffinityRevert>,
+    etw_profiler: EtwProfilerWorker,
     coordinator: Option<PmuCoordinator<UprofBackend>>,
     pmu_smooth_buf: VecDeque<RawPmuWindow>,
     smooth_core: ParsedCoreCsv,
@@ -1218,6 +1337,7 @@ impl WorkerState {
             cached_thread_view: tab_threads::ThreadView::default(),
             #[cfg(windows)]
             thread_affinities: std::collections::HashMap::new(),
+            etw_profiler: EtwProfilerWorker::default(),
             coordinator: None,
             pmu_smooth_buf: VecDeque::with_capacity(usize::from(MAX_SMOOTH_SAMPLES)),
             smooth_core: ParsedCoreCsv::default(),
@@ -2207,6 +2327,7 @@ impl WorkerState {
 
     fn publish_target_change(&mut self, target: TargetState) {
         self.reset_baseline_window("target changed");
+        self.etw_profiler.stop_and_reset();
         self.cached_allocator_report = None;
         self.baseline_ifeo_summary = if target.is_attached() {
             "IFEO unavailable".into()
@@ -2490,6 +2611,8 @@ fn telemetry_worker_loop(
                         | WorkerCommand::LoadBaseline(_)
                         | WorkerCommand::ClearBaseline
                         | WorkerCommand::RunCalibration
+                        | WorkerCommand::ToggleEtwProfiler
+                        | WorkerCommand::ClearEtwProfiler
                 );
                 #[cfg(windows)]
                 let control_only = control_only
@@ -2716,6 +2839,7 @@ fn telemetry_worker_loop(
         }
     }
 
+    state.etw_profiler.stop_and_reset();
     #[cfg(windows)]
     for error in state.restore_thread_affinities() {
         eprintln!("Affinity sandbox cleanup: {error}");
@@ -2946,6 +3070,18 @@ fn handle_worker_command(
                 state.refresh_ifeo(target);
             }
         }
+        WorkerCommand::ToggleEtwProfiler => {
+            state.etw_profiler.toggle(
+                state.retained_target.as_ref(),
+                state.target_generation,
+                &mut state.critical_events,
+            );
+        }
+        WorkerCommand::ClearEtwProfiler => {
+            state
+                .etw_profiler
+                .clear(state.target_generation, &mut state.critical_events);
+        }
         #[cfg(windows)]
         WorkerCommand::ApplyThreadAffinity {
             identity,
@@ -3075,6 +3211,13 @@ fn fill_live_snapshot(
     let smt_pairs = std::mem::take(&mut snap.smt_pairs);
     let mut pmu_unavailable_reason = snap.pmu_unavailable_reason.take();
     pmu_unavailable_reason.clone_from(&state.pmu_unavailable_reason);
+    let profiler_snap = if state.headless_rtss {
+        None
+    } else {
+        state
+            .etw_profiler
+            .snapshot_throttled(state.target_generation)
+    };
     *snap = LiveSnapshot {
         sample_count: state.sample_count,
         elapsed_sec: state.elapsed_sec,
@@ -3087,6 +3230,7 @@ fn fill_live_snapshot(
         smt_pairs,
         #[cfg(windows)]
         thread_view: state.sample_threads_throttled(),
+        profiler: profiler_snap.clone(),
         ..LiveSnapshot::default()
     };
     snap.ccx_summary.clear();
@@ -3255,6 +3399,14 @@ fn fill_live_snapshot(
         } else {
             0.0
         },
+        top_on_cpu_fn: profiler_snap
+            .as_ref()
+            .and_then(|p| p.summary.on_cpu_top.first())
+            .map(|f| format!("{} ({:.1}%)", f.name, f.self_pct)),
+        top_off_cpu_wait: profiler_snap
+            .as_ref()
+            .and_then(|p| p.summary.off_cpu_top.first())
+            .map(|o| format!("{} ({:.1}ms)", o.name, o.blocked_ms)),
         ..DiagnosticInput::default()
     };
     for name in &snap.win32_etw.available_metrics {

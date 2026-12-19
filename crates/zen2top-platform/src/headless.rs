@@ -241,9 +241,22 @@ pub struct CaptureRequest {
     pub avg_c0_override_pct: Option<f64>,
     pub allocator_obs: Option<AllocatorObservation>,
     pub profiler_samples: Vec<RawProfilerSample>,
+    pub profiler_summary: Option<ProfilerSummary>,
+    pub profiler_degraded_reason: Option<String>,
 }
 
 impl CaptureRequest {
+    /// Applies a live ETW [`crate::etw::ProfilerSnapshot`] into this headless request,
+    /// preserving honest degraded status when ETW profiling could not run (`AG-01`).
+    pub fn apply_profiler_snapshot(&mut self, snapshot: &crate::etw::ProfilerSnapshot) {
+        if !snapshot.summary.on_cpu_top.is_empty() || !snapshot.summary.off_cpu_top.is_empty() {
+            self.profiler_summary = Some(snapshot.summary.clone());
+            self.profiler_degraded_reason = None;
+        } else if let Some(reason) = snapshot.status.degraded_reason() {
+            self.profiler_summary = None;
+            self.profiler_degraded_reason = Some(reason.to_owned());
+        }
+    }
     fn effective_interval_ms(&self) -> anyhow::Result<u64> {
         anyhow::ensure!(
             self.interval_ms.is_none() || self.interval_sec.is_none(),
@@ -379,30 +392,45 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
             col.context("Live PMU collection requires --no-pmu or a mock PmuCoordinator.")?(&plan)?;
     }
     let include_profiler = abort_reason.is_none() && req.include_profiler;
-    let default_resolver = {
-        let mut r = TieredSymbolResolver::new();
-        #[cfg(windows)]
-        if syms.is_none() && include_profiler && !req.profiler_samples.is_empty() {
-            if let Some(pid) = req.target_pid {
-                let _ = r.populate_from_pid(pid, &SymbolLoadOptions::default());
-            }
+    let profiler = if include_profiler {
+        if let Some(summary) = req
+            .profiler_summary
+            .clone()
+            .filter(|p| !p.on_cpu_top.is_empty() || !p.off_cpu_top.is_empty())
+        {
+            Some(summary)
+        } else {
+            let default_resolver = {
+                let mut r = TieredSymbolResolver::new();
+                #[cfg(windows)]
+                if syms.is_none() && !req.profiler_samples.is_empty() {
+                    if let Some(pid) = req.target_pid {
+                        let _ = r.populate_from_pid(pid, &SymbolLoadOptions::default());
+                    }
+                }
+                r
+            };
+            let resolver = syms.unwrap_or(&default_resolver);
+            Some(build_profiler(&req.profiler_samples, resolver)?)
+                .filter(|p| !p.on_cpu_top.is_empty() || !p.off_cpu_top.is_empty())
         }
-        r
+    } else {
+        None
     };
-    let resolver = syms.unwrap_or(&default_resolver);
-    let profiler = include_profiler
-        .then(|| build_profiler(&req.profiler_samples, resolver))
-        .transpose()?
-        .filter(|p| !p.on_cpu_top.is_empty() || !p.off_cpu_top.is_empty());
     let profiler_status = req.include_profiler.then(|| {
         if profiler.is_some() {
-            "measured"
+            "measured".to_owned()
         } else if abort_reason.is_some() {
-            "capture_aborted"
+            "capture_aborted".to_owned()
+        } else if let Some(reason) = req
+            .profiler_degraded_reason
+            .as_deref()
+            .filter(|r| !r.is_empty())
+        {
+            format!("degraded: {reason}")
         } else {
-            "unavailable_no_samples"
+            "unavailable_no_samples".to_owned()
         }
-        .to_owned()
     });
     let CaptureWindow {
         summary,
