@@ -362,9 +362,18 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
         window =
             col.context("Live PMU collection requires --no-pmu or a mock PmuCoordinator.")?(&plan)?;
     }
-    let default_resolver = TieredSymbolResolver::new();
-    let resolver = syms.unwrap_or(&default_resolver);
     let include_profiler = abort_reason.is_none() && req.include_profiler;
+    let default_resolver = {
+        let mut r = TieredSymbolResolver::new();
+        #[cfg(windows)]
+        if syms.is_none() && include_profiler && !req.profiler_samples.is_empty() {
+            if let Some(pid) = req.target_pid {
+                let _ = r.populate_from_pid(pid, &SymbolLoadOptions::default());
+            }
+        }
+        r
+    };
+    let resolver = syms.unwrap_or(&default_resolver);
     let profiler = include_profiler
         .then(|| build_profiler(&req.profiler_samples, resolver))
         .transpose()?

@@ -25,7 +25,7 @@ use zen2top_platform::{
         ReplayPmuBackend, RetainedTarget,
     },
     pmu::{contention::PmcContentionReport, uprof::UprofBackend, PmuCoordinator},
-    symbols::{SymbolResolver, TieredSymbolResolver},
+    symbols::{SymbolLoadOptions, SymbolResolver, TieredSymbolResolver},
     CaptureRequest,
 };
 
@@ -112,7 +112,7 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     let interval_sec = (interval_ms / 1000).max(1);
     let plan = pack_core_pmcs_for_family(&packs, req.cpu_family)?;
 
-    let resolver = cli
+    let mut resolver = cli
         .symbols
         .as_ref()
         .map(|path| {
@@ -187,6 +187,13 @@ pub(super) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     }
     req.timestamp_utc = utc_timestamp(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
 
+    #[cfg(windows)]
+    if !req.target_missing_or_exited && (req.include_profiler || cli.symbols.is_some()) {
+        if let Some(pid) = req.target_pid {
+            let live_resolver = resolver.get_or_insert_with(TieredSymbolResolver::new);
+            let _ = live_resolver.populate_from_pid(pid, &SymbolLoadOptions::default());
+        }
+    }
     let resolver_ref = resolver.as_ref().map(|r| r as &dyn SymbolResolver);
     let mut win32_sampler = LiveWin32Sampler::new(discovered);
     #[cfg(windows)]

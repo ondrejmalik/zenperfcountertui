@@ -26,9 +26,14 @@ const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_NO_MORE_FILES: i32 = 18;
 const ERROR_BAD_LENGTH: i32 = 24;
+const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_MORE_DATA: i32 = 234;
 const ERROR_NO_MORE_ITEMS: i32 = 259;
+const ERROR_PARTIAL_COPY: i32 = 299;
 const ERROR_CANCELLED: i32 = 1223;
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const PROCESS_VM_READ: u32 = 0x0010;
+const LIST_MODULES_ALL: u32 = 0x03;
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
 const KEY_WOW64_64KEY: u32 = 0x0100;
@@ -70,13 +75,50 @@ impl ModuleEntry {
     }
 }
 
-// SAFETY: These signatures match the kernel32 ABI and MODULEENTRY32W layout.
+#[repr(C)]
+struct ModuleInfo {
+    base_of_dll: *mut c_void,
+    size_of_image: u32,
+    entry_point: *mut c_void,
+}
+
+impl Default for ModuleInfo {
+    fn default() -> Self {
+        Self {
+            base_of_dll: ptr::null_mut(),
+            size_of_image: 0,
+            entry_point: ptr::null_mut(),
+        }
+    }
+}
+
+// SAFETY: These signatures match the kernel32 ABI, MODULEENTRY32W, and MODULEINFO layouts.
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> RawHandle;
     fn Module32FirstW(snapshot: RawHandle, entry: *mut ModuleEntry) -> i32;
     fn Module32NextW(snapshot: RawHandle, entry: *mut ModuleEntry) -> i32;
     fn GetCurrentProcess() -> RawHandle;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+    fn K32EnumProcessModulesEx(
+        process: RawHandle,
+        modules: *mut RawHandle,
+        cb: u32,
+        needed: *mut u32,
+        filter_flag: u32,
+    ) -> i32;
+    fn K32GetModuleInformation(
+        process: RawHandle,
+        module: RawHandle,
+        modinfo: *mut ModuleInfo,
+        cb: u32,
+    ) -> i32;
+    fn K32GetModuleFileNameExW(
+        process: RawHandle,
+        module: RawHandle,
+        filename: *mut u16,
+        size: u32,
+    ) -> u32;
 }
 
 // SAFETY: These declarations match the advapi32 registry and token APIs.
@@ -148,6 +190,36 @@ pub struct LoadedModule {
     pub path_may_be_truncated: bool,
 }
 
+impl LoadedModule {
+    /// Returns the UTF-8 lossy module basename (falling back to the path file name).
+    pub fn image_name(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.to_string_lossy().into_owned();
+        }
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// Outcome of a graceful live process module enumeration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleEnumerationStatus {
+    Enumerated,
+    AccessDenied,
+    ProcessNotFound,
+    Unavailable(String),
+}
+
+/// Result of enumerating loaded PE modules for a target PID without panicking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessModulesSnapshot {
+    pub pid: u32,
+    pub status: ModuleEnumerationStatus,
+    pub modules: Vec<LoadedModule>,
+}
+
 fn wide_field(field: &[u16]) -> OsString {
     let end = field
         .iter()
@@ -174,11 +246,156 @@ fn module_snapshot(pid: u32) -> io::Result<SafeHandle> {
                 .ok_or_else(|| io::Error::other("invalid module snapshot handle"));
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_BAD_LENGTH) {
+        if !matches!(
+            error.raw_os_error(),
+            Some(ERROR_BAD_LENGTH | ERROR_PARTIAL_COPY)
+        ) {
             return Err(error);
         }
     }
     Err(io::Error::from_raw_os_error(ERROR_BAD_LENGTH))
+}
+
+fn query_full_module_path(process: RawHandle, module: RawHandle) -> Option<PathBuf> {
+    let mut cap = 1024usize;
+    while cap <= 32_768 {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: `process` is a valid read-capable process handle, `module` is a module
+        // handle/base address in that process, and `buf` is writable for `cap` UTF-16 units.
+        let len = unsafe { K32GetModuleFileNameExW(process, module, buf.as_mut_ptr(), cap as u32) }
+            as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < cap {
+            return Some(PathBuf::from(OsString::from_wide(&buf[..len])));
+        }
+        cap = cap.saturating_mul(2);
+    }
+    None
+}
+
+/// Enumerates loaded PE modules using an already-opened read-capable process handle
+/// (`PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`), avoiding PID recycling races and
+/// `MAX_PATH` Toolhelp path truncation.
+pub fn enumerate_modules_from_handle(process: &SafeHandle) -> io::Result<Vec<LoadedModule>> {
+    let mut handles: Vec<RawHandle> = vec![ptr::null_mut(); 128];
+    let mut count = 0usize;
+    let mut succeeded = false;
+    for _ in 0..4 {
+        let cb =
+            u32::try_from(handles.len().saturating_mul(size_of::<RawHandle>())).unwrap_or(u32::MAX);
+        let mut needed = 0u32;
+        // SAFETY: `process` is a live owned handle, `handles` has `cb` writable bytes,
+        // and `needed` is a writable output DWORD.
+        let ok = unsafe {
+            K32EnumProcessModulesEx(
+                process.as_raw_handle(),
+                handles.as_mut_ptr(),
+                cb,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let needed_count = (needed as usize) / size_of::<RawHandle>();
+        if needed_count <= handles.len() {
+            count = needed_count;
+            succeeded = true;
+            break;
+        }
+        handles.resize(needed_count.saturating_add(32), ptr::null_mut());
+    }
+    if !succeeded {
+        return Err(io::Error::from_raw_os_error(ERROR_MORE_DATA));
+    }
+
+    let mut modules = Vec::with_capacity(count);
+    for &module in &handles[..count] {
+        if module.is_null() {
+            continue;
+        }
+        let mut info = ModuleInfo::default();
+        // SAFETY: `process` is live, `module` came from K32EnumProcessModulesEx, and `info`
+        // matches the ABI size of `MODULEINFO`.
+        let ok = unsafe {
+            K32GetModuleInformation(
+                process.as_raw_handle(),
+                module,
+                &mut info,
+                size_of::<ModuleInfo>() as u32,
+            )
+        };
+        if ok == 0 || info.base_of_dll.is_null() || info.size_of_image == 0 {
+            continue;
+        }
+        let Some(path) = query_full_module_path(process.as_raw_handle(), module) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .map(OsString::from)
+            .unwrap_or_else(|| path.as_os_str().to_os_string());
+        modules.push(LoadedModule {
+            name,
+            base_address: info.base_of_dll as usize,
+            size_bytes: info.size_of_image,
+            path,
+            path_may_be_truncated: false,
+        });
+    }
+    Ok(modules)
+}
+
+/// Enumerates loaded PE modules for `pid`, expanding truncated Toolhelp paths when
+/// read-only process access is available, and degrading gracefully on
+/// `ERROR_ACCESS_DENIED` or missing/exited processes without panicking.
+pub fn enumerate_process_modules_graceful(pid: u32) -> ProcessModulesSnapshot {
+    match enumerate_modules(pid) {
+        Ok(mut modules) => {
+            if modules.iter().any(|m| m.path_may_be_truncated) {
+                let rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+                // SAFETY: Request read-only query/VM-read access solely to expand truncated paths.
+                let raw = unsafe { OpenProcess(rights, 0, pid) };
+                // SAFETY: OpenProcess returns an owned CloseHandle-compatible handle or null.
+                if let Some(handle) = unsafe { SafeHandle::from_raw_owned(raw) } {
+                    for module in &mut modules {
+                        if module.path_may_be_truncated && module.base_address != 0 {
+                            if let Some(full) = query_full_module_path(
+                                handle.as_raw_handle(),
+                                module.base_address as RawHandle,
+                            ) {
+                                module.path = full;
+                                module.path_may_be_truncated = false;
+                            }
+                        }
+                    }
+                }
+            }
+            ProcessModulesSnapshot {
+                pid,
+                status: ModuleEnumerationStatus::Enumerated,
+                modules,
+            }
+        }
+        Err(error) => {
+            let status = match error.raw_os_error() {
+                Some(ERROR_ACCESS_DENIED) => ModuleEnumerationStatus::AccessDenied,
+                Some(ERROR_INVALID_PARAMETER) => ModuleEnumerationStatus::ProcessNotFound,
+                _ if error.kind() == io::ErrorKind::InvalidInput => {
+                    ModuleEnumerationStatus::ProcessNotFound
+                }
+                _ => ModuleEnumerationStatus::Unavailable(error.to_string()),
+            };
+            ProcessModulesSnapshot {
+                pid,
+                status,
+                modules: Vec::new(),
+            }
+        }
+    }
 }
 
 /// Enumerates loaded modules by PID without opening a write-capable process
