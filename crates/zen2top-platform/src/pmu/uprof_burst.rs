@@ -41,10 +41,16 @@ pub const DEFAULT_BURST_DURATION_SEC: u64 = 5;
 /// Maximum hot functions retained in a parsed burst report (bounded memory).
 pub const MAX_HOT_FUNCTIONS: usize = 64;
 
+/// Default timeout in seconds for `AMDuProfCLI report` translation and CSV generation.
+///
+/// Sized for large multi-GB targets (100+ loaded modules) while keeping `Esc` cancellation
+/// polled every 25ms.
+pub const DEFAULT_REPORT_TIMEOUT_SEC: u64 = 90;
+
 const POLL_DELAY: Duration = Duration::from_millis(25);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_COLLECT_GRACE: Duration = Duration::from_secs(15);
-const DEFAULT_REPORT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_REPORT_TIMEOUT: Duration = Duration::from_secs(DEFAULT_REPORT_TIMEOUT_SEC);
 const LOG_LIMIT: u64 = 64 * 1024;
 const REPORT_CSV_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -53,7 +59,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 #[cfg(windows)]
-const BURST_CHILD_CREATION_FLAGS: u32 = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
+const COLLECT_CHILD_CREATION_FLAGS: u32 = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
+#[cfg(windows)]
+const REPORT_CHILD_CREATION_FLAGS: u32 = CREATE_NO_WINDOW;
 
 static NEXT_BURST_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -320,6 +328,7 @@ impl ManagedChild {
         args: &[OsString],
         work_dir: &Path,
         log_name: &str,
+        below_normal_priority: bool,
     ) -> Result<Self> {
         let log_path = work_dir.join(log_name);
         let log = File::create(&log_path)
@@ -336,8 +345,15 @@ impl ManagedChild {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(BURST_CHILD_CREATION_FLAGS);
+            let flags = if below_normal_priority {
+                COLLECT_CHILD_CREATION_FLAGS
+            } else {
+                REPORT_CHILD_CREATION_FLAGS
+            };
+            command.creation_flags(flags);
         }
+        #[cfg(not(windows))]
+        let _ = below_normal_priority;
         let child = command
             .spawn()
             .map_err(|error| classify_spawn_error(executable, error))?;
@@ -351,6 +367,7 @@ impl ManagedChild {
     fn wait_polled(
         &mut self,
         deadline: Instant,
+        timeout_hint_sec: u64,
         phase_label: &str,
         cancel: Option<&AtomicBool>,
         mut on_tick: impl FnMut(),
@@ -367,7 +384,7 @@ impl ManagedChild {
             if Instant::now() >= deadline {
                 let _ = self.terminate();
                 return Err(BurstError::new(BurstDegradationReason::TimedOut(format!(
-                    "AMDuProfCLI {phase_label} exceeded deadline"
+                    "AMDuProfCLI {phase_label} exceeded {timeout_hint_sec}s deadline"
                 )))
                 .into());
             }
@@ -495,6 +512,8 @@ pub fn build_report_args(
         "--view".into(),
         "all".into(),
         "--show-sample-count".into(),
+        "--agg-interval".into(),
+        "high".into(),
         "--cutoff".into(),
         cutoff.max(1).to_string().into(),
         "--report-output".into(),
@@ -616,34 +635,42 @@ impl UprofBurstRunner {
             pid: req.pid,
         });
 
-        let collect_deadline = started + Duration::from_secs(clamped_sec) + self.collect_grace;
+        let collect_timeout = Duration::from_secs(clamped_sec) + self.collect_grace;
+        let collect_deadline = started + collect_timeout;
         let collect_status = {
             let mut child = ManagedChild::spawn(
                 &self.executable,
                 &collect_args,
                 temp_dir.path(),
                 "collect.log",
+                true,
             )?;
             let mut last_remaining = clamped_sec;
             let cancel_ref = self.cancel.as_deref();
             let progress_cb = &mut self.progress;
-            let status = child.wait_polled(collect_deadline, "collect", cancel_ref, || {
-                let elapsed = started.elapsed().as_secs();
-                let remaining = clamped_sec.saturating_sub(elapsed);
-                if remaining != last_remaining {
-                    last_remaining = remaining;
-                    if let Some(cb) = progress_cb.as_mut() {
-                        cb(BurstProgress {
-                            kind: req.kind,
-                            phase: BurstPhase::Collecting,
-                            duration_sec: clamped_sec,
-                            elapsed_sec: elapsed,
-                            remaining_sec: remaining,
-                            pid: req.pid,
-                        });
+            let status = child.wait_polled(
+                collect_deadline,
+                collect_timeout.as_secs().max(1),
+                "collect",
+                cancel_ref,
+                || {
+                    let elapsed = started.elapsed().as_secs();
+                    let remaining = clamped_sec.saturating_sub(elapsed);
+                    if remaining != last_remaining {
+                        last_remaining = remaining;
+                        if let Some(cb) = progress_cb.as_mut() {
+                            cb(BurstProgress {
+                                kind: req.kind,
+                                phase: BurstPhase::Collecting,
+                                duration_sec: clamped_sec,
+                                elapsed_sec: elapsed,
+                                remaining_sec: remaining,
+                                pid: req.pid,
+                            });
+                        }
                     }
-                }
-            })?;
+                },
+            )?;
             let log = child.read_log();
             (status, log)
         };
@@ -659,12 +686,14 @@ impl UprofBurstRunner {
                 ))
             })?;
 
-        // Phase 2: AMDuProfCLI report
+        // Phase 2: AMDuProfCLI report (offline translation + CSV export at normal priority
+        // so a busy target game does not starve DuckDB/symbol resolution).
+        let report_started = Instant::now();
         self.emit_progress(BurstProgress {
             kind: req.kind,
             phase: BurstPhase::Reporting,
             duration_sec: clamped_sec,
-            elapsed_sec: started.elapsed().as_secs(),
+            elapsed_sec: 0,
             remaining_sec: 0,
             pid: req.pid,
         });
@@ -675,16 +704,40 @@ impl UprofBurstRunner {
             req.pid,
             MAX_HOT_FUNCTIONS,
         );
-        let report_deadline = Instant::now() + self.report_timeout;
+        let report_deadline = report_started + self.report_timeout;
         let (report_status, report_log) = {
             let mut child = ManagedChild::spawn(
                 &self.executable,
                 &report_args,
                 temp_dir.path(),
                 "report.log",
+                false,
             )?;
-            let status =
-                child.wait_polled(report_deadline, "report", self.cancel.as_deref(), || {})?;
+            let mut last_report_elapsed = 0u64;
+            let cancel_ref = self.cancel.as_deref();
+            let progress_cb = &mut self.progress;
+            let status = child.wait_polled(
+                report_deadline,
+                self.report_timeout.as_secs().max(1),
+                "report",
+                cancel_ref,
+                || {
+                    let report_elapsed = report_started.elapsed().as_secs();
+                    if report_elapsed != last_report_elapsed {
+                        last_report_elapsed = report_elapsed;
+                        if let Some(cb) = progress_cb.as_mut() {
+                            cb(BurstProgress {
+                                kind: req.kind,
+                                phase: BurstPhase::Reporting,
+                                duration_sec: clamped_sec,
+                                elapsed_sec: report_elapsed,
+                                remaining_sec: 0,
+                                pid: req.pid,
+                            });
+                        }
+                    }
+                },
+            )?;
             let log = child.read_log();
             (status, log)
         };
@@ -1516,7 +1569,7 @@ mod tests {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                cmd.creation_flags(BURST_CHILD_CREATION_FLAGS);
+                cmd.creation_flags(COLLECT_CHILD_CREATION_FLAGS);
             }
             let child = ManagedChild {
                 child: cmd.spawn().unwrap(),

@@ -17,7 +17,8 @@ use zen2top_platform::{
         uprof_burst::{
             build_collect_args, build_report_args, clamp_burst_duration, extract_burst_degradation,
             parse_uprof_cli_report, BurstDegradationReason, BurstPhase, BurstTempDir,
-            UprofBurstRunner, MAX_BURST_DURATION_SEC, MAX_HOT_FUNCTIONS, MIN_BURST_DURATION_SEC,
+            UprofBurstRunner, DEFAULT_REPORT_TIMEOUT_SEC, MAX_BURST_DURATION_SEC,
+            MAX_HOT_FUNCTIONS, MIN_BURST_DURATION_SEC,
         },
         BurstKind, BurstRequest, PmuBackend, PmuCoordinator, PmuSample,
     },
@@ -202,8 +203,12 @@ fn collect_and_report_args_cover_all_burst_kinds_and_clamp_duration() {
     assert!(report_strs
         .windows(2)
         .any(|w| w == ["--report-output", "report.csv"]));
+    assert!(report_strs
+        .windows(2)
+        .any(|w| w == ["--agg-interval", "high"]));
     assert!(report_strs.windows(2).any(|w| w == ["--cutoff", "64"]));
     assert!(report_strs.windows(2).any(|w| w == ["-p", "4321"]));
+    const { assert!(DEFAULT_REPORT_TIMEOUT_SEC >= 60) };
 }
 
 #[test]
