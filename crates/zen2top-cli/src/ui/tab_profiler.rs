@@ -1897,6 +1897,7 @@ mod tests {
             node_cap: 20_000,
             node_cap_hit: false,
             stack_walk_enabled: true,
+            on_cpu_degraded_reason: None,
             on_cpu_flat: on_cpu.clone(),
             off_cpu_flat: off_cpu.clone(),
             on_cpu_tree: on_tree,

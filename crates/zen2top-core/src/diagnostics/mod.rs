@@ -1138,7 +1138,12 @@ fn resolve_verdict(
             );
         }
         if ilp_exclusion(input, findings, healthy) {
-            let proof = format!("IPC {:.2} (< 1.10), and measured competing stall indicators below thresholds suggest a core execution/ILP ceiling; dependency chains are not directly observed.", input.ipc);
+            let coverage = if input.has_metric("dc_cross_ccx_mpki") {
+                ""
+            } else {
+                " Cross-CCX fills unavailable on this CPU family."
+            };
+            let proof = format!("IPC {:.2} (< 1.10), and measured competing stall indicators below thresholds suggest a core execution/ILP ceiling; dependency chains are not directly observed.{coverage}", input.ipc);
             return (
                 "data_dependency_ilp_bound".into(),
                 verdict_meta("data_dependency_ilp_bound").label.into(),
@@ -1454,7 +1459,6 @@ fn ilp_exclusion(input: &DiagnosticInput, findings: &[Finding], healthy: &[Healt
         "l2_itlb_mpki",
         "l1_itlb_miss_pct",
         "l2_dtlb_mpki",
-        "dc_cross_ccx_mpki",
         "locks_serial_mpki",
         "opcache_hit_pct",
         "legacy_decode_pct",
@@ -1518,7 +1522,7 @@ fn ilp_exclusion(input: &DiagnosticInput, findings: &[Finding], healthy: &[Healt
         && input.l2_itlb_mpki < 0.35
         && input.l1_itlb_miss_pct < 1.5
         && input.l2_dtlb_mpki < 0.50
-        && input.dc_cross_ccx_mpki < 0.5
+        && (!input.has_metric("dc_cross_ccx_mpki") || input.dc_cross_ccx_mpki < 0.5)
         && input.locks_serial_mpki < 0.5
         && input.legacy_decode_pct < 30.0
         && input.opcache_hit_pct > 70.0

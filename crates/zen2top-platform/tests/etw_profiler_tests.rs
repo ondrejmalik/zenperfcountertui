@@ -749,3 +749,164 @@ fn graceful_degradation_and_headless_report_never_fake_samples() {
     let prof_summary = report.profiler.expect("measured profiler summary");
     assert_eq!(prof_summary.on_cpu_top[0].name, "hot_physics");
 }
+
+#[test]
+fn partial_on_cpu_busy_preserves_off_cpu_stacks_and_reports_honest_status() {
+    struct BusyProfileOps {
+        inner: Arc<MockEtwOps>,
+    }
+
+    impl SessionControlOps for BusyProfileOps {
+        fn qpc_frequency(&self) -> f64 {
+            self.inner.qpc_frequency()
+        }
+
+        fn start_session(&self, session_name: &str) -> Result<u64, EtwStartError> {
+            self.inner.start_session(session_name)
+        }
+
+        fn enable_sampled_profile(&self, _session_handle: u64) -> Result<(), String> {
+            Err("On-CPU SampledProfile unavailable (ERROR_BUSY)".into())
+        }
+
+        fn enable_stack_walk(&self, session_handle: u64) -> Result<(), u32> {
+            self.inner.enable_stack_walk(session_handle)
+        }
+
+        fn stop_session(&self, session_handle: u64, session_name: &str) {
+            self.inner.stop_session(session_handle, session_name);
+        }
+
+        fn open_consumer(
+            &self,
+            session_name: &str,
+            shared: &Arc<EtwShared>,
+        ) -> Result<u64, EtwStartError> {
+            self.inner.open_consumer(session_name, shared)
+        }
+
+        fn process_trace(&self, consumer_handle: u64) {
+            self.inner.process_trace(consumer_handle);
+        }
+
+        fn close_consumer(&self, consumer_handle: u64) {
+            self.inner.close_consumer(consumer_handle);
+        }
+    }
+
+    let ops = Arc::new(BusyProfileOps {
+        inner: MockEtwOps::ok(),
+    });
+    let mut prof =
+        EtwProfiler::start_with_ops(EtwProfilerConfig::for_pid(42), Arc::clone(&ops), |_| {});
+    assert_eq!(*prof.status(), EtwProfilerStatus::Running);
+    prof.stop();
+    let empty_snap = prof.snapshot(&TieredSymbolResolver::new());
+    assert!(empty_snap
+        .on_cpu_degraded_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("ERROR_BUSY")));
+
+    // Zero captured samples + on_cpu_degraded_reason -> degraded status, no fabricated summary.
+    let mut empty_req = CaptureRequest {
+        no_pmu: true,
+        include_profiler: true,
+        ..Default::default()
+    };
+    empty_req.apply_profiler_snapshot(&empty_snap);
+    let (_, empty_report) = run_no_pmu_capture_with_symbols(&empty_req, None).unwrap();
+    assert!(empty_report.profiler.is_none());
+    assert!(empty_report
+        .meta
+        .profiler_status
+        .as_deref()
+        .is_some_and(|s| s.starts_with("degraded:") && s.contains("ERROR_BUSY")));
+
+    // Off-CPU samples captured + on_cpu_degraded_reason -> measured_partial status with real Off-CPU data.
+    let mut engine = EtwProfilerEngine::new(EtwProfilerConfig::for_pid(42), QPC_FREQ);
+    engine.register_thread(42, 100);
+    let base = 0x0000_7FF6_1000_0000u64;
+    let t0 = 10_000_000i64;
+    let t1 = t0 + 150_000; // 15 ms blocked
+    engine.ingest_raw_record(
+        &hdr(GUID_THREAD, OPCODE_CSWITCH, 0, 0, t0),
+        &make_cswitch_payload(200, 100, 15, 0),
+    );
+    engine.ingest_raw_record(
+        &hdr(GUID_STACKWALK, OPCODE_STACKWALK, 42, 100, t0 + 5),
+        &make_stack_walk_payload_64(t0 as u64, 42, 100, &[base + 0x3010, base + 0x1010]),
+    );
+    engine.ingest_raw_record(
+        &hdr(GUID_THREAD, OPCODE_CSWITCH, 0, 0, t1),
+        &make_cswitch_payload(100, 200, 0, 0),
+    );
+    let resolver = sample_resolver();
+    let mut partial_snap = engine.snapshot(&resolver, EtwProfilerStatus::Running, 0, true, true);
+    partial_snap.on_cpu_degraded_reason = empty_snap.on_cpu_degraded_reason.clone();
+    let mut partial_req = CaptureRequest {
+        no_pmu: true,
+        include_profiler: true,
+        ..Default::default()
+    };
+    partial_req.apply_profiler_snapshot(&partial_snap);
+    let (_, partial_report) =
+        run_no_pmu_capture_with_symbols(&partial_req, Some(&resolver)).unwrap();
+    assert!(partial_report
+        .meta
+        .profiler_status
+        .as_deref()
+        .is_some_and(|s| s.starts_with("measured_partial:") && s.contains("ERROR_BUSY")));
+    let summary = partial_report.profiler.expect("real Off-CPU summary");
+    assert!(summary.on_cpu_top.is_empty());
+    assert_eq!(summary.off_cpu_top[0].name, "wait_mutex");
+}
+
+#[test]
+fn off_cpu_cswitch_matches_windows_switch_in_stackwalk_and_ignores_sentinel_waker_tid() {
+    let mut engine = EtwProfilerEngine::new(EtwProfilerConfig::for_pid(42), QPC_FREQ);
+    engine.register_thread(42, 100);
+    let base = 0x0000_7FF6_1000_0000u64;
+    let t_out = 20_000_000i64;
+    let t_ready = t_out + 100_000;
+    let t_in = t_out + 200_000; // 20 ms blocked
+
+    // 1. Switch out (no StackWalk emitted at T_out, matching real Windows kernel ETW).
+    engine.ingest_raw_record(
+        &hdr(GUID_THREAD, OPCODE_CSWITCH, 0, 0, t_out),
+        &make_cswitch_payload(200, 100, 15, 0),
+    );
+    // 2. Kernel/DPC ReadyThread with sentinel ThreadId = u32::MAX (0xFFFFFFFF).
+    engine.ingest_raw_record(
+        &hdr(
+            GUID_THREAD,
+            OPCODE_READY_THREAD,
+            u32::MAX,
+            u32::MAX,
+            t_ready,
+        ),
+        &make_ready_thread_payload(100),
+    );
+    // 3. Switch back in at T_in, immediately followed by split Windows kernel + user StackWalk events.
+    engine.ingest_raw_record(
+        &hdr(GUID_THREAD, OPCODE_CSWITCH, 0, 0, t_in),
+        &make_cswitch_payload(100, 200, 0, 0),
+    );
+    engine.ingest_raw_record(
+        &hdr(GUID_STACKWALK, OPCODE_STACKWALK, 42, 100, t_in + 5),
+        &make_stack_walk_payload_64(t_in as u64, 42, 100, &[0xFFFF_F800_1234_0000]),
+    );
+    engine.ingest_raw_record(
+        &hdr(GUID_STACKWALK, OPCODE_STACKWALK, 42, 100, t_in + 12),
+        &make_stack_walk_payload_64(t_in as u64, 42, 100, &[base + 0x3010, base + 0x1010]),
+    );
+
+    let resolver = sample_resolver();
+    let snap = engine.snapshot(&resolver, EtwProfilerStatus::Running, 0, true, true);
+    assert_eq!(snap.off_cpu_events, 1);
+    assert_eq!(snap.stack_walks_matched, 1);
+    assert_eq!(snap.off_cpu_flat[0].name, "wait_mutex");
+    assert_eq!(
+        snap.off_cpu_flat[0].top_waker, None,
+        "u32::MAX sentinel TID must never render as 'TID 4294967295'"
+    );
+}

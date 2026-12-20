@@ -29,7 +29,11 @@ const WNODE_FLAG_TRACED_GUID: u32 = 0x0002_0000;
 const EVENT_CONTROL_CODE_ENABLE_PROVIDER: u32 = 1;
 const TRACE_LEVEL_INFORMATION: u8 = 4;
 const PROCESS_TRACE_MODE_REAL_TIME: u32 = 0x0000_0100;
+const PROCESS_TRACE_MODE_RAW_TIMESTAMP: u32 = 0x0000_1000;
 const PROCESS_TRACE_MODE_EVENT_RECORD: u32 = 0x1000_0000;
+const CONSUMER_PROCESS_TRACE_MODE: u32 = PROCESS_TRACE_MODE_REAL_TIME
+    | PROCESS_TRACE_MODE_EVENT_RECORD
+    | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
 const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
 
 /// Win32 `ERROR_SUCCESS`.
@@ -1105,7 +1109,7 @@ impl PresentSessionDriver for Win32EtwDriver {
             logger_name: logger_name.as_mut_ptr(),
             current_time: 0,
             buffers_read: 0,
-            process_trace_mode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
+            process_trace_mode: CONSUMER_PROCESS_TRACE_MODE,
             current_event: EventTrace::default(),
             logfile_header: TraceLogfileHeader::default(),
             buffer_callback: Some(buffer_callback),
@@ -1498,5 +1502,71 @@ mod tests {
         tracker.record_flip_model(8); // Hardware: Independent Flip
         assert_eq!(tracker.flip_mode, Some("Hardware: Independent Flip"));
         assert_eq!(tracker.composed_flip_pct(), Some(50.0));
+    }
+
+    #[test]
+    fn consumer_process_trace_mode_enables_raw_qpc_timestamps() {
+        assert_ne!(
+            CONSUMER_PROCESS_TRACE_MODE & PROCESS_TRACE_MODE_RAW_TIMESTAMP,
+            0,
+            "OpenTraceW must request PROCESS_TRACE_MODE_RAW_TIMESTAMP (0x1000) for QPC sessions"
+        );
+        assert_ne!(
+            CONSUMER_PROCESS_TRACE_MODE & PROCESS_TRACE_MODE_REAL_TIME,
+            0
+        );
+        assert_ne!(
+            CONSUMER_PROCESS_TRACE_MODE & PROCESS_TRACE_MODE_EVENT_RECORD,
+            0
+        );
+        assert_eq!(PROCESS_TRACE_MODE_RAW_TIMESTAMP, 0x0000_1000);
+    }
+
+    #[test]
+    fn qpc_raw_timestamps_align_with_qpc_now_ms_for_spike_correlation() {
+        let freq = qpc_frequency();
+        let mut now_qpc = 0i64;
+        // SAFETY: `now_qpc` is a valid writable stack `i64`.
+        assert_ne!(unsafe { QueryPerformanceCounter(&mut now_qpc) }, 0);
+        assert!(now_qpc > 0);
+
+        let now_ms = qpc_ticks_to_ms(now_qpc, freq);
+        let live_now_ms = qpc_now_ms();
+        assert!(
+            live_now_ms.abs_diff(now_ms) < 500,
+            "qpc_ticks_to_ms({now_qpc})={now_ms} must match qpc_now_ms()={live_now_ms}"
+        );
+
+        let ticks_per_ms = (freq / 1_000.0).round() as i64;
+        let mut tracker = PresentTracker::new(freq);
+        // 10 steady 16ms frames ending 50ms ago, followed by a 45ms GPU-bound spike at `now_qpc`.
+        let mut ts = now_qpc - 45 * ticks_per_ms - 10 * 16 * ticks_per_ms;
+        for _ in 0..10 {
+            tracker.record_event(ParsedPresentEvent::DxgiPresent { timestamp_qpc: ts });
+            ts += 16 * ticks_per_ms;
+        }
+        tracker.record_event(ParsedPresentEvent::DxgiPresent {
+            timestamp_qpc: now_qpc,
+        });
+
+        let mut bucket = SpikeTelemetrySample::from_interval(live_now_ms, 500);
+        bucket.gpu_3d_pct = Some(99.4);
+        tracker.record_telemetry_sample(bucket);
+
+        let snap = tracker.snapshot().expect("present snapshot");
+        assert_eq!(tracker.spike_count(), 1);
+        assert_eq!(snap.spike_correlations.len(), 1);
+        let (bucket_sec, spike_ms, reason) = &snap.spike_correlations[0];
+        assert!(spike_ms >= &40.0);
+        assert!(
+            bucket_sec.abs_diff(now_ms / 1_000) <= 1,
+            "spike bucket_sec {bucket_sec} must be in QPC seconds (~{})",
+            now_ms / 1_000
+        );
+        assert!(
+            reason.contains("GPU 3D 99%"),
+            "expected aligned GPU 3D spike cause, got: {reason}"
+        );
+        assert!(!reason.contains("no aligned telemetry"));
     }
 }

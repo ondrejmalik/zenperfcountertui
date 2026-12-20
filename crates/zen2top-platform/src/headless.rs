@@ -251,8 +251,12 @@ impl CaptureRequest {
     pub fn apply_profiler_snapshot(&mut self, snapshot: &crate::etw::ProfilerSnapshot) {
         if !snapshot.summary.on_cpu_top.is_empty() || !snapshot.summary.off_cpu_top.is_empty() {
             self.profiler_summary = Some(snapshot.summary.clone());
-            self.profiler_degraded_reason = None;
-        } else if let Some(reason) = snapshot.status.degraded_reason() {
+            self.profiler_degraded_reason = snapshot.on_cpu_degraded_reason.clone();
+        } else if let Some(reason) = snapshot
+            .status
+            .degraded_reason()
+            .or(snapshot.on_cpu_degraded_reason.as_deref())
+        {
             self.profiler_summary = None;
             self.profiler_degraded_reason = Some(reason.to_owned());
         }
@@ -419,7 +423,15 @@ fn run_inner<F: FnOnce(&PackPlan) -> anyhow::Result<CaptureWindow>>(
     };
     let profiler_status = req.include_profiler.then(|| {
         if profiler.is_some() {
-            "measured".to_owned()
+            if let Some(reason) = req
+                .profiler_degraded_reason
+                .as_deref()
+                .filter(|r| !r.is_empty())
+            {
+                format!("measured_partial: {reason}")
+            } else {
+                "measured".to_owned()
+            }
         } else if abort_reason.is_some() {
             "capture_aborted".to_owned()
         } else if let Some(reason) = req

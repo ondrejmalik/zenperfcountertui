@@ -256,6 +256,8 @@ pub struct ProfilerSnapshot {
     pub node_cap: usize,
     pub node_cap_hit: bool,
     pub stack_walk_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_cpu_degraded_reason: Option<String>,
     pub on_cpu_flat: Vec<ProfilerFunctionEntry>,
     pub off_cpu_flat: Vec<OffCpuWaitEntry>,
     pub on_cpu_tree: Vec<CallTreeNode>,
@@ -581,6 +583,7 @@ struct PendingOnCpu {
     timestamp: u64,
     thread_id: u32,
     ip: u64,
+    kernel_stack: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -592,6 +595,13 @@ struct PendingOffCpu {
     waker_tid: Option<u32>,
     waker_ready_ts: Option<u64>,
     waker_ip: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingOffCpuCommit {
+    switch_in_ts: u64,
+    blocked_ms: f64,
+    pending: PendingOffCpu,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -614,6 +624,8 @@ pub struct EtwProfilerEngine {
     pending_on_cpu: HashMap<(u64, u32), PendingOnCpu>,
     pending_on_cpu_order: VecDeque<(u64, u32)>,
     pending_off_cpu: HashMap<u32, PendingOffCpu>,
+    pending_off_cpu_commit: HashMap<(u64, u32), PendingOffCpuCommit>,
+    pending_off_cpu_commit_order: VecDeque<(u64, u32)>,
     orphan_stacks: HashMap<(u64, u32), Vec<u64>>,
     orphan_stack_order: VecDeque<(u64, u32)>,
     on_cpu_tree: BoundedVaTree,
@@ -647,6 +659,8 @@ impl EtwProfilerEngine {
             pending_on_cpu: HashMap::new(),
             pending_on_cpu_order: VecDeque::new(),
             pending_off_cpu: HashMap::new(),
+            pending_off_cpu_commit: HashMap::new(),
+            pending_off_cpu_commit_order: VecDeque::new(),
             orphan_stacks: HashMap::new(),
             orphan_stack_order: VecDeque::new(),
             on_cpu_tree: BoundedVaTree::new(tree_cap),
@@ -728,6 +742,8 @@ impl EtwProfilerEngine {
         self.pending_on_cpu.clear();
         self.pending_on_cpu_order.clear();
         self.pending_off_cpu.clear();
+        self.pending_off_cpu_commit.clear();
+        self.pending_off_cpu_commit_order.clear();
         self.orphan_stacks.clear();
         self.orphan_stack_order.clear();
         self.on_cpu_tree.clear();
@@ -847,7 +863,10 @@ impl EtwProfilerEngine {
                 break;
             };
             if let Some(oldest) = self.pending_on_cpu.remove(&oldest_key) {
-                self.commit_on_cpu(oldest.ip, &[oldest.ip]);
+                match oldest.kernel_stack.as_deref() {
+                    Some(kstack) if !kstack.is_empty() => self.commit_on_cpu(oldest.ip, kstack),
+                    _ => self.commit_on_cpu(oldest.ip, &[oldest.ip]),
+                }
             }
         }
         self.pending_on_cpu.insert(
@@ -856,6 +875,7 @@ impl EtwProfilerEngine {
                 timestamp: ts,
                 thread_id: ev.thread_id,
                 ip: ev.instruction_pointer,
+                kernel_stack: None,
             },
         );
         self.pending_on_cpu_order.push_back(key);
@@ -899,7 +919,7 @@ impl EtwProfilerEngine {
 
         // 2. Target thread switching BACK ON CPU -> complete its off-CPU wait duration.
         if ev.new_thread_id != 0 {
-            if let Some(pending) = self.pending_off_cpu.remove(&ev.new_thread_id) {
+            if let Some(mut pending) = self.pending_off_cpu.remove(&ev.new_thread_id) {
                 if ts > pending.switch_out_ts {
                     let delta_ticks = ts - pending.switch_out_ts;
                     let blocked_ms = (delta_ticks as f64 * 1000.0) / self.qpc_freq;
@@ -907,7 +927,43 @@ impl EtwProfilerEngine {
                         && blocked_ms > 0.0
                         && blocked_ms <= MAX_OFF_CPU_WAIT_MS
                     {
-                        self.commit_off_cpu(pending, blocked_ms);
+                        if pending.stack.is_some() {
+                            self.commit_off_cpu(pending, blocked_ms);
+                        } else if let Some(frames) =
+                            self.orphan_stacks.remove(&(ts, ev.new_thread_id))
+                        {
+                            self.stack_walks_matched = self.stack_walks_matched.saturating_add(1);
+                            pending.stack = Some(frames);
+                            self.commit_off_cpu(pending, blocked_ms);
+                        } else {
+                            // Windows ETW emits `StackWalk` for `CSwitch` on `NewThreadId`
+                            // at `ts` (switch-in) immediately after the `CSwitch` record.
+                            // Park briefly until the trailing `StackWalk` arrives or ages out.
+                            while self.pending_off_cpu_commit.len()
+                                >= self.config.max_pending_events
+                            {
+                                let Some(oldest_key) =
+                                    self.pending_off_cpu_commit_order.pop_front()
+                                else {
+                                    break;
+                                };
+                                if let Some(oldest) =
+                                    self.pending_off_cpu_commit.remove(&oldest_key)
+                                {
+                                    self.commit_off_cpu(oldest.pending, oldest.blocked_ms);
+                                }
+                            }
+                            let key = (ts, ev.new_thread_id);
+                            self.pending_off_cpu_commit.insert(
+                                key,
+                                PendingOffCpuCommit {
+                                    switch_in_ts: ts,
+                                    blocked_ms,
+                                    pending,
+                                },
+                            );
+                            self.pending_off_cpu_commit_order.push_back(key);
+                        }
                     }
                 }
             }
@@ -921,16 +977,20 @@ impl EtwProfilerEngine {
         let waker_tid = header.thread_id;
         let waker_pid = if header.process_id != 0 && header.process_id != u32::MAX {
             Some(header.process_id)
-        } else {
+        } else if waker_tid != 0 && waker_tid != u32::MAX {
             self.tid_to_pid.get(&waker_tid).copied()
+        } else {
+            None
         };
         let ready_ts = header.timestamp.max(0) as u64;
         pending.waker_pid = waker_pid;
-        pending.waker_tid = (waker_tid != 0).then_some(waker_tid);
+        pending.waker_tid = (waker_tid != 0 && waker_tid != u32::MAX).then_some(waker_tid);
         pending.waker_ready_ts = Some(ready_ts);
-        if let Some(waker_frames) = self.orphan_stacks.remove(&(ready_ts, waker_tid)) {
-            if let Some(&va) = select_attribution_va(&waker_frames) {
-                pending.waker_ip = Some(va);
+        if let Some(tid) = pending.waker_tid {
+            if let Some(waker_frames) = self.orphan_stacks.remove(&(ready_ts, tid)) {
+                if let Some(&va) = select_attribution_va(&waker_frames) {
+                    pending.waker_ip = Some(va);
+                }
             }
         }
     }
@@ -941,19 +1001,71 @@ impl EtwProfilerEngine {
         }
 
         let key = (ev.event_timestamp, ev.stack_thread);
+        let kernel_only = !ev.frames.is_empty() && ev.frames.iter().all(|&va| is_kernel_va(va));
 
         // 1. Correlate with pending On-CPU SampledProfile.
-        if let Some(sample) = self.pending_on_cpu.remove(&key) {
-            self.stack_walks_matched = self.stack_walks_matched.saturating_add(1);
-            self.commit_on_cpu(sample.ip, &ev.frames);
+        //    Windows ETW splits kernel-mode and user-mode StackWalk_Event records under the
+        //    same (EventTimeStamp, StackThread): hold a kernel-only walk briefly so the
+        //    following user-mode walk can be appended before committing.
+        if kernel_only {
+            if let Some(sample) = self.pending_on_cpu.get_mut(&key) {
+                if sample.kernel_stack.is_none() {
+                    self.stack_walks_matched = self.stack_walks_matched.saturating_add(1);
+                    sample.kernel_stack = Some(ev.frames);
+                    return;
+                }
+            }
+        } else if let Some(sample) = self.pending_on_cpu.remove(&key) {
+            if sample.kernel_stack.is_none() {
+                self.stack_walks_matched = self.stack_walks_matched.saturating_add(1);
+            }
+            let combined = merge_kernel_user_frames(
+                sample.kernel_stack.as_deref(),
+                &ev.frames,
+                self.config.max_stack_depth,
+            );
+            self.commit_on_cpu(sample.ip, &combined);
             return;
         }
 
-        // 2. Correlate with pending Off-CPU CSwitch for the same target thread.
+        // 2a. Correlate with a completed Off-CPU CSwitch awaiting its switch-in StackWalk
+        //     (standard Windows kernel ETW behavior: kernel StackWalk at DISPATCH_LEVEL,
+        //     followed by user-mode StackWalk at APC with identical (T_in, NewThreadId)).
+        if kernel_only {
+            if let Some(item) = self.pending_off_cpu_commit.get_mut(&key) {
+                if item.pending.stack.is_none() {
+                    self.stack_walks_matched = self.stack_walks_matched.saturating_add(1);
+                    item.pending.stack = Some(ev.frames);
+                    return;
+                }
+            }
+        } else if let Some(mut item) = self.pending_off_cpu_commit.remove(&key) {
+            if item.pending.stack.is_none() {
+                self.stack_walks_matched = self.stack_walks_matched.saturating_add(1);
+            }
+            let combined = merge_kernel_user_frames(
+                item.pending.stack.as_deref(),
+                &ev.frames,
+                self.config.max_stack_depth,
+            );
+            item.pending.stack = Some(combined);
+            self.commit_off_cpu(item.pending, item.blocked_ms);
+            return;
+        }
+
+        // 2b. Correlate with pending Off-CPU CSwitch at switch-out timestamp (T_out).
         if let Some(pending) = self.pending_off_cpu.get_mut(&ev.stack_thread) {
             if pending.switch_out_ts == ev.event_timestamp {
-                self.stack_walks_matched = self.stack_walks_matched.saturating_add(1);
-                pending.stack = Some(ev.frames);
+                if pending.stack.is_none() {
+                    self.stack_walks_matched = self.stack_walks_matched.saturating_add(1);
+                    pending.stack = Some(ev.frames);
+                } else if !kernel_only {
+                    pending.stack = Some(merge_kernel_user_frames(
+                        pending.stack.as_deref(),
+                        &ev.frames,
+                        self.config.max_stack_depth,
+                    ));
+                }
                 return;
             }
         }
@@ -996,7 +1108,11 @@ impl EtwProfilerEngine {
         } else {
             stack_frames
         };
-        let leaf_va = frames[0];
+        let leaf_va = if is_kernel_va(ip) {
+            frames[0]
+        } else {
+            *select_attribution_va(frames).unwrap_or(&frames[0])
+        };
         self.on_cpu_tree.record_stack(frames, 1.0, None);
         if let Some(count) = self.on_cpu_flat.get_mut(&leaf_va) {
             *count = count.saturating_add(1);
@@ -1067,7 +1183,28 @@ impl EtwProfilerEngine {
         }
         for entry in drained {
             let _ = entry.thread_id;
-            self.commit_on_cpu(entry.ip, &[entry.ip]);
+            match entry.kernel_stack.as_deref() {
+                Some(kstack) if !kstack.is_empty() => self.commit_on_cpu(entry.ip, kstack),
+                _ => self.commit_on_cpu(entry.ip, &[entry.ip]),
+            }
+        }
+
+        let mut drained_off = Vec::new();
+        while let Some(&front) = self.pending_off_cpu_commit_order.front() {
+            let Some(item) = self.pending_off_cpu_commit.get(&front) else {
+                self.pending_off_cpu_commit_order.pop_front();
+                continue;
+            };
+            if !flush_all && item.switch_in_ts > cutoff {
+                break;
+            }
+            self.pending_off_cpu_commit_order.pop_front();
+            if let Some(item) = self.pending_off_cpu_commit.remove(&front) {
+                drained_off.push(item);
+            }
+        }
+        for item in drained_off {
+            self.commit_off_cpu(item.pending, item.blocked_ms);
         }
     }
 
@@ -1261,6 +1398,7 @@ impl EtwProfilerEngine {
             node_cap: self.config.max_nodes,
             node_cap_hit,
             stack_walk_enabled,
+            on_cpu_degraded_reason: None,
             on_cpu_flat,
             off_cpu_flat,
             on_cpu_tree,
@@ -1420,6 +1558,34 @@ fn select_attribution_va(frames_leaf_first: &[u64]) -> Option<&u64> {
         .or_else(|| frames_leaf_first.first())
 }
 
+fn merge_kernel_user_frames(
+    kernel_frames: Option<&[u64]>,
+    user_frames: &[u64],
+    max_depth: usize,
+) -> Vec<u64> {
+    let mut combined = Vec::with_capacity(
+        kernel_frames
+            .map_or(0, <[u64]>::len)
+            .saturating_add(user_frames.len())
+            .min(max_depth),
+    );
+    if let Some(kframes) = kernel_frames {
+        for &va in kframes {
+            if combined.len() >= max_depth {
+                break;
+            }
+            combined.push(va);
+        }
+    }
+    for &va in user_frames {
+        if combined.len() >= max_depth {
+            break;
+        }
+        combined.push(va);
+    }
+    combined
+}
+
 fn record_waker_weight(wakers: &mut HashMap<String, f64>, waker: String, blocked_ms: f64) {
     if let Some(existing) = wakers.get_mut(&waker) {
         *existing += blocked_ms;
@@ -1539,6 +1705,13 @@ impl EtwShared {
 pub trait SessionControlOps: Send + Sync + 'static {
     fn qpc_frequency(&self) -> f64;
     fn start_session(&self, session_name: &str) -> Result<u64, EtwStartError>;
+    /// Enables `SystemProfileProviderGuid` (`SampledProfile`) on an active system logger session.
+    /// Returns `Ok(())` when On-CPU sampling is active, or `Err(reason)` if only Off-CPU
+    /// (`CSwitch` / `ReadyThread`) stacks are available (e.g., `ERROR_BUSY` when another PMU/profiler
+    /// holds the HAL hardware profile counter).
+    fn enable_sampled_profile(&self, _session_handle: u64) -> Result<(), String> {
+        Ok(())
+    }
     fn enable_stack_walk(&self, session_handle: u64) -> Result<(), u32>;
     fn stop_session(&self, session_handle: u64, session_name: &str);
     fn open_consumer(
@@ -1629,6 +1802,7 @@ pub fn next_profiler_session_name() -> String {
 struct RunningSession<Ops: SessionControlOps> {
     session_name: String,
     stack_walk_enabled: bool,
+    on_cpu_degraded_reason: Option<String>,
     shared: Arc<EtwShared>,
     session_guard: EtwSessionGuard<Ops>,
     consumer_guard: EtwConsumerGuard<Ops>,
@@ -1660,6 +1834,7 @@ pub struct EtwProfiler<Ops: SessionControlOps = PlatformEtwOps> {
     retained_engine: Option<EtwProfilerEngine>,
     retained_events_lost: u64,
     retained_stack_walk_enabled: bool,
+    retained_on_cpu_degraded_reason: Option<String>,
 }
 
 impl EtwProfiler<PlatformEtwOps> {
@@ -1693,6 +1868,7 @@ impl<Ops: SessionControlOps> EtwProfiler<Ops> {
         let session_guard =
             EtwSessionGuard::new(Arc::clone(&ops), session_name.clone(), session_handle);
 
+        let on_cpu_degraded_reason = ops.enable_sampled_profile(session_handle).err();
         let stack_walk_enabled = ops.enable_stack_walk(session_handle).is_ok();
 
         let mut engine = EtwProfilerEngine::new(config.clone(), ops.qpc_frequency());
@@ -1736,6 +1912,7 @@ impl<Ops: SessionControlOps> EtwProfiler<Ops> {
             running: Some(RunningSession {
                 session_name,
                 stack_walk_enabled,
+                on_cpu_degraded_reason: on_cpu_degraded_reason.clone(),
                 shared,
                 session_guard,
                 consumer_guard,
@@ -1744,6 +1921,7 @@ impl<Ops: SessionControlOps> EtwProfiler<Ops> {
             retained_engine: None,
             retained_events_lost: 0,
             retained_stack_walk_enabled: stack_walk_enabled,
+            retained_on_cpu_degraded_reason: on_cpu_degraded_reason,
         }
     }
 
@@ -1757,6 +1935,7 @@ impl<Ops: SessionControlOps> EtwProfiler<Ops> {
             retained_engine: None,
             retained_events_lost: 0,
             retained_stack_walk_enabled: false,
+            retained_on_cpu_degraded_reason: None,
         }
     }
 
@@ -1803,6 +1982,7 @@ impl<Ops: SessionControlOps> EtwProfiler<Ops> {
             running.shutdown();
             self.retained_events_lost = running.shared.events_lost();
             self.retained_stack_walk_enabled = running.stack_walk_enabled;
+            self.retained_on_cpu_degraded_reason = running.on_cpu_degraded_reason.clone();
             if let Ok(mut engine) = running.shared.engine.lock() {
                 engine.flush_pending_samples(true);
                 self.retained_engine = Some(engine.clone());
@@ -1815,23 +1995,27 @@ impl<Ops: SessionControlOps> EtwProfiler<Ops> {
     pub fn snapshot(&mut self, resolver: &dyn SymbolResolver) -> ProfilerSnapshot {
         if let Some(running) = &self.running {
             if let Ok(mut engine) = running.shared.engine.lock() {
-                return engine.snapshot(
+                let mut snap = engine.snapshot(
                     resolver,
                     self.status.clone(),
                     running.shared.events_lost(),
                     running.stack_walk_enabled,
                     false,
                 );
+                snap.on_cpu_degraded_reason = running.on_cpu_degraded_reason.clone();
+                return snap;
             }
         }
         if let Some(engine) = &mut self.retained_engine {
-            return engine.snapshot(
+            let mut snap = engine.snapshot(
                 resolver,
                 self.status.clone(),
                 self.retained_events_lost,
                 self.retained_stack_walk_enabled,
                 true,
             );
+            snap.on_cpu_degraded_reason = self.retained_on_cpu_degraded_reason.clone();
+            return snap;
         }
         match &self.status {
             EtwProfilerStatus::Degraded { reason } => ProfilerSnapshot::degraded(
@@ -1939,6 +2123,8 @@ mod win32_etw {
     const EVENT_TRACE_REAL_TIME_MODE: u32 = 0x0000_0100;
     const EVENT_TRACE_SYSTEM_LOGGER_MODE: u32 = 0x0200_0000;
     const EVENT_TRACE_CONTROL_STOP: u32 = 1;
+    const EVENT_CONTROL_CODE_ENABLE_PROVIDER: u32 = 1;
+    const TRACE_LEVEL_INFORMATION: u8 = 4;
     const WNODE_FLAG_TRACED_GUID: u32 = 0x0002_0000;
     const TRACE_STACK_TRACING_INFO: u32 = 3;
 
@@ -1946,10 +2132,49 @@ mod win32_etw {
     const EVENT_TRACE_FLAG_IMAGE_LOAD: u32 = 0x0000_0004;
     const EVENT_TRACE_FLAG_CSWITCH: u32 = 0x0000_0010;
     const EVENT_TRACE_FLAG_DISPATCHER: u32 = 0x0000_0800;
-    const EVENT_TRACE_FLAG_PROFILE: u32 = 0x0100_0000;
+
+    /// `SystemProcessProviderGuid`: `{151F55DC-467D-471F-83B5-5F889D46FF66}` (`evntrace.h`).
+    const GUID_SYSTEM_PROCESS: EtwGuid = EtwGuid {
+        data1: 0x151F_55DC,
+        data2: 0x467D,
+        data3: 0x471F,
+        data4: [0x83, 0xB5, 0x5F, 0x88, 0x9D, 0x46, 0xFF, 0x66],
+    };
+    /// `SystemSchedulerProviderGuid`: `{599A2A76-4D91-4910-9AC7-7D33F2E97A6C}` (`evntrace.h`).
+    const GUID_SYSTEM_SCHEDULER: EtwGuid = EtwGuid {
+        data1: 0x599A_2A76,
+        data2: 0x4D91,
+        data3: 0x4910,
+        data4: [0x9A, 0xC7, 0x7D, 0x33, 0xF2, 0xE9, 0x7A, 0x6C],
+    };
+    /// `SystemProfileProviderGuid`: `{BFEB0324-1CEE-496F-A409-2AC2B48A6322}` (`evntrace.h`).
+    const GUID_SYSTEM_PROFILE: EtwGuid = EtwGuid {
+        data1: 0xBFEB_0324,
+        data2: 0x1CEE,
+        data3: 0x496F,
+        data4: [0xA4, 0x09, 0x2A, 0xC2, 0xB4, 0x8A, 0x63, 0x22],
+    };
+
+    const SYSTEM_PROCESS_KW_THREAD: u64 = 0x0000_0000_0000_0800;
+    const SYSTEM_PROCESS_KW_LOADER: u64 = 0x0000_0000_0000_1000;
+    const SYSTEM_SCHEDULER_KW_DISPATCHER: u64 = 0x0000_0000_0000_0002;
+    const SYSTEM_SCHEDULER_KW_CONTEXT_SWITCH: u64 = 0x0000_0000_0000_0200;
+    const SYSTEM_PROFILE_KW_GENERAL: u64 = 0x0000_0000_0000_0001;
+
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_BUSY: u32 = 170;
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    const ERROR_WMI_GUID_NOT_FOUND: u32 = 4200;
 
     const PROCESS_TRACE_MODE_REAL_TIME: u32 = 0x0000_0100;
+    const PROCESS_TRACE_MODE_RAW_TIMESTAMP: u32 = 0x0000_1000;
     const PROCESS_TRACE_MODE_EVENT_RECORD: u32 = 0x1000_0000;
+    const CONSUMER_PROCESS_TRACE_MODE: u32 = PROCESS_TRACE_MODE_REAL_TIME
+        | PROCESS_TRACE_MODE_EVENT_RECORD
+        | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
 
     const EVENT_HEADER_FLAG_32_BIT_HEADER: u16 = 0x0020;
@@ -2196,6 +2421,16 @@ mod win32_etw {
             instance_name: *const u16,
             properties: *mut EventTraceProperties,
         ) -> u32;
+        fn EnableTraceEx2(
+            trace_handle: u64,
+            provider_id: *const EtwGuid,
+            control_code: u32,
+            level: u8,
+            match_any_keyword: u64,
+            match_all_keyword: u64,
+            timeout: u32,
+            enable_parameters: *const c_void,
+        ) -> u32;
         fn TraceSetInformation(
             session_handle: u64,
             information_class: u32,
@@ -2314,7 +2549,37 @@ mod win32_etw {
         }
     }
 
-    fn make_properties_buffer(session_name: &[u16], enable_flags: u32) -> PropertiesBuffer {
+    fn unique_session_guid(session_name: &str) -> EtwGuid {
+        // Deterministic unique per-session GUID (distinct from SystemTraceControlGuid)
+        // derived from a private namespace + FNV-1a hash of the unique session name + PID.
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        for b in session_name.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+        let pid = std::process::id();
+        EtwGuid {
+            data1: (h as u32) ^ pid,
+            data2: ((h >> 32) as u16) ^ 0x7E20,
+            data3: 0x4000 | (((h >> 48) as u16) & 0x0FFF),
+            data4: [
+                0x80 | ((h & 0x3F) as u8),
+                ((h >> 8) as u8) ^ 0x5A,
+                ((h >> 16) as u8) ^ 0x32,
+                ((h >> 24) as u8) ^ 0x54,
+                (pid & 0xFF) as u8,
+                ((pid >> 8) & 0xFF) as u8,
+                ((pid >> 16) & 0xFF) as u8,
+                ((pid >> 24) & 0xFF) as u8,
+            ],
+        }
+    }
+
+    fn make_properties_buffer(
+        session_name: &[u16],
+        session_guid: EtwGuid,
+        enable_flags: u32,
+    ) -> PropertiesBuffer {
         let mut buf = PropertiesBuffer {
             props: EventTraceProperties::default(),
             name: [0; 128],
@@ -2322,6 +2587,7 @@ mod win32_etw {
         let copy_len = session_name.len().min(buf.name.len() - 1);
         buf.name[..copy_len].copy_from_slice(&session_name[..copy_len]);
         buf.props.wnode.buffer_size = size_of::<PropertiesBuffer>() as u32;
+        buf.props.wnode.guid = session_guid;
         buf.props.wnode.client_context = 1; // QPC timestamps
         buf.props.wnode.flags = WNODE_FLAG_TRACED_GUID;
         buf.props.buffer_size = 128; // 128 KiB per buffer to avoid lost StackWalk events
@@ -2412,12 +2678,15 @@ mod win32_etw {
         fn start_session(&self, session_name: &str) -> Result<u64, EtwStartError> {
             enable_system_profile_privilege_best_effort();
             let wide_name = encode_utf16_nul(session_name);
-            let enable_flags = EVENT_TRACE_FLAG_PROFILE
-                | EVENT_TRACE_FLAG_CSWITCH
-                | EVENT_TRACE_FLAG_DISPATCHER
-                | EVENT_TRACE_FLAG_THREAD
-                | EVENT_TRACE_FLAG_IMAGE_LOAD;
-            let mut props = make_properties_buffer(&wide_name, enable_flags);
+            let session_guid = unique_session_guid(session_name);
+
+            // Windows 10 20H1+ / Windows 11 modern system logger path: start with
+            // `EVENT_TRACE_SYSTEM_LOGGER_MODE` + `enable_flags = 0`, then enable
+            // System Providers individually via `EnableTraceEx2`. Isolating
+            // `SystemProfileProviderGuid` allows Off-CPU (`CSwitch`/`ReadyThread`)
+            // stack profiling to stay live even when another PMU/profiler holds
+            // the HAL hardware profile counter (`ERROR_BUSY`).
+            let mut props = make_properties_buffer(&wide_name, session_guid, 0);
             let mut handle = 0u64;
             // SAFETY: `props` has `wnode.buffer_size` set to `size_of::<PropertiesBuffer>()`
             // and `wide_name` is NUL-terminated UTF-16.
@@ -2428,17 +2697,120 @@ mod win32_etw {
                     &mut props.props as *mut EventTraceProperties,
                 )
             };
-            if status != 0 || handle == 0 {
+            if status != ERROR_SUCCESS || handle == 0 {
                 return Err(EtwStartError::from_win32_start_status(
                     status,
                     session_name.to_owned(),
                 ));
             }
-            Ok(handle)
+
+            let proc_kw = SYSTEM_PROCESS_KW_THREAD | SYSTEM_PROCESS_KW_LOADER;
+            let sched_kw = SYSTEM_SCHEDULER_KW_CONTEXT_SWITCH | SYSTEM_SCHEDULER_KW_DISPATCHER;
+            // SAFETY: `handle` is an active ETW session handle and provider GUIDs are static.
+            let proc_status = unsafe {
+                EnableTraceEx2(
+                    handle,
+                    &GUID_SYSTEM_PROCESS,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION,
+                    proc_kw,
+                    0,
+                    0,
+                    ptr::null(),
+                )
+            };
+            let sched_status = if proc_status == ERROR_SUCCESS {
+                // SAFETY: `handle` is an active ETW session handle and provider GUIDs are static.
+                unsafe {
+                    EnableTraceEx2(
+                        handle,
+                        &GUID_SYSTEM_SCHEDULER,
+                        EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                        TRACE_LEVEL_INFORMATION,
+                        sched_kw,
+                        0,
+                        0,
+                        ptr::null(),
+                    )
+                }
+            } else {
+                proc_status
+            };
+
+            if sched_status == ERROR_SUCCESS {
+                return Ok(handle);
+            }
+
+            // Always tear down the half-configured session before retrying or returning error.
+            self.stop_session(handle, session_name);
+
+            if matches!(
+                sched_status,
+                ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_WMI_GUID_NOT_FOUND
+            ) {
+                // Pre-20H1 fallback: enable non-profile kernel flags directly on StartTraceW.
+                let legacy_flags = EVENT_TRACE_FLAG_CSWITCH
+                    | EVENT_TRACE_FLAG_DISPATCHER
+                    | EVENT_TRACE_FLAG_THREAD
+                    | EVENT_TRACE_FLAG_IMAGE_LOAD;
+                let mut legacy_props =
+                    make_properties_buffer(&wide_name, session_guid, legacy_flags);
+                let mut legacy_handle = 0u64;
+                // SAFETY: `legacy_props` is initialized with exact size and NUL-terminated name.
+                let legacy_status = unsafe {
+                    StartTraceW(
+                        &mut legacy_handle,
+                        wide_name.as_ptr(),
+                        &mut legacy_props.props as *mut EventTraceProperties,
+                    )
+                };
+                if legacy_status == ERROR_SUCCESS && legacy_handle != 0 {
+                    return Ok(legacy_handle);
+                }
+                return Err(EtwStartError::from_win32_start_status(
+                    legacy_status,
+                    session_name.to_owned(),
+                ));
+            }
+
+            Err(EtwStartError::from_win32_start_status(
+                sched_status,
+                session_name.to_owned(),
+            ))
+        }
+
+        fn enable_sampled_profile(&self, session_handle: u64) -> Result<(), String> {
+            // SAFETY: `session_handle` is an active ETW system logger handle and GUID is static.
+            let status = unsafe {
+                EnableTraceEx2(
+                    session_handle,
+                    &GUID_SYSTEM_PROFILE,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION,
+                    SYSTEM_PROFILE_KW_GENERAL,
+                    0,
+                    0,
+                    ptr::null(),
+                )
+            };
+            match status {
+                ERROR_SUCCESS => Ok(()),
+                ERROR_BUSY => Err(
+                    "On-CPU SampledProfile unavailable (ERROR_BUSY; another profiler or PMU driver such as AMDuProfPcm holds the hardware profile counter) — Off-CPU CSwitch/ReadyThread stacks remain active"
+                        .to_owned(),
+                ),
+                ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD => Err(
+                    "On-CPU SampledProfile unavailable (SeSystemProfilePrivilege not held) — Off-CPU CSwitch/ReadyThread stacks remain active"
+                        .to_owned(),
+                ),
+                other => Err(format!(
+                    "On-CPU SampledProfile unavailable (Win32 error {other}) — Off-CPU CSwitch/ReadyThread stacks remain active"
+                )),
+            }
         }
 
         fn enable_stack_walk(&self, session_handle: u64) -> Result<(), u32> {
-            let events = [
+            let all_events = [
                 ClassicEventId {
                     event_guid: GUID_PERFINFO,
                     type_id: OPCODE_SAMPLED_PROFILE,
@@ -2455,20 +2827,34 @@ mod win32_etw {
                     reserved: [0; 7],
                 },
             ];
-            // SAFETY: `session_handle` is an active ETW session handle and `events` is a valid
+            // SAFETY: `session_handle` is an active ETW session handle and `all_events` is a valid
             // contiguous array of `CLASSIC_EVENT_ID` structs with exact byte length.
             let status = unsafe {
                 TraceSetInformation(
                     session_handle,
                     TRACE_STACK_TRACING_INFO,
-                    events.as_ptr().cast::<c_void>(),
-                    std::mem::size_of_val(&events) as u32,
+                    all_events.as_ptr().cast::<c_void>(),
+                    std::mem::size_of_val(&all_events) as u32,
                 )
             };
-            if status == 0 {
+            if status == ERROR_SUCCESS {
+                return Ok(());
+            }
+            // Retry with Off-CPU scheduler events alone if SampledProfile was unavailable.
+            let off_cpu_events = &all_events[1..];
+            // SAFETY: `off_cpu_events` is a valid subslice of `CLASSIC_EVENT_ID` structs.
+            let fallback_status = unsafe {
+                TraceSetInformation(
+                    session_handle,
+                    TRACE_STACK_TRACING_INFO,
+                    off_cpu_events.as_ptr().cast::<c_void>(),
+                    std::mem::size_of_val(off_cpu_events) as u32,
+                )
+            };
+            if fallback_status == ERROR_SUCCESS {
                 Ok(())
             } else {
-                Err(status)
+                Err(fallback_status)
             }
         }
 
@@ -2477,7 +2863,7 @@ mod win32_etw {
                 return;
             };
             let wide_name = encode_utf16_nul(session_name);
-            let mut buf = make_properties_buffer(&wide_name, 0);
+            let mut buf = make_properties_buffer(&wide_name, EtwGuid::default(), 0);
             // SAFETY: `buf` is initialized with `wnode.buffer_size` and NUL-terminated name.
             unsafe {
                 let _ = control_trace_w(
@@ -2488,7 +2874,7 @@ mod win32_etw {
                 );
             }
             if session_handle != 0 {
-                let mut handle_buf = make_properties_buffer(&wide_name, 0);
+                let mut handle_buf = make_properties_buffer(&wide_name, EtwGuid::default(), 0);
                 // SAFETY: Best-effort stop by trace handle in addition to session name.
                 unsafe {
                     let _ = control_trace_w(
@@ -2515,7 +2901,7 @@ mod win32_etw {
                 logger_name: wide_name.as_mut_ptr(),
                 current_time: 0,
                 buffers_read: 0,
-                process_trace_mode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
+                process_trace_mode: CONSUMER_PROCESS_TRACE_MODE,
                 current_event: EventTrace::default(),
                 logfile_header: TraceLogfileHeader::default(),
                 buffer_callback: Some(buffer_callback),
@@ -2552,6 +2938,43 @@ mod win32_etw {
                     let _ = CloseTrace(consumer_handle);
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn profiler_consumer_mode_enables_raw_qpc_timestamps() {
+            assert_eq!(PROCESS_TRACE_MODE_RAW_TIMESTAMP, 0x0000_1000);
+            assert_ne!(
+                CONSUMER_PROCESS_TRACE_MODE & PROCESS_TRACE_MODE_RAW_TIMESTAMP,
+                0,
+                "OpenTraceW must set PROCESS_TRACE_MODE_RAW_TIMESTAMP so EventHeader.TimeStamp matches StackWalk EventTimeStamp in raw QPC ticks"
+            );
+            assert_ne!(
+                CONSUMER_PROCESS_TRACE_MODE & PROCESS_TRACE_MODE_REAL_TIME,
+                0
+            );
+            assert_ne!(
+                CONSUMER_PROCESS_TRACE_MODE & PROCESS_TRACE_MODE_EVENT_RECORD,
+                0
+            );
+        }
+
+        #[test]
+        fn system_provider_session_properties_use_modern_enable_trace_ex2_mode() {
+            let wide = encode_utf16_nul("zen2top-etw-prof-1234-1");
+            let guid = unique_session_guid("zen2top-etw-prof-1234-1");
+            let buf = make_properties_buffer(&wide, guid, 0);
+            assert_eq!(buf.props.wnode.client_context, 1);
+            assert_eq!(
+                buf.props.log_file_mode,
+                EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE
+            );
+            assert_eq!(buf.props.enable_flags, 0);
+            assert_ne!(buf.props.wnode.guid, EtwGuid::default());
         }
     }
 }
