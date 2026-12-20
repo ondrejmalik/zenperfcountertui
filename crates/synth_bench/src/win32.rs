@@ -49,6 +49,49 @@ const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 const FILE_BEGIN: u32 = 0;
 #[cfg(windows)]
 const INFINITE: u32 = 0xFFFF_FFFF;
+#[cfg(windows)]
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+#[cfg(windows)]
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
 
 #[cfg(windows)]
 #[repr(C)]
@@ -113,6 +156,14 @@ unsafe extern "system" {
         overlapped: *mut c_void,
     ) -> i32;
     fn SetFilePointerEx(handle: *mut c_void, distance: i64, new_pos: *mut i64, method: u32) -> i32;
+    fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+    fn SetInformationJobObject(
+        job: *mut c_void,
+        info_class: u32,
+        info: *const c_void,
+        info_len: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
 }
 
 /// Discovered host physical cores (with SMT sibling lists) and CCX L3 domains.
@@ -715,9 +766,13 @@ impl Drop for AlignedBuffer {
     }
 }
 
-/// RAII child process guard that kills and reaps the helper process on Drop.
+/// RAII child process guard that kills and reaps the helper process on Drop
+/// AND attaches it to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+/// so the OS automatically terminates the helper even if the parent is killed abruptly.
 pub struct ChildGuard {
     child: Child,
+    #[cfg(windows)]
+    job: *mut c_void,
 }
 
 impl ChildGuard {
@@ -729,7 +784,35 @@ impl ChildGuard {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        Ok(Self { child })
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: Creates an unnamed local Windows Job Object.
+            let handle = unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) };
+            if !handle.is_null() {
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                // SAFETY: `info` matches `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` ABI and size.
+                let configured = unsafe {
+                    SetInformationJobObject(
+                        handle,
+                        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                        (&info as *const JobObjectExtendedLimitInformation).cast(),
+                        size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    )
+                };
+                if configured != 0 {
+                    // SAFETY: `child.as_raw_handle()` is a valid live process handle.
+                    let _ = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) };
+                }
+            }
+            handle
+        };
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+        })
     }
 
     pub fn id(&self) -> u32 {
@@ -740,6 +823,14 @@ impl ChildGuard {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        #[cfg(windows)]
+        if !self.job.is_null() {
+            // SAFETY: Closes our owned Job Object handle exactly once.
+            unsafe {
+                CloseHandle(self.job);
+            }
+            self.job = ptr::null_mut();
         }
     }
 }
