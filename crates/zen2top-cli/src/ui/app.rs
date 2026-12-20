@@ -1165,13 +1165,19 @@ impl App {
                 }
             }
             WorkerEvent::HardwareBurstProgress(progress) => {
+                let sec = match progress.phase {
+                    zen2top_platform::pmu::uprof_burst::BurstPhase::Reporting => {
+                        progress.elapsed_sec
+                    }
+                    _ => progress.remaining_sec,
+                };
                 self.burst_remaining = Some((
                     format!(
                         "{} ({})",
                         progress.kind.short_label(),
                         progress.phase.label()
                     ),
-                    progress.remaining_sec,
+                    sec,
                 ));
                 self.ibs_burst.apply_progress(progress);
             }

@@ -135,6 +135,7 @@ impl ProfilerFocus {
 #[derive(Debug, Clone, Default)]
 pub struct ProfilerUiState {
     pub domain: ProfilerDomain,
+    pub domain_user_selected: bool,
     pub layout: ProfilerLayout,
     pub scope: FrameScope,
     pub focus: ProfilerFocus,
@@ -148,9 +149,19 @@ pub struct ProfilerUiState {
 impl ProfilerUiState {
     pub fn sync_from_snapshot(&mut self, snapshot: &ProfilerSnapshot) {
         self.etw_active = snapshot.status.is_running();
+        if !self.domain_user_selected
+            && self.domain == ProfilerDomain::OnCpu
+            && snapshot.on_cpu_samples == 0
+            && snapshot.off_cpu_events > 0
+        {
+            self.domain = ProfilerDomain::OffCpu;
+            self.selected_row = 0;
+        }
     }
 
     pub fn reset_for_target_change(&mut self) {
+        self.domain = ProfilerDomain::OnCpu;
+        self.domain_user_selected = false;
         self.etw_active = false;
         self.filter_active = false;
         self.filter_query.clear();
@@ -328,6 +339,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
                 || app.target.is_attached();
             let had_ibs = app.ibs_burst.last_report.is_some() || app.ibs_burst.last_error.is_some();
             app.profiler_ui.selected_row = 0;
+            app.profiler_ui.domain_user_selected = false;
             app.profiler_ui.collapsed_nodes.clear();
             app.profiler_ui.filter_query.clear();
             app.ibs_burst.clear_results();
@@ -455,6 +467,7 @@ pub fn handle_etw_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand
         KeyCode::Char('o') => {
             app.profiler_ui.focus = ProfilerFocus::Etw;
             app.profiler_ui.domain = app.profiler_ui.domain.toggle();
+            app.profiler_ui.domain_user_selected = true;
             app.profiler_ui.selected_row = 0;
             app.set_status(format!("Profiler view: {}", app.profiler_ui.domain.label()));
             true
@@ -777,17 +790,22 @@ fn build_unified_header_line<'a>(
     width: u16,
 ) -> Line<'a> {
     let status = snapshot.map_or(&EtwProfilerStatus::Idle, |s| &s.status);
+    let has_captured = snapshot.is_some_and(|s| s.on_cpu_samples > 0 || s.off_cpu_events > 0);
     let (etw_label, etw_style) = match status {
         EtwProfilerStatus::Running => ("CAPTURING", Theme::green()),
         EtwProfilerStatus::Degraded { .. } => ("DEGRADED", Theme::red()),
+        EtwProfilerStatus::Idle if has_captured => ("CAPTURED", Theme::fg_style()),
         EtwProfilerStatus::Idle => ("IDLE", Theme::dim()),
     };
 
     let (ibs_label, ibs_style) = if let Some(progress) = &app.ibs_burst.active {
-        (
-            text!(arena, "ACTIVE {}s", progress.remaining_sec),
-            Theme::cyan(),
-        )
+        let label = match progress.phase {
+            BurstPhase::PausingPcm => "PAUSING PCM",
+            BurstPhase::Collecting => text!(arena, "COLLECTING {}s", progress.remaining_sec),
+            BurstPhase::Reporting => text!(arena, "REPORTING {}s", progress.elapsed_sec),
+            BurstPhase::ResumingPcm => "RESUMING PCM",
+        };
+        (label, Theme::cyan())
     } else if app.ibs_burst.last_error.is_some() {
         ("DEGRADED", Theme::yellow())
     } else if let Some(report) = &app.ibs_burst.last_report {
@@ -969,25 +987,44 @@ pub fn render_ibs_burst_section(arena: &Bump, frame: &mut Frame, area: Rect, app
         let scope = progress
             .pid
             .map_or_else(|| "system-wide".to_owned(), |p| format!("PID {p}"));
+        let detail = match progress.phase {
+            BurstPhase::PausingPcm => text!(
+                arena,
+                "Pausing live PCM for {} ({}s, {scope})... │ Esc cancel",
+                progress.kind.label(),
+                progress.duration_sec
+            ),
+            BurstPhase::Collecting => text!(
+                arena,
+                "Collecting {} ({}s, {scope}) · {}s remaining │ Esc cancel",
+                progress.kind.label(),
+                progress.duration_sec,
+                progress.remaining_sec
+            ),
+            BurstPhase::Reporting => text!(
+                arena,
+                "Generating {} report ({scope}) · {}s elapsed │ Esc cancel",
+                progress.kind.label(),
+                progress.elapsed_sec
+            ),
+            BurstPhase::ResumingPcm => text!(
+                arena,
+                "Resuming live PCM after {} ({scope})...",
+                progress.kind.label()
+            ),
+        };
         lines.push(Line::from(vec![
             Span::styled(" ACTIVE ", Theme::cyan()),
-            Span::styled(
-                text!(
-                    arena,
-                    "{} ({}s, {scope}) │ {} · {}s remaining │ Esc cancel",
-                    progress.kind.label(),
-                    progress.duration_sec,
-                    progress.phase.label(),
-                    progress.remaining_sec
-                ),
-                Theme::bright(),
-            ),
+            Span::styled(detail, Theme::bright()),
         ]));
         if area.height >= 2 {
-            lines.push(Line::styled(
-                " Live AMDuProfPcm is paused via PmuCoordinator and will resume automatically.",
-                Theme::dim(),
-            ));
+            let sub = match progress.phase {
+                BurstPhase::Reporting => {
+                    " Translating raw IBS data and resolving symbols via AMDuProfCLI (live PCM resumes on completion)."
+                }
+                _ => " Live AMDuProfPcm is paused via PmuCoordinator and will resume automatically.",
+            };
+            lines.push(Line::styled(sub, Theme::dim()));
         }
         frame.render_widget(Paragraph::new(lines).style(Theme::bg()), area);
         return;
@@ -1349,7 +1386,18 @@ fn render_etw_body<'a>(
                 " Capturing kernel ETW SampledProfile, CSwitch, and StackWalk events...",
                 Theme::fg_style(),
             ));
-            if body_rows >= 2 {
+            if let Some(reason) = snapshot.and_then(|s| s.on_cpu_degraded_reason.as_deref()) {
+                if body_rows >= 2 {
+                    let note = compact_on_cpu_degraded_note(reason);
+                    lines.push(Line::styled(
+                        text!(
+                            arena,
+                            " {note} — capturing Off-CPU CSwitch/ReadyThread stacks"
+                        ),
+                        Theme::yellow(),
+                    ));
+                }
+            } else if body_rows >= 2 {
                 lines.push(Line::styled(
                     " Waiting for target CPU activity or context switches (press e to stop).",
                     Theme::dim(),
@@ -1365,18 +1413,44 @@ fn render_etw_body<'a>(
     }
 
     let snap = snapshot.expect("has_samples implies snapshot");
+    let mut table_rows = body_rows;
+    if let Some(reason) = snap.on_cpu_degraded_reason.as_deref() {
+        if body_rows >= 3 {
+            let note = compact_on_cpu_degraded_note(reason);
+            let notice = match app.profiler_ui.domain {
+                ProfilerDomain::OffCpu => {
+                    text!(arena, " {note} — showing Off-CPU │ o toggle")
+                }
+                ProfilerDomain::OnCpu => {
+                    text!(arena, " {note} — press o for Off-CPU")
+                }
+            };
+            lines.push(Line::styled(notice, Theme::yellow()));
+            table_rows = body_rows.saturating_sub(1);
+        }
+    }
     match app.profiler_ui.layout {
         ProfilerLayout::Flat => match app.profiler_ui.domain {
             ProfilerDomain::OnCpu => {
-                render_on_cpu_flat_table(arena, app, snap, width, body_rows, lines);
+                render_on_cpu_flat_table(arena, app, snap, width, table_rows, lines);
             }
             ProfilerDomain::OffCpu => {
-                render_off_cpu_flat_table(arena, app, snap, width, body_rows, lines);
+                render_off_cpu_flat_table(arena, app, snap, width, table_rows, lines);
             }
         },
         ProfilerLayout::CallTree => {
-            render_call_tree(arena, app, snap, width, body_rows, lines);
+            render_call_tree(arena, app, snap, width, table_rows, lines);
         }
+    }
+}
+
+fn compact_on_cpu_degraded_note(reason: &str) -> &str {
+    if reason.contains("ERROR_BUSY") {
+        "On-CPU unavailable (SampledProfile busy)"
+    } else if reason.contains("SeSystemProfilePrivilege") {
+        "On-CPU unavailable (SeSystemProfilePrivilege missing)"
+    } else {
+        reason
     }
 }
 
@@ -1410,10 +1484,16 @@ fn render_on_cpu_flat_table<'a>(
         return;
     }
     if entries.is_empty() {
-        lines.push(Line::styled(
-            " No matching On-CPU samples for current filter/scope.",
-            Theme::dim(),
-        ));
+        let msg = if snap.on_cpu_samples == 0 && snap.off_cpu_events > 0 {
+            text!(
+                arena,
+                " 0 On-CPU samples ({} Off-CPU captured — press o for Off-CPU).",
+                snap.off_cpu_events
+            )
+        } else {
+            " No matching On-CPU samples for current filter/scope."
+        };
+        lines.push(Line::styled(msg, Theme::dim()));
         return;
     }
     let etw_focused = effective_focus(app) == ProfilerFocus::Etw;
@@ -1483,10 +1563,16 @@ fn render_off_cpu_flat_table<'a>(
         return;
     }
     if entries.is_empty() {
-        lines.push(Line::styled(
-            " No matching Off-CPU wait samples for current filter/scope.",
-            Theme::dim(),
-        ));
+        let msg = if snap.off_cpu_events == 0 && snap.on_cpu_samples > 0 {
+            text!(
+                arena,
+                " 0 Off-CPU events ({} On-CPU captured — press o for On-CPU).",
+                snap.on_cpu_samples
+            )
+        } else {
+            " No matching Off-CPU wait samples for current filter/scope."
+        };
+        lines.push(Line::styled(msg, Theme::dim()));
         return;
     }
     let etw_focused = effective_focus(app) == ProfilerFocus::Etw;
@@ -1560,10 +1646,20 @@ fn render_call_tree<'a>(
         return;
     }
     if rows.is_empty() {
-        lines.push(Line::styled(
-            " No matching call-tree frames for current filter/scope.",
-            Theme::dim(),
-        ));
+        let msg = match app.profiler_ui.domain {
+            ProfilerDomain::OnCpu if snap.on_cpu_samples == 0 && snap.off_cpu_events > 0 => text!(
+                arena,
+                " 0 On-CPU samples ({} Off-CPU captured — press o for Off-CPU).",
+                snap.off_cpu_events
+            ),
+            ProfilerDomain::OffCpu if snap.off_cpu_events == 0 && snap.on_cpu_samples > 0 => text!(
+                arena,
+                " 0 Off-CPU events ({} On-CPU captured — press o for On-CPU).",
+                snap.on_cpu_samples
+            ),
+            _ => " No matching call-tree frames for current filter/scope.",
+        };
+        lines.push(Line::styled(msg, Theme::dim()));
         return;
     }
     let etw_focused = effective_focus(app) == ProfilerFocus::Etw;
@@ -2392,5 +2488,118 @@ mod tests {
         assert!(app.ibs_burst.last_report.is_none());
         assert!(app.burst_remaining.is_none());
         assert_eq!(app.profiler_ui.focus, ProfilerFocus::Etw);
+    }
+
+    #[test]
+    fn partial_off_cpu_snapshot_auto_switches_from_on_cpu_and_surfaces_reason() {
+        let mut app = make_app(TargetState::Attached {
+            pid: 6772,
+            name: "KingdomCome.exe".into(),
+        });
+        let off_cpu = vec![OffCpuWaitEntry {
+            module: "KingdomCome.exe".into(),
+            name: "CryEngine::WaitForFrame".into(),
+            blocked_ms: 84_938.3,
+            wakes: 17_634,
+            top_waker: Some("RenderThread (TID 404)".into()),
+        }];
+        let partial = ProfilerSnapshot {
+            status: EtwProfilerStatus::Idle,
+            target_pid: Some(6772),
+            on_cpu_samples: 0,
+            off_cpu_events: 17_634,
+            off_cpu_total_ms: 84_938.3,
+            stack_walks_matched: 17_632,
+            events_lost: 0,
+            node_count: 5822,
+            node_cap: 20_000,
+            node_cap_hit: false,
+            stack_walk_enabled: true,
+            on_cpu_degraded_reason: Some(
+                "On-CPU SampledProfile unavailable (ERROR_BUSY; another profiler or PMU driver such as AMDuProfPcm holds the hardware profile counter) — Off-CPU CSwitch/ReadyThread stacks remain active"
+                    .into(),
+            ),
+            on_cpu_flat: Vec::new(),
+            off_cpu_flat: off_cpu.clone(),
+            on_cpu_tree: Vec::new(),
+            off_cpu_tree: Vec::new(),
+            summary: ProfilerSummary {
+                on_cpu_top: Vec::new(),
+                off_cpu_top: off_cpu,
+            },
+        };
+
+        app.apply_worker_event(WorkerEvent::EtwProfilerUpdated(Box::new(partial.clone())));
+        assert_eq!(
+            app.profiler_ui.domain,
+            ProfilerDomain::OffCpu,
+            "should auto-switch to Off-CPU when On-CPU has 0 samples and Off-CPU has real data"
+        );
+
+        let rendered_off = render_text(&app, 110, 14);
+        assert!(rendered_off.contains("ETW: CAPTURED"), "{rendered_off}");
+        assert!(
+            rendered_off.contains("On-CPU unavailable (SampledProfile busy)"),
+            "{rendered_off}"
+        );
+        assert!(
+            rendered_off.contains("CryEngine::WaitForFrame"),
+            "{rendered_off}"
+        );
+
+        // User explicitly toggles back to On-CPU with `o`; subsequent updates must respect it.
+        let mut cmds = Vec::new();
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+            &mut cmds
+        ));
+        assert_eq!(app.profiler_ui.domain, ProfilerDomain::OnCpu);
+        assert!(app.profiler_ui.domain_user_selected);
+
+        app.apply_worker_event(WorkerEvent::EtwProfilerUpdated(Box::new(partial)));
+        assert_eq!(
+            app.profiler_ui.domain,
+            ProfilerDomain::OnCpu,
+            "manual user toggle must not be overridden"
+        );
+
+        let rendered_on = render_text(&app, 110, 14);
+        assert!(
+            rendered_on.contains("0 On-CPU samples (17634 Off-CPU captured"),
+            "{rendered_on}"
+        );
+        assert!(rendered_on.contains("press o for Off-CPU"), "{rendered_on}");
+    }
+
+    #[test]
+    fn ibs_burst_reporting_phase_renders_live_elapsed_status() {
+        let mut app = make_app(TargetState::Attached {
+            pid: 6772,
+            name: "KingdomCome.exe".into(),
+        });
+        app.apply_worker_event(WorkerEvent::HardwareBurstProgress(BurstProgress {
+            kind: BurstKind::IbsOp,
+            phase: BurstPhase::Reporting,
+            duration_sec: 5,
+            elapsed_sec: 14,
+            remaining_sec: 0,
+            pid: Some(6772),
+        }));
+
+        assert!(matches!(
+            app.status_banner(),
+            Some(StatusBanner::BurstActive {
+                remaining_sec: 14,
+                ..
+            })
+        ));
+        let rendered = render_text(&app, 100, 10);
+        assert!(rendered.contains("IBS: REPORTING 14s"), "{rendered}");
+        assert!(
+            rendered.contains("Generating IBS Op / Load Latency report (PID 6772)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("14s elapsed"), "{rendered}");
     }
 }
