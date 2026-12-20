@@ -479,13 +479,39 @@ fn evaluate_memory_storage(
     if input.has_metrics(&["disk_read_mb_s", "disk_read_iops"]) {
         let (mb, iops) = (input.disk_read_mb_s, input.disk_read_iops);
         let evidence = format!("{mb:.1} MB/s | {iops:.0} IOPS");
-        let wait = input.has_metric("top_wait_reason")
-            && input.top_wait_reason.eq_ignore_ascii_case("WrPageIn");
-        if (mb >= 50.0 || iops >= 1000.0) && wait {
+        let wait_reason = input
+            .has_metric("top_wait_reason")
+            .then_some(input.top_wait_reason.trim());
+        let page_in_wait = wait_reason.is_some_and(|w| {
+            w.eq_ignore_ascii_case("WrPageIn") || w.eq_ignore_ascii_case("PageIn")
+        });
+        let io_wait = wait_reason.is_some_and(|w| {
+            w.eq_ignore_ascii_case("WrQueue")
+                || w.eq_ignore_ascii_case("WrResource")
+                || w.eq_ignore_ascii_case("Executive")
+                || w.eq_ignore_ascii_case("WrExecutive")
+                || w.eq_ignore_ascii_case("UserRequest")
+                || w.eq_ignore_ascii_case("WrUserRequest")
+        });
+        if (mb >= 50.0 || iops >= 1000.0) && page_in_wait {
             let mut finding =
                 DISK.finding(Severity::Md, "Disk reads alongside page-in waits", evidence);
             finding.why.push_str(
                 "; page-in wait reported in window, timing and target attribution unknown.",
+            );
+            finding.confidence = Confidence::Med;
+            finding.impact = (mb * 0.4).max(iops / 100.0);
+            findings.push(finding);
+        } else if (mb >= 50.0 || iops >= 1000.0) && io_wait {
+            let reason = wait_reason.unwrap_or("I/O");
+            let full_evidence = format!("{evidence} | Top wait {reason}");
+            let mut finding = DISK.finding(
+                Severity::Md,
+                "High disk reads alongside I/O queue waits",
+                full_evidence,
+            );
+            finding.why.push_str(
+                "; unbuffered or queued storage reads reported alongside blocking waits in window.",
             );
             finding.confidence = Confidence::Med;
             finding.impact = (mb * 0.4).max(iops / 100.0);

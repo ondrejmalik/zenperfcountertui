@@ -176,7 +176,7 @@ pub fn bottom_hint(app: &App) -> &'static str {
         Tab::Advisor => "↑/↓ Select │ Enter Jump │ f HW Burst",
         Tab::Threads if attached => "↑/↓ Select │ Enter Lock Core │ s Sort │ a Affinity │ R Revert",
         Tab::Profiler if attached => {
-            "o On/Off-CPU │ f HW Burst │ v Flat/Tree │ t Scope │ r Clear │ / Filter"
+            "e ETW │ o On/Off │ v Flat/Tree │ f IBS │ M Mode │ r Clear │ / Filter"
         }
         Tab::Memory | Tab::Threads | Tab::Profiler => "/ Filter │ s Sort │ Enter Attach",
         Tab::Overview => "↑↓ Select │ Enter Detail",

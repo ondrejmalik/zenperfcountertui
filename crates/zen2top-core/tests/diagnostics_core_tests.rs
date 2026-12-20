@@ -367,6 +367,33 @@ fn data_dependency_ilp_exclusion_verdict_emits_code_build_only_finding() {
         "an observed zero modeled CPI is valid when the complete evidence set is present"
     );
 
+    // Zen 2 Family 0x17 omits silicon-absent 0x430443 (`dc_cross_ccx_mpki`): ILP exclusion must
+    // still fire when all valid Zen 2 exclusion checks pass, while rejecting elevated cross-CCX
+    // fills when the counter IS present.
+    let mut zen2_no_cross_ccx = input.clone();
+    zen2_no_cross_ccx
+        .available_metrics
+        .retain(|metric| metric != "dc_cross_ccx_mpki");
+    zen2_no_cross_ccx.dc_cross_ccx_mpki = 0.0;
+    let zen2_report = DiagnosticEngine::evaluate(&zen2_no_cross_ccx);
+    assert_eq!(
+        zen2_report.verdict_id, "data_dependency_ilp_bound",
+        "absent silicon-omitted dc_cross_ccx_mpki on Zen 2 must not block ILP exclusion"
+    );
+    assert!(
+        zen2_report.proof.contains("Cross-CCX fills unavailable"),
+        "proof should note when cross-CCX fills are unavailable: {}",
+        zen2_report.proof
+    );
+
+    let mut high_cross_ccx = input.clone();
+    high_cross_ccx.dc_cross_ccx_mpki = 0.6;
+    assert_ne!(
+        DiagnosticEngine::evaluate(&high_cross_ccx).verdict_id,
+        "data_dependency_ilp_bound",
+        "when dc_cross_ccx_mpki IS measured and >= 0.5, ILP exclusion must not fire"
+    );
+
     let mut unavailable_modeled = input.clone();
     unavailable_modeled
         .available_metrics

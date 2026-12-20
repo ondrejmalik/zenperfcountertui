@@ -7,6 +7,7 @@ members = [
 ]
 exclude = [
     "third_party/rminject",
+    "crates/synth_bench",
 ]
 
 [workspace.package]

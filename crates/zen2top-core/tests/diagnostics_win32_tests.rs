@@ -691,3 +691,69 @@ fn ctx_sw_lock_storm_catches_core_scaled_worker_oversubscription_with_heavy_sync
         .iter()
         .any(|f| f.rule_id == "win32.ctx_sw_lock_storm"));
 }
+
+#[test]
+fn disk_io_stall_fires_for_unbuffered_io_waits_and_avoids_false_positives() {
+    // Unbuffered direct I/O (`FILE_FLAG_NO_BUFFERING`) produces WrQueue / WrResource / Executive / UserRequest
+    // alongside high read throughput/IOPS.
+    for reason in [
+        "WrPageIn",
+        "WrQueue",
+        "WrResource",
+        "Executive",
+        "UserRequest",
+    ] {
+        let mut input = base_win32_input();
+        input.disk_read_mb_s = 2546.1;
+        input.disk_read_iops = 2546.0;
+        input.top_wait_reason = reason.into();
+        input.available_metrics.extend([
+            "disk_read_mb_s".into(),
+            "disk_read_iops".into(),
+            "top_wait_reason".into(),
+        ]);
+        let report = DiagnosticEngine::evaluate(&input);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "win32.disk_io_stall"),
+            "expected win32.disk_io_stall for top_wait_reason={reason} at 2546 MB/s"
+        );
+    }
+
+    // Low disk throughput with WrQueue (e.g. ctxsw-storm / compute / network) must stay healthy.
+    let mut low_io_wrqueue = base_win32_input();
+    low_io_wrqueue.disk_read_mb_s = 1.2;
+    low_io_wrqueue.disk_read_iops = 12.0;
+    low_io_wrqueue.top_wait_reason = "WrQueue".into();
+    low_io_wrqueue.available_metrics.extend([
+        "disk_read_mb_s".into(),
+        "disk_read_iops".into(),
+        "top_wait_reason".into(),
+    ]);
+    let low_report = DiagnosticEngine::evaluate(&low_io_wrqueue);
+    assert!(!low_report
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.disk_io_stall"));
+    assert!(low_report
+        .verified_healthy
+        .iter()
+        .any(|h| h.rule_id == "win32.disk_io_stall"));
+
+    // High disk reads with non-I/O sleep wait (DelayExecution) must not false-positive.
+    let mut non_io_wait = base_win32_input();
+    non_io_wait.disk_read_mb_s = 200.0;
+    non_io_wait.disk_read_iops = 2000.0;
+    non_io_wait.top_wait_reason = "DelayExecution".into();
+    non_io_wait.available_metrics.extend([
+        "disk_read_mb_s".into(),
+        "disk_read_iops".into(),
+        "top_wait_reason".into(),
+    ]);
+    assert!(!DiagnosticEngine::evaluate(&non_io_wait)
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "win32.disk_io_stall"));
+}

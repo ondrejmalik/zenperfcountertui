@@ -2,6 +2,7 @@
 
 pub mod contention;
 pub mod uprof;
+pub mod uprof_burst;
 
 use crate::core::csv_parser::{CsvSampleOptions, ParsedCoreCsv, ParsedL3Csv};
 use serde::{Deserialize, Serialize};
@@ -197,6 +198,11 @@ impl PmuSample {
         }
     }
 
+    pub fn validated_l3_lat_ns(&self) -> Option<f64> {
+        let row = &self.validated.as_ref()?.l3.total;
+        (row.lat_ns_valid && row.lat_ns.is_finite() && row.lat_ns >= 0.0).then_some(row.lat_ns)
+    }
+
     pub fn effective_interval_ms(&self) -> u64 {
         self.interval_ms
             .filter(|&ms| ms > 0)
@@ -276,6 +282,37 @@ pub enum BurstKind {
     DramL3,
     BranchMiss,
     TlbWalk,
+}
+
+impl BurstKind {
+    pub const ALL: [Self; 4] = [Self::IbsOp, Self::DramL3, Self::BranchMiss, Self::TlbWalk];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::IbsOp => "IBS Op / Load Latency",
+            Self::DramL3 => "DRAM / L3 Cache Misses",
+            Self::BranchMiss => "Branch Mispredicts",
+            Self::TlbWalk => "L2 iTLB / dTLB Walks",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::IbsOp => "IBS Op",
+            Self::DramL3 => "DRAM/L3",
+            Self::BranchMiss => "Branch",
+            Self::TlbWalk => "TLB",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::IbsOp => Self::DramL3,
+            Self::DramL3 => Self::BranchMiss,
+            Self::BranchMiss => Self::TlbWalk,
+            Self::TlbWalk => Self::IbsOp,
+        }
+    }
 }
 
 /// Parameters for a single coordinated diagnostic burst.

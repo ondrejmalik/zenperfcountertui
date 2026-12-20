@@ -447,8 +447,24 @@ def main() -> int:
             raise SystemExit(f"headless_e2e: unexpected launched target: {report['target']}")
         if (scratch / "child.txt").read_text() != "trailing argument with spaces":
             raise SystemExit("headless_e2e: child did not receive its trailing argument")
-        if report["meta"]["profiler_status"] != "unavailable_no_samples" or "profiler" in report:
-            raise SystemExit("headless_e2e: unavailable profiling must be reported explicitly")
+        prof_status = report["meta"].get("profiler_status")
+        if prof_status == "measured":
+            profiler = report.get("profiler")
+            if not isinstance(profiler, dict) or not (
+                profiler.get("on_cpu_top") or profiler.get("off_cpu_top")
+            ):
+                raise SystemExit(
+                    f"headless_e2e: measured profiler_status missing samples: {profiler!r}"
+                )
+        elif prof_status == "unavailable_no_samples" or (
+            isinstance(prof_status, str) and prof_status.startswith("degraded: ")
+        ):
+            if "profiler" in report:
+                raise SystemExit(
+                    f"headless_e2e: non-measured profiler_status ({prof_status}) must omit profiler payload"
+                )
+        else:
+            raise SystemExit(f"headless_e2e: invalid profiler_status: {prof_status!r}")
         if report["summary"]["raw_cumulative_counters"]["present"]:
             raise SystemExit("headless_e2e: no-PMU report claimed measured counters")
 

@@ -34,6 +34,9 @@ use crate::{
 /// Environment variable override for locating `AMDuProfPcm.exe`.
 pub const UPROF_PCM_ENV_VAR: &str = "ZEN2TOP_UPROF_PCM";
 
+/// Environment variable override for locating `AMDuProfCLI.exe`.
+pub use crate::pmu::uprof_burst::UPROF_CLI_ENV_VAR;
+
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MB: f64 = 1_000_000.0;
@@ -179,6 +182,113 @@ struct VaSnapshot {
     complete: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcessCpuEntry {
+    pid: u32,
+    creation_time_100ns: u64,
+    name: String,
+    total_cpu_100ns: u64,
+}
+
+#[derive(Debug, Default)]
+struct NoisyNeighborTracker {
+    prev_snapshot: BTreeMap<(u32, u64), u64>,
+    prev_at: Option<Instant>,
+    window_cpu_100ns: BTreeMap<(u32, u64), (String, u64)>,
+    window_elapsed_sec: f64,
+    window_intervals: u64,
+}
+
+impl NoisyNeighborTracker {
+    fn record_baseline(&mut self, samples: &[ProcessCpuEntry], now: Instant) {
+        self.prev_snapshot.clear();
+        for s in samples {
+            if s.pid != 0 && s.pid != 4 {
+                self.prev_snapshot
+                    .insert((s.pid, s.creation_time_100ns), s.total_cpu_100ns);
+            }
+        }
+        self.prev_at = Some(now);
+    }
+
+    fn record_sample(&mut self, samples: &[ProcessCpuEntry], now: Instant, excluded_pids: &[u32]) {
+        let Some(prev_at) = self.prev_at else {
+            self.record_baseline(samples, now);
+            return;
+        };
+        let mut next_snapshot = BTreeMap::new();
+        let elapsed_sec = now
+            .checked_duration_since(prev_at)
+            .map_or(0.0, |d| d.as_secs_f64());
+
+        for s in samples {
+            if s.pid == 0 || s.pid == 4 {
+                continue;
+            }
+            let key = (s.pid, s.creation_time_100ns);
+            if elapsed_sec > 0.0
+                && !excluded_pids.contains(&s.pid)
+                && !s.name.is_empty()
+                && !s.name.eq_ignore_ascii_case("System Idle Process")
+                && !s.name.eq_ignore_ascii_case("System")
+            {
+                if let Some(&prev_cpu) = self.prev_snapshot.get(&key) {
+                    if let Some(delta) = s.total_cpu_100ns.checked_sub(prev_cpu) {
+                        let entry = self
+                            .window_cpu_100ns
+                            .entry(key)
+                            .or_insert_with(|| (s.name.clone(), 0));
+                        entry.1 = entry.1.saturating_add(delta);
+                    }
+                }
+            }
+            next_snapshot.insert(key, s.total_cpu_100ns);
+        }
+
+        if elapsed_sec > 0.0 {
+            self.window_elapsed_sec += elapsed_sec;
+            self.window_intervals += 1;
+        }
+        self.prev_snapshot = next_snapshot;
+        self.prev_at = Some(now);
+    }
+
+    fn take_summary(
+        &mut self,
+        logical_cpus: Option<usize>,
+        excluded_pids: &[u32],
+    ) -> Option<Vec<(String, u32, f64)>> {
+        let intervals = self.window_intervals;
+        let elapsed_sec = self.window_elapsed_sec;
+        let accums = std::mem::take(&mut self.window_cpu_100ns);
+        self.window_elapsed_sec = 0.0;
+        self.window_intervals = 0;
+
+        if intervals == 0 || elapsed_sec <= 0.0 {
+            return None;
+        }
+        let cpus = logical_cpus.filter(|&n| n > 0)?;
+        let denom_100ns = elapsed_sec * 10_000_000.0 * cpus as f64;
+        if !denom_100ns.is_finite() || denom_100ns <= 0.0 {
+            return None;
+        }
+
+        let mut list: Vec<(String, u32, f64)> = accums
+            .into_iter()
+            .filter_map(|((pid, _), (name, cpu_100ns))| {
+                if pid == 0 || pid == 4 || excluded_pids.contains(&pid) || name.is_empty() {
+                    return None;
+                }
+                let pct = (cpu_100ns as f64 / denom_100ns * 100.0).clamp(0.0, 100.0);
+                (pct.is_finite() && pct >= 0.1).then_some((name, pid, pct))
+            })
+            .collect();
+        list.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        list.truncate(8);
+        Some(list)
+    }
+}
+
 /// Finalized live Win32 OS + per-target telemetry ready for `CaptureRequest`.
 #[derive(Debug, Clone, Default)]
 pub struct LiveWin32Result {
@@ -210,6 +320,8 @@ pub struct LiveWin32Sampler {
     soft_fault_intervals: u64,
     prev_page_faults: Option<(u32, Instant)>,
     had_target: bool,
+    target_pid: Option<u32>,
+    noisy_tracker: NoisyNeighborTracker,
     ws_mib: Option<f64>,
     peak_ws_mib: Option<f64>,
     private_ws_mib: Option<f64>,
@@ -238,6 +350,7 @@ pub struct LiveWin32Sampler {
     has_lock_memory_privilege: Option<bool>,
     va_snapshot: Option<VaSnapshot>,
     present_etw: Option<crate::headless::PresentEtwSummary>,
+    latest_dram_lat_ns: Option<f64>,
 }
 
 impl LiveWin32Sampler {
@@ -262,6 +375,8 @@ impl LiveWin32Sampler {
             soft_fault_intervals: 0,
             prev_page_faults: None,
             had_target: false,
+            target_pid: None,
+            noisy_tracker: NoisyNeighborTracker::default(),
             ws_mib: None,
             peak_ws_mib: None,
             private_ws_mib: None,
@@ -290,7 +405,13 @@ impl LiveWin32Sampler {
             has_lock_memory_privilege: None,
             va_snapshot: None,
             present_etw: None,
+            latest_dram_lat_ns: None,
         }
+    }
+
+    /// Updates the most recent live PMU DRAM/L3 miss latency (ns) for 1-second spike correlation.
+    pub fn set_latest_dram_lat_ns(&mut self, lat_ns: Option<f64>) {
+        self.latest_dram_lat_ns = lat_ns.filter(|v| v.is_finite() && *v >= 0.0);
     }
 
     pub fn topology(&self) -> &DiscoveredTopology {
@@ -300,9 +421,16 @@ impl LiveWin32Sampler {
     /// Captures initial baselines before the first sampling interval begins.
     pub fn begin(&mut self, target: Option<&RetainedTarget>) {
         self.had_target |= target.is_some();
+        if let Some(t) = target {
+            self.target_pid = Some(t.pid);
+        }
         #[cfg(windows)]
         {
-            self.native.begin(target);
+            let now = Instant::now();
+            let baseline_procs = self.native.begin(target);
+            if let Some(procs) = baseline_procs {
+                self.noisy_tracker.record_baseline(&procs, now);
+            }
             if let Some(target) = target {
                 self.sample_target_static_metadata(target);
                 if target.is_alive().unwrap_or(false) {
@@ -456,6 +584,7 @@ impl LiveWin32Sampler {
 
     #[cfg(windows)]
     fn sample_interval_windows(&mut self, target: Option<&RetainedTarget>, elapsed: Duration) {
+        let mut interval_hot_dpc_irq: Option<f64> = None;
         if let Ok(usages) = self.native.sys_perf.sample_reused() {
             for usage in usages {
                 if let Some(&logical_id) = self
@@ -463,6 +592,12 @@ impl LiveWin32Sampler {
                     .group_cpu_to_logical
                     .get(&(usage.group, usage.processor))
                 {
+                    let c0 = (100.0 - usage.idle_pct).clamp(0.0, 100.0);
+                    if c0 >= 60.0 {
+                        let dpc_irq = (usage.dpc_pct + usage.irq_pct).clamp(0.0, 100.0);
+                        interval_hot_dpc_irq =
+                            Some(interval_hot_dpc_irq.map_or(dpc_irq, |prev| prev.max(dpc_irq)));
+                    }
                     let entry = self.cpu_accums.entry(logical_id).or_default();
                     entry.idle_sum += usage.idle_pct;
                     entry.kernel_sum += usage.kernel_pct;
@@ -474,18 +609,22 @@ impl LiveWin32Sampler {
             }
         }
 
+        let mut interval_gpu_pct = None;
         if let Some(gpu_pct) = self.native.gpu.sample() {
             if gpu_pct.is_finite() && (0.0..=100.0).contains(&gpu_pct) {
                 self.gpu_sum += gpu_pct;
                 self.gpu_count += 1;
+                interval_gpu_pct = Some(gpu_pct);
             }
         }
 
+        let mut interval_hard_pf = None;
         if let Some(page_reads) = self.native.page_reads.as_mut() {
             if let Ok(rate) = page_reads.sample() {
                 if rate.is_finite() && rate >= 0.0 {
                     self.hard_fault_sum += rate;
                     self.hard_fault_count += 1;
+                    interval_hard_pf = Some(rate);
                 }
             }
         }
@@ -505,13 +644,35 @@ impl LiveWin32Sampler {
         }
 
         if let Some(target) = target {
+            self.target_pid = Some(target.pid);
+            let excluded = [target.pid, std::process::id()];
             if target.is_alive().unwrap_or(false) {
                 self.sample_target_static_metadata(target);
-                let (os_info, thread_stats) = self
+                let proc_sample_at = Instant::now();
+                let (os_info, thread_stats, proc_cpu) = self
                     .native
                     .sample_target_process_and_threads(target.pid, elapsed);
+                if let Some(procs) = proc_cpu {
+                    self.noisy_tracker
+                        .record_sample(&procs, proc_sample_at, &excluded);
+                }
+                let prev_soft_delta = self.soft_fault_delta;
+                let prev_soft_secs = self.soft_fault_elapsed_sec;
                 self.record_target_memory_with_os_info(target, os_info);
+                let dt_soft = self.soft_fault_elapsed_sec - prev_soft_secs;
+                let interval_soft_pf = (dt_soft > 0.0).then(|| {
+                    self.soft_fault_delta.saturating_sub(prev_soft_delta) as f64 / dt_soft
+                });
+
+                let mut interval_disk_read_mb_s = None;
+                let mut interval_disk_write_mb_s = None;
                 if let Some(io_delta) = self.native.sample_target_io(&target.inner) {
+                    if io_delta.elapsed_sec > 0.0 {
+                        interval_disk_read_mb_s =
+                            Some((io_delta.read_bytes / io_delta.elapsed_sec) / MB);
+                        interval_disk_write_mb_s =
+                            Some((io_delta.write_bytes / io_delta.elapsed_sec) / MB);
+                    }
                     self.io_read_bytes += io_delta.read_bytes;
                     self.io_read_ops += io_delta.read_ops;
                     self.io_write_bytes += io_delta.write_bytes;
@@ -519,11 +680,25 @@ impl LiveWin32Sampler {
                     self.io_elapsed_sec += io_delta.elapsed_sec;
                     self.io_intervals += 1;
                 }
+
+                let mut interval_ctx_sw = None;
+                let mut interval_sync_wait = None;
                 if let Some(thread_stats) = thread_stats {
                     if let Some((ctx_delta, secs)) = thread_stats.ctx_switches {
+                        if secs > 0.0 {
+                            interval_ctx_sw = Some(ctx_delta as f64 / secs);
+                        }
                         self.ctx_sw_total = self.ctx_sw_total.saturating_add(ctx_delta);
                         self.ctx_elapsed_sec += secs;
                         self.ctx_intervals += 1;
+                    }
+                    if thread_stats.observed_threads > 0 {
+                        interval_sync_wait = Some(
+                            (thread_stats.sync_waiting_threads as f64
+                                / thread_stats.observed_threads as f64
+                                * 100.0)
+                                .clamp(0.0, 100.0),
+                        );
                     }
                     self.thread_obs_total += thread_stats.observed_threads;
                     self.thread_sync_wait_obs += thread_stats.sync_waiting_threads;
@@ -531,10 +706,40 @@ impl LiveWin32Sampler {
                         *self.wait_reason_counts.entry(reason).or_insert(0) += count;
                     }
                 }
-                self.present_etw = self.native.sample_present_etw(Some(target.pid));
+
+                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                let mut telemetry = crate::win32::present_etw::SpikeTelemetrySample::from_interval(
+                    crate::win32::present_etw::qpc_now_ms(),
+                    elapsed_ms,
+                );
+                telemetry.max_hot_core_dpc_irq_pct = interval_hot_dpc_irq;
+                telemetry.gpu_3d_pct = interval_gpu_pct;
+                telemetry.hard_page_faults_per_sec = interval_hard_pf;
+                telemetry.soft_page_faults_per_sec = interval_soft_pf;
+                telemetry.ctx_sw_per_sec = interval_ctx_sw;
+                telemetry.sync_wait_pct = interval_sync_wait;
+                telemetry.disk_read_mb_s = interval_disk_read_mb_s;
+                telemetry.disk_write_mb_s = interval_disk_write_mb_s;
+                telemetry.dram_lat_ns = self.latest_dram_lat_ns;
+                self.present_etw = self
+                    .native
+                    .sample_present_etw(Some(target.pid), Some(telemetry));
+            } else {
+                let proc_sample_at = Instant::now();
+                if let Some(procs) = self.native.sample_all_process_cpu() {
+                    self.noisy_tracker
+                        .record_sample(&procs, proc_sample_at, &excluded);
+                }
+                self.present_etw = self.native.sample_present_etw(None, None);
             }
         } else {
-            self.present_etw = self.native.sample_present_etw(None);
+            let proc_sample_at = Instant::now();
+            let excluded = [std::process::id()];
+            if let Some(procs) = self.native.sample_all_process_cpu() {
+                self.noisy_tracker
+                    .record_sample(&procs, proc_sample_at, &excluded);
+            }
+            self.present_etw = self.native.sample_present_etw(None, None);
         }
     }
 
@@ -731,6 +936,19 @@ impl LiveWin32Sampler {
                 win32.available_metrics.push("priority_class".into());
             }
 
+            let excluded_pids: Vec<u32> = self
+                .target_pid
+                .into_iter()
+                .chain(std::iter::once(std::process::id()))
+                .collect();
+            if let Some(neighbors) = self
+                .noisy_tracker
+                .take_summary(self.topology.logical_cpus, &excluded_pids)
+            {
+                win32.noisy_neighbors = neighbors;
+                win32.available_metrics.push("noisy_neighbors".into());
+            }
+
             win32.ecoqos_active = self.ecoqos_active;
             win32.target_ws_mib = self.ws_mib;
             win32.target_private_ws_mib = self.private_ws_mib;
@@ -744,14 +962,20 @@ impl LiveWin32Sampler {
 
             if let Some(present) = &self.present_etw {
                 win32.present_etw = present.clone();
-                win32.composed_flip_pct = present.composed_flip_pct;
-                if present.fps.is_finite() && present.fps > 0.0 {
-                    win32.available_metrics.push("fps".into());
-                    win32.available_metrics.push("frametime_avg_ms".into());
-                    win32.available_metrics.push("frametime_spikes".into());
-                }
-                if !present.flip_mode.is_empty() {
-                    win32.available_metrics.push("flip_mode".into());
+                if present.degraded_reason.is_none() {
+                    win32.composed_flip_pct = present.composed_flip_pct;
+                    if present.fps.is_finite() && present.fps > 0.0 {
+                        win32.available_metrics.push("fps".into());
+                        win32.available_metrics.push("frametime_avg_ms".into());
+                        win32.available_metrics.push("frametime_p50_ms".into());
+                        win32.available_metrics.push("frametime_p95_ms".into());
+                        win32.available_metrics.push("frametime_p99_ms".into());
+                        win32.available_metrics.push("frametime_p999_ms".into());
+                        win32.available_metrics.push("frametime_spikes".into());
+                    }
+                    if !present.flip_mode.is_empty() {
+                        win32.available_metrics.push("flip_mode".into());
+                    }
                 }
             }
 
@@ -1059,6 +1283,226 @@ pub fn discover_uprof_pcm_in(
     )
 }
 
+/// Discovers `AMDuProfCLI.exe` via `ZEN2TOP_UPROF_CLI`, sibling directory of `AMDuProfPcm.exe`,
+/// `PATH`, and standard Program Files paths. Pure Rust filesystem checks (zero PowerShell spawns).
+pub fn discover_uprof_cli(pcm_hint: Option<&Path>) -> Result<PathBuf> {
+    let env_override = env::var_os(UPROF_CLI_ENV_VAR);
+    let path_env = env::var_os("PATH");
+    let mut program_files = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = env::var_os(var).filter(|v| !v.is_empty()) {
+            program_files.push(PathBuf::from(dir));
+        }
+    }
+    discover_uprof_cli_in(
+        env_override.as_deref(),
+        pcm_hint,
+        path_env.as_deref(),
+        &program_files,
+    )
+}
+
+/// Pure, testable discovery seam for `AMDuProfCLI.exe`.
+pub fn discover_uprof_cli_in(
+    env_override: Option<&OsStr>,
+    pcm_hint: Option<&Path>,
+    path_env: Option<&OsStr>,
+    program_files_dirs: &[PathBuf],
+) -> Result<PathBuf> {
+    if let Some(override_val) = env_override.filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(override_val);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        bail!(
+            "{UPROF_CLI_ENV_VAR} points to {} which does not exist or is not a file. \
+             Set {UPROF_CLI_ENV_VAR} to a valid AMDuProfCLI.exe path.",
+            candidate.display()
+        );
+    }
+
+    let names: &[&str] = if cfg!(windows) {
+        &["AMDuProfCLI.exe"]
+    } else {
+        &["AMDuProfCLI.exe", "AMDuProfCLI"]
+    };
+
+    if let Some(parent) = pcm_hint.and_then(Path::parent) {
+        for name in names {
+            let sibling = parent.join(name);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
+    if let Some(paths) = path_env {
+        for dir in env::split_paths(paths).filter(|p| !p.as_os_str().is_empty()) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    let mut install_dirs = Vec::new();
+    for root in program_files_dirs {
+        let amd_dir = root.join("AMD");
+        let Ok(entries) = fs::read_dir(&amd_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let lossy = file_name.to_string_lossy();
+            if lossy.to_ascii_lowercase().starts_with("amduprof") {
+                install_dirs.push(entry.path());
+            }
+        }
+    }
+    install_dirs.sort_by(|a, b| b.cmp(a));
+    for dir in install_dirs {
+        for rel in [Path::new("bin"), Path::new("")] {
+            for name in names {
+                let candidate = dir.join(rel).join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    bail!(
+        "AMDuProfCLI.exe not found in {UPROF_CLI_ENV_VAR}, PATH, or %ProgramFiles%\\AMD\\AMDuProf*\\bin. \
+         Install AMD uProf or set {UPROF_CLI_ENV_VAR}."
+    )
+}
+
+/// Outcome of an on-demand `AMDuProfCLI` hardware burst serialized through [`PmuCoordinator`].
+#[derive(Debug, Clone)]
+pub struct CoordinatedBurstOutcome {
+    pub report: std::result::Result<crate::pmu::uprof_burst::IbsBurstReport, String>,
+    pub degradation: Option<crate::pmu::uprof_burst::BurstDegradationReason>,
+    pub pcm_was_running: bool,
+    pub pcm_resumed: bool,
+    pub pcm_resume_error: Option<String>,
+}
+
+/// Runs a bounded 5–10s `AMDuProfCLI` IBS/stall burst strictly serialized through
+/// an optional [`PmuCoordinator`] so `AMDuProfPcm` is always stopped before collection
+/// and resumed after both success and error/cancel paths (`AG-08`, `G-23`).
+pub fn run_coordinated_ibs_burst<B: PmuBackend>(
+    coordinator: Option<&mut PmuCoordinator<B>>,
+    cli_executable: PathBuf,
+    req: &crate::pmu::BurstRequest,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    mut progress: Option<Box<dyn FnMut(crate::pmu::uprof_burst::BurstProgress) + Send>>,
+) -> CoordinatedBurstOutcome {
+    use crate::pmu::{
+        uprof_burst::{
+            clamp_burst_duration, extract_burst_degradation, BurstPhase, BurstProgress,
+            UprofBurstRunner,
+        },
+        BurstRunner,
+    };
+
+    let clamped = clamp_burst_duration(req.duration_sec);
+    let pcm_was_running = coordinator
+        .as_ref()
+        .is_some_and(|coord| coord.backend().is_running());
+
+    if pcm_was_running {
+        if let Some(cb) = progress.as_mut() {
+            cb(BurstProgress {
+                kind: req.kind,
+                phase: BurstPhase::PausingPcm,
+                duration_sec: clamped,
+                elapsed_sec: 0,
+                remaining_sec: clamped,
+                pid: req.pid,
+            });
+        }
+    }
+
+    let mut runner = UprofBurstRunner::new(cli_executable);
+    if let Some(flag) = cancel {
+        runner = runner.with_cancel(flag);
+    }
+    if let Some(cb) = progress {
+        runner = runner.with_progress(cb);
+    }
+
+    match coordinator {
+        Some(coord) => {
+            let run_res = coord.run_coordinated_burst(&mut runner, req);
+            let pcm_resume_error = coord.last_resume_error().map(str::to_owned);
+            let pcm_resumed =
+                pcm_was_running && coord.backend().is_running() && pcm_resume_error.is_none();
+            let parsed_report = runner.take_last_report();
+            match (run_res, parsed_report) {
+                (Ok(_), Some(report)) => CoordinatedBurstOutcome {
+                    report: Ok(report),
+                    degradation: None,
+                    pcm_was_running,
+                    pcm_resumed,
+                    pcm_resume_error,
+                },
+                (Ok(_), None) => CoordinatedBurstOutcome {
+                    report: Err("AMDuProfCLI burst completed without producing a report".into()),
+                    degradation: None,
+                    pcm_was_running,
+                    pcm_resumed,
+                    pcm_resume_error,
+                },
+                (Err(_), Some(report)) => {
+                    // Burst captured real data, but resuming AMDuProfPcm failed; surface both honestly.
+                    CoordinatedBurstOutcome {
+                        report: Ok(report),
+                        degradation: None,
+                        pcm_was_running,
+                        pcm_resumed,
+                        pcm_resume_error: pcm_resume_error
+                            .or_else(|| Some("Primary PMU resume failed after burst".into())),
+                    }
+                }
+                (Err(err), None) => CoordinatedBurstOutcome {
+                    degradation: extract_burst_degradation(&err),
+                    report: Err(format!("{err:#}")),
+                    pcm_was_running,
+                    pcm_resumed,
+                    pcm_resume_error,
+                },
+            }
+        }
+        None => match runner.run_burst(req) {
+            Ok(_) => match runner.take_last_report() {
+                Some(report) => CoordinatedBurstOutcome {
+                    report: Ok(report),
+                    degradation: None,
+                    pcm_was_running: false,
+                    pcm_resumed: false,
+                    pcm_resume_error: None,
+                },
+                None => CoordinatedBurstOutcome {
+                    report: Err("AMDuProfCLI burst completed without producing a report".into()),
+                    degradation: None,
+                    pcm_was_running: false,
+                    pcm_resumed: false,
+                    pcm_resume_error: None,
+                },
+            },
+            Err(err) => CoordinatedBurstOutcome {
+                degradation: extract_burst_degradation(&err),
+                report: Err(format!("{err:#}")),
+                pcm_was_running: false,
+                pcm_resumed: false,
+                pcm_resume_error: None,
+            },
+        },
+    }
+}
+
 /// Structured contention error usable across both live and mock PMU backends.
 #[derive(Debug, Clone)]
 pub struct LiveContentionError(pub PmcContentionReport);
@@ -1260,6 +1704,12 @@ pub fn collect_live_pmu_session_ms<B: PmuBackend, M: TargetMonitor>(
                     }
                     last_timestamp = Some(sample.timestamp_ms);
                     elapsed_ms = span;
+
+                    if let Some(os) = sampler.as_deref_mut() {
+                        if let Some(lat_ns) = sample.validated_l3_lat_ns() {
+                            os.set_latest_dram_lat_ns(Some(lat_ns));
+                        }
+                    }
 
                     // For synchronous/mock backends (zero poll delay) that emit samples faster
                     // than real time, sample OS on each received sample; for live backends,
@@ -1718,6 +2168,104 @@ where
     })
 }
 
+/// Live zero-PMC kernel ETW profiler wrapper with RAII session teardown and
+/// graceful degradation when unprivileged or conflicted (`G-21`, `AG-09`, `AG-10`).
+pub struct LiveEtwProfiler {
+    inner: crate::etw::EtwProfiler,
+}
+
+impl LiveEtwProfiler {
+    /// Starts live ETW profiling for `pid` using default bounded limits (~20k nodes).
+    pub fn start_for_pid(pid: u32) -> Self {
+        Self::start_with_config(crate::etw::EtwProfilerConfig::for_pid(pid))
+    }
+
+    /// Starts live ETW profiling with explicit bounds/configuration.
+    pub fn start_with_config(config: crate::etw::EtwProfilerConfig) -> Self {
+        Self {
+            inner: crate::etw::EtwProfiler::start_live(config),
+        }
+    }
+
+    pub fn status(&self) -> &crate::etw::EtwProfilerStatus {
+        self.inner.status()
+    }
+
+    pub fn target_pid(&self) -> u32 {
+        self.inner.target_pid()
+    }
+
+    pub fn session_name(&self) -> Option<&str> {
+        self.inner.session_name()
+    }
+
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    pub fn stop(&mut self) {
+        self.inner.stop();
+    }
+
+    pub fn snapshot(
+        &mut self,
+        resolver: &dyn crate::symbols::SymbolResolver,
+    ) -> crate::etw::ProfilerSnapshot {
+        self.inner.snapshot(resolver)
+    }
+
+    pub fn observed_modules(&self) -> Vec<crate::etw::ObservedModule> {
+        self.inner.observed_modules()
+    }
+}
+
+/// Builds a [`crate::symbols::TieredSymbolResolver`] populated with full 4-tier
+/// symbols (PDB > PE Export > `.zen2sym.json` > PE `.pdata`) for `pid`.
+/// Degrades gracefully on access denial, missing PDBs, or non-Windows hosts (`AG-10`).
+pub fn build_target_symbol_resolver(pid: u32) -> crate::symbols::TieredSymbolResolver {
+    #[cfg(windows)]
+    {
+        crate::symbols::TieredSymbolResolver::from_pid(
+            pid,
+            &crate::symbols::SymbolLoadOptions::default(),
+        )
+        .0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        crate::symbols::TieredSymbolResolver::new()
+    }
+}
+
+/// Registers any dynamically loaded ETW `ImageLoad` modules not yet present at their
+/// current base address into `resolver` using full 4-tier loading. Returns the count
+/// of newly registered modules.
+pub fn sync_observed_modules_into_resolver(
+    observed: &[crate::etw::ObservedModule],
+    resolver: &mut crate::symbols::TieredSymbolResolver,
+    options: &crate::symbols::SymbolLoadOptions,
+) -> usize {
+    let mut added = 0usize;
+    for module in observed {
+        if module.name.is_empty() || module.base_addr == 0 {
+            continue;
+        }
+        if resolver.has_module_at(&module.name, module.base_addr) {
+            continue;
+        }
+        resolver.register_image_load(
+            &module.name,
+            Path::new(&module.path),
+            module.base_addr,
+            module.size_bytes,
+            options,
+        );
+        added += 1;
+    }
+    added
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -1730,8 +2278,8 @@ mod native {
         process::{open_process, ProcessAccess, ProcessOpen},
         sys_perf::SystemPerfSampler,
         threads::{
-            process_affinity, process_ecoqos, process_priority, EcoQos, ThreadSampler, ThreadState,
-            ThreadSummarySample, WaitReason,
+            process_affinity, process_ecoqos, process_priority, EcoQos, ProcessCpuSample,
+            ThreadSampler, ThreadState, ThreadSummarySample, WaitReason,
         },
         topology::{query_topology, CpuTopology},
         va_map::{scan_va_map, VaScanStop},
@@ -2130,8 +2678,14 @@ mod native {
         pub page_reads: Option<SystemPageReads>,
         pub(super) thread_sampler: ThreadSampler,
         thread_samples: Vec<ThreadSummarySample>,
+        process_cpu_samples: Vec<ProcessCpuSample>,
         prev_io: Option<(IoCounters, Instant)>,
-        present_etw: Option<Option<crate::win32::present_etw::PresentEtwMonitor>>,
+        present_etw: Option<
+            Result<
+                crate::win32::present_etw::PresentEtwMonitor,
+                crate::win32::present_etw::PresentEtwError,
+            >,
+        >,
     }
 
     impl NativeSamplerState {
@@ -2142,6 +2696,7 @@ mod native {
                 page_reads: SystemPageReads::new().ok(),
                 thread_sampler: ThreadSampler::default(),
                 thread_samples: Vec::new(),
+                process_cpu_samples: Vec::new(),
                 prev_io: None,
                 present_etw: None,
             }
@@ -2150,18 +2705,52 @@ mod native {
         pub(super) fn sample_present_etw(
             &mut self,
             pid: Option<u32>,
+            telemetry: Option<crate::win32::present_etw::SpikeTelemetrySample>,
         ) -> Option<crate::headless::PresentEtwSummary> {
             let Some(pid) = pid else {
                 self.present_etw = None;
                 return None;
             };
-            let mon = self
+            let state = self
                 .present_etw
-                .get_or_insert_with(crate::win32::present_etw::PresentEtwMonitor::start);
-            mon.as_ref().and_then(|m| m.snapshot(Some(pid)))
+                .get_or_insert_with(crate::win32::present_etw::PresentEtwMonitor::start_checked);
+            match state {
+                Ok(mon) => {
+                    mon.set_target_pid(Some(pid));
+                    if let Some(sample) = telemetry {
+                        mon.record_telemetry_sample(sample);
+                    }
+                    mon.snapshot(Some(pid))
+                }
+                Err(err) => Some(crate::headless::PresentEtwSummary::degraded(
+                    err.to_string(),
+                )),
+            }
         }
 
-        pub(super) fn begin(&mut self, target: Option<&RetainedTarget>) {
+        fn to_cpu_entries(samples: &[ProcessCpuSample]) -> Vec<ProcessCpuEntry> {
+            samples
+                .iter()
+                .map(|s| ProcessCpuEntry {
+                    pid: s.pid,
+                    creation_time_100ns: s.creation_time_100ns,
+                    name: s.name.clone(),
+                    total_cpu_100ns: s.total_cpu_100ns,
+                })
+                .collect()
+        }
+
+        pub(super) fn sample_all_process_cpu(&mut self) -> Option<Vec<ProcessCpuEntry>> {
+            self.thread_sampler
+                .sample_process_cpu_into(&mut self.process_cpu_samples)
+                .ok()?;
+            Some(Self::to_cpu_entries(&self.process_cpu_samples))
+        }
+
+        pub(super) fn begin(
+            &mut self,
+            target: Option<&RetainedTarget>,
+        ) -> Option<Vec<ProcessCpuEntry>> {
             let _ = self.sys_perf.sample_reused();
             let _ = self.gpu.sample();
             if let Some(target) = target {
@@ -2169,12 +2758,20 @@ mod native {
                     if let Ok(io_counters) = read_process_io(target.inner.best_handle()) {
                         self.prev_io = Some((io_counters, Instant::now()));
                     }
-                    let _ = self
+                    let ok = self
                         .thread_sampler
-                        .sample_process_and_summary_into(target.pid, &mut self.thread_samples);
-                    let _ = self.sample_present_etw(Some(target.pid));
+                        .sample_process_summary_and_cpu_into(
+                            target.pid,
+                            &mut self.thread_samples,
+                            &mut self.process_cpu_samples,
+                            true,
+                        )
+                        .is_ok();
+                    let _ = self.sample_present_etw(Some(target.pid), None);
+                    return ok.then(|| Self::to_cpu_entries(&self.process_cpu_samples));
                 }
             }
+            self.sample_all_process_cpu()
         }
 
         pub(super) fn sample_target_io(
@@ -2203,16 +2800,20 @@ mod native {
         ) -> (
             Option<crate::win32::threads::ProcessOsInfo>,
             Option<ThreadIntervalStats>,
+            Option<Vec<ProcessCpuEntry>>,
         ) {
-            let Ok(os_info) = self
-                .thread_sampler
-                .sample_process_and_summary_into(pid, &mut self.thread_samples)
-            else {
-                return (None, None);
+            let Ok(os_info) = self.thread_sampler.sample_process_summary_and_cpu_into(
+                pid,
+                &mut self.thread_samples,
+                &mut self.process_cpu_samples,
+                true,
+            ) else {
+                return (None, None, None);
             };
+            let proc_cpu = Some(Self::to_cpu_entries(&self.process_cpu_samples));
             let samples = &self.thread_samples;
             if samples.is_empty() {
-                return (os_info, None);
+                return (os_info, None, proc_cpu);
             }
             let mut ctx_total = 0u64;
             let mut any_ctx_delta = false;
@@ -2245,6 +2846,7 @@ mod native {
                     sync_waiting_threads: sync_waiting,
                     wait_reasons,
                 }),
+                proc_cpu,
             )
         }
     }
@@ -3153,5 +3755,132 @@ mod tests {
             .available_metrics
             .iter()
             .any(|m| m == "free_ram_pct"));
+        assert!(report
+            .win32_etw
+            .available_metrics
+            .iter()
+            .any(|m| m == "noisy_neighbors"));
+    }
+
+    #[test]
+    fn noisy_neighbor_tracker_computes_system_cpu_pct_and_excludes_target_idle_system() {
+        let mut tracker = NoisyNeighborTracker::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let t2 = t1 + Duration::from_secs(2);
+
+        let snap0 = vec![
+            ProcessCpuEntry {
+                pid: 0,
+                creation_time_100ns: 1,
+                name: "System Idle Process".into(),
+                total_cpu_100ns: 0,
+            },
+            ProcessCpuEntry {
+                pid: 4,
+                creation_time_100ns: 1,
+                name: "System".into(),
+                total_cpu_100ns: 0,
+            },
+            ProcessCpuEntry {
+                pid: 100,
+                creation_time_100ns: 10,
+                name: "synth_bench.exe".into(),
+                total_cpu_100ns: 1_000_000,
+            },
+            ProcessCpuEntry {
+                pid: 200,
+                creation_time_100ns: 20,
+                name: "synth_bench.exe".into(),
+                total_cpu_100ns: 2_000_000,
+            },
+            ProcessCpuEntry {
+                pid: 300,
+                creation_time_100ns: 30,
+                name: "bg_worker.exe".into(),
+                total_cpu_100ns: 500_000,
+            },
+        ];
+        tracker.record_baseline(&snap0, t0);
+
+        // Over 4s on 12 logical CPUs (480_000_000 100ns-ticks total capacity):
+        // - PID 100 (target) burns 4s CPU -> excluded
+        // - PID 200 (helper) burns 8s CPU (2 full cores) -> 16.67% system CPU
+        // - PID 300 burns 0.48s CPU -> 1.0% system CPU
+        let snap1 = vec![
+            ProcessCpuEntry {
+                pid: 0,
+                creation_time_100ns: 1,
+                name: "System Idle Process".into(),
+                total_cpu_100ns: 100_000_000,
+            },
+            ProcessCpuEntry {
+                pid: 4,
+                creation_time_100ns: 1,
+                name: "System".into(),
+                total_cpu_100ns: 50_000_000,
+            },
+            ProcessCpuEntry {
+                pid: 100,
+                creation_time_100ns: 10,
+                name: "synth_bench.exe".into(),
+                total_cpu_100ns: 21_000_000,
+            },
+            ProcessCpuEntry {
+                pid: 200,
+                creation_time_100ns: 20,
+                name: "synth_bench.exe".into(),
+                total_cpu_100ns: 42_000_000,
+            },
+            ProcessCpuEntry {
+                pid: 300,
+                creation_time_100ns: 30,
+                name: "bg_worker.exe".into(),
+                total_cpu_100ns: 2_900_000,
+            },
+        ];
+        tracker.record_sample(&snap1, t1, &[100]);
+
+        let snap2 = vec![
+            ProcessCpuEntry {
+                pid: 100,
+                creation_time_100ns: 10,
+                name: "synth_bench.exe".into(),
+                total_cpu_100ns: 41_000_000,
+            },
+            ProcessCpuEntry {
+                pid: 200,
+                creation_time_100ns: 20,
+                name: "synth_bench.exe".into(),
+                total_cpu_100ns: 82_000_000,
+            },
+            ProcessCpuEntry {
+                pid: 300,
+                creation_time_100ns: 30,
+                name: "bg_worker.exe".into(),
+                total_cpu_100ns: 5_300_000,
+            },
+        ];
+        tracker.record_sample(&snap2, t2, &[100]);
+
+        let summary = tracker
+            .take_summary(Some(12), &[100])
+            .expect("measured noisy neighbors");
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[0].0, "synth_bench.exe");
+        assert_eq!(summary[0].1, 200);
+        assert!((summary[0].2 - (80.0 / 480.0 * 100.0)).abs() < 0.05);
+        assert_eq!(summary[1].0, "bg_worker.exe");
+        assert_eq!(summary[1].1, 300);
+        assert!((summary[1].2 - 1.0).abs() < 0.05);
+
+        // Quiet interval with zero background CPU still yields Some(empty) so
+        // `"noisy_neighbors"` is marked available and `win32.noisy_neighbor` can prove health.
+        let t3 = t2 + Duration::from_secs(2);
+        tracker.record_sample(&snap2, t3, &[100]);
+        let quiet = tracker
+            .take_summary(Some(12), &[100])
+            .expect("quiet interval measured");
+        assert!(quiet.is_empty());
     }
 }

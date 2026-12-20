@@ -1,4 +1,4 @@
-//! Tab 7 thread observations and explicit, worker-owned affinity controls.
+//! Tab 6 thread observations, DXGI/DxgKrnl frame pacing, and explicit worker-owned affinity controls.
 
 use super::app::{App, WorkerCommand};
 use crossterm::event::KeyEvent;
@@ -442,13 +442,18 @@ mod native {
             return;
         }
         let ps = &app.snapshot.win32_etw.present_etw;
-        let has_present = ps.fps.is_finite() && ps.fps > 0.0 && ps.frametime_avg_ms > 0.0;
+        let has_present = ps.degraded_reason.is_none()
+            && ps.fps.is_finite()
+            && ps.fps > 0.0
+            && ps.frametime_avg_ms > 0.0;
 
-        // Live DXGI/DxgKrnl ETW Frame Pacing Braille graph at top of Tab 7 when presenting.
+        // Live DXGI/DxgKrnl ETW Frame Pacing Braille graph at top of Tab 6 when presenting.
         if has_present && area.height >= 12 {
+            let show_spike_line = !ps.spike_correlations.is_empty() && area.height >= 14;
             let graph_h = ((u32::from(area.height) * 28) / 100).clamp(5, 8) as u16;
             let split = Layout::vertical([
                 Constraint::Length(graph_h),
+                Constraint::Length(u16::from(show_spike_line)),
                 Constraint::Length(1),
                 Constraint::Min(1),
             ])
@@ -478,7 +483,7 @@ mod native {
             } else {
                 Theme::CYAN
             };
-            let stats = vec![
+            let mut stats = vec![
                 Span::styled("FPS ", Theme::dim()),
                 Span::styled(text!(arena, "{:.1}", ps.fps), Theme::bright()),
                 Span::styled(" │ Avg ", Theme::dim()),
@@ -486,13 +491,34 @@ mod native {
                     text!(arena, "{:.1} ms", ps.frametime_avg_ms),
                     Theme::bright(),
                 ),
+            ];
+            if area.width >= 112
+                && ps.frametime_p50_ms.is_finite()
+                && ps.frametime_p50_ms > 0.0
+                && ps.frametime_p95_ms.is_finite()
+                && ps.frametime_p95_ms > 0.0
+            {
+                stats.extend([
+                    Span::styled(" │ p50 ", Theme::dim()),
+                    Span::styled(
+                        text!(arena, "{:.1} ms", ps.frametime_p50_ms),
+                        Theme::fg_style(),
+                    ),
+                    Span::styled(" │ p95 ", Theme::dim()),
+                    Span::styled(
+                        text!(arena, "{:.1} ms", ps.frametime_p95_ms),
+                        Theme::fg_style(),
+                    ),
+                ]);
+            }
+            stats.extend([
                 Span::styled(" │ 1% Low ", Theme::dim()),
                 Span::styled(text!(arena, "{:.1} ms", ps.frametime_p99_ms), low1_style),
                 Span::styled(" │ 0.1% Low ", Theme::dim()),
                 Span::styled(text!(arena, "{:.1} ms", ps.frametime_p999_ms), low01_style),
                 Span::styled(" │ Flip: ", Theme::dim()),
-                Span::styled(ps.flip_mode.clone(), flip_style),
-            ];
+                Span::styled(observation_text(arena, &ps.flip_mode), flip_style),
+            ]);
             render_braille_plot(
                 frame,
                 split[0],
@@ -508,8 +534,27 @@ mod native {
                     axis_decimals: Some(1),
                 },
             );
-            render_h_rule(frame, split[1]);
-            area = split[2];
+            if show_spike_line {
+                if let Some((bucket_sec, spike_ms, reason)) = ps.spike_correlations.last() {
+                    let spike_style = if *spike_ms >= 33.3 {
+                        Theme::red()
+                    } else {
+                        Theme::yellow()
+                    };
+                    let spike_line = Line::from(vec![
+                        Span::styled(
+                            text!(arena, " Spikes ({}): ", ps.spike_correlations.len()),
+                            Theme::dim(),
+                        ),
+                        Span::styled(text!(arena, "{spike_ms:.1} ms"), spike_style),
+                        Span::styled(text!(arena, " @ {bucket_sec}s -> "), Theme::dim()),
+                        Span::styled(observation_text(arena, reason), Theme::fg_style()),
+                    ]);
+                    frame.render_widget(Paragraph::new(spike_line).style(Theme::bg()), split[1]);
+                }
+            }
+            render_h_rule(frame, split[2]);
+            area = split[3];
         }
 
         let full = area.width >= 112;
@@ -606,13 +651,16 @@ mod native {
         }
 
         if !has_present && chunks[4].height > 0 {
-            frame.render_widget(
-                Paragraph::new(
-                    " Frame pacing: awaiting DXGI Present frames (v0.4 ETW Present: FPS, 1% / 0.1% lows, Flip mode).",
+            let status_line = if let Some(reason) = ps.degraded_reason.as_deref() {
+                text!(
+                    arena,
+                    " Frame pacing unavailable (ETW Present): {}",
+                    observation_text(arena, reason)
                 )
-                .style(Theme::dim()),
-                chunks[4],
-            );
+            } else {
+                " Frame pacing: awaiting DXGI Present frames (v0.4 ETW Present: FPS, 1% / 0.1% lows, Flip mode)."
+            };
+            frame.render_widget(Paragraph::new(status_line).style(Theme::dim()), chunks[4]);
         }
     }
 
@@ -1259,6 +1307,57 @@ mod native {
                 assert!(!narrow.contains("Single-core"));
                 assert!(!confirmation_fits(Rect::new(0, 0, w, h), &app));
             }
+        }
+
+        #[test]
+        fn renders_present_etw_percentiles_flip_mode_and_spike_correlation() {
+            let mut app = fixture();
+            app.snapshot.win32_etw.present_etw = zen2top_platform::headless::PresentEtwSummary {
+                fps: 60.0,
+                frametime_avg_ms: 16.7,
+                frametime_p50_ms: 16.6,
+                frametime_p95_ms: 17.4,
+                frametime_p99_ms: 19.2,
+                frametime_p999_ms: 38.5,
+                fps_1pct_low: 52.1,
+                fps_01pct_low: 26.0,
+                flip_mode: "Hardware: Independent Flip".into(),
+                composed_flip_pct: Some(0.0),
+                spike_correlations: vec![(12, 38.5, "DPC/IRQ 11.2%, HardPF 35/s".into())],
+                degraded_reason: None,
+            };
+            app.history.frametime_ms.push_observation(Some(16.7));
+            let text = render_text(&app, 140, 20, false);
+            for expected in [
+                "Frametime (ms)",
+                "FPS 60.0",
+                "Avg 16.7 ms",
+                "p50 16.6 ms",
+                "p95 17.4 ms",
+                "1% Low 19.2 ms",
+                "0.1% Low 38.5 ms",
+                "Hardware: Independent Flip",
+                "Spikes (1):",
+                "38.5 ms @ 12s -> DPC/IRQ 11.2%, HardPF 35/s",
+            ] {
+                assert!(text.contains(expected), "missing {expected}: {text}");
+            }
+            assert!(!text.contains("awaiting DXGI Present frames"));
+        }
+
+        #[test]
+        fn renders_graceful_degradation_when_present_etw_unavailable() {
+            let mut app = fixture();
+            app.snapshot.win32_etw.present_etw =
+                zen2top_platform::headless::PresentEtwSummary::degraded(
+                    "access denied (requires Administrator or Performance Log Users)",
+                );
+            let text = render_text(&app, 132, 16, false);
+            assert!(
+                text.contains("Frame pacing unavailable (ETW Present): access denied"),
+                "missing degraded notice: {text}"
+            );
+            assert!(!text.contains("Frametime (ms)"));
         }
     }
 }

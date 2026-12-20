@@ -365,6 +365,15 @@ pub struct ThreadSummarySample {
     pub context_switch_delta: Option<u32>,
 }
 
+/// Per-process cumulative CPU reading from `SystemProcessInformation` (no process handles opened).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessCpuSample {
+    pub pid: u32,
+    pub creation_time_100ns: u64,
+    pub name: String,
+    pub total_cpu_100ns: u64,
+}
+
 fn process_os_info_from_header(process: &SystemProcess) -> ProcessOsInfo {
     let now_100ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -443,7 +452,30 @@ impl ThreadSampler {
         pid: u32,
         samples: &mut Vec<ThreadSummarySample>,
     ) -> io::Result<Option<ProcessOsInfo>> {
-        let os_info = parse_target_threads(self.snapshot.query()?, pid, &mut self.threads)?;
+        let mut unused_cpu = Vec::new();
+        self.sample_process_summary_and_cpu_into(pid, samples, &mut unused_cpu, false)
+    }
+
+    /// Collect all non-idle/non-System process CPU totals from one native snapshot
+    /// without opening any process handles (`AG-08`, zero `SuspendThread`).
+    pub fn sample_process_cpu_into(&mut self, out: &mut Vec<ProcessCpuSample>) -> io::Result<()> {
+        parse_all_process_cpu(self.snapshot.query()?, out)
+    }
+
+    /// Collect target process OS info, target thread summaries, and all-process
+    /// cumulative CPU totals from a single `SystemProcessInformation` syscall.
+    pub fn sample_process_summary_and_cpu_into(
+        &mut self,
+        pid: u32,
+        samples: &mut Vec<ThreadSummarySample>,
+        process_cpu: &mut Vec<ProcessCpuSample>,
+        collect_all_cpu: bool,
+    ) -> io::Result<Option<ProcessOsInfo>> {
+        let snapshot = self.snapshot.query()?;
+        if collect_all_cpu {
+            parse_all_process_cpu(snapshot, process_cpu)?;
+        }
+        let os_info = parse_target_threads(snapshot, pid, &mut self.threads)?;
         self.next.clear();
         self.next.reserve(self.threads.len());
         samples.clear();
@@ -616,6 +648,62 @@ fn read_thread(bytes: &[u8]) -> io::Result<SystemThread> {
     // SAFETY: Bounds checked above; all fields are integers and unaligned
     // reads are supported.
     Ok(unsafe { ptr::read_unaligned(bytes.as_ptr().cast()) })
+}
+
+fn read_image_name(snapshot: &[u8], image_name: UnicodeString) -> Option<String> {
+    let byte_len = usize::from(image_name.length);
+    if byte_len == 0 || byte_len % 2 != 0 || image_name.buffer == 0 {
+        return None;
+    }
+    let base = snapshot.as_ptr() as usize;
+    let offset = image_name.buffer.checked_sub(base)?;
+    let raw = snapshot.get(offset..offset.checked_add(byte_len)?)?;
+    let units: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let trimmed = text.trim_end_matches('\0').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn parse_all_process_cpu(snapshot: &[u8], out: &mut Vec<ProcessCpuSample>) -> io::Result<()> {
+    out.clear();
+    let mut bytes = snapshot;
+    loop {
+        let process = read_process(bytes)?;
+        let end = if process.next_entry_offset == 0 {
+            bytes.len()
+        } else {
+            process.next_entry_offset as usize
+        };
+        if end == 0 || end > bytes.len() {
+            return Err(invalid_snapshot());
+        }
+        if let Ok(pid) = u32::try_from(process.unique_process_id) {
+            // Exclude System Idle Process (PID 0) and kernel System process (PID 4).
+            if pid != 0 && pid != 4 {
+                if let Some(name) = read_image_name(snapshot, process.image_name) {
+                    if !name.eq_ignore_ascii_case("System Idle Process")
+                        && !name.eq_ignore_ascii_case("System")
+                    {
+                        let kernel_100ns = u64::try_from(process.kernel_time).unwrap_or(0);
+                        let user_100ns = u64::try_from(process.user_time).unwrap_or(0);
+                        out.push(ProcessCpuSample {
+                            pid,
+                            creation_time_100ns: u64::try_from(process.create_time).unwrap_or(0),
+                            name,
+                            total_cpu_100ns: kernel_100ns.saturating_add(user_100ns),
+                        });
+                    }
+                }
+            }
+        }
+        if process.next_entry_offset == 0 {
+            return Ok(());
+        }
+        bytes = &bytes[end..];
+    }
 }
 
 fn parse_target_threads(
@@ -1563,5 +1651,22 @@ mod tests {
         assert!(missing_os.is_none());
         assert!(samples.is_empty());
         assert!(samples.capacity() >= capacity);
+    }
+
+    #[test]
+    fn sample_process_cpu_excludes_idle_and_system_and_finds_self() {
+        let pid = std::process::id();
+        let mut sampler = ThreadSampler::default();
+        let mut procs = Vec::new();
+        sampler.sample_process_cpu_into(&mut procs).unwrap();
+        assert!(
+            procs.iter().all(|p| p.pid != 0 && p.pid != 4),
+            "PID 0 (Idle) and PID 4 (System) must be excluded"
+        );
+        let me = procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .expect("current test executable must appear in process CPU snapshot");
+        assert!(!me.name.is_empty());
     }
 }

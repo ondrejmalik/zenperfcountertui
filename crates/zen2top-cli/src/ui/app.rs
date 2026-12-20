@@ -16,10 +16,14 @@ use zen2top_platform::{
         },
         packs::{pack_core_pmcs_for_family, MetricPack, PackPlan, PresetId},
     },
+    etw::ProfilerSnapshot,
     headless::Win32EtwSummary,
+    live::CoordinatedBurstOutcome,
     pmu::{
         contention::{EvictionPromptState, PmcContentionReport},
-        recommended_sampling_interval_ms, sampling_interval_available, SAMPLING_INTERVALS_MS,
+        recommended_sampling_interval_ms, sampling_interval_available,
+        uprof_burst::BurstProgress,
+        BurstRequest, SAMPLING_INTERVALS_MS,
     },
 };
 
@@ -292,6 +296,7 @@ pub struct LiveSnapshot {
     pub observed_affinity_mask: Option<u64>,
     #[cfg(windows)]
     pub thread_view: tab_threads::ThreadView,
+    pub profiler: Option<ProfilerSnapshot>,
 }
 
 /// Commands dispatched from the UI thread to the background telemetry worker.
@@ -348,7 +353,11 @@ pub enum WorkerCommand {
         identity: zen2top_platform::win32::threads::ThreadIdentity,
         generation: u64,
     },
+    StartHardwareBurst(BurstRequest),
+    CancelHardwareBurst,
     RunCalibration,
+    ToggleEtwProfiler,
+    ClearEtwProfiler,
     Shutdown,
 }
 
@@ -392,6 +401,9 @@ pub enum WorkerEvent {
         config: Box<Zen2Config>,
         summary: String,
     },
+    EtwProfilerUpdated(Box<ProfilerSnapshot>),
+    HardwareBurstProgress(BurstProgress),
+    HardwareBurstFinished(Box<CoordinatedBurstOutcome>),
     StatusNotice(String),
 }
 
@@ -449,6 +461,7 @@ pub struct App {
     pub baseline_note: String,
     pub baseline_note_editing: bool,
     pub burst_remaining: Option<(String, u64)>,
+    pub ibs_burst: tab_profiler::IbsBurstUiState,
     pub snapshot: LiveSnapshot,
     pub(super) snapshot_recycle: Option<std::sync::mpsc::SyncSender<Box<LiveSnapshot>>>,
     pub(super) retain_history: bool,
@@ -480,6 +493,7 @@ pub struct App {
     pub mem_show_va_map: bool,
     pub cache_show_cpi: bool,
     pub thread_sort: ThreadSort,
+    pub profiler_ui: tab_profiler::ProfilerUiState,
     pub last_click: Option<(Instant, u16, u16)>,
 }
 
@@ -529,6 +543,7 @@ impl App {
             baseline_note: String::new(),
             baseline_note_editing: false,
             burst_remaining: None,
+            ibs_burst: tab_profiler::IbsBurstUiState::default(),
             snapshot: LiveSnapshot::default(),
             snapshot_recycle: None,
             retain_history: true,
@@ -554,6 +569,7 @@ impl App {
             mem_show_va_map: false,
             cache_show_cpi: false,
             thread_sort: ThreadSort::default(),
+            profiler_ui: tab_profiler::ProfilerUiState::default(),
             last_click: None,
         }
     }
@@ -1010,6 +1026,9 @@ impl App {
                     if let Some(mask) = snap.observed_affinity_mask {
                         self.affinity_mask = Some(mask);
                     }
+                    if let Some(profiler) = snap.profiler.as_ref() {
+                        self.profiler_ui.sync_from_snapshot(profiler);
+                    }
                     std::mem::swap(&mut self.snapshot, &mut *snap);
                     if self.retain_history && !self.snapshot.pmu_held {
                         tab_overview::record_history(self);
@@ -1037,6 +1056,8 @@ impl App {
                 self.affinity_mask = affinity_mask;
                 self.ifeo.set_target(ifeo_target);
                 self.target_transition_pending = false;
+                self.burst_remaining = None;
+                self.ibs_burst.reset_for_target_change();
                 self.reset_target_observations();
                 if self.open_modal == Some(ModalKind::IfeoConfirm) {
                     self.open_modal = None;
@@ -1137,6 +1158,31 @@ impl App {
                 }
                 self.set_status(summary);
             }
+            WorkerEvent::EtwProfilerUpdated(profiler) => {
+                if !self.target_transition_pending {
+                    self.profiler_ui.sync_from_snapshot(&profiler);
+                    self.snapshot.profiler = Some(*profiler);
+                }
+            }
+            WorkerEvent::HardwareBurstProgress(progress) => {
+                self.burst_remaining = Some((
+                    format!(
+                        "{} ({})",
+                        progress.kind.short_label(),
+                        progress.phase.label()
+                    ),
+                    progress.remaining_sec,
+                ));
+                self.ibs_burst.apply_progress(progress);
+            }
+            WorkerEvent::HardwareBurstFinished(outcome) => {
+                self.burst_remaining = None;
+                let summary = self.ibs_burst.apply_finished(*outcome);
+                if self.ibs_burst.hot_function_count() > 0 {
+                    self.profiler_ui.focus = tab_profiler::ProfilerFocus::Ibs;
+                }
+                self.set_status(summary);
+            }
             WorkerEvent::StatusNotice(msg) => {
                 self.set_status(msg);
             }
@@ -1161,6 +1207,7 @@ impl App {
         self.overview_selected = None;
         self.overview_detail = None;
         self.pipeline_selected = super::tab_pipeline::BE_ID;
+        self.profiler_ui.reset_for_target_change();
         #[cfg(windows)]
         {
             self.affinity_dialog = None;
@@ -1183,6 +1230,8 @@ impl App {
         }) {
             self.ifeo.set_target(None);
             self.target_transition_pending = true;
+            self.burst_remaining = None;
+            self.ibs_burst.reset_for_target_change();
             self.reset_target_observations();
             if self.open_modal == Some(ModalKind::IfeoConfirm) {
                 self.open_modal = None;
@@ -1266,13 +1315,19 @@ impl App {
             return cmds;
         }
 
-        // Inline filter text entry on Tab 5 intercepts typing before global single-key hotkeys.
+        // Inline filter text entry on Tab 5 or Tab 7 intercepts typing before global single-key hotkeys.
         if self.active_tab == Tab::Memory
             && !self.target.is_attached()
             && self.process_filter_active
             && tab_memory::handle_key(self, key, &mut cmds)
         {
             self.invalidate_for_target_commands(&cmds);
+            return cmds;
+        }
+        if self.active_tab == Tab::Profiler
+            && self.profiler_ui.filter_active
+            && tab_profiler::handle_key(self, key, &mut cmds)
+        {
             return cmds;
         }
 
@@ -1417,6 +1472,11 @@ impl App {
                 return cmds;
             }
             KeyCode::Esc => {
+                if self.active_tab == Tab::Profiler && self.ibs_burst.active.is_some() {
+                    self.set_status("Cancelling hardware burst and resuming live PCM...");
+                    cmds.push(WorkerCommand::CancelHardwareBurst);
+                    return cmds;
+                }
                 if matches!(self.active_tab, Tab::Overview | Tab::UPipe)
                     && self.overview_detail.take().is_some()
                 {
@@ -1424,6 +1484,11 @@ impl App {
                 }
                 if self.active_tab == Tab::UPipe {
                     self.navigate_tab(Tab::Overview, &mut cmds);
+                    return cmds;
+                }
+                if self.active_tab == Tab::Profiler && !self.profiler_ui.filter_query.is_empty() {
+                    self.profiler_ui.filter_query.clear();
+                    self.profiler_ui.selected_row = 0;
                     return cmds;
                 }
                 if matches!(self.target, TargetState::Waiting { .. }) {

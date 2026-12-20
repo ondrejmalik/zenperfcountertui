@@ -18,8 +18,10 @@ The goal of this phase is to prove empirically on real AMD Zen 2 hardware that `
 
 ## 2. Phase 0: Pre-Flight Calibration
 
-1. Run `zen2top --calibrate` on a quiet host to write verified L1, L2, L3, and unloaded DRAM latencies into `config.toml` (`calibrated = true`).
-2. Run a 15-second idle sanity check (`zen2top --headless --duration 15 --preset full --json-report target/test_reports/00_preflight.json`):
+> **Current CLI Presets & Multiplexing (Zen 2 / Family `0x17`):** Run `zen2top --print-presets` to inspect live host-adjusted Core PMC slots and mux groups. The legacy `full` preset slug has been replaced by `kitchen-sink` (15 packs, 35 Core PMC slots, 6-Mux, default `500 ms` interval). Targeted 0-Mux confirmation uses `tlb-only` (6/6), `mem-ccx-lab` (5/6 on Zen 2), `micro-arch` (5/6 on Zen 2), `pipeline` (6/6), `backend-6q` (6/6), or explicit `--packs <csv>` (e.g., `--packs Branches,ExactRetiring` or `--packs DcDemand,DcHwpf,L2Hwpf`). Headless evidence gating requires both `sample_count >= 10` and `measured_sec >= 10.0 s` (`min_samples * 1000 ms`). Never write to real user profiles during automated runs (`AG-02`): pass `--config target/test_reports/hil_config.toml`.
+
+1. Run `zen2top --calibrate --config target/test_reports/hil_config.toml --json-report target/test_reports/00_calibrate.json` on a quiet host to write verified L1, L2, L3, and unloaded DRAM latencies into the isolated config (`calibrated = true`).
+2. Run a 15-second idle sanity check (`zen2top --headless --config target/test_reports/hil_config.toml --duration 15 --preset kitchen-sink --json-report target/test_reports/00_preflight.json`):
    - Verify exit code `0` (PMCs accessible) and `meta.calibrated == true`.
    - Verify no background noise triggers spurious findings during idle (`evidence_gate_passed == false`).
 
@@ -38,24 +40,24 @@ Every test case enforces a **confusion-matrix contract**:
 
 | Subcommand | Workload Mechanics (Isolated Effect) | Preset / Packs | `must_fire` | `must_not_fire` | Metric Invariants |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `pointer-chase` | 128 MiB Fisher-Yates cyclic pointer chase, 1 pinned core | `full`, then confirm `mem-ccx-lab` (0-Mux) | Demand DRAM Pointer-Chasing | Branch, iTLB, SMT, Cross-CCX, Data-Dependency | `IPC < 0.5`, high Demand DRAM MPKI (`0x430843`) |
-| `seq-stream` | 128 MiB linear sequential read scan, 1 pinned core | `full` | *(Discriminative negative control for pointer-chasing)* | Demand DRAM Pointer-Chasing, Branch, iTLB | HWPF fills dominate Demand DRAM fills |
-| `bw-saturation` | 6 threads pinned to 6 physical cores streaming 256 MiB+ arrays | `full`, then confirm `mem-ccx-lab` (0-Mux) | Loaded DRAM Queueing | Demand DRAM Pointer-Chasing, SMT Contention, Branch | `l3_lat_ns > 1.30 * calibrated_dram_ns`, high DRAM MPKI |
-| `branch-mispredict` | L1-resident xorshift 50/50 unpredictable conditional & indirect branches | `full`, then confirm `micro-arch` (0-Mux) | Branch Mispredictions (`[Code / Build]`) | DRAM, L3, dTLB, iTLB, I-Cache | High branch mispredict MPKI (`0x4300C3`), low DRAM MPKI |
-| `cache-tier-l2` | 256 KiB random cyclic chase (fits in 512 KiB L2, misses 32 KiB L1D) | `full` | L2 D-Cache dominant CPI tier | Demand DRAM Pointer-Chasing, dTLB, Branch | `L2D_excl` dominates CPI stack; low DRAM MPKI |
-| `cache-tier-l3` | 8 MiB random cyclic chase (fits in 16 MiB CCX L3, misses L2) | `full` | L3 dominant CPI tier | Demand DRAM Pointer-Chasing, Branch, iTLB | High L3 Hit %, `L3` tier dominates CPI stack |
+| `pointer-chase` | 128 MiB Fisher-Yates cyclic pointer chase, 1 pinned core | `kitchen-sink`, then confirm `mem-ccx-lab` (0-Mux) / `--packs DcDemand,DcHwpf,L2Hwpf` (0-Mux) | Demand DRAM Pointer-Chasing | Branch, iTLB, SMT, Cross-CCX, Data-Dependency | `IPC < 0.5`, high Demand DRAM MPKI (`0x430843`) |
+| `seq-stream` | 128 MiB linear sequential read scan, 1 pinned core | `kitchen-sink` | *(Discriminative negative control for pointer-chasing)* | Demand DRAM Pointer-Chasing, Branch, iTLB | HWPF fills dominate Demand DRAM fills |
+| `bw-saturation` | 6 threads pinned to 6 physical cores streaming 256 MiB+ arrays | `kitchen-sink`, then confirm `mem-ccx-lab` (0-Mux) | Loaded DRAM Queueing | Demand DRAM Pointer-Chasing, SMT Contention, Branch | `l3_lat_ns > 1.30 * calibrated_dram_ns`, high DRAM MPKI |
+| `branch-mispredict` | L1-resident xorshift 50/50 unpredictable conditional & indirect branches | `kitchen-sink`, then confirm `--packs Branches,ExactRetiring` (0-Mux) | Branch Mispredictions (`[Code / Build]`) | DRAM, L3, dTLB, iTLB, I-Cache | High branch mispredict MPKI (`0x4300C3`), low DRAM MPKI |
+| `cache-tier-l2` | 256 KiB random cyclic chase (fits in 512 KiB L2, misses 32 KiB L1D) | `kitchen-sink` | L2 D-Cache dominant CPI tier | Demand DRAM Pointer-Chasing, dTLB, Branch | `L2D_excl` dominates CPI stack; low DRAM MPKI |
+| `cache-tier-l3` | 8 MiB random cyclic chase (fits in 16 MiB CCX L3, misses L2) | `kitchen-sink` | L3 dominant CPI tier | Demand DRAM Pointer-Chasing, Branch, iTLB | High L3 Hit %, `L3` tier dominates CPI stack |
 | `misaligned-splits` | L1-resident unaligned loads straddling 64-byte cache-line boundaries | `micro-arch` (0-Mux) | Cache-Line Splits (`[Code / Build]`) | DRAM, Branch, Op-Cache | High `0x430047` MPKI |
 | `stlf-4k-alias` | Narrow stores immediately followed by overlapping/4 KiB-aliased wider loads | `micro-arch` (0-Mux) | STLF Interlocks (`[Code / Build]`) | DRAM, Branch, Cache-Line Splits | High `0x430224` MPKI |
-| `false-sharing-ccx` | 2 threads pinned to CCX0 + CCX1 writing adjacent atomics in same 64B line | `mem-ccx-lab` (0-Mux) | Cross-CCX Cache-Line Bouncing (`0x430443`) + Cross-CCX Spread | Branch, iTLB, SMT | High other-CCX fills (`0x430443`) |
-| `false-sharing-local` | Same 2-thread workload pinned to 2 physical cores inside **same** CCX0 | `mem-ccx-lab` (0-Mux) | *(Control)* | Cross-CCX Cache-Line Bouncing, Cross-CCX Spread | `0x430443` near zero |
-| `dep-chain` | L1/register-resident serial dependent ALU chain (e.g., dependent `imul`/add loop) | `full` & `kitchen-sink` | Data-Dependency / ILP-Bound (`[Code / Build]`) | DRAM, L3, L2, TLB, Branch, Op-Cache, Lock | `IPC < 1.1`, `Retiring % < 22%`, all stall MPKIs minimal |
+| `false-sharing-ccx` | 2 threads pinned to CCX0 + CCX1 writing adjacent atomics in same 64B line | `mem-ccx-lab` (0-Mux) | Cross-CCX Cache-Line Bouncing (`0x430443`) + Cross-CCX Spread | Branch, iTLB, SMT | High other-CCX fills (`0x430443`) *(note: `0x430443` is silicon-absent on AMD Family `0x17` Zen 2; report honestly as hardware-unavailable if omitted)* |
+| `false-sharing-local` | Same 2-thread workload pinned to 2 physical cores inside **same** CCX0 | `mem-ccx-lab` (0-Mux) | *(Control)* | Cross-CCX Cache-Line Bouncing, Cross-CCX Spread | `0x430443` near zero *(or omitted on Zen 2 Family `0x17`)* |
+| `dep-chain` | L1/register-resident serial dependent ALU chain (e.g., dependent `imul`/add loop) | `kitchen-sink` | Data-Dependency / ILP-Bound (`[Code / Build]`) | DRAM, L3, L2, TLB, Branch, Op-Cache, Lock | `IPC < 1.1`, `Retiring % < 22%`, all stall MPKIs minimal |
 
 ### 3.2 Zen 2 TLB, Front-End & Synchronization Isolators
 
 | Subcommand | Workload Mechanics | Preset / Packs | `must_fire` | `must_not_fire` | Metric Invariants |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `dtlb-thrash` | 512 MiB 4 KiB-strided random reads (defeating L1/L2 dTLB reach) | `tlb-only` (0-Mux) | Heap dTLB (`DtlbFull`) | iTLB, Branch, Op-Cache | High L2 dTLB miss MPKI (`0x43F045`) |
-| `itlb-icache-jit` | `VirtualAlloc` RWX code buffer jumping across thousands of 4 KiB pages | `tlb-only` (0-Mux), then `full` | iTLB + JIT 4 KiB Residual iTLB + True L1/L2 I-Cache Capacity (`0x430164`) | dTLB, DRAM Pointer-Chasing | High `0x430785` + `0x430164`, VA map shows JIT RX/RWX 4 KiB |
+| `itlb-icache-jit` | `VirtualAlloc` RWX code buffer jumping across thousands of 4 KiB pages | `tlb-only` (0-Mux), then `kitchen-sink` | iTLB + JIT 4 KiB Residual iTLB + True L1/L2 I-Cache Capacity (`0x430164`) | dTLB, DRAM Pointer-Chasing | High `0x430785` + `0x430164`, VA map shows JIT RX/RWX 4 KiB |
 | `opcache-thrash` | L2-resident dense unrolled branch/NOP code exceeding Zen 2's 4K-uop Op-Cache | `micro-arch` (0-Mux) | Op-Cache Thrashing (`0x4301AA`/`0x4302AA`) | DRAM, dTLB, STLF | Legacy decode share elevated vs. Op-Cache |
 | `atomic-lock-storm` | 4 threads hammering contended `AtomicU64::fetch_add` / split-lock bus locks | `mem-ccx-lab` (0-Mux) | Serialized Lock Contention (`0x430325`) | Branch, iTLB | High `0x430325` lock events |
 
@@ -76,15 +78,15 @@ Every test case enforces a **confusion-matrix contract**:
 
 | Subcommand | Workload Mechanics | Preset / Packs | `must_fire` | `must_not_fire` | Metric Invariants |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `healthy-compute` | Independent register/SIMD ALU throughput loop (`IPC > 2.5`), 1 pinned core | `kitchen-sink` (4-Mux) AND `balanced` | `Verified Healthy` checks populated | **ANY `HI` or `MD` anomaly** (0 false positives) | `IPC >= 2.2`, `Retiring % >= 40%` |
-| `short-gate` | `pointer-chase` run for only `--duration 5` (`< 10` samples) | `full` | `evidence_gate_passed == false` | **ANY finding** | `sample_count < 10`, `findings.is_empty()` |
-| `mux-hygiene` | Compare `healthy-compute` in `kitchen-sink` (4-Mux) against a `mem-ccx-lab` (0-Mux) baseline | `kitchen-sink` + `--baseline` | Measurement Hygiene (`MUX DIFF`) | Spurious performance regression findings | `baseline_diff.mux_diff_warning == true` |
+| `healthy-compute` | Independent register/SIMD ALU throughput loop (`IPC > 2.5`), 1 pinned core | `kitchen-sink` (6-Mux) AND `balanced` (2-Mux) | `Verified Healthy` checks populated | **ANY `HI` or `MD` anomaly** (0 false positives) | `IPC >= 2.2`, `Retiring % >= 40%` |
+| `short-gate` | `pointer-chase` run for only `--duration 5 --interval 1` (`< 10` samples, `< 10 s` measured) | `kitchen-sink` | `evidence_gate_passed == false` | **ANY finding** | `sample_count < 10`, `findings.is_empty()` |
+| `mux-hygiene` | Compare `healthy-compute` in `kitchen-sink` (6-Mux) against a `mem-ccx-lab` (0-Mux) baseline | `kitchen-sink` + `--baseline` | Measurement Hygiene (`MUX DIFF`) | Spurious performance regression findings | `baseline_diff.mux_diff_warning == true` |
 
 ---
 
 ## 4. Phase 2: Real Self-Contained CLI Software Validation
 
-Run `zen2top --headless` against real, deterministic local CLI software (no games) using the **two-stage workflow** (Stage 1: `kitchen-sink` 4-Mux smoke test -> Stage 2: targeted 0-Mux confirmation of any flagged category):
+Run `zen2top --headless` against real, deterministic local CLI software (no games) using the **two-stage workflow** (Stage 1: `kitchen-sink` 6-Mux smoke test -> Stage 2: targeted 0-Mux confirmation of any flagged category):
 
 1. **Compiler Workload (`cargo build --release` on `zen2top` or `synth_bench` after `cargo clean -p`):**
    - Verify Advice is coherent with real compiler behavior (e.g., branchy/front-end/iTLB/multi-thread activity) and does **not** emit bogus GPU-Bound, EcoQoS, DPC/IRQ, or hardcoded-engine messages.
