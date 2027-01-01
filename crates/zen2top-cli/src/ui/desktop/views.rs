@@ -1107,7 +1107,7 @@ impl Scene {
                         && counters.inst > 0.
                         && counters
                             .has_counter(zen2top_platform::core::csv_parser::CounterId::Inst))
-                    .then(|| val * 1000. / counters.inst)
+                    .then_some(val * 1000. / counters.inst)
                 };
                 (
                     m(
