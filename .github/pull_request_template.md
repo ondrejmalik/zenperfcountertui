@@ -9,6 +9,9 @@ Goal: G-
 - Ran: `<commands and pass counts>`
 - Not tested: `<what was not exercised>`
 
+- TUI and GPUI verification or reason an interface is unaffected
+- PGO replay and installer impact, including any untested Windows steps
+
 ## Evidence
 <!-- Paste `python scripts/pr_ready.py --base origin/main` fenced block (plus `baab` block only if hot path) -->
 

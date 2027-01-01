@@ -1,0 +1,30 @@
+name: Package zen2top for Windows
+description: Train both native binaries, build Inno Setup and verify a silent install
+inputs:
+  tag:
+    description: Optional existing tag for a release build
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install release tools
+      shell: pwsh
+      run: |
+        rustup component add llvm-tools
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if (!(Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and
+            !(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and
+            !(Test-Path "$env:ProgramFiles\Inno Setup 7\ISCC.exe")) {
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+    - name: Build PGO console and window, package and smoke-test both
+      shell: pwsh
+      env:
+        RELEASE_TAG: ${{ inputs.tag }}
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        $options = @("--smoke")
+        if ($env:RELEASE_TAG) { $options += @("--tag", $env:RELEASE_TAG) }
+        python scripts/build_pgo_installer.py @options

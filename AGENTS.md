@@ -6,6 +6,15 @@
 - [docs/ARCHITECTURE_RULES.md](docs/ARCHITECTURE_RULES.md): read **only** the section relevant to your Touch Scope (do not load the whole file unnecessarily).
 - [docs/GOVERNANCE.md](docs/GOVERNANCE.md): milestone transitions, leases, and protected paths.
 
+## Both dashboards and release builds
+
+These rules apply to every task, including direct requests outside the worker loop. Read [docs/RELEASE.md](docs/RELEASE.md) before changing sampling, either interface, training, packaging or workflows.
+
+- Ship user-visible features in **both** the ratatui TUI (`zen2top.exe`) and GPUI Fast GUI (`zen2top-window.exe`). Keep tab order, metrics, units, gaps, controls, dialogs and confirmation safeguards aligned. Preserve deliberate presentation differences. Document any one-interface exception and test both paths.
+- Keep shared state, worker commands and metric computation common. Default CLI builds must remain independent of GPUI. Run `python scripts/ci.py all` on Windows, including `window`. Record TUI and GUI evidence separately.
+- Update `ui/pgo_training.rs` and the desktop replay with changed hot paths. **Both binaries must be trained and rebuilt with PGO**. Use `python scripts/build_pgo_installer.py` for packaging. No debug, plain release, native-host-only or untrained fallback in release assets.
+- Preserve the owner-controlled GitHub release split, exact tag binding, checksums and dry run. Never publish, create tags or replace assets without explicit authorization. Changes to protected paths need human merge.
+
 ## 1. Worker Loop
 
 1. Fetch the active Roadmap issue (`gh issue list --state open --label roadmap --label stage:active --json number,body`).

@@ -56,11 +56,12 @@ crates/
 │       ├── etw/             # present.rs (DXGI/DxgKrnl) + profiler.rs (SampledProfile/CSwitch/StackWalk)
 │       ├── allocator/       # AllocatorInspector trait, tier0.rs, generic.rs, rminject eligibility
 │       └── symbols.rs       # 4-tier x64 resolver: PDB > PE Export > .zen2sym.json > PE .pdata
-└── zen2top-cli/         # Layer: product (#![forbid(unsafe_code)], depends ONLY on zen2top-platform; bin: `zen2top`)
+└── zen2top-cli/         # Layer: product (#![forbid(unsafe_code)], depends ONLY on zen2top-platform; bins: `zen2top`, optional `zen2top-window`)
     └── src/
-        ├── main.rs          # CLI (clap), TUI vs headless dispatch, --print-presets, terminal RAII guard
+        ├── main.rs, lib.rs  # CLI entry point, option parsing and dispatch
+        ├── window.rs        # Optional Windows GUI entry point
         ├── headless.rs      # Non-interactive capture runner, --launch lifecycle, JSON report writer
-        └── ui/              # 7-tab borderless ratatui views, Braille plots, modals, ? Help
+        └── ui/              # Eight tabs, shared live state, ratatui views and desktop/ GPUI painter
 ```
 
 ---
@@ -68,7 +69,7 @@ crates/
 ## 3. Goals (What `zen2top` MUST Deliver)
 
 ### 3.1 Flexible Profiling Modes, CLI & Headless Mode
-- **System-Wide Default (`zen2top`):** Launch straight into live system-wide PMU telemetry with zero nagging about missing targets or allocators. Switching to process-dependent tabs (Tabs 4, 6, 7) or pressing `p` shows the native Win32 process picker.
+- **System-Wide Default (`zen2top`):** Launch straight into live system-wide PMU telemetry with zero nagging about missing targets or allocators. Switching to process-dependent tabs (Tabs 5, 7, 8) or pressing `p` shows the native Win32 process picker.
 - **Target Mode (`--target <name|pid>`):** Attach immediately if running, or display a non-blocking `"Waiting for <target>..."` banner while streaming system-wide PMU data. Auto-attach on spawn; gracefully re-enter waiting state on exit.
 - **Interactive Process Picker (`p`):** Native Win32 list with fuzzy search (`/`), sortable by CPU%, Working Set, or Name (`s`), `Enter` to attach, `d`/`Esc` to detach.
 - **Host Latency Calibration (`--calibrate`):** ~1-second single-threaded pointer-chase at 16 KiB (L1), 256 KiB (L2), 8 MiB (L3), and 128 MiB (unloaded DRAM) plus a 50/50 random-branch loop that writes verified host latencies into `config.toml` (`calibrated = true`).
@@ -144,23 +145,23 @@ Zen 2 has 6 programmable Core PMC registers per core. Fixed MSRs (`aperf`, `mper
   - `Tier0MimallocV2Inspector`: Port exact PE byte-pattern RVA resolver (`_mi_stats_main`, `mi_arenas`, `mi_arena_count`), 2D 32 MiB block heatmap (`█` active, `▓` peak-touched, `░` free) per 1 GiB chunk, 4 KiB OS arenas, and full heap stats table.
   - `GenericAllocatorDetector`: Detect known allocator DLLs via loaded module names, PE exports, or verified binary signatures (`mimalloc*.dll`, `jemalloc*.dll`, `tbbmalloc*.dll`, `rpmalloc*.dll`, `tcmalloc*.dll`).
   - **Generic Layer 1 Fallback & `rminject` Eligibility:** When no known allocator DLL/signature matches, classify strictly from observable OS/PE telemetry (loaded runtime modules like `coreclr.dll`/`jvm.dll`, PE IAT imports for CRT `malloc` / `HeapAlloc` vs. `VirtualAlloc`, `VirtualQueryEx` Private RW reservation profile, and `rminject`'s programmatic check) using generic labels only — e.g., `Standard CRT / Win32 HeapAlloc`, `Direct VirtualAlloc / Custom Private RW`, `Managed / JIT Runtime`, or `Unknown (Layer 1 OS Fallback)`. Never guess or hardcode application or game-engine names.
-- **Tab 3 Interactive IFEO Manager:** Toggle per-DLL `LargePageDLLs` (`Space`/`Enter`) and master `UseLargePages` (`U`) directly in HKLM Registry with: (a) Admin elevation check, (b) one-time `[y/N]` anti-cheat/`-insecure` confirmation modal, (c) warnings/protection on core OS & GPU driver DLLs, and (d) explicit pending-restart markers (`-> 2MiB*` / `-> 4KiB*`).
+- **Tab 4 Interactive IFEO Manager:** Toggle per-DLL `LargePageDLLs` (`Space`/`Enter`) and master `UseLargePages` (`U`) directly in HKLM Registry with: (a) Admin elevation check, (b) one-time `[y/N]` anti-cheat/`-insecure` confirmation modal, (c) warnings/protection on core OS & GPU driver DLLs, and (d) explicit pending-restart markers (`-> 2MiB*` / `-> 4KiB*`).
 
-### 3.6 Zero-PMC OS/GPU/Scheduler Deep Telemetry & Per-Thread Control (Tab 6)
+### 3.6 Zero-PMC OS/GPU/Scheduler Deep Telemetry & Per-Thread Control (Tab 7)
 - **Vendor-Agnostic GPU 3D Utilization:** `D3DKMTEnumAdapters2` + `D3DKMTQueryStatistics` from `gdi32.dll`.
 - **Per-CPU DPC/IRQ Collision:** `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`.
 - **Noisy Neighbors & Lock Contention:** `SystemProcessInformation` top background CPU consumers + target per-thread `ContextSwitches/s` and synchronization `WaitReasons`.
 - **Priority & Windows 11 EcoQoS:** `GetPriorityClass` + `GetProcessInformation(ProcessPowerThrottling)` (degrade `ERROR_INVALID_PARAMETER` cleanly on pre-22H2 builds).
 - **Exact `SeLockMemoryPrivilege` Verification:** `OpenProcessToken` + `GetTokenInformation(TokenPrivileges)`.
 - **Present / Frame-Time & Flip Mode ETW (`DXGI` + `DxgKrnl`):** Live FPS, avg / 1% low / 0.1% low frametime Braille graph, Presentation Mode (`Hardware: Independent Flip` vs. `Composed: Flip`), and 1s-bucket frametime spike correlator (DRAM lat, Page Faults, DPC/IRQ, CtxSw, Disk I/O).
-- **Per-Thread Table & Live Affinity Sandbox (Tab 6):** Thread names (`GetThreadDescription` -> start-address `module+offset`), CPU%, CtxSw/s, State/Wait, Core/Affinity (flagging `⇄`), interactive affinity modal (`a`) with CCX0/CCX1/Physical-only/Single-core presets, protected-process `ERROR_ACCESS_DENIED` handling, and one-key revert (`R`).
+- **Per-Thread Table & Live Affinity Sandbox (Tab 7):** Thread names (`GetThreadDescription` -> start-address `module+offset`), CPU%, CtxSw/s, State/Wait, Core/Affinity (flagging `⇄`), interactive affinity modal (`a`) with CCX0/CCX1/Physical-only/Single-core presets, protected-process `ERROR_ACCESS_DENIED` handling, and one-key revert (`R`).
 
-### 3.7 Dual-Engine Function & Call-Stack Profiler (Tab 7)
+### 3.7 Dual-Engine Function & Call-Stack Profiler (Tab 8)
 - **4-Tier x64 `SymbolResolver`:** Priority order `PDB (dbghelp/pdb)` > `PE Export Table` > `Sidecar .zen2sym.json RVA map` > `PE .pdata` (`RUNTIME_FUNCTION` binary search -> `module!fn_0xRVA`) so even stripped binaries group cleanly into exact functions and call trees.
 - **Live Zero-PMC ETW Profiler (`e` toggle):** Kernel `SampledProfile` (On-CPU, 1–4 kHz) + `CSwitch`/`ReadyThread` (Off-CPU blocked time & waker attribution) + `StackWalk` + `IMAGE_LOAD`, filtered strictly to attached PID, bounded node cap (~20k nodes), clean `ControlTraceW` stop on exit.
 - **On-Demand `AMDuProfCLI` Hardware-Stall & IBS Burst (`f`):** 5s/10s burst for IBS Op Load Latency, DRAM/L3 misses, Branch Mispredicts, or L2 iTLB/dTLB walks. Managed by `PmuCoordinator` (stop `AMDuProfPcm` -> collect -> report -> parse -> delete temp dir -> guaranteed resume even on failure).
 
-### 3.8 Evidence-Gated Advisor (Tab 5)
+### 3.8 Evidence-Gated Advisor (Tab 6)
 - Pure, unit-testable `DiagnosticEngine::evaluate(&DiagnosticInput) -> DiagnosticReport`.
 - **Evidence Gate:** Evaluates cumulative/window totals only; requires $\ge 10$ samples and active load (`avg_c0_pct >= 10%` or `inst_per_sec >= 1.5e9`).
 - **Human-Readable Verdict + `Proof:` Line:** Never prints raw Rust enum identifiers in the TUI (use stable `verdict_id` + human `verdict_label` in JSON); always cites exact winning metrics + `Ret ~XX%`.
@@ -174,7 +175,7 @@ Zen 2 has 6 programmable Core PMC registers per core. Fixed MSRs (`aperf`, `mper
   - **Execution / ILP Exclusion Verdict:** `Data-Dependency / ILP-Bound` (`[Code / Build]`): Non-orphan verdict firing when active compute exhibits persistently low IPC / low Retiring % (e.g., `IPC < 1.1` and `Retiring % < 22%`) while all active memory (L1/L2/L3/DRAM), TLB, Branch, I-Cache/Decode, and Lock/OS stall metrics remain cleanly below anomaly thresholds—attributing the ceiling honestly to serial data-dependency chains or execution-port latency rather than hallucinating cache or branch bottlenecks.
   - **Zero-PMC Win32 / ETW:** GPU-Bound (`>= 97%` GPU 3D + `< 75%` hot CPU), DPC/IRQ Core Collision (`>= 5%` DPC+IRQ on $\ge 60\%$ C0 core), Noisy Neighbor (`>= 5%` system CPU or $\ge 50\%$ of 1 core), Priority / EcoQoS Throttling, Hard Disk Page Faults (`>= 20/s` or `< 5%` free RAM), Context-Switch / Lock Storm (`>= 50k/s` + $\ge 40\%$ sync waits), Composed Flip Mode, JIT 4 KiB Residual iTLB, Disk I/O Streaming Stalls, Frametime Spike Correlator.
   - **Micro-Arch Packs (evaluated only when active):** Cross-CCX Cache-Line Bouncing (`0x430443`), Serialized Lock Contention (`0x430325`), Op-Cache Thrashing (`0x4301AA`/`0x4302AA`), STLF Interlocks (`0x430224`), Cache-Line Splits (`0x430047`).
-  - **Tab 7 Enrichment + Verified Healthy Strip:** Attach top offending function/wait stack when Tab 7 data exists; show passing cross-tab checks at the bottom so users know what was evaluated and cleared.
+  - **Tab 8 Enrichment + Verified Healthy Strip:** Attach top offending function/wait stack when Tab 8 data exists; show passing cross-tab checks at the bottom so users know what was evaluated and cleared.
 
 ### 3.9 First-Class A/B Baselines (`b`) & Self-Explanatory Help (`?`)
 - Persist `baselines/<timestamp>_<slug>.json` storing raw cumulative counter totals, elapsed seconds, sample count, target, affinity mask, `enabled_packs`, `core_pmc_slots`, `mux_groups`, IFEO state, and user note (with `#[serde(default)]` backwards compatibility).
@@ -203,12 +204,12 @@ Because AMD Zen 2 hardware performance counters (and the AMD uProf PMU driver) a
 
 Agents MUST NOT spend effort designing or building any of the following:
 - **AMD Top-Down Pipeline Mode:** Physically unsupported on Zen 2 (Zen 4+ only). Do not add or fake a 4-way 100% pipeline slot breakdown.
-- **Continuous 1 Hz Live IBS Streaming:** IBS is strictly an on-demand 5–10s batch capture via `AMDuProfCLI` on Tab 7.
+- **Continuous 1 Hz Live IBS Streaming:** IBS is strictly an on-demand 5–10s batch capture via `AMDuProfCLI` on Tab 8.
 - **Cross-Platform Linux/macOS Ports:** `zen2top` is unapologetically Windows 11 native (`windows` crate, Win32, ETW, IFEO, AMDuProf).
 - **Vendor-Specific GPU SDKs (NVAPI, ADL, IGCL):** Use vendor-agnostic `D3DKMTQueryStatistics` only.
 - **Kernel Drivers, DLL Injection, API Hooking, or Anti-Cheat Bypasses:** All telemetry is external and read-only (plus documented Windows Registry IFEO, `SetThreadAffinityMask`, and user-confirmed PMC occupant eviction via native Win32/ETW APIs, each gated by explicit user confirmation and `ERROR_ACCESS_DENIED` handling).
-- **Permanent Windows "Optimizer" / Registry Tweaker Features:** Never modify global OS power plans, disable Defender, edit boot BCD, or persist thread affinities across reboots. The only registry writes allowed are user-initiated, confirmed per-DLL IFEO edits on Tab 3.
-- **Web Server, Browser Frontend, or GUI Wrapper:** Pure native terminal TUI + headless CLI JSON mode only.
+- **Permanent Windows "Optimizer" / Registry Tweaker Features:** Never modify global OS power plans, disable Defender, edit boot BCD, or persist thread affinities across reboots. The only registry writes allowed are user-initiated, confirmed per-DLL IFEO edits on Tab 4.
+- **Web servers and browser frontends** remain out of scope. The optional native GPUI Fast window shares the same Rust session, state and worker commands as the TUI.
 
 ---
 
@@ -249,19 +250,20 @@ Agents MUST NOT spend effort designing or building any of the following:
 
 ## 6. Tab Map & Primary Keybinding Contract
 
-Preserve 1–7 tab positions and muscle-memory hotkeys across all future changes:
+Both native interfaces preserve the same eight tab positions and keyboard navigation. The window uses the HTML prototype for styling and follows the current TUI when layouts differ. Its plots use logical pixel coordinates, continuous paths, gaps for unavailable samples and nearest-sample inspection. Redraw on telemetry, interaction, visibility and layout changes. While hidden, keep draining the bounded stream without scheduling paints.
 
 | Tab | Key | Primary Question Answered |
 | --- | :---: | --- |
 | **Overview** | `1` | How fast am I running (IPC, Ret %, Inst/s), what is my #1 stall (CPI Stack), and how does it compare to my baseline? |
-| **Cache & Memory** | `2` | Where are loads landing (L1 -> L2 -> L3 -> DRAM), DEMAND vs. HWPF, and what is live L3 miss latency (cyc/ns)? |
-| **TLB & Large Pages** | `3` | Are iTLB/dTLB walks costing cycles, are PE DLLs + JIT code on 2 MiB or 4 KiB pages, and which DLLs should I toggle in IFEO? |
-| **Memory & Allocator** | `4` | What is real physical RAM (2 MiB vs. 4 KiB), soft/hard page fault rate, Disk I/O, VA map, and Mimalloc arena headroom? |
-| **Advisor** | `5` | What am I provably bound by, what concrete actions fix it, what cascades downstream, and what is the estimated gain? |
-| **Threads & Frames** | `6` | Which threads are hot/blocked/SMT-contended, how is frame pacing (1%/0.1% lows, Flip mode), and what happens if I tune affinity? |
-| **Profiler** | `7` | Which exact functions and call stacks consume On-CPU time, Off-CPU wait time, or hardware DRAM/Branch/TLB/IBS stalls? |
+| **uPipe & 6Q** | `2` | How are slots used and which queue limits dispatch? |
+| **Cache & Memory** | `3` | Where are loads landing (L1 -> L2 -> L3 -> DRAM), DEMAND vs. HWPF, and what is live L3 miss latency (cyc/ns)? |
+| **TLB & Large Pages** | `4` | Are iTLB/dTLB walks costing cycles, are PE DLLs + JIT code on 2 MiB or 4 KiB pages, and which DLLs should I toggle in IFEO? |
+| **Memory & Allocator** | `5` | What is real physical RAM (2 MiB vs. 4 KiB), soft/hard page fault rate, Disk I/O, VA map, and Mimalloc arena headroom? |
+| **Advisor** | `6` | What am I provably bound by, what concrete actions fix it, what cascades downstream, and what is the estimated gain? |
+| **Threads & Frames** | `7` | Which threads are hot/blocked/SMT-contended, how is frame pacing (1%/0.1% lows, Flip mode), and what happens if I tune affinity? |
+| **Profiler** | `8` | Which exact functions and call stacks consume On-CPU time, Off-CPU wait time, or hardware DRAM/Branch/TLB/IBS stalls? |
 
-**Global Keys:** `1-7`/`Tab` tabs · `p` process picker · `m` metric pack picker · `b` baseline & sampler modal · `c` toggle CCX/SMT strip · `Space` pause · `d` detach · `?` help & glossary · `q` quit.
+**Global Keys:** `1-8`/`Tab` tabs · `p` process picker · `m` metric pack picker · `b` baseline & sampler modal · `c` toggle CCX/SMT strip · `Space` pause · `d` detach · `?` help & glossary · `q` quit.
 
 ---
 

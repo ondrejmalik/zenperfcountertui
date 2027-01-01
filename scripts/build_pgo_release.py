@@ -3,6 +3,7 @@
 
 Usage:
     python scripts/build_pgo_release.py
+    python scripts/build_pgo_release.py --binary zen2top-window
     python scripts/build_pgo_release.py --native
     python scripts/build_pgo_release.py --output dist/zen2top-windows-x64.exe
     python scripts/build_pgo_release.py --no-pgo
@@ -165,6 +166,8 @@ def run_pgo_training(bin_path: Path, raw_dir: Path) -> list[Path]:
             ("headless", [*capture, "--duration", "4"], {}),
             ("attached", [*capture, "--target", str(os.getpid()), "--duration", "2"], {}),
         ]
+        if bin_path.stem == "zen2top-window":
+            workloads = [("window", [], {"ZEN2TOP_PGO_SCENARIO": "window"})]
         profiles: list[Path] = []
         for name, args, extra_env in workloads:
             print(f"Training workload: {name}", flush=True)
@@ -184,6 +187,7 @@ def run_pgo_training(bin_path: Path, raw_dir: Path) -> list[Path]:
 
 def build_release(
     target: str, base_rustflags: str, no_pgo: bool, profile_output: Path | None,
+    binary: str = "zen2top",
 ) -> Path:
     target_dir = resolve_target_dir()
     lld_linker = find_lld_linker()
@@ -192,7 +196,15 @@ def build_release(
     else:
         print("Warning: rust-lld/lld-link not found; falling back to default linker", flush=True)
 
-    exe_name = "zen2top.exe" if ("windows" in target or os.name == "nt") else "zen2top"
+    if binary not in ("zen2top", "zen2top-window"):
+        raise ValueError(f"Unknown binary {binary}")
+    build_cmd = [
+        "cargo", "build", "--release", "--locked", "--target", target,
+        "-p", "zen2top-cli", "--bin", binary,
+    ]
+    if binary == "zen2top-window":
+        build_cmd += ["--features", "window"]
+    exe_name = binary + (".exe" if "windows" in target or os.name == "nt" else "")
     bin_path = target_dir / target / "release" / exe_name
     if profile_output is not None and profile_output.resolve() == bin_path.resolve():
         raise ValueError("--profile-output conflicts with the release executable")
@@ -202,10 +214,7 @@ def build_release(
     if no_pgo:
         flags = [*base_flags, *ext_tsp]
         env = make_build_env(target, flags, lld_linker)
-        run_cmd(
-            ["cargo", "build", "--release", "--locked", "--target", target, "-p", "zen2top-cli", "--bin", "zen2top"],
-            env=env,
-        )
+        run_cmd(build_cmd, env=env)
     else:
         profdata_bin = find_llvm_profdata(target)
         with tempfile.TemporaryDirectory(prefix="zen2top-pgo-data-") as pgo_tmp:
@@ -214,31 +223,27 @@ def build_release(
             profraw_dir.mkdir(parents=True, exist_ok=True)
             profdata_path = pgo_dir / "merged.profdata"
 
-            print("[PGO 1/3] Building instrumented zen2top binary", flush=True)
+            print(f"[PGO 1/3] Building instrumented {binary}", flush=True)
             gen_flags = [
                 *base_flags, "-C", f"profile-generate={profraw_dir}", "--cfg", "zen2top_pgo_training",
             ]
             gen_env = make_build_env(target, gen_flags, lld_linker)
-            run_cmd(
-                ["cargo", "build", "--release", "--locked", "--target", target, "-p", "zen2top-cli", "--bin", "zen2top"],
-                env=gen_env,
-            )
+            run_cmd(build_cmd, env=gen_env)
 
-            print("[PGO 2/3] Profiling the live TUI, overlay and headless workloads", flush=True)
+            print(f"[PGO 2/3] Training {binary}", flush=True)
             raw_files = run_pgo_training(bin_path, profraw_dir)
             # The replay lengths set the sample mix. Merge raw counts without
             # additional per-run multipliers, which would also amplify startup.
-            run_cmd([str(profdata_bin), "merge", "-o", str(profdata_path), *(str(p) for p in raw_files)])
+            run_cmd([str(profdata_bin), "merge", "--failure-mode=any", "-o", str(profdata_path), *(str(p) for p in raw_files)])
+            if not profdata_path.is_file() or profdata_path.stat().st_size == 0:
+                raise RuntimeError(f"No merged PGO profile for {binary}")
             run_cmd([str(profdata_bin), "show", str(profdata_path)])
             print(f"Merged PGO profile: {format_size(profdata_path.stat().st_size)}", flush=True)
 
             print("[PGO 3/3] Building final PGO + fat-LTO + lld-link + ext-tsp binary", flush=True)
             use_flags = [*base_flags, "-C", f"profile-use={profdata_path}", *ext_tsp]
             use_env = make_build_env(target, use_flags, lld_linker)
-            run_cmd(
-                ["cargo", "build", "--release", "--locked", "--target", target, "-p", "zen2top-cli", "--bin", "zen2top"],
-                env=use_env,
-            )
+            run_cmd(build_cmd, env=use_env)
             if profile_output is not None:
                 profile_output.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(profdata_path, profile_output)
@@ -252,6 +257,7 @@ def build_release(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", choices=("zen2top", "zen2top-window"), default="zen2top")
     parser.add_argument("--target", default=DEFAULT_TARGET, help=f"Rust target triple (default: {DEFAULT_TARGET})")
     parser.add_argument(
         "--rustflags",
@@ -275,7 +281,7 @@ def main() -> int:
     else:
         base_rustflags = "-C target-cpu=x86-64-v3"
 
-    bin_path = build_release(args.target, base_rustflags, args.no_pgo, args.profile_output)
+    bin_path = build_release(args.target, base_rustflags, args.no_pgo, args.profile_output, args.binary)
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)

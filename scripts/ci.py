@@ -6,6 +6,7 @@ Usage:
     python scripts/ci.py layers [--base origin/main]
     python scripts/ci.py lint
     python scripts/ci.py test
+    python scripts/ci.py window
     python scripts/ci.py headless
     python scripts/ci.py ratchet
     python scripts/ci.py bench
@@ -127,6 +128,20 @@ def stage_test(env: dict[str, str], stacks: list[str]) -> None:
         run_cmd(["cargo", "test", "--locked", "--workspace", "--doc"], env=env)
 
 
+def stage_window(env: dict[str, str]) -> None:
+    options = ["--locked", "-p", "zen2top-cli", "--features", "window"]
+    if os.name == "nt":
+        run_cmd(["cargo", "clippy", *options, "--all-targets", "--", "-D", "warnings"], env=env)
+    run_cmd(["cargo", "test", *options], env=env)
+    if os.name == "nt":
+        run_cmd(["cargo", "build", *options, "--bin", "zen2top-window"], env=env)
+        target = Path(env.get("CARGO_TARGET_DIR", "target")) / env.get("CARGO_BUILD_TARGET", "")
+        binary = target / "debug" / "zen2top-window.exe"
+        run_cmd([sys.executable, "scripts/check_window.py", str(binary)], env=env)
+    else:
+        print("Window replay only. Native linking and PE checks require Windows.")
+
+
 def stage_headless(env: dict[str, str]) -> None:
     harness = ROOT / "scripts/headless_e2e.py"
     if harness.exists():
@@ -155,7 +170,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "stage",
-        choices=("hygiene", "layers", "lint", "test", "headless", "ratchet", "bench", "all"),
+        choices=("hygiene", "layers", "lint", "test", "window", "headless", "ratchet", "bench", "all"),
     )
     parser.add_argument("--base", default=os.environ.get("BASE_SHA"), help="Base git ref for diff/layer checks")
     args = parser.parse_args()
@@ -173,6 +188,8 @@ def main() -> int:
             stage_lint(env, stacks)
         if args.stage in ("test", "all"):
             stage_test(env, stacks)
+        if args.stage in ("window", "all"):
+            stage_window(env)
         if args.stage in ("headless", "all"):
             stage_headless(env)
         if args.stage in ("ratchet", "all"):

@@ -26,15 +26,15 @@ const CYCLE_HEADER_HEIGHT: u16 = 2;
 const BE_BAND: Color = Color::Rgb(0x52, 0x18, 0x1c);
 
 #[derive(Clone, Copy)]
-struct Reading {
-    id: usize,
-    name: &'static str,
-    short: &'static str,
-    value: Option<f64>,
-    upper: Option<f64>,
-    color: Color,
-    enabled: bool,
-    note: &'static str,
+pub(super) struct Reading {
+    pub(super) id: usize,
+    pub(super) name: &'static str,
+    pub(super) short: &'static str,
+    pub(super) value: Option<f64>,
+    pub(super) upper: Option<f64>,
+    pub(super) color: Color,
+    pub(super) enabled: bool,
+    pub(super) note: &'static str,
 }
 
 fn available(app: &App) -> bool {
@@ -45,7 +45,7 @@ fn pct(value: Option<f64>) -> Option<f64> {
     value.filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
 }
 
-fn readings(app: &App) -> [Reading; 8] {
+pub(super) fn readings(app: &App) -> [Reading; 8] {
     let m = &app.snapshot.core_metrics;
     let p = &m.pipeline_stalls;
     let q = &m.backend_queues6;
@@ -169,7 +169,7 @@ fn format_pct(value: Option<f64>) -> String {
     value.map_or_else(|| "N/A".into(), |v| format!("{v:.1}%"))
 }
 
-fn format_reading(row: Reading) -> String {
+pub(super) fn format_reading(row: Reading) -> String {
     if row.id == BE_ID {
         match (row.value, row.upper) {
             (Some(lo), Some(hi)) if hi >= lo => format!("{lo:.1}–{hi:.1}%"),

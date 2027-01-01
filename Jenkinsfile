@@ -14,7 +14,7 @@ pipeline {
 
     options {
         timestamps()
-        timeout(time: 45, unit: 'MINUTES')
+        timeout(time: 90, unit: 'MINUTES')
         disableConcurrentBuilds(abortPrevious: true)
     }
 
@@ -39,11 +39,12 @@ pipeline {
                         }
                     }
                 }
-                stage('verify (rust lint, test & headless)') {
+                stage('verify (rust lint, test, window & headless)') {
                     steps {
                         script {
                             runCi("lint")
                             runCi("test")
+                            runCi("window")
                             runCi("headless")
                         }
                     }

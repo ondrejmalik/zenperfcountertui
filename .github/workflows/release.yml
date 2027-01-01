@@ -8,7 +8,7 @@ on:
         default: true
         type: boolean
       tag:
-        description: "Existing release tag whose commit must be an ancestor of main"
+        description: "Existing vX.Y.Z tag matching the workspace version and main HEAD"
         required: true
         type: string
 
@@ -20,8 +20,8 @@ jobs:
   gate-and-build:
     if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main'
     environment: release-build
-    runs-on: windows-latest
-    timeout-minutes: 60
+    runs-on: windows-2025
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: "3.12"
       - uses: Swatinem/rust-cache@v2
-      - name: Verify the selected release tag is an ancestor of the dispatch commit
+      - name: Verify the release tag matches the exact dispatch commit
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag }}
@@ -54,9 +54,8 @@ jobs:
             Write-Error "Release tag does not resolve to a commit."
             exit 1
           }
-          git merge-base --is-ancestor $tagSha $env:GITHUB_SHA
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "Release tag commit is not an ancestor of the dispatch commit."
+          if ($tagSha -ne $env:GITHUB_SHA) {
+            Write-Error "The tag must point to the exact main commit being built."
             exit 1
           }
           "RELEASE_TAG_SHA=$tagSha" >> $env:GITHUB_ENV
@@ -67,6 +66,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           $blockers = [int](gh issue list -R "$env:REPO" --state open --label "release-blocker" --json number --jq 'length')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($blockers -gt 0) {
             Write-Error "::error::Release held by $blockers open release-blocker issue(s)."
             exit 1
@@ -74,13 +74,16 @@ jobs:
       - name: Run full verification, ratchet, and headless smoke test
         shell: pwsh
         run: python scripts/ci.py all
-      - name: Build PGO + fat-LTO + lld-link + ext-tsp release binary and generate SHA256SUMS
+      - name: Check both instrumented entry points
         shell: pwsh
         run: |
-          rustup component add llvm-tools
-          python scripts/build_pgo_release.py --output dist/zen2top-windows-x64.exe
-          "release-commit=$env:GITHUB_SHA" | Out-File -FilePath dist\BUILD_INFO.txt -Encoding utf8
-          python -c "import hashlib, pathlib; d = pathlib.Path('dist'); lines = [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}' for p in sorted(d.iterdir()) if p.is_file() and p.name != 'SHA256SUMS']; (d / 'SHA256SUMS').write_text('\n'.join(lines) + '\n', encoding='utf-8')"
+          $env:RUSTFLAGS = '--cfg zen2top_pgo_training'
+          cargo check --locked -p zen2top-cli --bin zen2top
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --locked -p zen2top-cli --bin zen2top-window --features window
+      - uses: ./.github/actions/package
+        with:
+          tag: ${{ inputs.tag }}
       - name: Write release metadata for the trusted publisher
         shell: pwsh
         env:

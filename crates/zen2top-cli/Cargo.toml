@@ -1,5 +1,6 @@
 [package]
 name = "zen2top-cli"
+default-run = "zen2top"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +11,21 @@ description = "Native Windows 11 Rust TUI and headless profiler binary for AMD Z
 name = "zen2top"
 path = "src/main.rs"
 
+[[bin]]
+name = "zen2top-window"
+path = "src/window.rs"
+required-features = ["window"]
+
+[features]
+window = ["window-ui", "dep:gpui_platform_windows"]
+window-ui = ["dep:gpui", "dep:async-channel"]
+
+[target.'cfg(windows)'.dependencies]
+gpui_platform_windows = { package = "gpui-fast-windows", version = "=0.1.25", optional = true }
+
 [dependencies]
+gpui = { package = "gpui-fast", version = "=0.1.25", default-features = false, optional = true }
+async-channel = { version = "2", optional = true }
 anyhow.workspace = true
 bumpalo = { version = "3.20", features = ["collections"] }
 clap.workspace = true

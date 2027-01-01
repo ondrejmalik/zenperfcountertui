@@ -106,7 +106,7 @@ mod native {
             .map_or(&[], |view| view.rows.as_slice())
     }
 
-    fn sorted_rows(app: &App) -> Vec<&ThreadRow> {
+    pub(crate) fn sorted_rows(app: &App) -> Vec<&ThreadRow> {
         let mut list: Vec<&ThreadRow> = rows(app).iter().collect();
         let cmp_opt_desc = |a: Option<f64>, b: Option<f64>| {
             let av = a.filter(|v| v.is_finite());
@@ -154,7 +154,7 @@ mod native {
         view.rows.iter().find(|row| row.identity == identity)
     }
 
-    fn dialog_current(app: &App, dialog: &AffinityDialog) -> bool {
+    pub(crate) fn dialog_current(app: &App, dialog: &AffinityDialog) -> bool {
         current_thread(app, dialog.identity, dialog.generation)
             .is_some_and(|row| row.affinity.is_some())
     }
@@ -328,7 +328,7 @@ mod native {
             .map_or("?", |v| text!(arena, "{v:.decimals$}"))
     }
 
-    fn state_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
+    pub(crate) fn state_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
         let state = match row.state {
             ThreadState::Initialized => "Init",
             ThreadState::Ready => "Ready",
@@ -384,46 +384,40 @@ mod native {
             "WrAlertByThreadId",
             "WrDeferredPreempt",
         ];
-        row.wait_reason.map_or_else(
-            || state,
-            |reason| {
-                WAIT_NAMES.get(reason.0 as usize).map_or_else(
-                    || text!(arena, "{state}/Wait({})", reason.0),
-                    |label| text!(arena, "{state}/{label}"),
-                )
-            },
-        )
+        row.wait_reason.map_or(state, |reason| {
+            WAIT_NAMES.get(reason.0 as usize).map_or_else(
+                || text!(arena, "{state}/Wait({})", reason.0),
+                |label| text!(arena, "{state}/{label}"),
+            )
+        })
     }
 
-    fn address_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
+    pub(crate) fn address_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
         row.start_address
             .filter(|v| *v != 0)
             .map_or("?", |v| text!(arena, "0x{v:X}"))
     }
 
-    fn name_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
+    pub(crate) fn name_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
         row.name
             .as_deref()
             .filter(|v| !v.trim().is_empty())
             .map_or("Name unavailable", |name| observation_text(arena, name))
     }
 
-    fn affinity_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
+    pub(crate) fn affinity_label<'a>(arena: &'a Bump, row: &ThreadRow) -> &'a str {
         let Some(mask) = row.affinity else {
-            return row.affinity_error.as_deref().map_or_else(
-                || "?",
-                |err| {
-                    if err
-                        .as_bytes()
-                        .windows(6)
-                        .any(|part| part.eq_ignore_ascii_case(b"denied"))
-                    {
-                        "Access denied"
-                    } else {
-                        "Unavailable"
-                    }
-                },
-            );
+            return row.affinity_error.as_deref().map_or("?", |err| {
+                if err
+                    .as_bytes()
+                    .windows(6)
+                    .any(|part| part.eq_ignore_ascii_case(b"denied"))
+                {
+                    "Access denied"
+                } else {
+                    "Unavailable"
+                }
+            });
         };
         let smt = match row.smt_eligible {
             Some(true) => " ⇄",
@@ -897,7 +891,7 @@ mod native {
         frame.render_stateful_widget(table, area, &mut state);
     }
 
-    fn affinity_lines(dialog: &AffinityDialog, valid: bool) -> Vec<Line<'static>> {
+    pub(crate) fn affinity_lines(dialog: &AffinityDialog, valid: bool) -> Vec<Line<'static>> {
         let mut lines = vec![
             Line::from(format!(
                 " PID {} / TID {}: runtime affinity",

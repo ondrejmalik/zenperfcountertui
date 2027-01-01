@@ -11,8 +11,12 @@
 - **`G-20` — Present ETW (`platform`, `product`):** Complete the existing DXGI/DxgKrnl monitor, frametime percentiles, flip mode and 1-second spike correlation; RAII teardown and graceful degradation (`#95`).
 - **`G-21` — Live Zero-PMC ETW Profiler (`platform`, `product`):** Native SampledProfile/CSwitch/StackWalk On/Off-CPU call trees, bounded target-PID attribution, clean session teardown and live/headless integration (`#96`).
 - **`G-22` — Four-Tier x64 Symbols (`platform`):** Populate the existing resolver from live PDB, PE exports, `.zen2sym.json` and PE `.pdata`, in that order; degrade gracefully (`#97`).
-- **`G-23` — On-Demand IBS Burst (`platform`, `product`):** 5–10s AMDuProfCLI capture serialized through PmuCoordinator; integrate Tab 7 with reliable cleanup and PCM restart even on errors (`#98`).
+- **`G-23` — On-Demand IBS Burst (`platform`, `product`):** 5–10s AMDuProfCLI capture serialized through PmuCoordinator; integrate Tab 8 with reliable cleanup and PCM restart even on errors (`#98`).
 - **`G-24` — Hardware-in-the-Loop Advisor Verification (`platform`, `product`):** Execute TESTING.md on Zen 2, using current supported presets without weakening assertions; publish real measurements, >=95% precision and explicit blocked cases (`#99`, after #95–#98).
+
+## Native window milestone
+
+- **`G-25` — Windows GPUI Fast dashboard (`product`, `platform`)**. Provide a separate console-free executable with the eight current TUI regions, controls, dialogs and shared telemetry. Train both binaries with PGO and ship them together via the per-user installer and verified GitHub release. Verify native Windows rendering, selection, sample gaps and minimized overhead before release. This milestone leaves the v0.4 hardware gate in place.
 
 ## Completed & Pre-Seeded Milestones
 - **Completed:** `v0.1-foundation` (`G-01`..`G-06`: Zen 2 PMU packs, bin-packer, CSV/CPI stack, A/B baselines, pure Advisor engine, platform traits, headless CLI JSON v1).
@@ -21,7 +25,7 @@
 
 ## Non-Goals (`NG-*`)
 - `NG-01` AMD Top-Down Pipeline Mode (Zen 4+ only; never fabricate on Zen 2).
-- `NG-02` Continuous 1 Hz live IBS streaming (IBS is strictly on-demand batch on Tab 7).
+- `NG-02` Continuous 1 Hz live IBS streaming (IBS is strictly on-demand batch on Tab 8).
 - `NG-03` Linux/macOS ports (Windows 11 native only).
 - `NG-04` Vendor GPU SDKs (NVAPI/ADL/IGCL; use `D3DKMT` only).
 - `NG-05` Telemetry servers, cloud sync, or web UIs.

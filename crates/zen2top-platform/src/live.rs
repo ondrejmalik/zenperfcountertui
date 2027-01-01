@@ -2369,7 +2369,7 @@ mod native {
                 .saturating_sub(status.avail_page_file);
             (committed as f64 / status.total_page_file as f64 * 100.0).clamp(0.0, 100.0)
         });
-        let total_ram_gib = (status.total_phys > 0).then(|| status.total_phys as f64 / GIB);
+        let total_ram_gib = (status.total_phys > 0).then_some(status.total_phys as f64 / GIB);
         Some(GlobalMemoryReading {
             free_ram_pct,
             commit_pct,
