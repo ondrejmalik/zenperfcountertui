@@ -656,9 +656,11 @@ pub struct BaselineDiff {
 }
 
 fn delta_pct(baseline: f64, current: f64) -> Option<f64> {
-    (baseline != 0.0)
-        .then(|| (current - baseline) / baseline * 100.0)
-        .filter(|v| v.is_finite())
+    if baseline == 0.0 {
+        return None;
+    }
+    let delta = (current - baseline) / baseline * 100.0;
+    delta.is_finite().then_some(delta)
 }
 
 fn metric_delta(key: &str, label: &str, baseline: f64, current: f64) -> BaselineMetricDelta {

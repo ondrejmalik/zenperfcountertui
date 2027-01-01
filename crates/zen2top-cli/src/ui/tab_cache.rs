@@ -82,7 +82,7 @@ fn measured_baseline(app: &App) -> Option<&BaselineSnapshot> {
     app.active_baseline.as_ref().filter(|b| b.is_measured())
 }
 
-fn active_baseline_rates(app: &App) -> Option<DerivedBaselineRates> {
+pub(super) fn active_baseline_rates(app: &App) -> Option<DerivedBaselineRates> {
     let base = measured_baseline(app)?;
     Some(base.counters.derived_rates(&base.enabled_packs))
 }
@@ -301,80 +301,80 @@ fn padded_bar_line(width: usize, bar: Vec<Span<'_>>, bg: Color) -> Line<'_> {
     Line::from(spans).style(pad)
 }
 
-struct CacheFlowData {
-    has_l1l2_ic: bool,
-    has_l1l2_dc: bool,
-    has_dc_dem: bool,
-    has_dc_hwpf: bool,
-    has_l2_hwpf: bool,
-    show_cpi: bool,
-    has_base: bool,
+pub(super) struct CacheFlowData {
+    pub(super) has_l1l2_ic: bool,
+    pub(super) has_l1l2_dc: bool,
+    pub(super) has_dc_dem: bool,
+    pub(super) has_dc_hwpf: bool,
+    pub(super) has_l2_hwpf: bool,
+    pub(super) show_cpi: bool,
+    pub(super) has_base: bool,
 
     // FETCH (I-Cache)
-    l1i_mpki: Option<f64>,
-    l1i_rate: Option<f64>,
-    l2i_hit_pct: Option<f64>,
-    l2i_hit_mpki: Option<f64>,
-    l2i_miss_pct: Option<f64>,
-    l2i_to_l3: Option<f64>,
-    base_l1i: Option<f64>,
-    cpi_l2i_hit: Option<f64>,
-    cpi_l2i_miss: Option<f64>,
-    cpi_fetch: Option<f64>,
+    pub(super) l1i_mpki: Option<f64>,
+    pub(super) l1i_rate: Option<f64>,
+    pub(super) l2i_hit_pct: Option<f64>,
+    pub(super) l2i_hit_mpki: Option<f64>,
+    pub(super) l2i_miss_pct: Option<f64>,
+    pub(super) l2i_to_l3: Option<f64>,
+    pub(super) base_l1i: Option<f64>,
+    pub(super) cpi_l2i_hit: Option<f64>,
+    pub(super) cpi_l2i_miss: Option<f64>,
+    pub(super) cpi_fetch: Option<f64>,
 
     // DATA (D-Cache)
-    l1d_hit_pct: Option<f64>,
-    l1d_mpki: Option<f64>,
-    l1d_rate: Option<f64>,
-    l2d_hit_pct: Option<f64>,
-    l2d_hit_mpki: Option<f64>,
-    l2d_miss_pct: Option<f64>,
-    l2d_to_l3: Option<f64>,
-    base_l1d: Option<f64>,
-    cpi_l2d_hit: Option<f64>,
-    cpi_data: Option<f64>,
+    pub(super) l1d_hit_pct: Option<f64>,
+    pub(super) l1d_mpki: Option<f64>,
+    pub(super) l1d_rate: Option<f64>,
+    pub(super) l2d_hit_pct: Option<f64>,
+    pub(super) l2d_hit_mpki: Option<f64>,
+    pub(super) l2d_miss_pct: Option<f64>,
+    pub(super) l2d_to_l3: Option<f64>,
+    pub(super) base_l1d: Option<f64>,
+    pub(super) cpi_l2d_hit: Option<f64>,
+    pub(super) cpi_data: Option<f64>,
 
     // L2 HWPF Streamer
-    l2pf_l3_mpki: Option<f64>,
-    l2pf_l3_rate: Option<f64>,
-    l2pf_dram_mpki: Option<f64>,
-    l2pf_dram_rate: Option<f64>,
-    l2pf_tot_mpki: Option<f64>,
-    l2pf_tot_rate: Option<f64>,
-    l2pf_l3_hit_pct: Option<f64>,
-    l2pf_dram_pct: Option<f64>,
-    base_l2pf_dram: Option<f64>,
+    pub(super) l2pf_l3_mpki: Option<f64>,
+    pub(super) l2pf_l3_rate: Option<f64>,
+    pub(super) l2pf_dram_mpki: Option<f64>,
+    pub(super) l2pf_dram_rate: Option<f64>,
+    pub(super) l2pf_tot_mpki: Option<f64>,
+    pub(super) l2pf_tot_rate: Option<f64>,
+    pub(super) l2pf_l3_hit_pct: Option<f64>,
+    pub(super) l2pf_dram_pct: Option<f64>,
+    pub(super) base_l2pf_dram: Option<f64>,
 
     // L3 Unified CCX (0-Mux Free)
-    l3_acc_rate: Option<f64>,
-    l3_hit_pct: Option<f64>,
-    l3_miss_pct: Option<f64>,
-    ccx_miss_mpki: Option<f64>,
-    ccx_miss_rate: Option<f64>,
-    base_ccx_miss: Option<f64>,
-    lat_cyc: Option<f64>,
-    lat_ns: Option<f64>,
+    pub(super) l3_acc_rate: Option<f64>,
+    pub(super) l3_hit_pct: Option<f64>,
+    pub(super) l3_miss_pct: Option<f64>,
+    pub(super) ccx_miss_mpki: Option<f64>,
+    pub(super) ccx_miss_rate: Option<f64>,
+    pub(super) base_ccx_miss: Option<f64>,
+    pub(super) lat_cyc: Option<f64>,
+    pub(super) lat_ns: Option<f64>,
 
     // D-Cache -> L3 / DRAM
-    dc_l3_dem: Option<f64>,
-    dc_l3_pf: Option<f64>,
-    dc_l3_tot: Option<f64>,
-    dc_l3_rate: Option<f64>,
-    dc_l3_share_pct: Option<f64>,
-    base_dc_l3: Option<f64>,
-    cpi_dc_l3_dem: Option<f64>,
+    pub(super) dc_l3_dem: Option<f64>,
+    pub(super) dc_l3_pf: Option<f64>,
+    pub(super) dc_l3_tot: Option<f64>,
+    pub(super) dc_l3_rate: Option<f64>,
+    pub(super) dc_l3_share_pct: Option<f64>,
+    pub(super) base_dc_l3: Option<f64>,
+    pub(super) cpi_dc_l3_dem: Option<f64>,
 
-    dc_dram_dem: Option<f64>,
-    dc_dram_pf: Option<f64>,
-    dc_dram_tot: Option<f64>,
-    dc_dram_rate: Option<f64>,
-    dc_dram_dem_pct: Option<f64>,
-    base_dc_dram: Option<f64>,
-    cpi_dc_dram_dem: Option<f64>,
+    pub(super) dc_dram_dem: Option<f64>,
+    pub(super) dc_dram_pf: Option<f64>,
+    pub(super) dc_dram_tot: Option<f64>,
+    pub(super) dc_dram_rate: Option<f64>,
+    pub(super) dc_dram_dem_pct: Option<f64>,
+    pub(super) base_dc_dram: Option<f64>,
+    pub(super) cpi_dc_dram_dem: Option<f64>,
 }
 
 impl CacheFlowData {
-    fn from_app(app: &App, base_rates: Option<&DerivedBaselineRates>) -> Self {
+    pub(super) fn from_app(app: &App, base_rates: Option<&DerivedBaselineRates>) -> Self {
         let snap = &app.snapshot;
         let c = &snap.core_counters;
         let stack = &snap.core_metrics.cpi_stack;

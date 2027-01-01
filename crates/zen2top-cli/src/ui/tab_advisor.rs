@@ -20,14 +20,14 @@ use super::{
     chrome::{format_plan_top_bar_label, render_h_rule, Theme},
 };
 
-fn report_available(report: &DiagnosticReport) -> bool {
+pub(super) fn report_available(report: &DiagnosticReport) -> bool {
     report.ready
         && report.evidence_gate_passed
         && !report.verdict_label.trim().is_empty()
         && !report.proof.trim().is_empty()
 }
 
-fn selection(app: &App) -> Option<usize> {
+pub(super) fn selection(app: &App) -> Option<usize> {
     let report = &app.snapshot.advisor;
     if report_available(report) && !report.findings.is_empty() {
         Some(app.selected_row.min(report.findings.len() - 1))
@@ -87,7 +87,7 @@ fn draw_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>) {
 
 // Wrap the few prose lines ourselves so the selected row and the omission
 // markers have exact layout budgets. Preserve complete graphemes in long words.
-fn wrap_line<'a>(arena: &'a Bump, line: Line<'a>, width: u16) -> Vec<Line<'a>> {
+pub(super) fn wrap_line<'a>(arena: &'a Bump, line: Line<'a>, width: u16) -> Vec<Line<'a>> {
     let width = usize::from(width);
     if width == 0 {
         return Vec::new();
@@ -209,7 +209,12 @@ fn verdict_style(report: &DiagnosticReport, available: bool) -> Style {
     }
 }
 
-fn finding_row<'a>(arena: &'a Bump, finding: &'a Finding, proof: &str, selected: bool) -> Line<'a> {
+pub(super) fn finding_row<'a>(
+    arena: &'a Bump,
+    finding: &'a Finding,
+    proof: &str,
+    selected: bool,
+) -> Line<'a> {
     let (level, color) = severity(finding.severity);
     let marker = if selected { " > " } else { "   " };
     let primary = if finding.is_primary_anchor { ">> " } else { "" };
@@ -255,7 +260,11 @@ fn finding_row<'a>(arena: &'a Bump, finding: &'a Finding, proof: &str, selected:
     Line::from(spans).style(style)
 }
 
-fn finding_details<'a>(arena: &'a Bump, finding: &'a Finding, proof: &str) -> Vec<Line<'a>> {
+pub(super) fn finding_details<'a>(
+    arena: &'a Bump,
+    finding: &'a Finding,
+    proof: &str,
+) -> Vec<Line<'a>> {
     let confidence = match finding.confidence {
         Confidence::High => "High",
         Confidence::Med => "Medium",
@@ -312,7 +321,7 @@ fn finding_details<'a>(arena: &'a Bump, finding: &'a Finding, proof: &str) -> Ve
 /// Builds color-preserving multi-line Verified Healthy rows matching the prototype:
 /// dim header `Verified Healthy (N cleared):`, followed by crisp `✓ Label (metric)`
 /// entries wrapped on whole-item boundaries (never stripping colors or splitting items).
-fn healthy_panel_lines<'a>(
+pub(super) fn healthy_panel_lines<'a>(
     arena: &'a Bump,
     report: &'a DiagnosticReport,
     width: u16,

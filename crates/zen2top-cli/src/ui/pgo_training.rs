@@ -23,7 +23,7 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
     // Consecutive frames on each tab keep terminal diffs and history realistic.
     // Overview and Cache get most redraws. The remaining tabs stay warm.
     let (preset, frames): (_, &[(char, usize)]) = match scenario {
-        "tui" => (
+        "tui" | "window" => (
             PresetId::KitchenSink,
             &[
                 ('1', 42),
@@ -92,7 +92,7 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
     let mut last_publish = None;
     let mut saw_advisor = false;
     for &(tab, count) in frames {
-        if terminal.is_some() {
+        if scenario != "overlay" {
             let _ = app.handle_key(KeyEvent::new(KeyCode::Char(tab), KeyModifiers::NONE));
             if app.open_modal.is_some() {
                 let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -116,7 +116,7 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
                 build_live_snapshot_parsed(&mut state, fixture_win32(), parsed.ok(), false);
             saw_advisor |= snapshot.advisor.evidence_gate_passed;
             app.apply_worker_event(WorkerEvent::Snapshot(Box::new(snapshot)));
-            if let Some(terminal) = terminal.as_mut() {
+            if scenario != "overlay" {
                 // Train selection and detail rendering in each primary metric view.
                 if matches!(tab, '1' | '2') && count >= 12 {
                     let key = match frame_idx {
@@ -131,7 +131,14 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
                         let _ = app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
                     }
                 }
-                terminal.draw(|frame| draw_ui(frame, &app))?;
+                if let Some(terminal) = terminal.as_mut() {
+                    terminal.draw(|frame| draw_ui(frame, &app))?;
+                } else {
+                    #[cfg(feature = "window-ui")]
+                    desktop::train_frame(&mut app, frame_idx);
+                    #[cfg(not(feature = "window-ui"))]
+                    anyhow::bail!("window training needs the window feature");
+                }
             } else {
                 update_rtss(&app, true, &mut last_publish, |values| {
                     let legacy = black_box(SharedTelemetry::from_values(
@@ -157,7 +164,7 @@ pub(crate) fn run(scenario: &str) -> anyhow::Result<()> {
         app.snapshot.advisor.evidence_gate_reason
     );
     anyhow::ensure!(
-        terminal.is_some() || last_publish.is_some(),
+        scenario != "overlay" || last_publish.is_some(),
         "no overlay update"
     );
     Ok(())

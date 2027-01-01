@@ -277,15 +277,15 @@ impl IbsBurstUiState {
     }
 }
 
-struct VisibleTreeRow<'a> {
-    path_id: String,
-    depth: usize,
-    has_children: bool,
-    collapsed: bool,
-    node: &'a CallTreeNode,
+pub(super) struct VisibleTreeRow<'a> {
+    pub(super) path_id: String,
+    pub(super) depth: usize,
+    pub(super) has_children: bool,
+    pub(super) collapsed: bool,
+    pub(super) node: &'a CallTreeNode,
 }
 
-fn has_etw_content(app: &App) -> bool {
+pub(super) fn has_etw_content(app: &App) -> bool {
     app.snapshot.profiler.as_ref().is_some_and(|s| {
         s.status.is_running()
             || s.status.degraded_reason().is_some()
@@ -294,7 +294,7 @@ fn has_etw_content(app: &App) -> bool {
     })
 }
 
-fn effective_focus(app: &App) -> ProfilerFocus {
+pub(super) fn effective_focus(app: &App) -> ProfilerFocus {
     let etw_rows = visible_row_count(app);
     let ibs_rows = app.ibs_burst.hot_function_count();
     match (etw_rows > 0, ibs_rows > 0) {
@@ -1712,7 +1712,10 @@ fn render_call_tree<'a>(
     }
 }
 
-fn active_tree_roots(snap: &ProfilerSnapshot, domain: ProfilerDomain) -> &[CallTreeNode] {
+pub(super) fn active_tree_roots(
+    snap: &ProfilerSnapshot,
+    domain: ProfilerDomain,
+) -> &[CallTreeNode] {
     match domain {
         ProfilerDomain::OnCpu => &snap.on_cpu_tree,
         ProfilerDomain::OffCpu => &snap.off_cpu_tree,
@@ -1739,7 +1742,7 @@ fn is_kernel_module(module: &str) -> bool {
     module.eq_ignore_ascii_case("kernel") || module.eq_ignore_ascii_case("ntoskrnl.exe")
 }
 
-fn filtered_on_cpu_flat<'a>(
+pub(super) fn filtered_on_cpu_flat<'a>(
     entries: &'a [ProfilerFunctionEntry],
     scope: FrameScope,
     query: &str,
@@ -1751,7 +1754,7 @@ fn filtered_on_cpu_flat<'a>(
         .collect()
 }
 
-fn filtered_off_cpu_flat<'a>(
+pub(super) fn filtered_off_cpu_flat<'a>(
     entries: &'a [OffCpuWaitEntry],
     scope: FrameScope,
     query: &str,
@@ -1774,7 +1777,7 @@ fn tree_subtree_matches(node: &CallTreeNode, scope: FrameScope, query: &str) -> 
             .any(|child| tree_subtree_matches(child, scope, query))
 }
 
-fn flatten_visible_tree<'a>(
+pub(super) fn flatten_visible_tree<'a>(
     roots: &'a [CallTreeNode],
     scope: FrameScope,
     query: &str,
@@ -1837,7 +1840,7 @@ fn push_tree_rows<'a>(
     }
 }
 
-fn tier_tag(tier: SymbolTier) -> &'static str {
+pub(super) fn tier_tag(tier: SymbolTier) -> &'static str {
     match tier {
         SymbolTier::Pdb => "PDB",
         SymbolTier::PeExport => "EXP",
@@ -1847,7 +1850,7 @@ fn tier_tag(tier: SymbolTier) -> &'static str {
     }
 }
 
-fn format_stall_summary(func: &IbsHotFunction) -> String {
+pub(super) fn format_stall_summary(func: &IbsHotFunction) -> String {
     let m = &func.metrics;
     let mut parts = Vec::new();
     if let Some(lat) = m.avg_load_latency_cyc {

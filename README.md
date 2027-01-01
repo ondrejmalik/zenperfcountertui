@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-blue.svg)](#requirements)
 
-A native Rust **hardware performance monitor and bottleneck advisor for AMD Zen 2 on Windows 11**, with an interactive terminal dashboard and a scriptable headless capture mode. Think of a CPU microarchitecture-aware `top`: inspect how efficiently the processor executes your workload, where cycles are being lost, and which hardware or OS conditions deserve investigation.
+A native Rust **hardware performance monitor and bottleneck advisor for AMD Zen 2 on Windows 11**, with a terminal dashboard, a native GPUI Fast window and scriptable headless capture. Think of a CPU microarchitecture-aware `top`: inspect how efficiently the processor executes your workload, where cycles are being lost, and which hardware or OS conditions deserve investigation.
 
 zen2top combines real AMD performance monitoring counters (PMCs), Win32 process and system telemetry, and host latency calibration. It connects the low-level numbers to practical optimization hypotheses, with evidence, confidence, historical trends and A/B comparisons.
 
@@ -33,13 +33,25 @@ No instrumentation or source changes to the profiled program are required for or
 - Windows 11 x64 and an AMD Zen 2 CPU (for example, desktop Ryzen 3000 Matisse). The hardware event definitions and CPI model are designed for Zen 2; other generations are not validated targets.
 - [AMD uProf](https://www.amd.com/en/developer/uprof.html) with its profiling driver and `AMDuProfPcm.exe` for hardware counter collection. The executable is discovered through `ZEN2TOP_UPROF_PCM`, PATH or standard AMD installation directories.
 - Sufficient Windows permissions for the requested counters, process inspection and ETW telemetry. Some operations need an elevated terminal.
-- A Unicode-capable terminal such as Windows Terminal for the interactive UI.
+- A Unicode-capable terminal such as Windows Terminal for the terminal dashboard.
 
 For OS-only monitoring, use `--no-pmu`; AMD uProf is not needed in this mode. CPU hardware metrics remain unavailable.
 
 ## Installation
 
-Build from source using stable Rust and the Windows MSVC build tools:
+For Windows 11 x64 on Zen 2, get `zen2top-setup-x64-v3.exe` and `SHA256SUMS` from the same [GitHub Release](https://github.com/ondrejmalik/zenperfcountertui/releases) when available. Compare the installer hash with its entry before running it.
+
+```powershell
+Get-FileHash .\zen2top-setup-x64-v3.exe -Algorithm SHA256
+```
+
+Setup installs for the current user. Open **zen2top** in Start for the GPUI dashboard or **zen2top Terminal** for the TUI. A desktop shortcut and starting the window at sign-in are optional and off by default. Windows Settings → Apps → Installed apps removes the program. Install AMD uProf separately for hardware counters.
+
+The portable downloads are `zen2top-windows-x64.exe` (terminal and headless) and `zen2top-window.exe` (GUI). The installer places the terminal executable under its usual name, `zen2top.exe`. Run shell commands from the install directory or add that directory to your PATH.
+
+### Building from source
+
+Build the terminal binary using stable Rust and the Windows MSVC build tools:
 
 ```powershell
 git clone https://github.com/ondrejmalik/zenperfcountertui.git
@@ -55,16 +67,14 @@ cargo build --release --locked -p zen2top-cli
 .\target\release\zen2top.exe --help
 ```
 
-See [GitHub Releases](https://github.com/ondrejmalik/zenperfcountertui/releases) for published Windows x64 binaries, when available.
-
-To build the PGO release and retain the merged profile for inspection:
+To build the complete release bundle locally, install the Windows SDK, Python 3.11+ and Inno Setup 6.3+ and run the following from the repository root on Windows.
 
 ```powershell
 rustup component add llvm-tools
-python scripts/build_pgo_release.py --output dist/zen2top.exe --profile-output target/zen2top.profdata
+python scripts/build_pgo_installer.py
 ```
 
-Training replays a 12-logical-CPU Zen 2 stream through the live PMU math, Advisor, terminal renderer, and overlay metric mapping. Overview and Cache get most redraws. Shorter native Win32 captures exercise system-wide monitoring and process attachment. Training uses scratch configuration, avoids desktop interaction, and requires neither AMD uProf hardware access nor installed RTSS counters. The mix is a starting point for profiling real deployments. Use `--no-pgo` to build a comparison binary with the same LTO and linker settings.
+The builder trains each executable separately and packages the optimized pair in `dist/`. See [Release engineering](docs/RELEASE.md) for profiling workloads, installer testing and publication.
 
 If uProf is installed in a nonstandard location, set the path explicitly for your terminal session:
 
@@ -93,22 +103,41 @@ zen2top --no-pmu
 
 A named target in the interactive UI can be selected before the program starts; zen2top waits for it while continuing system-wide monitoring. Press `p` to choose another process or `d` to detach.
 
+## Native Windows dashboard
+
+Open `zen2top-window.exe` directly for a console-free system-wide session. To build it locally, use current stable Rust, Visual Studio C++ Build Tools and a Windows SDK with the resource and Direct3D shader compilers (`rc.exe` and `fxc.exe`).
+
+```powershell
+cargo build --release --locked -p zen2top-cli --features window --bin zen2top-window
+.\target\release\zen2top-window.exe --no-pmu
+.\target\release\zen2top-window.exe --target game.exe --interval-ms 500
+```
+
+Launch one session at a time when using hardware counters. The window accepts the interactive target, preset, packs, interval, smoothing, baseline and configuration flags. Use `zen2top.exe` for scriptable commands, overlays and headless capture. Standard CLI builds leave GPUI disabled.
+
+The window keeps the terminal's tab order, keyboard shortcuts and dense layout. More screen space gives charts more pixels and tables more visible rows. Minimize to stop painting while collection continues. Click **Live** to pause sampling.
+
+- Hover over a trace for the nearest sample and its values. Breaks indicate missing observations. Solid horizontal references mark the mean and dashed references mark a loaded baseline.
+- Click a row to select it. Press Enter or double-click to open available detail views. Use the wheel or the scrollbar to navigate long lists.
+- Use Ctrl+C to copy the hovered sample, hovered control text or selected row. Use Ctrl+plus, Ctrl+minus and Ctrl+0 to adjust or reset zoom. Zoom is bounded so the main controls stay visible.
+- Press `?` for help or `q` to quit. Review all confirmation pages before approving a change. Esc cancels.
+
 ## Interactive dashboard
 
 The keyboard- and mouse-driven terminal UI uses `ratatui` and `crossterm`. Its eight tabs progress from the overall performance picture to more focused views. Numeric shortcuts follow their displayed order.
 
 | Tab | View | What it is for |
 |---|---|---|
-| 1 | Overview | IPC, retiring, throughput, effective GHz, exclusive CPI stack, rolling Braille charts and optional per-core CCX/SMT strip. |
+| 1 | Overview | IPC, retiring, throughput, effective GHz, exclusive CPI stack, rolling charts and optional per-core CCX/SMT strip. |
 | 2 | uPipe & 6Q | Additive six-wide slot budget, independent dispatch-gate cycle stalls, and selectable rolling counter history. |
 | 3 | Cache | Active cache and prefetch metrics across the L1/L2/L3 hierarchy and DRAM. |
 | 4 | TLB | Instruction/data address translation, TLB misses and explicit Windows large-page configuration controls. |
 | 5 | Memory | Target virtual address map, page-size evidence, module and allocator inspection, including read-only mimalloc telemetry where supported. |
 | 6 | Advisor | Primary performance hypothesis, evidence, confidence, suggested actions and verified healthy conditions. |
 | 7 | Threads | Thread activity, SMT sibling contention, affinity sandbox and available GPU/presentation telemetry. |
-| 8 | Profiler | Reserved for live function-level ETW On/Off-CPU profiling and on-demand AMD IBS bursts; these engines are not implemented in the current TUI. |
+| 8 | Profiler | Live ETW on-CPU and off-CPU sampling, flat and call tree views, and on-demand IBS bursts where available. |
 
-On Overview, select a stall or microarchitecture metric with Up/Down (or `k`/`j`), press Enter to inspect its own rolling history and Esc to return. The Top Stall chart follows the current leading stall. Missing observations remain gaps. The solid reference line is the mean of the valid visible samples, and the dashed line is the saved baseline when available.
+On Overview, select a stall or microarchitecture metric with Up/Down (or `k`/`j`), press Enter to inspect its own rolling history and Esc to return. The paired charts show IPC and dispatch stalls when the pipeline pack is active. Missing observations remain gaps. The solid reference line is the mean of the valid visible samples, and the dashed line is the saved baseline when available.
 
 | Key | Action |
 |---|---|
@@ -316,13 +345,22 @@ The Rust workspace separates counter math and diagnostic rules from Windows-spec
 | [`zen2top-platform`](crates/zen2top-platform) | AMD uProf integration, PMU coordination, Win32/ETW collection, topology, allocator inspection and capture pipeline. |
 | [`zen2top-cli`](crates/zen2top-cli) | Command-line interface, JSON capture entry point and interactive dashboard. |
 
-The current focus is the live Windows TUI. Function-level On/Off-CPU stack sampling and on-demand IBS profiling belong to the subsequent profiler milestone. See [GOALS.md](GOALS.md) for the roadmap and [architecture rules](docs/ARCHITECTURE_RULES.md) for the technical design.
+The TUI and GPUI window share session setup, telemetry, controls and diagnostic rules. See [GOALS.md](GOALS.md) for the roadmap and [architecture rules](docs/ARCHITECTURE_RULES.md) for the technical design.
 
 ```powershell
 cargo test --workspace
+cargo test --locked -p zen2top-cli --features window
 cargo clippy --workspace --all-targets
 python scripts/ci.py all
 ```
+
+To time 1920×1080 layout and chart path generation with the TUI's synthetic counter stream, run the replay below. It excludes text shaping, GPU presentation and live sampling.
+
+```powershell
+cargo test --locked -p zen2top-cli --lib --features window --release measure_dashboard_layout -- --ignored --nocapture
+```
+
+On Windows, compare the same target, packs and interval in separate TUI and window runs. Check CPU use, GPU activity and target frame times while visible, paused and minimized. Restore the window and verify that the history advanced during minimization. Check the process picker and confirmation dialogs after changing DPI or resizing.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [TESTING.md](TESTING.md) for development and hardware validation. AI contributors should follow [AGENTS.md](AGENTS.md).
 

@@ -67,7 +67,8 @@ jobs:
               metadata = json.load(stream)
           from pathlib import Path
           bundle = Path("release-bundle")
-          expected_files = {"zen2top-windows-x64.exe", "BUILD_INFO.txt", "SHA256SUMS", "release-metadata.json"}
+          payload = {"zen2top-windows-x64.exe", "zen2top-window.exe", "zen2top-setup-x64-v3.exe", "BUILD_INFO.txt"}
+          expected_files = payload | {"SHA256SUMS", "release-metadata.json"}
           actual_paths = list(bundle.iterdir())
           actual_files = {path.name for path in actual_paths if path.is_file() and not path.is_symlink()}
           if actual_files != expected_files or len(actual_paths) != len(expected_files):
@@ -78,7 +79,7 @@ jobs:
           if (metadata.get("repository") != repo or metadata.get("event") != "workflow_dispatch"
                   or target != run.get("head_sha") or not isinstance(target, str)
                   or not re.fullmatch(r"[0-9a-f]{40}", target)
-                  or not isinstance(tag_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", tag_sha)
+                  or tag_sha != target
                   or not isinstance(tag, str)
                   or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", tag)
                   or type(metadata.get("dry_run")) is not bool):
@@ -86,18 +87,24 @@ jobs:
           if (actor.get("login") != os.environ["REPOSITORY_OWNER"]
                   or triggering_actor.get("login") != os.environ["REPOSITORY_OWNER"]):
               raise SystemExit("release publication requires a repository-owner initiated source run and rerun")
-          if f"release-commit={target}" not in (bundle / "BUILD_INFO.txt").read_text(encoding="utf-8-sig"):
-              raise SystemExit("release BUILD_INFO does not match the exact build head")
+          info = (bundle / "BUILD_INFO.txt").read_text(encoding="utf-8-sig").splitlines()
+          required = {f"release-commit={target}", f"version={tag[1:]}", "target=x86_64-pc-windows-msvc",
+                      "rustflags=-C target-cpu=x86-64-v3", "optimization=PGO,fat-LTO,LLD,ext-TSP"}
+          if not required.issubset(info) or len(info) != len(required) + 2:
+              raise SystemExit("release BUILD_INFO does not match the version, target or optimized build")
+          for binary in ("zen2top", "zen2top-window"):
+              if not any(re.fullmatch(rf"profile-{binary}-sha256=[0-9a-f]{{64}}", line) for line in info):
+                  raise SystemExit(f"missing PGO provenance for {binary}")
           sums = {}
           for line in (bundle / "SHA256SUMS").read_text(encoding="utf-8-sig").splitlines():
               match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
               if not match or match[2] in sums:
                   raise SystemExit("release SHA256SUMS is malformed or contains duplicate entries")
               sums[match[2]] = match[1]
-          for name in ("zen2top-windows-x64.exe", "BUILD_INFO.txt"):
+          for name in payload:
               if sums.get(name) != hashlib.sha256((bundle / name).read_bytes()).hexdigest():
                   raise SystemExit(f"release checksum mismatch for {name}")
-          if set(sums) != {"zen2top-windows-x64.exe", "BUILD_INFO.txt"}:
+          if set(sums) != payload:
               raise SystemExit("release checksum manifest contains unexpected entries")
           remote_tag = subprocess.run(
               ["git", "ls-remote", "--exit-code", "--tags", "origin", f"refs/tags/{tag}"],
@@ -136,5 +143,5 @@ jobs:
           if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" -R "$REPO" release-assets/* --clobber
           else
-            gh release create "$RELEASE_TAG" -R "$REPO" --target "$RELEASE_TARGET_SHA" release-assets/* --title "$RELEASE_TAG" --generate-notes
+            gh release create "$RELEASE_TAG" -R "$REPO" --verify-tag --target "$RELEASE_TARGET_SHA" release-assets/* --title "$RELEASE_TAG" --generate-notes
           fi

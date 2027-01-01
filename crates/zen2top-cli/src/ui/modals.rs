@@ -30,7 +30,7 @@ fn fuzzy_match(text: &str, query: &str) -> bool {
     query.chars().all(|needle| text.any(|ch| ch == needle))
 }
 
-fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
+pub(super) fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
     let query = app.filter_text.trim().to_lowercase();
     let mut rows: Vec<_> = app
         .processes
@@ -60,7 +60,7 @@ fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
     rows
 }
 
-fn process_selection(app: &App, rows: &[&ProcessEntry]) -> Option<usize> {
+pub(super) fn process_selection(app: &App, rows: &[&ProcessEntry]) -> Option<usize> {
     let identity = app.process_selected?;
     rows.iter().position(|row| row.identity() == identity)
 }
@@ -630,7 +630,7 @@ fn handle_interval_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerComman
     true
 }
 
-fn interval_visible_range(app: &App, height: u16) -> (usize, usize, usize) {
+pub(super) fn interval_visible_range(app: &App, height: u16) -> (usize, usize, usize) {
     let inner = usize::from(height.saturating_sub(2));
     let headers = if inner >= 4 { 2 } else { 0 };
     let capacity = inner
@@ -1057,29 +1057,12 @@ pub fn handle_mouse(
     }
 }
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let Some(modal) = app.open_modal else {
-        return;
-    };
-    if area.width < 20 || area.height < 6 {
-        return;
-    }
-
-    let popup = if matches!(
-        modal,
-        ModalKind::Help
-            | ModalKind::PmcContention
-            | ModalKind::Baseline
-            | ModalKind::PackPicker
-            | ModalKind::IntervalPicker
-    ) {
-        centered_rect(90, 90, area)
-    } else {
-        centered_rect(72, 65, area)
-    };
-    frame.render_widget(Clear, popup);
-
-    let (title, lines) = match modal {
+pub(super) fn dialog_content(
+    app: &App,
+    modal: ModalKind,
+    popup: Rect,
+) -> (&'static str, Vec<Line<'static>>) {
+    match modal {
         ModalKind::ProcessPicker => (
             " Attach Process (Toolhelp32) ",
             render_process_picker(app, popup),
@@ -1109,7 +1092,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 Theme::dim(),
             ))],
         ),
+    }
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(modal) = app.open_modal else {
+        return;
     };
+    if area.width < 20 || area.height < 6 {
+        return;
+    }
+
+    let popup = if matches!(
+        modal,
+        ModalKind::Help
+            | ModalKind::PmcContention
+            | ModalKind::Baseline
+            | ModalKind::PackPicker
+            | ModalKind::IntervalPicker
+    ) {
+        centered_rect(90, 90, area)
+    } else {
+        centered_rect(72, 65, area)
+    };
+    frame.render_widget(Clear, popup);
+
+    let (title, lines) = dialog_content(app, modal, popup);
 
     let block = Block::default()
         .title(Span::styled(title, Theme::bright()))

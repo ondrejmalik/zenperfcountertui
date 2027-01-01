@@ -3,6 +3,8 @@
 pub mod app;
 pub mod braille;
 pub mod chrome;
+#[cfg(feature = "window-ui")]
+pub(crate) mod desktop;
 pub mod modals;
 #[cfg(all(windows, zen2top_pgo_training))]
 pub(crate) mod pgo_training;
@@ -358,46 +360,29 @@ fn run_rtss_stream(
     Ok(())
 }
 
-/// Runs the shared live telemetry worker with a TUI or a headless RTSS/TrafficMonitor consumer.
-pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
-    // Lower priority to reduce scheduling contention with normal-priority targets.
-    #[cfg(windows)]
-    let _ = zen2top_platform::win32::threads::lower_current_process_priority();
+/// Keep the worker alive for exactly one live session, including startup errors.
+struct LiveWorker {
+    commands: mpsc::Sender<WorkerCommand>,
+    handle: Option<JoinHandle<()>>,
+}
 
-    #[cfg(windows)]
-    let stop = if cli.headless {
-        Some(
-            zen2top_platform::win32::console_stop::ConsoleStop::new()
-                .context("install headless console interrupt handler")?,
-        )
-    } else {
-        None
-    };
-    #[cfg(windows)]
-    let mut rtss = if cli.rtss {
-        let mut publisher =
-            zen2top_platform::win32::rtss::Publisher::new().context("initialize RTSS provider")?;
-        publisher.publish(&rtss_metrics::values(&app::LiveSnapshot::default()))?;
-        Some(publisher)
-    } else {
-        None
-    };
-    #[cfg(windows)]
-    let mut traffic_monitor = if cli.traffic_monitor {
-        Some(
-            zen2top_platform::win32::traffic_monitor::Publisher::new(0)
-                .context("initialize TrafficMonitor publisher")?,
-        )
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    anyhow::ensure!(!cli.rtss, "RTSS data publishing requires Windows");
-    #[cfg(not(windows))]
-    anyhow::ensure!(
-        !cli.traffic_monitor,
-        "TrafficMonitor data publishing requires Windows"
-    );
+impl LiveWorker {
+    fn stop(&mut self) -> anyhow::Result<()> {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.commands.send(WorkerCommand::Shutdown);
+            anyhow::ensure!(handle.join().is_ok(), "telemetry worker panicked");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LiveWorker {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn start_session(cli: &Cli) -> anyhow::Result<(App, Receiver<WorkerEvent>, LiveWorker)> {
     let config = if let Some(path) = cli.config.as_deref() {
         let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         parse_config(&text).with_context(|| format!("parse {}", path.display()))?
@@ -455,7 +440,7 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     // Overlay-only consumers never display TUI history.
     app.retain_history = !cli.headless;
 
-    if let Some(target_spec) = cli.target {
+    if let Some(target_spec) = cli.target.clone() {
         let _ = cmd_tx.send(WorkerCommand::AttachTarget(target_spec));
     }
 
@@ -474,6 +459,61 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
         event_tx,
         recycle_rx,
     );
+
+    Ok((
+        app,
+        event_rx,
+        LiveWorker {
+            commands: cmd_tx,
+            handle: Some(worker_handle),
+        },
+    ))
+}
+
+/// Runs the shared live telemetry worker with a TUI or a headless RTSS/TrafficMonitor consumer.
+pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
+    // Lower priority to reduce scheduling contention with normal-priority targets.
+    #[cfg(windows)]
+    let _ = zen2top_platform::win32::threads::lower_current_process_priority();
+
+    #[cfg(windows)]
+    let stop = if cli.headless {
+        Some(
+            zen2top_platform::win32::console_stop::ConsoleStop::new()
+                .context("install headless console interrupt handler")?,
+        )
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let mut rtss = if cli.rtss {
+        let mut publisher =
+            zen2top_platform::win32::rtss::Publisher::new().context("initialize RTSS provider")?;
+        publisher.publish(&rtss_metrics::values(&app::LiveSnapshot::default()))?;
+        Some(publisher)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let mut traffic_monitor = if cli.traffic_monitor {
+        Some(
+            zen2top_platform::win32::traffic_monitor::Publisher::new(0)
+                .context("initialize TrafficMonitor publisher")?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    anyhow::ensure!(!cli.rtss, "RTSS data publishing requires Windows");
+    #[cfg(not(windows))]
+    anyhow::ensure!(
+        !cli.traffic_monitor,
+        "TrafficMonitor data publishing requires Windows"
+    );
+    let (mut app, event_rx, mut worker) = start_session(&cli)?;
+    let cmd_tx = &worker.commands;
+    #[cfg(windows)]
+    let interval_ms = app.interval_ms;
 
     #[cfg(windows)]
     if let Some(publisher) = traffic_monitor.as_mut() {
@@ -658,11 +698,9 @@ pub(crate) fn run(cli: Cli) -> anyhow::Result<HeadlessExitCode> {
     drop(rtss);
     #[cfg(windows)]
     drop(traffic_monitor);
-    let _ = cmd_tx.send(WorkerCommand::Shutdown);
-    let worker_result = worker_handle.join();
-
+    let worker_result = worker.stop();
     loop_result?;
-    anyhow::ensure!(worker_result.is_ok(), "telemetry worker panicked");
+    worker_result?;
     Ok(HeadlessExitCode::Ok)
 }
 
@@ -4176,69 +4214,11 @@ mod tests {
         }
     }
 
-    /// Opt-in, deterministic capture of real ratatui cells with a synthetic
+    /// Deterministic render fixture shared by both interfaces with a synthetic
     /// counter stream. This is a visual fixture, never a hardware sample.
-    #[test]
-    #[ignore = "set ZEN2TOP_CAPTURE_DIR to save fixture terminal frames"]
-    fn capture_prototype_terminal_frames() {
-        use ratatui::style::{Color, Modifier};
+    pub(super) fn populated_dashboard() -> (App, zen2top_platform::core::metrics::StallStackTracker)
+    {
         use zen2top_platform::core::metrics::StallStackTracker;
-
-        fn rgb(color: Color, fallback: Color) -> [u8; 3] {
-            const PALETTE: [[u8; 3]; 16] = [
-                [0, 0, 0],
-                [128, 0, 0],
-                [0, 128, 0],
-                [128, 128, 0],
-                [0, 0, 128],
-                [128, 0, 128],
-                [0, 128, 128],
-                [192, 192, 192],
-                [128, 128, 128],
-                [255, 0, 0],
-                [0, 255, 0],
-                [255, 255, 0],
-                [0, 0, 255],
-                [255, 0, 255],
-                [0, 255, 255],
-                [255, 255, 255],
-            ];
-            match color {
-                Color::Rgb(r, g, b) => [r, g, b],
-                Color::Reset => match fallback {
-                    Color::Rgb(r, g, b) => [r, g, b],
-                    _ => [0, 0, 0],
-                },
-                Color::Black => PALETTE[0],
-                Color::Red => PALETTE[1],
-                Color::Green => PALETTE[2],
-                Color::Yellow => PALETTE[3],
-                Color::Blue => PALETTE[4],
-                Color::Magenta => PALETTE[5],
-                Color::Cyan => PALETTE[6],
-                Color::Gray => PALETTE[7],
-                Color::DarkGray => PALETTE[8],
-                Color::LightRed => PALETTE[9],
-                Color::LightGreen => PALETTE[10],
-                Color::LightYellow => PALETTE[11],
-                Color::LightBlue => PALETTE[12],
-                Color::LightMagenta => PALETTE[13],
-                Color::LightCyan => PALETTE[14],
-                Color::White => PALETTE[15],
-                Color::Indexed(i @ 0..=15) => PALETTE[usize::from(i)],
-                Color::Indexed(i @ 16..=231) => {
-                    let n = i - 16;
-                    let level = |v| if v == 0 { 0 } else { 55 + 40 * v };
-                    [level(n / 36), level((n / 6) % 6), level(n % 6)]
-                }
-                Color::Indexed(i) => [8 + (i - 232) * 10; 3],
-            }
-        }
-
-        let out = PathBuf::from(
-            std::env::var_os("ZEN2TOP_CAPTURE_DIR").expect("explicit frame output path"),
-        );
-        fs::create_dir_all(&out).unwrap();
         let mut app = App::new(AppInit {
             config: Zen2Config::default(),
             enabled_packs: PresetId::KitchenSink.packs().to_vec(),
@@ -4353,6 +4333,69 @@ mod tests {
             })));
         }
 
+        (app, tracker)
+    }
+
+    #[test]
+    #[ignore = "set ZEN2TOP_CAPTURE_DIR to save fixture terminal frames"]
+    fn capture_prototype_terminal_frames() {
+        use ratatui::style::{Color, Modifier};
+        fn rgb(color: Color, fallback: Color) -> [u8; 3] {
+            const PALETTE: [[u8; 3]; 16] = [
+                [0, 0, 0],
+                [128, 0, 0],
+                [0, 128, 0],
+                [128, 128, 0],
+                [0, 0, 128],
+                [128, 0, 128],
+                [0, 128, 128],
+                [192, 192, 192],
+                [128, 128, 128],
+                [255, 0, 0],
+                [0, 255, 0],
+                [255, 255, 0],
+                [0, 0, 255],
+                [255, 0, 255],
+                [0, 255, 255],
+                [255, 255, 255],
+            ];
+            match color {
+                Color::Rgb(r, g, b) => [r, g, b],
+                Color::Reset => match fallback {
+                    Color::Rgb(r, g, b) => [r, g, b],
+                    _ => [0, 0, 0],
+                },
+                Color::Black => PALETTE[0],
+                Color::Red => PALETTE[1],
+                Color::Green => PALETTE[2],
+                Color::Yellow => PALETTE[3],
+                Color::Blue => PALETTE[4],
+                Color::Magenta => PALETTE[5],
+                Color::Cyan => PALETTE[6],
+                Color::Gray => PALETTE[7],
+                Color::DarkGray => PALETTE[8],
+                Color::LightRed => PALETTE[9],
+                Color::LightGreen => PALETTE[10],
+                Color::LightYellow => PALETTE[11],
+                Color::LightBlue => PALETTE[12],
+                Color::LightMagenta => PALETTE[13],
+                Color::LightCyan => PALETTE[14],
+                Color::White => PALETTE[15],
+                Color::Indexed(i @ 0..=15) => PALETTE[usize::from(i)],
+                Color::Indexed(i @ 16..=231) => {
+                    let n = i - 16;
+                    let level = |v| if v == 0 { 0 } else { 55 + 40 * v };
+                    [level(n / 36), level((n / 6) % 6), level(n % 6)]
+                }
+                Color::Indexed(i) => [8 + (i - 232) * 10; 3],
+            }
+        }
+
+        let out = PathBuf::from(
+            std::env::var_os("ZEN2TOP_CAPTURE_DIR").expect("explicit frame output path"),
+        );
+        fs::create_dir_all(&out).unwrap();
+        let (mut app, mut tracker) = populated_dashboard();
         let capture = |app: &mut App, suffix: &str| {
             for (width, height) in [(140, 43), (100, 30), (80, 24)] {
                 for (tab, name) in [(Tab::Overview, "overview"), (Tab::UPipe, "upipe")] {

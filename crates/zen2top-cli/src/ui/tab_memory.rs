@@ -26,11 +26,11 @@ const MIB: u64 = 1024 * 1024;
 const BLOCK_BYTES: u64 = 32 * MIB;
 
 // Count logical rows without allocating strings for off-screen arena blocks.
-struct Rows<'a> {
-    offset: usize,
-    limit: usize,
-    total: usize,
-    visible: Vec<Line<'a>>,
+pub(super) struct Rows<'a> {
+    pub(super) offset: usize,
+    pub(super) limit: usize,
+    pub(super) total: usize,
+    pub(super) visible: Vec<Line<'a>>,
 }
 
 impl<'a> Rows<'a> {
@@ -65,7 +65,7 @@ fn fuzzy_match(text: &str, query: &str) -> bool {
     query.chars().all(|needle| chars.any(|ch| ch == needle))
 }
 
-fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
+pub(super) fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
     let query = app.filter_text.trim().to_lowercase();
     let mut rows: Vec<_> = app
         .processes
@@ -95,7 +95,7 @@ fn filtered_processes(app: &App) -> Vec<&ProcessEntry> {
     rows
 }
 
-fn verified_tier0_metrics(app: &App) -> Option<&Tier0Metrics> {
+pub(super) fn verified_tier0_metrics(app: &App) -> Option<&Tier0Metrics> {
     let report = app.snapshot.allocator_report.as_ref()?;
     let live = report.live.as_ref()?;
     if !matches!(
@@ -1590,7 +1590,7 @@ fn push_backing_distribution<'a>(scratch: &'a Bump, rows: &mut Rows<'a>, app: &A
     }
 }
 
-fn memory_rows<'a>(
+pub(super) fn memory_rows<'a>(
     scratch: &'a Bump,
     app: &App,
     offset: usize,

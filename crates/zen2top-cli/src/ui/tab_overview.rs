@@ -30,7 +30,26 @@ use super::{
     text_arena::{self, text},
 };
 
-const SOURCES_VIEW: &str = "__overview_sources";
+pub(super) const SOURCES_VIEW: &str = "__overview_sources";
+
+pub(super) fn metric_names(app: &App) -> Vec<&'static str> {
+    let pipeline = pipeline_rows(app);
+    let extra = overview_extra_rows(app);
+    let stalls = build_stall_rows(app, None);
+    let uarch = build_uarch_rows(app, None);
+    stalls
+        .iter()
+        .map(|r| r.name)
+        .chain(
+            pipeline
+                .iter()
+                .filter(|row| row.enabled)
+                .map(|row| row.name),
+        )
+        .chain(extra.iter().filter(|row| row.enabled).map(|row| row.name))
+        .chain(uarch.iter().map(|r| r.name))
+        .collect()
+}
 
 pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -> bool {
     if key.code == KeyCode::Esc && app.overview_detail.take().is_some() {
@@ -64,22 +83,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, cmds: &mut Vec<WorkerCommand>) -
     if app.overview_detail.is_some() && app.overview_detail != Some(SOURCES_VIEW) {
         return true;
     }
-    let pipeline = pipeline_rows(app);
-    let extra = overview_extra_rows(app);
-    let stalls = build_stall_rows(app, None);
-    let uarch = build_uarch_rows(app, None);
-    let names: Vec<_> = stalls
-        .iter()
-        .map(|r| r.name)
-        .chain(
-            pipeline
-                .iter()
-                .filter(|row| row.enabled)
-                .map(|row| row.name),
-        )
-        .chain(extra.iter().filter(|row| row.enabled).map(|row| row.name))
-        .chain(uarch.iter().map(|r| r.name))
-        .collect();
+    let names = metric_names(app);
     if names.is_empty() {
         return false;
     }
@@ -146,7 +150,7 @@ const GEAR_HEAVY: Color = Color::Rgb(252, 211, 77);
 const GEAR_CLIP: Color = Color::Rgb(253, 164, 175);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StallGroup {
+pub(super) enum StallGroup {
     Branch,
     Translation,
     Fetch,
@@ -155,32 +159,32 @@ enum StallGroup {
 }
 
 #[derive(Clone)]
-struct StallRow {
-    name: &'static str,
-    short: &'static str,
-    group: StallGroup,
-    color: Color,
-    mpki: Option<f64>,
-    avg_mpki: Option<f64>,
-    base_mpki: Option<f64>,
-    cpi: Option<f64>,
-    latency_cyc: Option<f64>,
-    note: Option<&'static str>,
+pub(super) struct StallRow {
+    pub(super) name: &'static str,
+    pub(super) short: &'static str,
+    pub(super) group: StallGroup,
+    pub(super) color: Color,
+    pub(super) mpki: Option<f64>,
+    pub(super) avg_mpki: Option<f64>,
+    pub(super) base_mpki: Option<f64>,
+    pub(super) cpi: Option<f64>,
+    pub(super) latency_cyc: Option<f64>,
+    pub(super) note: Option<&'static str>,
 }
 
 #[derive(Clone)]
-struct UarchRow {
-    name: &'static str,
-    unit: &'static str,
-    live: Option<f64>,
-    avg: Option<f64>,
-    base: Option<f64>,
-    higher_is_better: bool,
-    bound_cpi: Option<f64>,
-    bound_prefix: &'static str,
-    hatched: bool,
-    scale_max: f64,
-    color: Color,
+pub(super) struct UarchRow {
+    pub(super) name: &'static str,
+    pub(super) unit: &'static str,
+    pub(super) live: Option<f64>,
+    pub(super) avg: Option<f64>,
+    pub(super) base: Option<f64>,
+    pub(super) higher_is_better: bool,
+    pub(super) bound_cpi: Option<f64>,
+    pub(super) bound_prefix: &'static str,
+    pub(super) hatched: bool,
+    pub(super) scale_max: f64,
+    pub(super) color: Color,
 }
 
 // All of these observations are separate event rates. In particular, the
@@ -303,12 +307,12 @@ pub(super) fn pipeline_rows(app: &App) -> [PipelineRow; PIPELINE_METRIC_COUNT] {
     ]
 }
 
-fn active_baseline_rates(app: &App) -> Option<DerivedBaselineRates> {
+pub(super) fn active_baseline_rates(app: &App) -> Option<DerivedBaselineRates> {
     let base = app.active_baseline.as_ref().filter(|b| b.is_measured())?;
     Some(base.counters.derived_rates(&base.enabled_packs))
 }
 
-fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<StallRow> {
+pub(super) fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<StallRow> {
     if app.no_pmu {
         return Vec::new();
     }
@@ -476,7 +480,7 @@ fn build_stall_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<Stall
     rows
 }
 
-fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<UarchRow> {
+pub(super) fn build_uarch_rows(app: &App, base: Option<&DerivedBaselineRates>) -> Vec<UarchRow> {
     if app.no_pmu {
         return Vec::new();
     }
@@ -803,13 +807,13 @@ pub(super) fn pipeline_value(arena: &bumpalo::Bump, row: PipelineRow) -> &str {
 }
 
 #[derive(Clone, Copy)]
-struct ExtraRow {
-    name: &'static str,
-    unit: &'static str,
-    live: Option<f64>,
-    enabled: bool,
-    prefix: &'static str,
-    note: &'static str,
+pub(super) struct ExtraRow {
+    pub(super) name: &'static str,
+    pub(super) unit: &'static str,
+    pub(super) live: Option<f64>,
+    pub(super) enabled: bool,
+    pub(super) prefix: &'static str,
+    pub(super) note: &'static str,
 }
 
 impl ExtraRow {
@@ -829,7 +833,7 @@ impl ExtraRow {
     }
 }
 
-fn overview_extra_rows(app: &App) -> [ExtraRow; 13] {
+pub(super) fn overview_extra_rows(app: &App) -> [ExtraRow; 13] {
     let snap = &app.snapshot;
     let c = &snap.core_counters;
     let m = &snap.core_metrics;
@@ -1706,7 +1710,7 @@ fn render_graphs(
 /// Keep the modeled stack tiers in a fixed semantic order across opposing groups.
 /// Fetch (outer -> inner): `L3+`, `L2`; Data (inner -> outer): `L2`, `L3`, `DRAM`;
 /// Control rail: `iTLB`, `dTLB`, `BR`.
-fn stack_order(row: &StallRow) -> Option<usize> {
+pub(super) fn stack_order(row: &StallRow) -> Option<usize> {
     match (row.group, row.short) {
         (StallGroup::Fetch, "L3+") => Some(0),
         (StallGroup::Fetch, "L2") => Some(1),
@@ -1789,7 +1793,7 @@ fn cache_hit_pct(
     Some((100.0 - miss_pct).clamp(0.0, 100.0))
 }
 
-fn resolve_tui_gear(app: &App, demand: f64) -> (f64, bool) {
+pub(super) fn resolve_tui_gear(app: &App, demand: f64) -> (f64, bool) {
     let ceiling = if let Some(locked) = app.stall_gear_lock.ceiling() {
         locked
     } else if app.snapshot.stall_dynamics.valid {

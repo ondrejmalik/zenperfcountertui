@@ -91,13 +91,13 @@ pub struct IfeoChange {
 #[derive(Debug, Clone, Default)]
 pub struct IfeoState {
     target: Option<IfeoTarget>,
-    snapshot: Option<IfeoSnapshot>,
-    loading: bool,
-    error: Option<String>,
+    pub(super) snapshot: Option<IfeoSnapshot>,
+    pub(super) loading: bool,
+    pub(super) error: Option<String>,
     proposed: Option<IfeoChange>,
     writing: Option<IfeoChange>,
-    pending: Vec<(IfeoSetting, bool)>,
-    readback: bool,
+    pub(super) pending: Vec<(IfeoSetting, bool)>,
+    pub(super) readback: bool,
     selected: usize,
     selected_name: Option<String>,
     sort_by_name: bool,
@@ -699,7 +699,7 @@ fn metric(arena: &Bump, value: Option<f64>, decimals: usize) -> &str {
         .map_or("N/A", |v| text!(arena, "{v:.decimals$}"))
 }
 
-fn baseline_value(app: &App, metric_name: &str) -> Option<f64> {
+pub(super) fn baseline_value(app: &App, metric_name: &str) -> Option<f64> {
     app.snapshot
         .baseline_diff
         .as_ref()?
@@ -710,7 +710,7 @@ fn baseline_value(app: &App, metric_name: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
-fn itlb_metrics(app: &App) -> (Option<f64>, Option<f64>) {
+pub(super) fn itlb_metrics(app: &App) -> (Option<f64>, Option<f64>) {
     let c = &app.snapshot.core_counters;
     let inst = observed(c, CounterId::Inst, c.inst);
     let hit = observed(c, CounterId::L1ItlbHit, c.l1_itlb_hit);
@@ -728,7 +728,7 @@ fn itlb_metrics(app: &App) -> (Option<f64>, Option<f64>) {
     (mpki, miss_pct)
 }
 
-fn dtlb_metrics(app: &App) -> (Option<f64>, Option<f64>) {
+pub(super) fn dtlb_metrics(app: &App) -> (Option<f64>, Option<f64>) {
     let c = &app.snapshot.core_counters;
     let inst = observed(c, CounterId::Inst, c.inst);
     let l2_hit = observed(c, CounterId::L1DtlbMissL2Hit, c.l1_dtlb_miss_l2_hit);
