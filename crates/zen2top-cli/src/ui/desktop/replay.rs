@@ -273,3 +273,140 @@ fn training_layout_keeps_all_tabs_and_telemetry_intact() {
         assert!(!app.should_quit);
     }
 }
+
+#[test]
+fn ccx_strip_matches_tui_scope_controls_across_sizes() {
+    use zen2top_platform::core::metrics::{CcxSummary, SmtPair, SmtPairState};
+    let (mut a, _) = crate::ui::tests::populated_dashboard();
+    a.ccx_open = true;
+    a.snapshot.ccx_summary = vec![
+        CcxSummary {
+            ccx_id: 0,
+            cpu_count: 6,
+            ipc: Some(1.42),
+            eff_ghz: Some(4.15),
+            l3_hit_pct: Some(91.4),
+            l3_lat_cyc: Some(198.0),
+            l3_lat_ns: Some(48.0),
+            dram_mpki: Some(1.85),
+            c0_pct: Some(74.0),
+        },
+        CcxSummary {
+            ccx_id: 1,
+            cpu_count: 6,
+            ipc: Some(0.62),
+            eff_ghz: Some(3.85),
+            l3_hit_pct: Some(78.2),
+            l3_lat_cyc: Some(285.0),
+            l3_lat_ns: Some(74.0),
+            dram_mpki: Some(4.12),
+            c0_pct: Some(35.0),
+        },
+    ];
+    a.snapshot.smt_pairs = (0..6)
+        .map(|i| SmtPair {
+            core_index: i,
+            cpu_a: i * 2,
+            cpu_b: i * 2 + 1,
+            ipc_a: Some(1.3 + i as f64 * 0.1),
+            ipc_b: if i % 2 == 0 { Some(0.95) } else { None },
+            c0_a: Some(68.0),
+            c0_b: Some(if i % 2 == 0 { 42.0 } else { 1.0 }),
+            state: if i % 2 == 0 {
+                SmtPairState::BothActive
+            } else {
+                SmtPairState::SingleThread
+            },
+        })
+        .collect();
+    a.core_scope = CoreScopeFilter::Ccx(0);
+
+    for (w, h, z) in [
+        (890., 525., 0.8),
+        (960., 600., 1.),
+        (1440., 900., 1.),
+        (1920., 1080., 1.25),
+    ] {
+        let mut s = Scene::new(w, h, z, 7.8);
+        s.layout(&mut a);
+        assert!(s.hits.iter().all(|hit| {
+            hit.rect.2 > 0.
+                && hit.rect.3 > 0.
+                && hit.rect.0 >= 0.
+                && hit.rect.1 >= 0.
+                && hit.rect.0 + hit.rect.2 <= w + 0.5
+                && hit.rect.1 + hit.rect.3 <= h + 0.5
+        }));
+        assert!(s
+            .hits
+            .iter()
+            .any(|h| h.action == Action::Scope(CoreScopeFilter::All)));
+        assert!(s
+            .hits
+            .iter()
+            .any(|h| h.action == Action::Scope(CoreScopeFilter::Ccx(0))));
+        assert!(s
+            .hits
+            .iter()
+            .any(|h| h.action == Action::Scope(CoreScopeFilter::Ccx(1))));
+        assert!(s.hits.iter().any(|h| matches!(
+            h.action,
+            Action::Scope(CoreScopeFilter::PhysicalCore { .. })
+        )));
+        assert!(s
+            .hits
+            .iter()
+            .any(|h| h.action == Action::Scope(CoreScopeFilter::LogicalCpu(0))));
+    }
+}
+
+#[test]
+fn dispatch_panels_render_opposing_stalls_slots_and_backend_queues() {
+    let (mut a, _) = crate::ui::tests::populated_dashboard();
+    let m = &mut a.snapshot.core_metrics;
+    m.pipeline_stalls.frontend_pct = Some(28.0);
+    m.pipeline_stalls.backend_lower_pct = Some(41.0);
+    m.pipeline_stalls.backend_upper_pct = Some(56.0);
+    m.pipeline_stalls.flush_slots_pct = Some(6.5);
+    m.pipeline_stalls.undispatched_slots_pct = Some(58.5);
+    m.retiring.valid = true;
+    m.retiring.exact = true;
+    m.retiring.pct = 35.0;
+    m.backend_queues6.retire_pct = Some(48.0);
+    m.backend_queues6.alu_pct = Some(24.0);
+    m.backend_queues6.fp_sched_pct = Some(14.0);
+    m.backend_queues6.load_queue_pct = Some(32.0);
+    m.backend_queues6.store_queue_pct = Some(8.0);
+    m.backend_queues6.prf_pct = Some(5.0);
+
+    for (w, h) in [(1440., 900.), (1920., 1080.)] {
+        let mut s = Scene::new(w, h, 1., 7.8);
+        s.layout(&mut a);
+        assert!(s.shapes.iter().any(|d| matches!(d, Draw::Hatch(..))));
+        for metric in [
+            "Frontend queue empty",
+            "Backend token stalls (lower)",
+            "Backend token stalls (upper)",
+            "Retiring",
+            "Flushed slots",
+            "Undispatched slots",
+            "Retire / ROB stall",
+            "Integer / AGU scheduler stall",
+            "FP scheduler stall",
+            "Load queue stall",
+            "Store queue stall",
+            "Integer physical register stall",
+        ] {
+            assert!(
+                s.hits.iter().any(|h| h.action == Action::Metric(metric)),
+                "missing hit target for {metric} at {w}x{h}"
+            );
+        }
+        assert!(s.hits.iter().all(|hit| {
+            hit.rect.2 > 0.
+                && hit.rect.3 > 0.
+                && hit.rect.0 + hit.rect.2 <= w + 0.5
+                && hit.rect.1 + hit.rect.3 <= h + 0.5
+        }));
+    }
+}

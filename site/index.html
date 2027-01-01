@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>zen2top: Hardware Performance Monitor &amp; Bottleneck Advisor for AMD Zen 2</title>
+  <meta name="description" content="Native Rust hardware performance monitor and bottleneck advisor for AMD Zen 2 on Windows 11. Dual-PGO GPUI desktop window, terminal TUI, RTSS overlay, and headless JSON capture.">
+  <link rel="icon" type="image/svg+xml" href="assets/icon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header container">
+    <a class="brand" href="./">
+      <img class="brand-icon" src="assets/icon.svg" alt="zen2top icon" width="32" height="32">
+      <div>
+        <p class="brand-title">zen2top</p>
+        <p class="brand-sub">AMD Zen 2 · Windows 11 x64</p>
+      </div>
+    </a>
+    <nav class="header-links" aria-label="Project links">
+      <a href="https://github.com/ondrejmalik/zenperfcountertui">GitHub</a>
+      <a href="https://github.com/ondrejmalik/zenperfcountertui/releases">Releases</a>
+      <a href="https://github.com/ondrejmalik/zenperfcountertui/blob/main/docs/GUIDE.md">Guide</a>
+      <a href="https://github.com/ondrejmalik/zenperfcountertui/blob/main/docs/RELEASE.md">Build &amp; PGO</a>
+    </nav>
+  </header>
+
+  <main id="main-content" class="container">
+    <section class="hero-section" aria-labelledby="hero-heading">
+      <div class="hero-intro">
+        <div id="release-pill" class="release-pill" data-ready="false" aria-live="polite">
+          <span class="release-dot" aria-hidden="true"></span>
+          <span id="release-label">Checking latest GitHub Release…</span>
+        </div>
+        <h1 id="hero-heading" class="hero-title">Microarchitecture-aware telemetry for AMD Zen 2.</h1>
+        <p class="hero-lead">
+          Native Rust monitor combining real AMD uProf PMCs with Win32 process telemetry in a dual-PGO GPUI window, terminal TUI, and RTSS in-game overlay.
+        </p>
+      </div>
+
+      <div class="hero-grid">
+        <div>
+          <div class="table-wrap">
+            <table class="download-table" aria-label="Windows dual-PGO release downloads">
+              <thead>
+                <tr>
+                  <th scope="col">Package</th>
+                  <th scope="col">Size</th>
+                  <th scope="col">Download</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>
+                    <strong>Windows Installer (Recommended)</strong>
+                    <span class="asset-meta">x86-64-v3 · Dual-PGO + fat LTO · GUI &amp; TUI</span>
+                  </td>
+                  <td class="mono-num" data-size-for="zen2top-setup-x64-v3.exe">—</td>
+                  <td>
+                    <a class="download-link" data-asset="zen2top-setup-x64-v3.exe" data-primary="true" href="https://github.com/ondrejmalik/zenperfcountertui/releases">
+                      zen2top-setup-x64-v3.exe
+                    </a>
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>Portable GUI Window</strong>
+                    <span class="asset-meta">Native GPUI console-free dashboard</span>
+                  </td>
+                  <td class="mono-num" data-size-for="zen2top-window.exe">—</td>
+                  <td>
+                    <a class="download-link" data-asset="zen2top-window.exe" href="https://github.com/ondrejmalik/zenperfcountertui/releases">
+                      zen2top-window.exe
+                    </a>
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>Portable Terminal &amp; CLI</strong>
+                    <span class="asset-meta">TUI, headless JSON &amp; RTSS provider</span>
+                  </td>
+                  <td class="mono-num" data-size-for="zen2top-windows-x64.exe">—</td>
+                  <td>
+                    <a class="download-link" data-asset="zen2top-windows-x64.exe" href="https://github.com/ondrejmalik/zenperfcountertui/releases">
+                      zen2top-windows-x64.exe
+                    </a>
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>Checksums</strong>
+                    <span class="asset-meta">SHA-256 verification manifest</span>
+                  </td>
+                  <td class="mono-num" data-size-for="SHA256SUMS">—</td>
+                  <td>
+                    <a class="download-link" data-asset="SHA256SUMS" href="https://github.com/ondrejmalik/zenperfcountertui/releases">
+                      SHA256SUMS
+                    </a>
+                  </td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>Build Provenance</strong>
+                    <span class="asset-meta">Commit, flags &amp; PGO profile digests</span>
+                  </td>
+                  <td class="mono-num" data-size-for="BUILD_INFO.txt">—</td>
+                  <td>
+                    <a class="download-link" data-asset="BUILD_INFO.txt" href="https://github.com/ondrejmalik/zenperfcountertui/releases">
+                      BUILD_INFO.txt
+                    </a>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p id="download-status" class="download-status" aria-live="polite">
+            Direct download links are verified live against the GitHub Releases API so buttons never point to a 404.
+          </p>
+        </div>
+
+        <aside class="preview-card" aria-label="Interface previews">
+          <div class="preview-tabs" role="tablist" aria-label="Choose preview">
+            <button id="tab-gui" class="preview-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-gui">GUI Window</button>
+            <button id="tab-tui" class="preview-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-tui" tabindex="-1">Terminal TUI</button>
+            <button id="tab-rtss" class="preview-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-rtss" tabindex="-1">RTSS Overlay</button>
+          </div>
+          <div id="panel-gui" class="preview-panel" role="tabpanel" aria-labelledby="tab-gui">
+            <img src="assets/gui-preview.svg" alt="zen2top native GPUI window preview using sample replay data">
+            <p class="preview-caption">Native GPUI window (`zen2top-window.exe`) with TUI-style CCX/SMT strip, opposing stalls, and 6-wide slot budget. Sample replay data.</p>
+          </div>
+          <div id="panel-tui" class="preview-panel" role="tabpanel" aria-labelledby="tab-tui" hidden>
+            <img src="assets/tui-preview.svg" alt="zen2top Windows Terminal TUI preview using sample replay data">
+            <p class="preview-caption">Windows Terminal dashboard (`zen2top.exe`) sharing the same eight tabs, shortcuts, and safety rules. Sample replay data.</p>
+          </div>
+          <div id="panel-rtss" class="preview-panel" role="tabpanel" aria-labelledby="tab-rtss" hidden>
+            <img src="assets/rtss-overlay-preview.svg" alt="zen2top RTSS boxed overlay preview using sample replay data">
+            <p class="preview-caption">Bundled `zen2top_boxed_overlay.ovl` edge panels fed by the singleton Windows performance counter provider. Sample replay data.</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="specs-section" aria-labelledby="highlights-heading">
+      <h2 id="highlights-heading">Built for low overhead and real hardware evidence</h2>
+      <p class="specs-lead">
+        Both executables are trained separately with Profile-Guided Optimization, linked with LLD and fat LTO, and optimized for `x86-64-v3` with ext-TSP block placement.
+      </p>
+      <div class="feature-grid">
+        <article class="feature-card">
+          <h3>Independent Dual-PGO</h3>
+          <p>`zen2top.exe` trains on TUI, overlay, and headless workloads. `zen2top-window.exe` trains separately on all eight native GPUI layouts and hover lookups.</p>
+        </article>
+        <article class="feature-card">
+          <h3>8 Diagnostic Tabs</h3>
+          <p>Overview, uPipe, Cache, TLB, Memory, Advisor, Threads, and ETW/IBS Profiler — unified across both the terminal and desktop dashboards.</p>
+        </article>
+        <article class="feature-card">
+          <h3>RTSS &amp; TrafficMonitor</h3>
+          <p>Stream live CPI stacks, opposing stall bounds, and DRAM demand/HWPF splits straight into RivaTuner Statistics Server overlays.</p>
+        </article>
+        <article class="feature-card">
+          <h3>Per-User Safe Installer</h3>
+          <p>Inno Setup installs into your user profile with optional desktop and startup shortcuts (off by default) and never bundles kernel drivers.</p>
+        </article>
+      </div>
+      <pre class="code-block"><code># Verify downloaded installer hash in PowerShell
+Get-FileHash .\zen2top-setup-x64-v3.exe -Algorithm SHA256
+
+# Calibrate latency baselines on a quiet host, then launch
+zen2top --calibrate
+zen2top --target my_app.exe --preset kitchen-sink</code></pre>
+    </section>
+  </main>
+
+  <footer class="site-footer container">
+    <span>zen2top · MIT License · Requires Windows 11 x64 (AMD Zen 2; AMD uProf required for hardware PMCs)</span>
+    <span>
+      <a href="https://github.com/ondrejmalik/zenperfcountertui/releases">All Releases</a>
+      ·
+      <a href="https://github.com/ondrejmalik/zenperfcountertui">Source Code</a>
+    </span>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

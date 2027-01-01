@@ -133,15 +133,15 @@ fn text_line(frame: &mut Frame, area: Rect, line: Line<'_>) {
 }
 
 // Unified Opposing Bookends palette (synced with RTSS overlay & TrafficMonitor).
-const STALL_BR: Color = Color::Rgb(179, 128, 214);
-const STALL_ITLB: Color = Color::Rgb(79, 209, 197);
-const STALL_DTLB: Color = Color::Rgb(93, 194, 127);
-const STALL_L2I: Color = Color::Rgb(95, 180, 201);
-const STALL_L2I_MISS: Color = Color::Rgb(223, 176, 82);
-const STALL_L2D: Color = Color::Rgb(93, 194, 127);
-const STALL_LLC: Color = Color::Rgb(224, 140, 76);
-const STALL_DRAM: Color = Color::Rgb(224, 100, 100);
-const STALL_TRACK_BG: Color = Color::Rgb(20, 23, 30);
+pub(super) const STALL_BR: Color = Color::Rgb(179, 128, 214);
+pub(super) const STALL_ITLB: Color = Color::Rgb(79, 209, 197);
+pub(super) const STALL_DTLB: Color = Color::Rgb(93, 194, 127);
+pub(super) const STALL_L2I: Color = Color::Rgb(95, 180, 201);
+pub(super) const STALL_L2I_MISS: Color = Color::Rgb(223, 176, 82);
+pub(super) const STALL_L2D: Color = Color::Rgb(93, 194, 127);
+pub(super) const STALL_LLC: Color = Color::Rgb(224, 140, 76);
+pub(super) const STALL_DRAM: Color = Color::Rgb(224, 100, 100);
+pub(super) const STALL_TRACK_BG: Color = Color::Rgb(20, 23, 30);
 const STALL_GHOST_FETCH: Color = Color::Rgb(165, 243, 252);
 const STALL_GHOST_DATA: Color = Color::Rgb(254, 205, 211);
 const GEAR_FAST: Color = Color::Rgb(110, 231, 183);
@@ -1809,7 +1809,7 @@ pub(super) fn resolve_tui_gear(app: &App, demand: f64) -> (f64, bool) {
     (ceiling, clipped)
 }
 
-fn gear_color(ceiling: f64, clipped: bool) -> Color {
+pub(super) fn gear_color(ceiling: f64, clipped: bool) -> Color {
     if clipped {
         GEAR_CLIP
     } else if ceiling <= 1.0 {

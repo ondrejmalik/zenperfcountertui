@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 500" role="img" aria-labelledby="tui-title tui-desc">
+  <title id="tui-title">zen2top Terminal TUI Preview</title>
+  <desc id="tui-desc">Illustrative preview of the zen2top Windows Terminal dashboard showing CCX/SMT topology, IPC and stall sparklines, opposing CPI stack, STALLS observed, and 6-wide slot budget using sample replay data.</desc>
+  <g font-family="'Cascadia Mono','Consolas',monospace" font-size="12">
+    <rect width="1000" height="500" rx="10" fill="#111317"/>
+    <!-- Windows Terminal title strip -->
+    <rect width="1000" height="30" rx="10" fill="#0d0f13"/>
+    <rect y="18" width="1000" height="12" fill="#0d0f13"/>
+    <rect x="12" y="6" width="180" height="24" rx="5" fill="#171a21"/>
+    <text x="24" y="22" fill="#d6dbe3" font-size="11">zen2top.exe — PowerShell</text>
+    <text x="984" y="22" text-anchor="end" fill="#6f7785" font-size="10.5">Sample replay data</text>
+
+    <!-- Top bar 1 -->
+    <rect x="0" y="30" width="1000" height="22" fill="#171a21"/>
+    <text x="12" y="45" fill="#eef1f6" font-weight="700">zen2top</text>
+    <text x="76" y="45" fill="#6f7785">│</text>
+    <text x="90" y="45" fill="#eef1f6">SYSTEM-WIDE</text>
+    <text x="190" y="45" fill="#6f7785">│</text>
+    <text x="204" y="45" fill="#dfb052">kitchen-sink (6-Mux)</text>
+    <text x="368" y="45" fill="#6f7785">│</text>
+    <text x="382" y="45" fill="#eef1f6">4.12 GHz</text>
+    <text x="984" y="45" text-anchor="end" fill="#5dc27f" font-weight="700">LIVE</text>
+
+    <!-- Top bar 2 -->
+    <rect x="0" y="52" width="1000" height="22" fill="#171a21"/>
+    <text x="12" y="67" fill="#eef1f6" font-weight="700">[1] Overview</text>
+    <text x="116" y="67" fill="#6f7785">2 uPipe  3 Cache  4 TLB  5 Memory  6 Advisor  7 Threads  8 Profiler</text>
+    <text x="984" y="67" text-anchor="end" fill="#6f7785">All 12T  500ms  sm 1</text>
+
+    <!-- CCX Strip -->
+    <text x="12" y="92" fill="#6f7785" font-size="11"> CCX  CPUs   IPC   GHz  L3Hit  L3Lat  DRAM  C0%</text>
+    <text x="394" y="92" fill="#2c323f">│</text>
+    <text x="410" y="92" fill="#eef1f6" font-weight="700" font-size="11">CCX / SMT Strip</text>
+    <text x="530" y="92" fill="#6f7785" font-size="11">click CCX/P#/C## │ [/] Core {/} CPU</text>
+
+    <text x="12" y="110" fill="#eef1f6" font-size="11"> CCX0   6T  </text>
+    <text x="96" y="110" fill="#5dc27f" font-size="11">1.42</text>
+    <text x="132" y="110" fill="#d6dbe3" font-size="11">4.15  91.4%  </text>
+    <text x="228" y="110" fill="#5dc27f" font-size="11">48ns</text>
+    <text x="272" y="110" fill="#d6dbe3" font-size="11">1.85   74%</text>
+    <text x="394" y="110" fill="#2c323f">│</text>
+    <text x="410" y="110" fill="#6f7785" font-size="11">CCX0</text>
+    <text x="454" y="110" fill="#eef1f6" font-size="11">P0</text>
+    <text x="476" y="110" fill="#5dc27f" font-size="11">C00 1.45(78%)</text>
+    <text x="572" y="110" fill="#dfb052" font-size="11">⇄</text>
+    <text x="588" y="110" fill="#d6dbe3" font-size="11">0.94(42%) C01  </text>
+    <text x="706" y="110" fill="#eef1f6" font-size="11">P1</text>
+    <text x="728" y="110" fill="#5dc27f" font-size="11">C02 1.38(68%)</text>
+    <text x="824" y="110" fill="#4b5260" font-size="11">│ idle C03</text>
+
+    <text x="12" y="128" fill="#eef1f6" font-size="11"> CCX1   6T  </text>
+    <text x="96" y="128" fill="#dfb052" font-size="11">0.62</text>
+    <text x="132" y="128" fill="#d6dbe3" font-size="11">3.85  78.2%  </text>
+    <text x="228" y="128" fill="#e06464" font-size="11">74ns</text>
+    <text x="272" y="128" fill="#d6dbe3" font-size="11">4.12   35%</text>
+    <text x="394" y="128" fill="#2c323f">│</text>
+    <text x="410" y="128" fill="#6f7785" font-size="11">CCX1</text>
+    <text x="454" y="128" fill="#eef1f6" font-size="11">P3</text>
+    <text x="476" y="128" fill="#d6dbe3" font-size="11">C06 0.72(38%)</text>
+    <text x="572" y="128" fill="#4b5260" font-size="11">│ idle      C07  </text>
+    <text x="706" y="128" fill="#eef1f6" font-size="11">P4</text>
+    <text x="728" y="128" fill="#d6dbe3" font-size="11">C08 0.64(31%)</text>
+    <text x="824" y="128" fill="#4b5260" font-size="11">│ idle C09</text>
+    <line x1="0" y1="138" x2="1000" y2="138" stroke="#2c323f"/>
+
+    <!-- Braille-style plots -->
+    <text x="14" y="158" fill="#eef1f6" font-weight="700">IPC</text>
+    <text x="52" y="158" fill="#5dc27f" font-weight="700">1.42</text>
+    <text x="98" y="158" fill="#6f7785">│ avg 1.28</text>
+    <text x="14" y="182" fill="#5dc27f" font-size="11">2.0 ┤⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣠⣤⣶⠿⠿⣿⣶⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀</text>
+    <text x="14" y="200" fill="#5dc27f" font-size="11">1.0 ┤⠀⠀⣀⣤⣶⣿⠿⠛⠉⠉⠛⠻⣷⣦⣤⣶⠿⠛⠁⠀⠀⠀⠀⠀⠉⠻⣿⣶⣤⣀⣀⣤⣶⣿</text>
+    <text x="14" y="218" fill="#5dc27f" font-size="11">0.0 ┤⣶⠿⠛⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀</text>
+
+    <line x1="500" y1="140" x2="500" y2="232" stroke="#2c323f"/>
+    <text x="514" y="158" fill="#5ec4f2">FE 28.0%</text>
+    <text x="598" y="158" fill="#e06464">BE ≥41.0% ≤56.0%</text>
+    <text x="514" y="182" fill="#5ec4f2" font-size="11">FE ┤⠀⣀⣤⣶⣿⣶⣤⣀⣤⣶⣿⣶⣤⣀⠀⠀⠀⠀⣀⣤⣶⣿⣶⣤⣀</text>
+    <text x="514" y="200" fill="#e06464" font-size="11">BE ┤⣶⣿⠿⠛⠉⠛⠿⣿⣶⣤⣀⣠⣤⣶⣿⣶⣤⣶⣿⠿⠛⠉⠛⠿⣿</text>
+    <text x="514" y="218" fill="#6f7785" font-size="11">   └────────────────────────────────────────────────</text>
+    <line x1="0" y1="234" x2="1000" y2="234" stroke="#2c323f"/>
+
+    <!-- KPI & Summary -->
+    <text x="14" y="256" fill="#6f7785">IPC </text><text x="46" y="256" fill="#5dc27f" font-weight="700">1.42</text>
+    <text x="92" y="256" fill="#6f7785">CPI </text><text x="124" y="256" fill="#5fb4c9" font-weight="700">0.70</text>
+    <text x="170" y="256" fill="#6f7785">Ret </text><text x="202" y="256" fill="#5dc27f" font-weight="700">35.0%</text>
+    <text x="256" y="256" fill="#6f7785">Flush </text><text x="302" y="256" fill="#b380d6" font-weight="700">6.5%</text>
+    <text x="348" y="256" fill="#6f7785">(raw disp 15.6%)  4.12 GHz  Active 74%</text>
+
+    <!-- PRESSURE -->
+    <text x="14" y="280" fill="#eef1f6" font-weight="700">PRESSURE</text>
+    <text x="86" y="280" fill="#dfb052">FETCH 24% (0.28c)</text>
+    <text x="230" y="280" fill="#6f7785">Exc ~39%</text>
+    <text x="984" y="280" text-anchor="end" fill="#e06464">DATA 61% (0.71c)  <tspan fill="#7dd3fc">Gear 2.5c (g)</tspan></text>
+    <rect x="14" y="288" width="972" height="16" fill="#14171e"/>
+    <rect x="14" y="288" width="76" height="16" fill="#dfb052"/>
+    <text x="52" y="300" text-anchor="middle" fill="#111317" font-weight="700" font-size="10.5">L3+</text>
+    <rect x="90" y="295" width="52" height="9" fill="#5fb4c9"/>
+    <rect x="610" y="295" width="84" height="9" fill="#5dc27f"/>
+    <rect x="694" y="288" width="106" height="16" fill="#e08c4c"/>
+    <text x="747" y="300" text-anchor="middle" fill="#111317" font-weight="700" font-size="10.5">L3</text>
+    <rect x="800" y="288" width="186" height="16" fill="#e06464"/>
+    <text x="893" y="300" text-anchor="middle" fill="#111317" font-weight="700" font-size="10.5">DR</text>
+
+    <rect x="14" y="306" width="972" height="14" fill="#14171e"/>
+    <rect x="14" y="306" width="26" height="14" fill="#4fd1c5"/>
+    <rect x="40" y="306" width="52" height="14" fill="#5dc27f"/>
+    <rect x="876" y="306" width="110" height="14" fill="#b380d6"/>
+    <text x="931" y="317" text-anchor="middle" fill="#111317" font-weight="700" font-size="10">BR 10%</text>
+
+    <!-- STALLS observed -->
+    <text x="14" y="340" fill="#eef1f6" font-weight="700">STALLS observed</text>
+    <text x="138" y="340" fill="#5ec4f2">FE 28.0%</text>
+    <text x="218" y="340" fill="#e06464">BE ≥41.0% ≤56.0%</text>
+    <text x="366" y="340" fill="#6f7785">Top Q: ROB 48.0%  • overlap allowed</text>
+    <rect x="14" y="348" width="972" height="15" fill="#0c0e13"/>
+    <rect x="14" y="348" width="272" height="15" fill="#5ec4f2"/>
+    <text x="150" y="359" text-anchor="middle" fill="#0c0e13" font-weight="700" font-size="10">FE 28%</text>
+    <rect x="442" y="348" width="146" height="15" fill="#52181c"/>
+    <rect x="588" y="348" width="398" height="15" fill="#e06464"/>
+    <text x="787" y="359" text-anchor="middle" fill="#0c0e13" font-weight="700" font-size="10">BE 41%</text>
+
+    <!-- 6-WIDE SLOTS -->
+    <text x="14" y="384" fill="#eef1f6" font-weight="700">6-WIDE SLOTS</text>
+    <text x="116" y="384" fill="#5dc27f">Ret 35.0%</text>
+    <text x="198" y="384" fill="#b380d6">Flush 6.5%</text>
+    <text x="288" y="384" fill="#6f7785">Undispatched 58.5%  | 55% guide</text>
+    <rect x="14" y="392" width="972" height="15" fill="#171a21"/>
+    <rect x="14" y="392" width="340" height="15" fill="#5dc27f"/>
+    <rect x="354" y="392" width="63" height="15" fill="#b380d6"/>
+    <rect x="548" y="392" width="2" height="15" fill="#5dc27f"/>
+    <text x="184" y="403" text-anchor="middle" fill="#0c0e13" font-weight="700" font-size="10">Ret 35.0%</text>
+    <text x="385" y="403" text-anchor="middle" fill="#0c0e13" font-weight="700" font-size="9.5">6.5%</text>
+    <text x="748" y="403" text-anchor="middle" fill="#6f7785" font-weight="700" font-size="10">Undispatched 58.5%</text>
+
+    <!-- Cache strip -->
+    <text x="14" y="432" fill="#6f7785" font-size="11">L2i Hit 78%</text>
+    <rect x="108" y="421" width="664" height="14" fill="#dfb052"/>
+    <rect x="682" y="421" width="90" height="14" fill="#e06464"/>
+    <text x="114" y="432" fill="#111317" font-weight="700" font-size="10">L3 Hit 86.4%</text>
+    <text x="766" y="432" text-anchor="end" fill="#111317" font-weight="700" font-size="10">Miss 13.6%</text>
+    <text x="786" y="432" fill="#6f7785" font-size="11">L2d Hit 81%  L1d Hit 97.4%</text>
+
+    <!-- Selected metric & bottom chrome -->
+    <rect x="0" y="448" width="1000" height="22" fill="#1d222c"/>
+    <text x="14" y="463" fill="#eef1f6" font-weight="700" font-size="11">› DRAM Demand  3.84 MPKI  │ ↑↓ select · Enter history</text>
+
+    <rect x="0" y="472" width="1000" height="28" fill="#171a21"/>
+    <text x="14" y="490" fill="#eef1f6" font-weight="700" font-size="11">1-8</text>
+    <text x="40" y="490" fill="#6f7785" font-size="11">Tabs  <tspan fill="#eef1f6" font-weight="700">m</tspan> Preset  <tspan fill="#eef1f6" font-weight="700">g</tspan> Gear  <tspan fill="#eef1f6" font-weight="700">s</tspan> Sources  <tspan fill="#eef1f6" font-weight="700">Space</tspan> Pause  <tspan fill="#eef1f6" font-weight="700">?</tspan> PMCs  <tspan fill="#eef1f6" font-weight="700">q</tspan> Quit</text>
+  </g>
+</svg>

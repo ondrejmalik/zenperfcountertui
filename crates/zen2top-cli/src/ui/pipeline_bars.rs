@@ -12,10 +12,10 @@ use ratatui::{
 use super::chrome::Theme;
 
 pub(super) const FE: Color = Color::Rgb(0x5e, 0xc4, 0xf2);
-const BE_HI: Color = Color::Rgb(0x52, 0x18, 0x1c);
-const OVL_HI: Color = Color::Rgb(0x4a, 0x28, 0x5c);
-const HELD: Color = Color::Rgb(0x75, 0x5b, 0x89);
-const TRACK: Color = Color::Rgb(0x0c, 0x0e, 0x13);
+pub(super) const BE_HI: Color = Color::Rgb(0x52, 0x18, 0x1c);
+pub(super) const OVL_HI: Color = Color::Rgb(0x4a, 0x28, 0x5c);
+pub(super) const HELD: Color = Color::Rgb(0x75, 0x5b, 0x89);
+pub(super) const TRACK: Color = Color::Rgb(0x0c, 0x0e, 0x13);
 
 fn valid(value: Option<f64>) -> Option<f64> {
     value.filter(|v| v.is_finite() && (0.0..=100.0).contains(v))

@@ -4200,7 +4200,7 @@ dependencies = [
 
 [[package]]
 name = "zen2top-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4216,7 +4216,7 @@ dependencies = [
 
 [[package]]
 name = "zen2top-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -4226,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "zen2top-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",

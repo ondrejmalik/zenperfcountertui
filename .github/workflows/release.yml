@@ -47,9 +47,9 @@ jobs:
             Write-Error "Checkout does not match the main-branch dispatch commit."
             exit 1
           }
-          git fetch --no-tags origin "+refs/tags/$tag:refs/tags/$tag"
+          git fetch --no-tags origin "+refs/tags/${tag}:refs/tags/${tag}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $tagSha = git rev-parse "refs/tags/$tag^{commit}"
+          $tagSha = git rev-parse "refs/tags/${tag}^{commit}"
           if ($LASTEXITCODE -ne 0 -or $tagSha -notmatch '^[0-9a-f]{40}$') {
             Write-Error "Release tag does not resolve to a commit."
             exit 1

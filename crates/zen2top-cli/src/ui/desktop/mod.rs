@@ -7,7 +7,8 @@ mod views;
 use super::{
     app::{self, App, CoreScopeFilter, ModalKind, Tab, TargetState, WorkerCommand},
     chrome::{self, Theme as T},
-    modals, tab_advisor, tab_cache, tab_memory, tab_overview, tab_pipeline, tab_profiler, tab_tlb,
+    modals, pipeline_bars, tab_advisor, tab_cache, tab_memory, tab_overview, tab_pipeline,
+    tab_profiler, tab_tlb,
 };
 use clap::Parser;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -17,7 +18,10 @@ use gpui::{
 use ratatui::{layout::Rect, style::Color};
 use scene::*;
 use std::{cell::RefCell, rc::Rc, sync::mpsc::Sender};
-use zen2top_platform::core::packs::MetricPack;
+use zen2top_platform::core::{
+    metrics::{SmtPairState, StallGearLock, SMT_IDLE_C0_PCT},
+    packs::MetricPack,
+};
 
 /// Exercise the real pixel layout and GPUI paths on a headless Windows runner.
 /// No window, graphics device, user input, or live PMU session is needed.
@@ -29,6 +33,8 @@ pub(super) fn train_frame(app: &mut App, frame: usize) {
         1 => (1920., 1080.),
         _ => (1440., 900.),
     };
+    let prev_ccx = app.ccx_open;
+    app.ccx_open = frame % 4 == 1;
     let mut scene = Scene::new(w, h, 1., 7.8);
     scene.layout(app);
     for step in 1..=4 {
@@ -36,6 +42,7 @@ pub(super) fn train_frame(app: &mut App, frame: usize) {
         black_box(scene.copy_text(hover));
     }
     black_box(scene);
+    app.ccx_open = prev_ccx;
 }
 
 /// Launch the interactive front end with the same sampling options as zen2top.

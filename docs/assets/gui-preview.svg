@@ -1,0 +1,300 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 700" role="img" aria-labelledby="gui-title gui-desc">
+  <title id="gui-title">zen2top Native GPUI Window Preview</title>
+  <desc id="gui-desc">Illustrative preview of the zen2top native GPUI dashboard showing the CCX and SMT strip, IPC and dispatch stall charts, opposing CPI pressure, opposing STALLS observed bar, 6-wide slot budget, and backend resource pressure gauges using sample replay data.</desc>
+  <defs>
+    <pattern id="hatch-red" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="#52181c"/>
+      <rect width="2" height="6" fill="#e06464"/>
+    </pattern>
+    <pattern id="hatch-ovl" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="#4a285c"/>
+      <rect width="2" height="6" fill="#5ec4f2"/>
+    </pattern>
+    <pattern id="hatch-l2i" width="5" height="5" patternUnits="userSpaceOnUse">
+      <rect width="5" height="5" fill="#2f5a64"/>
+      <rect width="2.5" height="5" fill="#5fb4c9"/>
+    </pattern>
+    <pattern id="hatch-l2d" width="5" height="5" patternUnits="userSpaceOnUse">
+      <rect width="5" height="5" fill="#2e613f"/>
+      <rect width="2.5" height="5" fill="#5dc27f"/>
+    </pattern>
+    <pattern id="hatch-blue" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="6" fill="#14171e"/>
+      <rect width="2" height="6" fill="#6b96d6"/>
+    </pattern>
+    <clipPath id="win-clip">
+      <rect x="0" y="0" width="1120" height="700" rx="10"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#win-clip)" font-family="'Cascadia Mono','JetBrains Mono','Consolas',monospace" font-size="11.5">
+    <!-- Window Background -->
+    <rect width="1120" height="700" fill="#111317"/>
+    <!-- Native Titlebar -->
+    <rect width="1120" height="28" fill="#0d0f13"/>
+    <circle cx="16" cy="14" r="5" fill="#e06464"/>
+    <circle cx="34" cy="14" r="5" fill="#dfb052"/>
+    <circle cx="52" cy="14" r="5" fill="#5dc27f"/>
+    <text x="560" y="18" text-anchor="middle" fill="#6f7785" font-size="11">zen2top — Native GPUI Window (Sample replay data)</text>
+    <!-- Top Chrome Row 1 -->
+    <rect x="0" y="28" width="1120" height="26" fill="#171a21"/>
+    <text x="12" y="45" fill="#eef1f6" font-weight="700">zen2top</text>
+    <line x1="80" y1="33" x2="80" y2="49" stroke="#2c323f"/>
+    <text x="90" y="45" fill="#eef1f6" font-weight="700">workload.exe (4280)</text>
+    <line x1="278" y1="33" x2="278" y2="49" stroke="#2c323f"/>
+    <text x="288" y="45" fill="#dfb052">kitchen-sink (6-Mux)</text>
+    <line x1="468" y1="33" x2="468" y2="49" stroke="#2c323f"/>
+    <text x="478" y="45" fill="#eef1f6" font-weight="700">4.12 GHz</text>
+    <line x1="560" y1="33" x2="560" y2="49" stroke="#2c323f"/>
+    <text x="570" y="45" fill="#d6dbe3">Base  none</text>
+    <text x="1076" y="45" fill="#5dc27f" font-weight="700">LIVE</text>
+    <line x1="0" y1="54" x2="1120" y2="54" stroke="#2c323f"/>
+    <!-- Top Chrome Row 2: Tabs -->
+    <rect x="0" y="54" width="1120" height="26" fill="#171a21"/>
+    <rect x="6" y="55" width="96" height="24" fill="#1d222c"/>
+    <rect x="10" y="78" width="88" height="2" fill="#5fb4c9"/>
+    <text x="14" y="71" fill="#eef1f6" font-weight="700">1 Overview</text>
+    <text x="112" y="71" fill="#6f7785">2 uPipe</text>
+    <text x="178" y="71" fill="#6f7785">3 Cache</text>
+    <text x="244" y="71" fill="#6f7785">4 TLB</text>
+    <text x="298" y="71" fill="#6f7785">5 Memory</text>
+    <text x="372" y="71" fill="#6f7785">6 Advisor</text>
+    <text x="454" y="71" fill="#6f7785">7 Threads</text>
+    <text x="536" y="71" fill="#6f7785">8 Profiler</text>
+    <text x="640" y="71" fill="#6f7785">All CPUs · Ryzen 5 3600X</text>
+    <text x="955" y="71" fill="#d6dbe3">500 ms</text>
+    <text x="1018" y="71" fill="#d6dbe3">sm 1</text>
+    <text x="1072" y="71" fill="#6f7785">#64</text>
+    <line x1="0" y1="80" x2="1120" y2="80" stroke="#2c323f"/>
+
+    <!-- CCX / SMT Strip (TUI-style split layout) -->
+    <text x="12" y="96" fill="#6f7785" font-size="10.5">CCX  CPUs   IPC   GHz  L3Hit  L3Lat  DRAM  C0%</text>
+    <rect x="0" y="102" width="388" height="20" fill="#232a36"/>
+    <text x="10" y="116" fill="#5fb4c9" font-weight="700">▸CCX0</text>
+    <text x="56" y="116" fill="#6f7785" font-size="10.5">6T</text>
+    <text x="86" y="116" fill="#5dc27f" font-size="10.5">1.42</text>
+    <text x="126" y="116" fill="#d6dbe3" font-size="10.5">4.15</text>
+    <text x="166" y="116" fill="#d6dbe3" font-size="10.5">91.4%</text>
+    <text x="218" y="116" fill="#5dc27f" font-size="10.5">48ns</text>
+    <text x="266" y="116" fill="#d6dbe3" font-size="10.5">1.85</text>
+    <text x="310" y="116" fill="#6f7785" font-size="10.5">74%</text>
+
+    <text x="10" y="136" fill="#eef1f6" font-weight="700"> CCX1</text>
+    <text x="56" y="136" fill="#6f7785" font-size="10.5">6T</text>
+    <text x="86" y="136" fill="#dfb052" font-size="10.5">0.62</text>
+    <text x="126" y="136" fill="#d6dbe3" font-size="10.5">3.85</text>
+    <text x="166" y="136" fill="#d6dbe3" font-size="10.5">78.2%</text>
+    <text x="218" y="136" fill="#e06464" font-size="10.5">74ns</text>
+    <text x="266" y="136" fill="#d6dbe3" font-size="10.5">4.12</text>
+    <text x="310" y="136" fill="#6f7785" font-size="10.5">35%</text>
+    <line x1="388" y1="80" x2="388" y2="144" stroke="#2c323f"/>
+
+    <!-- Right SMT Grid -->
+    <text x="400" y="96" fill="#eef1f6" font-weight="700" font-size="10.5">CCX / SMT Strip</text>
+    <rect x="520" y="84" width="84" height="16" fill="#232a36"/>
+    <text x="528" y="96" fill="#5fb4c9" font-weight="700" font-size="10.5">LOCK:CCX0</text>
+    <rect x="612" y="84" width="46" height="16" fill="#1d222c"/>
+    <text x="619" y="96" fill="#eef1f6" font-weight="700" font-size="10.5">[ALL]</text>
+    <text x="668" y="96" fill="#6f7785" font-size="10.5">0 clear</text>
+
+    <!-- CCX0 Row -->
+    <rect x="398" y="102" width="38" height="20" fill="#232a36"/>
+    <text x="402" y="116" fill="#5fb4c9" font-weight="700" font-size="10.5">CCX0</text>
+    <text x="444" y="116" fill="#eef1f6" font-weight="700" font-size="10.5">P0</text>
+    <text x="466" y="116" fill="#6f7785" font-size="10.5">C00</text>
+    <text x="492" y="116" fill="#5dc27f" font-size="10.5">1.45(78%)</text>
+    <text x="560" y="116" fill="#dfb052" font-weight="700" font-size="10.5">⇄</text>
+    <text x="576" y="116" fill="#d6dbe3" font-size="10.5">0.94(42%) C01</text>
+
+    <text x="688" y="116" fill="#eef1f6" font-weight="700" font-size="10.5">P1</text>
+    <text x="710" y="116" fill="#6f7785" font-size="10.5">C02</text>
+    <text x="736" y="116" fill="#5dc27f" font-size="10.5">1.38(68%)</text>
+    <text x="804" y="116" fill="#4b5260" font-size="10.5">│</text>
+    <text x="820" y="116" fill="#4b5260" font-size="10.5">idle      C03</text>
+
+    <text x="928" y="116" fill="#eef1f6" font-weight="700" font-size="10.5">P2</text>
+    <text x="950" y="116" fill="#6f7785" font-size="10.5">C04</text>
+    <text x="976" y="116" fill="#d6dbe3" font-size="10.5">1.12(54%)</text>
+    <text x="1044" y="116" fill="#dfb052" font-weight="700" font-size="10.5">⇄</text>
+    <text x="1060" y="116" fill="#d6dbe3" font-size="10.5">0.81 C05</text>
+
+    <!-- CCX1 Row -->
+    <text x="402" y="136" fill="#6f7785" font-size="10.5">CCX1</text>
+    <text x="444" y="136" fill="#eef1f6" font-weight="700" font-size="10.5">P3</text>
+    <text x="466" y="136" fill="#6f7785" font-size="10.5">C06</text>
+    <text x="492" y="136" fill="#d6dbe3" font-size="10.5">0.72(38%)</text>
+    <text x="560" y="136" fill="#4b5260" font-size="10.5">│</text>
+    <text x="576" y="136" fill="#4b5260" font-size="10.5">idle      C07</text>
+
+    <text x="688" y="136" fill="#eef1f6" font-weight="700" font-size="10.5">P4</text>
+    <text x="710" y="136" fill="#6f7785" font-size="10.5">C08</text>
+    <text x="736" y="136" fill="#d6dbe3" font-size="10.5">0.64(31%)</text>
+    <text x="804" y="136" fill="#4b5260" font-size="10.5">│</text>
+    <text x="820" y="136" fill="#4b5260" font-size="10.5">idle      C09</text>
+
+    <text x="928" y="136" fill="#eef1f6" font-weight="700" font-size="10.5">P5</text>
+    <text x="950" y="136" fill="#6f7785" font-size="10.5">C10</text>
+    <text x="976" y="136" fill="#d6dbe3" font-size="10.5">0.58(26%)</text>
+    <text x="1044" y="136" fill="#4b5260" font-size="10.5">│</text>
+    <text x="1060" y="136" fill="#4b5260" font-size="10.5">idle C11</text>
+    <line x1="0" y1="144" x2="1120" y2="144" stroke="#2c323f"/>
+
+    <!-- Charts Row -->
+    <text x="14" y="164" fill="#eef1f6" font-weight="700">IPC</text>
+    <text x="54" y="164" fill="#5dc27f">1.42</text>
+    <text x="102" y="164" fill="#6f7785">avg 1.28</text>
+    <line x1="56" y1="186" x2="546" y2="186" stroke="#2c323f"/>
+    <line x1="56" y1="240" x2="546" y2="240" stroke="#2c323f"/>
+    <line x1="56" y1="294" x2="546" y2="294" stroke="#2c323f"/>
+    <text x="10" y="190" fill="#6f7785" font-size="10">2.00</text>
+    <text x="10" y="244" fill="#6f7785" font-size="10">1.00</text>
+    <text x="10" y="298" fill="#6f7785" font-size="10">0.00</text>
+    <polyline fill="none" stroke="#5dc27f" stroke-width="2" points="56,260 92,250 128,238 164,244 200,222 236,216 272,226 308,214 344,218 380,206 416,220 452,212 488,215 524,218 546,216"/>
+    <line x1="56" y1="224" x2="546" y2="224" stroke="#4b5260" stroke-dasharray="4 4"/>
+
+    <line x1="560" y1="144" x2="560" y2="308" stroke="#2c323f"/>
+
+    <text x="574" y="164" fill="#eef1f6" font-weight="700">Dispatch stalls %</text>
+    <text x="720" y="164" fill="#5ec4f2">FE 28.0</text>
+    <text x="786" y="164" fill="#e06464">BE ≥41.0</text>
+    <text x="862" y="164" fill="#d98d59">≤56.0</text>
+    <line x1="616" y1="186" x2="1104" y2="186" stroke="#2c323f"/>
+    <line x1="616" y1="240" x2="1104" y2="240" stroke="#2c323f"/>
+    <line x1="616" y1="294" x2="1104" y2="294" stroke="#2c323f"/>
+    <text x="570" y="190" fill="#6f7785" font-size="10">100</text>
+    <text x="578" y="244" fill="#6f7785" font-size="10">50</text>
+    <text x="586" y="298" fill="#6f7785" font-size="10">0</text>
+    <polyline fill="none" stroke="#5ec4f2" stroke-width="1.8" points="616,270 656,266 696,260 736,264 776,258 816,262 856,264 896,256 936,262 976,266 1016,260 1056,264 1104,264"/>
+    <polyline fill="none" stroke="#e06464" stroke-width="1.8" points="616,256 656,248 696,252 736,244 776,246 816,242 856,250 896,244 936,248 976,252 1016,246 1056,248 1104,250"/>
+    <polyline fill="none" stroke="#d98d59" stroke-width="1.4" points="616,238 656,232 696,235 736,228 776,230 816,226 856,234 896,228 936,232 976,236 1016,230 1056,232 1104,234"/>
+    <line x1="0" y1="308" x2="1120" y2="308" stroke="#2c323f"/>
+
+    <!-- KPI Row -->
+    <text x="14" y="328" fill="#6f7785">IPC </text>
+    <text x="42" y="328" fill="#5dc27f" font-weight="700">1.42</text>
+    <text x="90" y="328" fill="#6f7785">CPI </text>
+    <text x="118" y="328" fill="#5fb4c9" font-weight="700">0.70</text>
+    <text x="166" y="328" fill="#6f7785">Ret </text>
+    <text x="194" y="328" fill="#5dc27f" font-weight="700">35.0%</text>
+    <text x="252" y="328" fill="#6f7785">Flush </text>
+    <text x="294" y="328" fill="#b380d6" font-weight="700">6.5%</text>
+    <text x="342" y="328" fill="#6f7785">(raw disp 15.6%)</text>
+    <text x="1106" y="328" text-anchor="end" fill="#6f7785">Inst/s 5.85G/s   Cyc/s 4.12G/s   Active 74%</text>
+
+    <!-- Opposing PRESSURE Header -->
+    <text x="14" y="352" fill="#eef1f6" font-weight="700">PRESSURE</text>
+    <text x="86" y="352" fill="#dfb052">FETCH 24% (0.28c)</text>
+    <text x="228" y="352" fill="#6f7785">Exc ~39%</text>
+    <text x="990" y="352" text-anchor="end" fill="#e06464">DATA 61% (0.71c)</text>
+    <text x="1106" y="352" text-anchor="end" fill="#7dd3fc">Gear 2.5c (g)</text>
+
+    <!-- Opposing CPI Stack Rail 1 -->
+    <text x="14" y="373" fill="#6f7785" font-size="10.5">Fetch →</text>
+    <rect x="76" y="360" width="968" height="17" fill="#14171e"/>
+    <rect x="76" y="360" width="70" height="17" fill="#dfb052"/>
+    <text x="111" y="372" text-anchor="middle" fill="#111317" font-weight="700" font-size="10">L3+ 7%</text>
+    <rect x="146" y="366" width="58" height="11" fill="url(#hatch-l2i)"/>
+    <text x="175" y="372" text-anchor="middle" fill="#eef1f6" font-weight="700" font-size="10">L2</text>
+    <rect x="610" y="366" width="84" height="11" fill="url(#hatch-l2d)"/>
+    <text x="652" y="372" text-anchor="middle" fill="#eef1f6" font-weight="700" font-size="10">L2</text>
+    <rect x="694" y="360" width="128" height="17" fill="#e08c4c"/>
+    <text x="758" y="372" text-anchor="middle" fill="#111317" font-weight="700" font-size="10">L3 14%</text>
+    <rect x="822" y="360" width="222" height="17" fill="#e06464"/>
+    <text x="933" y="372" text-anchor="middle" fill="#111317" font-weight="700" font-size="10">DR 38%</text>
+    <text x="1050" y="373" fill="#6f7785" font-size="10.5">← Data</text>
+
+    <!-- Opposing CPI Stack Rail 2 -->
+    <text x="14" y="393" fill="#6f7785" font-size="10.5">TLB   →</text>
+    <rect x="76" y="380" width="968" height="16" fill="#14171e"/>
+    <rect x="76" y="380" width="28" height="16" fill="#4fd1c5"/>
+    <rect x="104" y="380" width="58" height="16" fill="#5dc27f"/>
+    <text x="133" y="392" text-anchor="middle" fill="#111317" font-weight="700" font-size="9.5">dTLB</text>
+    <rect x="930" y="380" width="114" height="16" fill="#b380d6"/>
+    <text x="987" y="392" text-anchor="middle" fill="#111317" font-weight="700" font-size="10">BR 10%</text>
+    <text x="1050" y="393" fill="#6f7785" font-size="10.5">← Branch</text>
+
+    <!-- STALLS observed Opposing Bar -->
+    <text x="14" y="422" fill="#eef1f6" font-weight="700">STALLS observed</text>
+    <text x="136" y="422" fill="#5ec4f2">FE 28.0%</text>
+    <text x="218" y="422" fill="#e06464">BE ≥41.0% ≤56.0%</text>
+    <text x="366" y="422" fill="#6f7785">Top Q: ROB 48.0%   • overlap allowed</text>
+    <rect x="14" y="429" width="1092" height="17" fill="#0c0e13"/>
+    <rect x="14" y="429" width="306" height="17" fill="#5ec4f2"/>
+    <text x="167" y="441" text-anchor="middle" fill="#0c0e13" font-weight="700" font-size="10.5">FE 28%</text>
+    <rect x="494" y="429" width="164" height="17" fill="url(#hatch-red)"/>
+    <rect x="658" y="429" width="448" height="17" fill="#e06464"/>
+    <text x="882" y="441" text-anchor="middle" fill="#0c0e13" font-weight="700" font-size="10.5">BE 41%</text>
+
+    <!-- 6-WIDE SLOTS -->
+    <text x="14" y="471" fill="#eef1f6" font-weight="700">6-WIDE SLOTS</text>
+    <text x="116" y="471" fill="#5dc27f">Ret 35.0%</text>
+    <text x="198" y="471" fill="#b380d6">Flush 6.5%</text>
+    <text x="288" y="471" fill="#6f7785">Undispatched 58.5%   │ 55% guide</text>
+    <rect x="14" y="478" width="1092" height="17" fill="#171a21"/>
+    <rect x="14" y="478" width="382" height="17" fill="#5dc27f"/>
+    <text x="205" y="490" text-anchor="middle" fill="#0c0e13" font-weight="700" font-size="10.5">Ret 35.0%</text>
+    <rect x="396" y="478" width="71" height="17" fill="#b380d6"/>
+    <text x="431" y="490" text-anchor="middle" fill="#0c0e13" font-weight="700" font-size="10">Fl 6.5%</text>
+    <rect x="614" y="478" width="2.5" height="17" fill="#5dc27f"/>
+    <text x="836" y="490" text-anchor="middle" fill="#6f7785" font-weight="700" font-size="10.5">Undisp 58.5%</text>
+    <text x="14" y="512" fill="#6f7785" font-size="11">Partial-width / serial dependencies possible   │ Ret 2.10 · Flush 0.39 · Undisp 3.51 ops/cyc</text>
+
+    <!-- Cache-Hit Strip -->
+    <text x="14" y="535" fill="#6f7785">L2i Hit 78%</text>
+    <rect x="112" y="523" width="800" height="16" fill="#14171e"/>
+    <rect x="112" y="523" width="691" height="16" fill="#dfb052"/>
+    <rect x="803" y="523" width="109" height="16" fill="#e06464"/>
+    <text x="118" y="535" fill="#111317" font-weight="700" font-size="10.5">L3 Hit 86.4%</text>
+    <text x="904" y="535" text-anchor="end" fill="#111317" font-weight="700" font-size="10.5">Miss 13.6%</text>
+    <text x="926" y="535" fill="#6f7785">L2d Hit 81%   L1d Hit 97.4%</text>
+
+    <!-- OpCache / Legacy & DR Dem / HWPF -->
+    <rect x="14" y="548" width="540" height="17" fill="#1d222c"/>
+    <rect x="14" y="548" width="443" height="17" fill="#5fb4c9"/>
+    <text x="22" y="560" fill="#111317" font-weight="700" font-size="10.5">OpCache 82.1%</text>
+    <text x="546" y="560" text-anchor="end" fill="#eef1f6" font-weight="700" font-size="10.5">Legacy 17.9%</text>
+
+    <rect x="566" y="548" width="540" height="17" fill="url(#hatch-blue)"/>
+    <rect x="566" y="548" width="335" height="17" fill="#e06464"/>
+    <text x="574" y="560" fill="#111317" font-weight="700" font-size="10.5">DR Dem 62.0% (2.1/k)</text>
+    <text x="1098" y="560" text-anchor="end" fill="#eef1f6" font-weight="700" font-size="10.5">HWPF 38.0% (1.3/k)</text>
+
+    <!-- BACKEND RESOURCE PRESSURE -->
+    <text x="14" y="588" fill="#eef1f6" font-weight="700">BACKEND RESOURCE PRESSURE   % dispatch-stall cycles; overlap</text>
+    <!-- Row 1 -->
+    <rect x="14" y="595" width="540" height="17" fill="#14171e"/>
+    <rect x="14" y="595" width="173" height="17" fill="#d98d59"/>
+    <text x="22" y="607" fill="#111317" font-weight="700" font-size="10.5">Load queue</text>
+    <text x="546" y="607" text-anchor="end" fill="#eef1f6" font-weight="700" font-size="10.5">32.0%</text>
+
+    <rect x="566" y="595" width="540" height="17" fill="#14171e"/>
+    <rect x="566" y="595" width="130" height="17" fill="#d98d59"/>
+    <text x="574" y="607" fill="#111317" font-weight="700" font-size="10.5">INT/AGU</text>
+    <text x="1098" y="607" text-anchor="end" fill="#eef1f6" font-weight="700" font-size="10.5">24.0%</text>
+    <!-- Row 2 -->
+    <rect x="14" y="617" width="540" height="17" fill="#14171e"/>
+    <rect x="14" y="617" width="43" height="17" fill="#485163"/>
+    <text x="22" y="629" fill="#eef1f6" font-weight="700" font-size="10.5">Store queue</text>
+    <text x="546" y="629" text-anchor="end" fill="#eef1f6" font-weight="700" font-size="10.5">8.0%</text>
+
+    <rect x="566" y="617" width="540" height="17" fill="#14171e"/>
+    <rect x="566" y="617" width="76" height="17" fill="#dfb052"/>
+    <text x="574" y="629" fill="#111317" font-weight="700" font-size="10.5">FP sched</text>
+    <text x="1098" y="629" text-anchor="end" fill="#eef1f6" font-weight="700" font-size="10.5">14.0%</text>
+    <!-- Row 3 -->
+    <rect x="14" y="639" width="540" height="17" fill="#14171e"/>
+    <rect x="14" y="639" width="259" height="17" fill="#e06464"/>
+    <text x="22" y="651" fill="#111317" font-weight="700" font-size="10.5">ROB</text>
+    <text x="546" y="651" text-anchor="end" fill="#eef1f6" font-weight="700" font-size="10.5">48.0%</text>
+
+    <rect x="566" y="639" width="540" height="17" fill="#14171e"/>
+    <rect x="566" y="639" width="27" height="17" fill="#485163"/>
+    <text x="574" y="651" fill="#eef1f6" font-weight="700" font-size="10.5">IntPRF</text>
+    <text x="1098" y="651" text-anchor="end" fill="#eef1f6" font-weight="700" font-size="10.5">5.0%</text>
+
+    <!-- Bottom Chrome -->
+    <rect x="0" y="674" width="1120" height="26" fill="#171a21"/>
+    <line x1="0" y1="674" x2="1120" y2="674" stroke="#2c323f"/>
+    <text x="14" y="691" fill="#5fb4c9">P Process   M Packs   B Base   ? Help   S Sources   G Gear</text>
+    <text x="1104" y="691" text-anchor="end" fill="#6f7785">Q Quit</text>
+  </g>
+</svg>

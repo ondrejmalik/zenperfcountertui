@@ -54,6 +54,7 @@ struct Label {
 }
 enum Draw {
     Fill(Box2, Color),
+    Hatch(Box2, Color, Color),
     Rule(Box2),
     Text(Box<Label>),
     Trace(gpui::Path, Color),
@@ -159,6 +160,11 @@ impl Scene {
             self.shapes.push(Draw::Fill(r, c))
         }
     }
+    pub fn hatch(&mut self, r: Box2, bg: Color, stripe: Color) {
+        if r.2 > 0. && r.3 > 0. {
+            self.shapes.push(Draw::Hatch(r, bg, stripe))
+        }
+    }
     pub fn rule(&mut self, y: f32) {
         self.shapes.push(Draw::Rule(Box2(0., y, self.w, 0.)))
     }
@@ -166,6 +172,17 @@ impl Scene {
         self.shapes.push(Draw::Rule(Box2(x, y, 0., h)))
     }
     pub fn text(&mut self, x: f32, y: f32, w: f32, s: impl Into<String>, c: Color) {
+        self.text_styled(x, y, w, s, c, c == T::FG_BRIGHT);
+    }
+    pub fn text_styled(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        s: impl Into<String>,
+        c: Color,
+        bold: bool,
+    ) {
         if w <= 0. {
             return;
         }
@@ -180,7 +197,7 @@ impl Scene {
             rect: Box2(x, y, w, 18.),
             text: text.into(),
             color: c,
-            bold: c == T::FG_BRIGHT,
+            bold,
             shaped: OnceCell::new(),
         })))
     }
@@ -294,7 +311,7 @@ impl Scene {
         // Tie each live number to its trace. Keep the optional references
         // whole when the pane is narrow.
         let mut cursor = x + title_width;
-        let mut legend = |label: String, color, optional| {
+        let mut legend = |label: String, color, optional: bool| {
             let width = label.chars().count() as f32 * self.cw + 3.;
             let remaining = x + w - 5. - cursor;
             if !optional || width <= remaining {
@@ -460,6 +477,16 @@ impl Scene {
         for (i, item) in self.shapes.iter().enumerate() {
             match item {
                 Draw::Fill(r, c) => win.paint_quad(gpui::fill(r.bounds(self.z), rgb(*c))),
+                Draw::Hatch(r, bg, stripe) => {
+                    win.paint_quad(gpui::fill(r.bounds(self.z), rgb(*bg)));
+                    let stripe_rgb = rgb(*stripe);
+                    let mut x = r.0;
+                    while x < r.0 + r.2 {
+                        let w = (r.0 + r.2 - x).min(2.);
+                        win.paint_quad(gpui::fill(Box2(x, r.1, w, r.3).bounds(self.z), stripe_rgb));
+                        x += 5.;
+                    }
+                }
                 Draw::Rule(r) => {
                     let mut b = r.bounds(self.z);
                     let pixel = px(1. / win.scale_factor());

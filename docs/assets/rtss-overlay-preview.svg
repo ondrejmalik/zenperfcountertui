@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 270" role="img" aria-labelledby="rtss-title rtss-desc">
+  <title id="rtss-title">zen2top RTSS Boxed Overlay Preview</title>
+  <desc id="rtss-desc">Illustrative preview of the bundled zen2top_boxed_overlay.ovl RivaTuner Statistics Server edge panels showing hardware telemetry on the left and the compact pipeline stall and slot-budget panel on the right using sample replay data.</desc>
+  <defs>
+    <pattern id="ovl-hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="5" height="5" fill="#52181c"/>
+      <rect width="2" height="5" fill="#e06464"/>
+    </pattern>
+    <pattern id="ovl-hwpf" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="5" height="5" fill="#1b2638"/>
+      <rect width="2" height="5" fill="#6b96d6"/>
+    </pattern>
+  </defs>
+  <g font-family="'Cascadia Mono','Consolas',monospace">
+    <!-- Subtle simulated game viewport -->
+    <rect width="620" height="270" rx="10" fill="#0d1117"/>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1a2232"/>
+      <stop offset="50%" stop-color="#121620"/>
+      <stop offset="100%" stop-color="#1d1826"/>
+    </linearGradient>
+    <rect width="620" height="270" rx="10" fill="url(#bg-grad)"/>
+    <text x="310" y="254" text-anchor="middle" fill="#6f7785" font-size="10.5">Illustrative layout of bundled zen2top_boxed_overlay.ovl (Sample replay data)</text>
+
+    <!-- Left Hardware Panel (148x126 scaled ~1.3x) -->
+    <g transform="translate(22, 24)">
+      <rect width="196" height="168" rx="8" fill="#111317" fill-opacity="0.88" stroke="#2c323f"/>
+      <text x="12" y="22" fill="#eef1f6" font-weight="700" font-size="12">FPS</text>
+      <text x="184" y="22" text-anchor="end" fill="#5dc27f" font-weight="700" font-size="15">142</text>
+      <text x="12" y="42" fill="#6f7785" font-size="10.5">FT 7.0 ms</text>
+      <text x="184" y="42" text-anchor="end" fill="#d6dbe3" font-size="10.5">1%L 118</text>
+      <line x1="12" y1="52" x2="184" y2="52" stroke="#2c323f"/>
+      <text x="12" y="72" fill="#6f7785" font-size="10.5">CPU</text>
+      <text x="184" y="72" text-anchor="end" fill="#d6dbe3" font-size="10.5">54%  62°C</text>
+      <text x="12" y="92" fill="#6f7785" font-size="10.5">CLK</text>
+      <text x="184" y="92" text-anchor="end" fill="#eef1f6" font-size="10.5">4.12 GHz</text>
+      <text x="12" y="112" fill="#6f7785" font-size="10.5">GPU</text>
+      <text x="184" y="112" text-anchor="end" fill="#5dc27f" font-size="10.5">96%  67°C</text>
+      <text x="12" y="132" fill="#6f7785" font-size="10.5">RAM</text>
+      <text x="184" y="132" text-anchor="end" fill="#d6dbe3" font-size="10.5">14.2 GiB</text>
+      <line x1="12" y1="142" x2="184" y2="142" stroke="#2c323f"/>
+      <text x="12" y="158" fill="#5fb4c9" font-size="9.5">zen2top singleton provider</text>
+    </g>
+
+    <!-- Right Pipeline Panel (220x204 scaled ~1.1x) -->
+    <g transform="translate(310, 14)">
+      <rect width="288" height="222" rx="8" fill="#111317" fill-opacity="0.88" stroke="#2c323f"/>
+      <!-- Header -->
+      <text x="12" y="21" fill="#eef1f6" font-weight="700" font-size="11.5">CPI <tspan fill="#5fb4c9">0.70</tspan></text>
+      <text x="108" y="21" fill="#eef1f6" font-weight="700" font-size="11.5">IPC <tspan fill="#5dc27f">1.42</tspan></text>
+      <text x="276" y="21" text-anchor="end" fill="#5dc27f" font-size="9.5">LIVE</text>
+
+      <!-- STALLS Rail -->
+      <text x="12" y="38" fill="#5ec4f2" font-size="9.5">FE 28%</text>
+      <text x="276" y="38" text-anchor="end" fill="#e06464" font-size="9.5">BE* 41–56%</text>
+      <rect x="12" y="42" width="264" height="11" rx="2" fill="#0c0e13"/>
+      <rect x="12" y="42" width="74" height="11" rx="2" fill="#5ec4f2"/>
+      <rect x="128" y="42" width="40" height="11" fill="url(#ovl-hatch)"/>
+      <rect x="168" y="42" width="108" height="11" rx="2" fill="#e06464"/>
+
+      <!-- PRESSURE Rail -->
+      <text x="12" y="67" fill="#dfb052" font-size="9.5">FETCH 24%</text>
+      <text x="144" y="67" text-anchor="middle" fill="#7dd3fc" font-size="9.5">M 1.16c</text>
+      <text x="276" y="67" text-anchor="end" fill="#e06464" font-size="9.5">DATA 61%</text>
+      <rect x="12" y="71" width="264" height="16" rx="2" fill="#14171e"/>
+      <rect x="12" y="71" width="22" height="16" fill="#dfb052"/>
+      <rect x="34" y="78" width="18" height="9" fill="#5fb4c9"/>
+      <rect x="148" y="78" width="26" height="9" fill="#5dc27f"/>
+      <rect x="174" y="71" width="38" height="16" fill="#e08c4c"/>
+      <rect x="212" y="71" width="64" height="16" fill="#e06464"/>
+      <!-- TLB / BR Rail -->
+      <rect x="12" y="89" width="264" height="5" rx="1" fill="#14171e"/>
+      <rect x="12" y="89" width="10" height="5" fill="#4fd1c5"/>
+      <rect x="22" y="89" width="18" height="5" fill="#5dc27f"/>
+      <rect x="242" y="89" width="34" height="5" fill="#b380d6"/>
+
+      <!-- Slot Rail -->
+      <text x="12" y="108" fill="#5dc27f" font-size="9">RET 35%</text>
+      <text x="112" y="108" fill="#b380d6" font-size="9">Flush 6.5%</text>
+      <text x="276" y="108" text-anchor="end" fill="#6f7785" font-size="9">SPEC 15.6%</text>
+      <rect x="12" y="112" width="264" height="5" rx="1" fill="#171a21"/>
+      <rect x="12" y="112" width="92" height="5" fill="#5dc27f"/>
+      <rect x="104" y="112" width="17" height="5" fill="#b380d6"/>
+
+      <line x1="12" y1="125" x2="276" y2="125" stroke="#2c323f"/>
+
+      <!-- 4x2 Tier Grid -->
+      <text x="12" y="140" fill="#e06464" font-size="10">DRAM</text>
+      <text x="132" y="140" text-anchor="end" fill="#eef1f6" font-size="10">0.44</text>
+      <text x="156" y="140" fill="#dfb052" font-size="10">L2i→L3</text>
+      <text x="276" y="140" text-anchor="end" fill="#eef1f6" font-size="10">0.11</text>
+
+      <text x="12" y="156" fill="#e08c4c" font-size="10">L3 Hit</text>
+      <text x="132" y="156" text-anchor="end" fill="#eef1f6" font-size="10">0.19</text>
+      <text x="156" y="156" fill="#5fb4c9" font-size="10">L1i→L2</text>
+      <text x="276" y="156" text-anchor="end" fill="#eef1f6" font-size="10">0.08</text>
+
+      <text x="12" y="172" fill="#5dc27f" font-size="10">L1d→L2</text>
+      <text x="132" y="172" text-anchor="end" fill="#eef1f6" font-size="10">0.08</text>
+      <text x="156" y="172" fill="#b380d6" font-size="10">Branch</text>
+      <text x="276" y="172" text-anchor="end" fill="#eef1f6" font-size="10">0.12</text>
+
+      <text x="12" y="188" fill="#5dc27f" font-size="10">dTLB</text>
+      <text x="132" y="188" text-anchor="end" fill="#eef1f6" font-size="10">0.05</text>
+      <text x="156" y="188" fill="#4fd1c5" font-size="10">iTLB</text>
+      <text x="276" y="188" text-anchor="end" fill="#eef1f6" font-size="10">0.02</text>
+
+      <!-- DRAM demand/HWPF bar -->
+      <text x="12" y="203" fill="#e06464" font-size="9">DEM 62%</text>
+      <text x="276" y="203" text-anchor="end" fill="#6b96d6" font-size="9">HWPF 38%</text>
+      <rect x="12" y="207" width="264" height="6" rx="1" fill="url(#ovl-hwpf)"/>
+      <rect x="12" y="207" width="164" height="6" rx="1" fill="#e06464"/>
+    </g>
+  </g>
+</svg>

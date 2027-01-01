@@ -141,3 +141,27 @@ class ReleaseTests(unittest.TestCase):
             installer.version_for("v999.999.999")
         with patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "self-hosted"}), self.assertRaises(RuntimeError):
             installer.smoke_test(self.root)
+
+    def test_release_workflow_avoids_powershell_tag_colon_scoping(self):
+        workflow = (pgo.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn('"+refs/tags/${tag}:refs/tags/${tag}"', workflow)
+        self.assertIn('"refs/tags/${tag}^{commit}"', workflow)
+        self.assertNotIn("$tag:", workflow)
+        import shutil
+        import subprocess
+        if pwsh := shutil.which("pwsh"):
+            out = subprocess.check_output(
+                [pwsh, "-NoProfile", "-Command", '$tag = "v0.1.1"; "+refs/tags/${tag}:refs/tags/${tag}"'],
+                text=True,
+            ).strip()
+            self.assertEqual(out, "+refs/tags/v0.1.1:refs/tags/v0.1.1")
+
+    def test_pages_site_and_workflow_match_release_assets(self):
+        html = (pgo.ROOT / "site/index.html").read_text(encoding="utf-8")
+        js = (pgo.ROOT / "site/app.js").read_text(encoding="utf-8")
+        pages_yml = (pgo.ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8")
+        for name in (*installer.ASSETS, "SHA256SUMS"):
+            self.assertIn(name, html)
+            self.assertIn(f'"{name}"', js)
+        self.assertIn("path: site", pages_yml)
+        self.assertIn("actions/deploy-pages@v4", pages_yml)
