@@ -397,7 +397,7 @@ fn cycle_row(frame: &mut Frame, area: Rect, row: Reading, selected: bool) {
     );
 }
 
-fn mux_warning(rows: &[Reading; 8]) -> bool {
+pub(super) fn mux_warning(rows: &[Reading; 8]) -> bool {
     rows[1].enabled
         && rows[2..].iter().any(|q| {
             q.enabled

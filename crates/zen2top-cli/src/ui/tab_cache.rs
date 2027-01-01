@@ -26,32 +26,32 @@ use super::{
 };
 
 // Palette aligned with Tab 1 Overview's Opposing Bookends stall stack & Cache target design.
-const CARD_BG: Color = Color::Rgb(0x0d, 0x10, 0x15);
-const CARD_BORDER: Color = Color::Rgb(0x30, 0x38, 0x46);
-const DRAM_BG: Color = Color::Rgb(0x16, 0x0f, 0x13);
-const DRAM_BORDER: Color = Color::Rgb(0x8c, 0x34, 0x44);
-const DRAM_DIVIDER: Color = Color::Rgb(0x4c, 0x1e, 0x28);
-const HWPF_BG: Color = Color::Rgb(0x0c, 0x13, 0x1b);
-const HWPF_BORDER: Color = Color::Rgb(0x28, 0x5c, 0x7c);
+pub(super) const CARD_BG: Color = Color::Rgb(0x0d, 0x10, 0x15);
+pub(super) const CARD_BORDER: Color = Color::Rgb(0x30, 0x38, 0x46);
+pub(super) const DRAM_BG: Color = Color::Rgb(0x16, 0x0f, 0x13);
+pub(super) const DRAM_BORDER: Color = Color::Rgb(0x8c, 0x34, 0x44);
+pub(super) const DRAM_DIVIDER: Color = Color::Rgb(0x4c, 0x1e, 0x28);
+pub(super) const HWPF_BG: Color = Color::Rgb(0x0c, 0x13, 0x1b);
+pub(super) const HWPF_BORDER: Color = Color::Rgb(0x28, 0x5c, 0x7c);
 
-const TRACK_BG: Color = Color::Rgb(0x0b, 0x0d, 0x11);
-const TRACK_FG: Color = Color::Rgb(0x2a, 0x30, 0x3c);
-const HWPF_HATCH_BG: Color = Color::Rgb(0x12, 0x2a, 0x38);
+pub(super) const TRACK_BG: Color = Color::Rgb(0x0b, 0x0d, 0x11);
+pub(super) const TRACK_FG: Color = Color::Rgb(0x2a, 0x30, 0x3c);
+pub(super) const HWPF_HATCH_BG: Color = Color::Rgb(0x12, 0x2a, 0x38);
 
-const FETCH_AMBER: Color = Color::Rgb(240, 196, 108);
-const FETCH_CYAN: Color = Color::Rgb(94, 196, 242);
-const DATA_PEACH: Color = Color::Rgb(245, 178, 108);
-const DATA_ORANGE: Color = Color::Rgb(224, 140, 46);
-const DATA_ROSE: Color = Color::Rgb(240, 100, 114);
-const HWPF_SKY: Color = Color::Rgb(78, 194, 248);
-const HIT_EMERALD: Color = Color::Rgb(93, 194, 127);
+pub(super) const FETCH_AMBER: Color = Color::Rgb(240, 196, 108);
+pub(super) const FETCH_CYAN: Color = Color::Rgb(94, 196, 242);
+pub(super) const DATA_PEACH: Color = Color::Rgb(245, 178, 108);
+pub(super) const DATA_ORANGE: Color = Color::Rgb(224, 140, 46);
+pub(super) const DATA_ROSE: Color = Color::Rgb(240, 100, 114);
+pub(super) const HWPF_SKY: Color = Color::Rgb(78, 194, 248);
+pub(super) const HIT_EMERALD: Color = Color::Rgb(93, 194, 127);
 
-const BADGE_CRIT_FG: Color = Color::Rgb(0xfe, 0xe2, 0xe2);
-const BADGE_CRIT_BG: Color = Color::Rgb(0x78, 0x20, 0x2e);
-const BADGE_DEM_FG: Color = Color::Rgb(0xfd, 0xa4, 0xaf);
-const BADGE_DEM_BG: Color = Color::Rgb(0x3a, 0x16, 0x1e);
-const BADGE_PF_FG: Color = Color::Rgb(0x7d, 0xd3, 0xfc);
-const BADGE_PF_BG: Color = Color::Rgb(0x12, 0x2a, 0x38);
+pub(super) const BADGE_CRIT_FG: Color = Color::Rgb(0xfe, 0xe2, 0xe2);
+pub(super) const BADGE_CRIT_BG: Color = Color::Rgb(0x78, 0x20, 0x2e);
+pub(super) const BADGE_DEM_FG: Color = Color::Rgb(0xfd, 0xa4, 0xaf);
+pub(super) const BADGE_DEM_BG: Color = Color::Rgb(0x3a, 0x16, 0x1e);
+pub(super) const BADGE_PF_FG: Color = Color::Rgb(0x7d, 0xd3, 0xfc);
+pub(super) const BADGE_PF_BG: Color = Color::Rgb(0x12, 0x2a, 0x38);
 
 pub fn handle_key(app: &mut App, key: KeyEvent, _cmds: &mut Vec<WorkerCommand>) -> bool {
     if key.code == KeyCode::Char('v') {
@@ -619,7 +619,7 @@ impl CacheFlowData {
         }
     }
 
-    fn has_dc_fills(&self) -> bool {
+    pub(super) fn has_dc_fills(&self) -> bool {
         self.has_dc_dem || self.has_dc_hwpf
     }
 

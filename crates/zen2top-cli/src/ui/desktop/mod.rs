@@ -45,9 +45,20 @@ pub(super) fn train_frame(app: &mut App, frame: usize) {
     app.ccx_open = prev_ccx;
 }
 
+fn apply_window_defaults(cli: &mut crate::Cli) {
+    if cli.preset.is_none() && cli.packs.is_none() && cli.config.is_none() {
+        cli.preset = Some(
+            zen2top_platform::core::packs::PresetId::KitchenSink
+                .slug()
+                .to_owned(),
+        );
+    }
+}
+
 /// Launch the interactive front end with the same sampling options as zen2top.
 pub fn run_window(application: gpui::Application) -> anyhow::Result<()> {
-    let cli = crate::Cli::try_parse()?;
+    let mut cli = crate::Cli::try_parse()?;
+    apply_window_defaults(&mut cli);
     anyhow::ensure!(
         !cli.headless
             && !cli.calibrate

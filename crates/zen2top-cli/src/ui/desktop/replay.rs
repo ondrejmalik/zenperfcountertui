@@ -410,3 +410,115 @@ fn dispatch_panels_render_opposing_stalls_slots_and_backend_queues() {
         }));
     }
 }
+
+#[test]
+fn window_defaults_select_kitchen_sink_unless_overridden() {
+    let mut cli = crate::Cli::try_parse_from(["zen2top-window"]).unwrap();
+    apply_window_defaults(&mut cli);
+    assert_eq!(cli.preset.as_deref(), Some("kitchen-sink"));
+
+    let mut explicit_preset =
+        crate::Cli::try_parse_from(["zen2top-window", "--preset", "balanced"]).unwrap();
+    apply_window_defaults(&mut explicit_preset);
+    assert_eq!(explicit_preset.preset.as_deref(), Some("balanced"));
+
+    let mut explicit_packs =
+        crate::Cli::try_parse_from(["zen2top-window", "--packs", "Branches"]).unwrap();
+    apply_window_defaults(&mut explicit_packs);
+    assert_eq!(explicit_packs.preset, None);
+
+    let mut explicit_config =
+        crate::Cli::try_parse_from(["zen2top-window", "--config", "custom.toml"]).unwrap();
+    apply_window_defaults(&mut explicit_config);
+    assert_eq!(explicit_config.preset, None);
+}
+
+#[test]
+fn dispatch_stalls_and_upipe_use_shaded_band_not_two_be_lines() {
+    let (mut a, _) = crate::ui::tests::populated_dashboard();
+    for i in 0..24 {
+        a.history.push_overview(&[
+            ("Frontend queue empty", Some(22.0 + (i % 5) as f64)),
+            ("Backend token stalls (lower)", Some(15.0 + (i % 4) as f64)),
+            ("Backend token stalls (upper)", Some(28.0 + (i % 6) as f64)),
+        ]);
+    }
+
+    // Overview: FE line + BE lower line + shaded FillPath band (no orange upper trace).
+    let mut ov = Scene::new(1440., 900., 1., 7.8);
+    ov.layout(&mut a);
+    assert!(
+        ov.shapes.iter().any(|d| matches!(d, Draw::FillPath(..))),
+        "expected shaded FillPath band on Overview FE/BE plot"
+    );
+    assert!(
+        !ov.shapes
+            .iter()
+            .any(|d| matches!(d, Draw::Trace(_, c) if *c == T::ORANGE)),
+        "Overview must not stroke BE upper as a separate orange line"
+    );
+
+    // uPipe BE detail: shaded FillPath band, no orange trace, preserves 2 vectors for hover.
+    a.active_tab = Tab::UPipe;
+    a.pipeline_selected = tab_pipeline::BE_ID;
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    let mut detail = Scene::new(1440., 900., 1., 7.8);
+    detail.layout(&mut a);
+    assert_eq!(detail.plots.len(), 1);
+    assert_eq!(detail.plots[0].lines.len(), 2);
+    assert!(
+        detail
+            .shapes
+            .iter()
+            .any(|d| matches!(d, Draw::FillPath(..))),
+        "expected shaded FillPath band on uPipe BE detail plot"
+    );
+    assert!(
+        !detail
+            .shapes
+            .iter()
+            .any(|d| matches!(d, Draw::Trace(_, c) if *c == T::ORANGE)),
+        "uPipe BE detail must not stroke BE upper as a separate orange line"
+    );
+}
+
+#[test]
+fn cache_tab_renders_three_column_hardware_flow_cards_and_hatched_hwpf() {
+    let (mut a, _) = crate::ui::tests::populated_dashboard();
+    a.active_tab = Tab::Cache;
+    a.snapshot.core_counters.l2_pf_l3 = 180.0;
+    a.snapshot.core_counters.l2_pf_dram = 60.0;
+    a.snapshot.core_counters.dc_hwpf_l3 = 140.0;
+    a.snapshot.core_counters.dc_hwpf_dram = 50.0;
+
+    for (w, h, z) in [(890., 525., 0.8), (1440., 900., 1.), (1920., 1080., 1.25)] {
+        let mut s = Scene::new(w, h, z, 7.8);
+        s.layout(&mut a);
+        let quad_count = s
+            .shapes
+            .iter()
+            .filter(|d| matches!(d, Draw::BoxQuad { .. }))
+            .count();
+        assert!(
+            quad_count >= 5,
+            "expected Cache 3-column flow cards and plot wells at {w}x{h}, got {quad_count}"
+        );
+        assert!(
+            s.shapes.iter().any(|d| matches!(d, Draw::Hatch(..))),
+            "expected hatched HWPF bars on Cache tab at {w}x{h}"
+        );
+        assert_eq!(
+            s.plots.len(),
+            2,
+            "expected DRAM MPKI and L3 latency plots on Cache tab at {w}x{h}"
+        );
+        assert!(s.hits.iter().all(|hit| {
+            hit.rect.2 > 0.
+                && hit.rect.3 > 0.
+                && hit.rect.0 >= 0.
+                && hit.rect.1 >= 0.
+                && hit.rect.0 + hit.rect.2 <= w + 0.5
+                && hit.rect.1 + hit.rect.3 <= h + 0.5
+        }));
+    }
+}

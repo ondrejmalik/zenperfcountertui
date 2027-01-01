@@ -13,13 +13,17 @@ impl Scene {
         self.rule(25.);
         self.rule(51.);
         self.rule(h - 26.);
-        self.text(10., 4., 72., "zen2top", T::FG_BRIGHT);
-        let target = match &a.target {
-            TargetState::SystemWide => "SYSTEM-WIDE".into(),
-            TargetState::Waiting { name } => format!("Waiting · {name}"),
-            TargetState::Attached { pid, name } => format!("{name} ({pid})"),
+        self.text_styled(10., 4., 66., "zen2top", T::FG_BRIGHT, true);
+        let (target, target_color) = match &a.target {
+            TargetState::SystemWide => ("SYSTEM-WIDE".into(), T::CYAN),
+            TargetState::Waiting { name } => (format!("Waiting: {name}"), T::YELLOW),
+            TargetState::Attached { pid, name } => (format!("{name} ({pid})"), T::FG_BRIGHT),
         };
         let plan = chrome::format_plan_top_bar_label(a.pack_plan.as_ref(), a.no_pmu);
+        let mux_groups = a.pack_plan.as_ref().map_or(0, |p| p.mux_groups);
+        let plan_color = chrome::Theme::mux_style(mux_groups, a.no_pmu)
+            .fg
+            .unwrap_or(T::FG_DIM);
         let base = a
             .active_baseline
             .as_ref()
@@ -29,71 +33,183 @@ impl Scene {
                 .as_ref()
                 .is_some_and(|p| b.mux_groups != p.mux_groups)
         });
-        let target_w = (w * 0.22).min(310.);
-        self.button(84., 2., target_w, &target, T::FG_BRIGHT, key('p'));
-        let x = 84. + target_w;
-        self.button(
-            x,
-            2.,
-            224.,
-            &plan,
-            if a.no_pmu { T::FG_DIM } else { T::YELLOW },
-            key('m'),
-        );
-        self.text(
-            x + 232.,
-            4.,
-            96.,
-            format!("{} GHz", value(a.snapshot.eff_ghz)),
-            T::FG_BRIGHT,
-        );
-        self.button(
-            x + 330.,
-            2.,
-            w - x - 415.,
-            &format!("Base  {}{base}", if mismatch { "MUX DIFF  " } else { "" }),
-            if mismatch { T::YELLOW } else { T::FG },
-            key('b'),
-        );
-        self.button(
-            w - 81.,
-            2.,
-            80.,
-            if a.paused { "PAUSED" } else { "LIVE" },
-            if a.paused { T::YELLOW } else { T::GREEN },
-            Action::Pause,
-        );
-        for x in [80., x, x + 226., x + 326.] {
-            self.divider(x, 5., 15.)
+        let status_label = if a.contention.is_some() {
+            (
+                "PMC LOCKED".to_owned(),
+                T::RED,
+                Some(Color::Rgb(0x28, 0x16, 0x19)),
+            )
+        } else if let Some((_, rem)) = &a.burst_remaining {
+            (
+                format!("BURST {rem}s"),
+                T::CYAN,
+                Some(Color::Rgb(0x13, 0x22, 0x28)),
+            )
+        } else if let Some(rem) = a.timed_capture_remaining_sec {
+            (
+                format!("CAPTURE {rem}s"),
+                T::CYAN,
+                Some(Color::Rgb(0x13, 0x22, 0x28)),
+            )
+        } else if a.paused {
+            ("PAUSED".to_owned(), T::YELLOW, None)
+        } else {
+            ("LIVE".to_owned(), T::GREEN, None)
+        };
+        let status_w = (status_label.0.chars().count() as f32 * self.cw + 28.).max(72.);
+        let status_x = w - status_w - 4.;
+
+        let target_w =
+            ((target.chars().count() as f32 * self.cw) + 18.).clamp(108., (w * 0.24).min(300.));
+        self.divider(78., 5., 15.);
+        self.button(82., 2., target_w, &target, target_color, key('p'));
+        let mut x = 82. + target_w;
+        if let Some(badge) = a.core_scope.short_badge() {
+            let bw = self.badge(x + 2., 4., &badge, T::CYAN, T::BG_SELECT);
+            x += bw + 6.;
         }
+        self.divider(x, 5., 15.);
+        let plan_w = (plan.chars().count() as f32 * self.cw + 18.).clamp(120., 240.);
+        self.button(x + 2., 2., plan_w, &plan, plan_color, key('m'));
+        x += plan_w + 4.;
+        self.divider(x, 5., 15.);
+        let ghz_str = match a.snapshot.eff_ghz.filter(|_| !a.no_pmu) {
+            Some(g) => format!("{g:.2} GHz"),
+            None => "GHz N/A".into(),
+        };
+        let ghz_w = (ghz_str.chars().count() as f32 * self.cw + 16.).max(80.);
+        self.text(
+            x + 8.,
+            4.,
+            ghz_w - 8.,
+            ghz_str,
+            if a.no_pmu { T::FG_DIM } else { T::FG_BRIGHT },
+        );
+        x += ghz_w;
+        self.divider(x, 5., 15.);
+        let base_avail = (status_x - x - 8.).max(0.);
+        if base_avail > 50. {
+            let prefix_w = "Base: ".len() as f32 * self.cw;
+            self.text(x + 8., 4., prefix_w + 2., "Base:", T::FG_DIM);
+            let mut bx = x + 8. + prefix_w;
+            let name_color = if a.active_baseline.is_some() {
+                T::FG_BRIGHT
+            } else {
+                T::FG_DIM
+            };
+            let diff_w = if mismatch {
+                "MUX DIFF".len() as f32 * (self.cw * 0.92) + 18.
+            } else {
+                0.
+            };
+            let name_w = (status_x - bx - diff_w - 8.).max(0.);
+            self.text(bx, 4., name_w, base, name_color);
+            if mismatch && bx + name_w + diff_w <= status_x - 2. {
+                bx += (base.chars().count() as f32 * self.cw + 8.).min(name_w);
+                self.badge(
+                    bx,
+                    4.,
+                    "MUX DIFF",
+                    Color::Rgb(0xfe, 0xe2, 0xe2),
+                    Color::Rgb(0x78, 0x20, 0x2e),
+                );
+            }
+            self.hit(
+                Box2(x + 2., 2., base_avail, 22.),
+                key('b'),
+                format!("Base: {base}"),
+            );
+        }
+        if let Some(bg) = status_label.2 {
+            self.panel(Box2(status_x, 3., status_w, 19.), bg, status_label.1, 3.);
+            self.text_ex(
+                Box2(status_x, 2., status_w, 20.),
+                status_label.0.clone(),
+                status_label.1,
+                true,
+                gpui::TextAlign::Center,
+                12.,
+            );
+        } else {
+            if !a.paused {
+                self.fill_rgba(Box2(status_x + 8., 9., 6., 6.), rgba_alpha(T::GREEN, 0.95));
+            }
+            self.text_styled(
+                status_x + if a.paused { 8. } else { 20. },
+                4.,
+                status_w - 22.,
+                status_label.0.clone(),
+                status_label.1,
+                true,
+            );
+        }
+        self.hit(
+            Box2(status_x, 2., status_w, 22.),
+            Action::Pause,
+            status_label.0,
+        );
         let mut left = 5.;
+        let hi_count = a.advisor_high_count();
         for tab in Tab::ALL {
+            let badge_txt = if tab == Tab::Advisor && hi_count > 0 {
+                format!(" ({hi_count})")
+            } else {
+                String::new()
+            };
             let label = format!("{} {}", tab.number(), tab.label());
-            let width = label.chars().count() as f32 * self.cw + if w < 1100. { 12. } else { 22. };
+            let total_chars = label.chars().count() + badge_txt.chars().count();
+            let width = total_chars as f32 * self.cw + if w < 1100. { 12. } else { 20. };
             let active = a.active_tab == tab;
             if active {
                 self.fill(Box2(left, 26., width, 25.), T::BG_ROW_HI);
-                self.fill(Box2(left + 4., 50., width - 8., 1.5), T::CYAN);
+                self.fill(Box2(left + 4., 49.5, width - 8., 2.), T::CYAN);
             }
-            self.button(
-                left,
-                27.,
-                width,
+            self.text_styled(
+                left + 6.,
+                29.,
+                label.chars().count() as f32 * self.cw + 4.,
                 &label,
                 if active { T::FG_BRIGHT } else { T::FG_DIM },
+                active,
+            );
+            if !badge_txt.is_empty() {
+                let bx = left + 6. + label.chars().count() as f32 * self.cw;
+                self.text_styled(
+                    bx,
+                    29.,
+                    badge_txt.chars().count() as f32 * self.cw + 4.,
+                    &badge_txt,
+                    T::RED,
+                    true,
+                );
+            }
+            self.hit(
+                Box2(left, 27., width, 22.),
                 key(char::from(b'0' + tab.number())),
+                format!("{label}{badge_txt}"),
             );
             left += width;
         }
-        let rate = format!("{} ms", a.interval_ms);
-        let smoothing = format!("sm {}", a.smooth_samples);
+        let rate = format!("req {}", app::interval_label(a.interval_ms));
+        let smoothing = format!("sm {}x", a.smooth_samples);
         let count = format!("#{}", a.snapshot.sample_count);
-        let width = |s: &str| s.len() as f32 * self.cw + 15.;
-        let (rw, sw, nw) = (width(&rate), width(&smoothing), width(&count));
+        let width_of = |s: &str| s.chars().count() as f32 * self.cw + 14.;
+        let (rw, sw, nw) = (width_of(&rate), width_of(&smoothing), width_of(&count));
         let show_count = w - left > rw + sw + nw + 80.;
         let start = w - rw - sw - if show_count { nw } else { 0. };
         self.button(start, 27., rw, &rate, T::FG, key('i'));
-        self.button(start + rw, 27., sw, &smoothing, T::FG, key('w'));
+        self.button(
+            start + rw,
+            27.,
+            sw,
+            &smoothing,
+            if a.smooth_samples > 1 {
+                T::CYAN
+            } else {
+                T::FG_DIM
+            },
+            key('w'),
+        );
         if show_count {
             self.text(w - nw + 4., 29., nw - 4., count, T::FG_DIM);
         }
@@ -102,34 +218,56 @@ impl Scene {
         if cpu.chars().count() as f32 * self.cw + 24. <= start - left {
             scope = cpu;
         }
+        let scope_color = if a.ccx_open || a.core_scope != CoreScopeFilter::All {
+            T::CYAN
+        } else {
+            T::FG_DIM
+        };
         self.button(
             left + 4.,
             27.,
             start - left - 6.,
             &scope,
-            T::FG_DIM,
+            scope_color,
             key('c'),
         );
         let mut y = 52.;
         let banner = match a.status_banner() {
-            Some(app::StatusBanner::PmcLocked { summary }) => {
-                Some((format!("PMCs locked    {summary}    [u] Review"), 'u'))
-            }
+            Some(app::StatusBanner::PmcLocked { summary }) => Some((
+                format!(" [LOCKED] Hardware PMCs occupied: {summary}   -   [u] Review / unlock"),
+                'u',
+                T::RED,
+                Color::Rgb(0x28, 0x16, 0x19),
+            )),
             Some(app::StatusBanner::BurstActive {
                 label,
                 remaining_sec,
-            }) => Some((format!("{label}    {remaining_sec}s remaining"), '8')),
-            Some(app::StatusBanner::WaitingTarget { name }) => {
-                Some((format!("Waiting for {name}   ·   Esc to cancel"), 'p'))
-            }
-            None => a
-                .snapshot
-                .pmu_unavailable_reason
-                .as_ref()
-                .map(|message| (format!("PMU unavailable    {message}"), 'm')),
+            }) => Some((
+                format!(" Hardware Burst [{label}]: {remaining_sec}s remaining (live PCM paused)"),
+                '8',
+                T::CYAN,
+                Color::Rgb(0x13, 0x22, 0x28),
+            )),
+            Some(app::StatusBanner::WaitingTarget { name }) => Some((
+                format!(
+                    " Waiting for {name} to start... Streaming system-wide counters (Esc cancel)"
+                ),
+                'p',
+                T::YELLOW,
+                Color::Rgb(0x26, 0x20, 0x14),
+            )),
+            None => a.snapshot.pmu_unavailable_reason.as_ref().map(|message| {
+                (
+                    format!(" PMU unavailable: {message}"),
+                    'm',
+                    T::YELLOW,
+                    Color::Rgb(0x26, 0x20, 0x14),
+                )
+            }),
         };
-        if let Some((msg, k)) = banner {
-            self.button(6., y, w - 12., &msg, T::YELLOW, key(k));
+        if let Some((msg, k, fg, bg)) = banner {
+            self.fill(Box2(0., y, w, 23.), bg);
+            self.button(6., y, w - 12., &msg, fg, key(k));
             y += 23.;
             self.rule(y);
         }
@@ -146,28 +284,51 @@ impl Scene {
             Tab::Threads => self.threads(a, y, bottom),
             Tab::Profiler => self.profiler(a, y, bottom),
         }
-        let actions: &[(char, &str)] = match a.active_tab {
-            Tab::Overview => &[('s', "S Sources"), ('g', "G Gear")],
-            Tab::UPipe => &[('v', "V Overview")],
-            Tab::Cache => &[('v', "V CPI overlay")],
-            Tab::Memory => &[('v', "V VA map")],
-            Tab::Tlb => &[('r', "R Refresh"), ('s', "S Sort")],
-            Tab::Advisor => &[('b', "B Baseline")],
-            Tab::Threads => &[('s', "S Sort"), ('a', "A Affinity")],
-            Tab::Profiler => &[('s', "S Focus"), ('r', "R Clear")],
+        let actions: &[(char, &str, &str)] = match a.active_tab {
+            Tab::Overview => &[('s', "S", "Sources"), ('g', "G", "Gear")],
+            Tab::UPipe => &[('v', "1", "Overview")],
+            Tab::Cache => &[('v', "V", "+CPI")],
+            Tab::Memory => &[('v', "V", "VA map")],
+            Tab::Tlb => &[('r', "R", "Refresh"), ('s', "S", "Sort")],
+            Tab::Advisor => &[('b', "B", "Baseline")],
+            Tab::Threads => &[('s', "S", "Sort"), ('a', "A", "Affinity")],
+            Tab::Profiler => &[('s', "S", "Focus"), ('r', "R", "Clear")],
         };
-        self.buttons(
+        let mut bx = self.key_buttons(
             6.,
             h - 24.,
             &[
-                ('p', "P Process"),
-                ('m', "M Packs"),
-                ('b', "B Base"),
-                ('?', "? Help"),
+                ('p', "P", "Process"),
+                ('m', "M", "Packs"),
+                ('b', "B", "Base"),
+                ('c', "C", "CCX"),
+                ('?', "?", "Help"),
             ],
+            a.ccx_open.then_some('c'),
         );
-        self.buttons(365., h - 24., actions);
-        self.button(w - 106., h - 24., 102., "Q Quit", T::FG_DIM, key('q'));
+        self.divider(bx + 2., h - 20., 14.);
+        bx += 10.;
+        let tab_actions: Vec<(char, &str, &str)> = actions
+            .iter()
+            .map(|&(k, keycap, lbl)| {
+                (
+                    if a.active_tab == Tab::UPipe && k == 'v' {
+                        '1'
+                    } else {
+                        k
+                    },
+                    keycap,
+                    lbl,
+                )
+            })
+            .collect();
+        self.key_buttons(
+            bx,
+            h - 24.,
+            &tab_actions,
+            (a.active_tab == Tab::Cache && a.cache_show_cpi).then_some('v'),
+        );
+        self.key_buttons(w - 88., h - 24., &[('q', "Q", "Quit")], None);
         if let Some(msg) = &a.status_message {
             self.fill(Box2(0., h - 48., w, 21.), T::BG_SELECT);
             self.text(12., h - 47., w - 24., msg, T::FG_BRIGHT);
@@ -215,6 +376,7 @@ impl Scene {
                 let selected = a.core_scope == CoreScopeFilter::Ccx(ccx.ccx_id);
                 if selected {
                     self.fill(Box2(0., left_y, left_w, 20.), T::BG_SELECT);
+                    self.fill(Box2(0., left_y, 2.5, 20.), T::CYAN);
                 }
                 let prefix = if selected {
                     format!("▸CCX{:<1}", ccx.ccx_id)
@@ -259,7 +421,11 @@ impl Scene {
                     (
                         7.,
                         format!("{:>6}", fmt_opt(ccx.l3_hit_pct, 1, "%")),
-                        T::FG,
+                        if ccx.l3_hit_pct.is_some() {
+                            tab_cache::FETCH_AMBER
+                        } else {
+                            T::FG_DIM
+                        },
                         false,
                     ),
                     (
@@ -271,7 +437,11 @@ impl Scene {
                     (
                         6.,
                         format!("{:>5}", dram_str),
-                        if has_dram { T::FG } else { T::FG_MUTED },
+                        if has_dram && ccx.dram_mpki.is_some() {
+                            tab_cache::DATA_ROSE
+                        } else {
+                            T::FG_MUTED
+                        },
                         false,
                     ),
                     (
@@ -563,6 +733,18 @@ impl Scene {
                         Action::Scope(CoreScopeFilter::LogicalCpu(pair.cpu_a)),
                         format!("C{:02}  {}", pair.cpu_a, sa.trim()),
                     );
+                    if let Some(c0) = pair.c0_a.filter(|v| v.is_finite() && *v >= 0.0) {
+                        let mb = Box2(cx + 2., right_y + 18., (sib_total - 4.).max(0.), 2.);
+                        self.fill(mb, Color::Rgb(0x1b, 0x20, 0x2a));
+                        self.fill(
+                            Box2(mb.0, mb.1, mb.2 * (c0 / 100.).clamp(0., 1.) as f32, 2.),
+                            if pair.ipc_a.is_some_and(|v| v >= 1.25) {
+                                T::GREEN
+                            } else {
+                                T::CYAN
+                            },
+                        );
+                    }
                     cx += sib_total;
 
                     // SMT separator
@@ -617,6 +799,18 @@ impl Scene {
                         Action::Scope(CoreScopeFilter::LogicalCpu(pair.cpu_b)),
                         format!("C{:02}  {}", pair.cpu_b, sb.trim()),
                     );
+                    if let Some(c0) = pair.c0_b.filter(|v| v.is_finite() && *v >= 0.0) {
+                        let mb = Box2(cx + 2., right_y + 18., (sib_total - 4.).max(0.), 2.);
+                        self.fill(mb, Color::Rgb(0x1b, 0x20, 0x2a));
+                        self.fill(
+                            Box2(mb.0, mb.1, mb.2 * (c0 / 100.).clamp(0., 1.) as f32, 2.),
+                            if pair.ipc_b.is_some_and(|v| v >= 1.25) {
+                                T::GREEN
+                            } else {
+                                T::CYAN
+                            },
+                        );
+                    }
                     cx += sib_total;
                 }
                 right_y += 20.;
@@ -770,12 +964,26 @@ impl Scene {
             .filter(|b| b.available.contains("ipc"))
             .map(|b| b.ipc);
         let split = if p[0].enabled { w / 2. } else { w };
-        self.plot(
+        let ipc_max = a
+            .history
+            .ipc
+            .iter()
+            .flatten()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .fold(1.5_f64, f64::max);
+        let ipc_max = (ipc_max * 2.0).ceil() / 2.0;
+        self.plot_with_bands(
             Box2(0., y, split, chart),
             "IPC",
             &[Series("", Some(&a.history.ipc), T::GREEN)],
-            baseline,
-            1.5,
+            &[],
+            PlotOptions {
+                baseline,
+                floor: 1.5,
+                unit_suffix: "",
+                axis_decimals: 1,
+                fixed_max: Some(ipc_max),
+            },
         );
         self.hit(
             Box2(0., y, split, chart),
@@ -784,16 +992,28 @@ impl Scene {
         );
         if p[0].enabled {
             self.divider(split, y, chart);
-            self.plot(
+            self.plot_with_bands(
                 Box2(split, y, w - split, chart),
-                "Dispatch stalls %",
-                &[
-                    Series("FE", a.history.overview(p[0].name), pipeline_bars::FE),
-                    Series("BE ≥", a.history.overview(p[1].name), T::RED),
-                    Series("≤", a.history.overview(p[2].name), T::ORANGE),
-                ],
-                None,
-                100.,
+                "FE / BE (% cycles)",
+                &[Series(
+                    "FE",
+                    a.history.overview(p[0].name),
+                    pipeline_bars::FE,
+                )],
+                &[Band {
+                    label: "BE",
+                    lower: a.history.overview(p[1].name),
+                    upper: a.history.overview(p[2].name),
+                    fill: rgba_alpha(T::RED, 0.24),
+                    stroke: T::RED,
+                }],
+                PlotOptions {
+                    baseline: None,
+                    floor: 100.,
+                    unit_suffix: "%",
+                    axis_decimals: 0,
+                    fixed_max: Some(100.),
+                },
             );
             self.hit(
                 Box2(split, y, w - split, chart),
@@ -1064,15 +1284,23 @@ impl Scene {
                 }
             }
         }
-        for (right, ghost) in [
-            (false, s.stall_dynamics.fetch_ghost_cpi),
-            (true, s.stall_dynamics.data_ghost_cpi),
+        for (right, ghost, col) in [
+            (
+                false,
+                s.stall_dynamics.fetch_ghost_cpi,
+                overview::STALL_GHOST_FETCH,
+            ),
+            (
+                true,
+                s.stall_dynamics.data_ghost_cpi,
+                overview::STALL_GHOST_DATA,
+            ),
         ] {
             if let Some(cpi) = ghost {
                 let pos = (cpi as f32 * scale).clamp(0., rail);
                 self.fill(
-                    Box2(if right { w - edge - pos } else { edge + pos }, y, 1.5, 16.),
-                    T::FG_BRIGHT,
+                    Box2(if right { w - edge - pos } else { edge + pos }, y, 2., 16.),
+                    col,
                 );
             }
         }
@@ -1107,7 +1335,7 @@ impl Scene {
                         && counters.inst > 0.
                         && counters
                             .has_counter(zen2top_platform::core::csv_parser::CounterId::Inst))
-                    .then_some(val * 1000. / counters.inst)
+                    .then(|| val * 1000. / counters.inst)
                 };
                 (
                     m(
@@ -1236,12 +1464,31 @@ impl Scene {
             );
         }
         let report = &s.advisor;
-        let label = if tab_advisor::report_available(report) {
+        let has_verdict = tab_advisor::report_available(report);
+        let label = if has_verdict {
             format!("{}   {}", report.verdict_label, report.proof)
         } else {
-            "Verdict   ·   awaiting sufficient measured evidence".into()
+            "Verdict   -   awaiting sufficient measured evidence".into()
         };
-        self.button(7., end - 22., w - 12., &label, T::FG_BRIGHT, key('6'));
+        let accent = if has_verdict {
+            if a.advisor_high_count() > 0 {
+                T::RED
+            } else {
+                T::CYAN
+            }
+        } else {
+            T::FG_MUTED
+        };
+        self.fill(Box2(0., end - 23., w, 23.), T::BG_ELEV);
+        self.fill(Box2(0., end - 23., 3., 23.), accent);
+        self.button(
+            7.,
+            end - 22.,
+            w - 12.,
+            &label,
+            if has_verdict { T::FG_BRIGHT } else { T::FG_DIM },
+            key('6'),
+        );
     }
 
     fn opposing_stalls(&mut self, y: f32, p: &[overview::PipelineRow]) {
@@ -1296,6 +1543,7 @@ impl Scene {
 
         let bar = Box2(12., y + 19., w, 16.);
         self.fill(bar, pipeline_bars::TRACK);
+        self.outline_box(bar, Color::Rgb(0x22, 0x27, 0x32), 2.);
         let fe_end = fe.map_or(0., |v| bar.2 * v as f32 / 100.);
         let lo_start = bar.2 - lo.map_or(0., |v| bar.2 * v as f32 / 100.);
         let hi_start = (bar.2 - hi.map_or(0., |v| bar.2 * v as f32 / 100.)).min(lo_start);
@@ -1551,6 +1799,7 @@ impl Scene {
 
             let bar = Box2(12., y + 19., w, 16.);
             self.fill(bar, T::BG_ELEV);
+            self.outline_box(bar, Color::Rgb(0x22, 0x27, 0x32), 2.);
             let ret_w = bar.2 * ret as f32 / 100.;
             let fl_w = bar.2 * flush as f32 / 100.;
             let fl_color = if held {
@@ -1677,40 +1926,112 @@ impl Scene {
             .iter()
             .find(|r| r.id == a.pipeline_selected)
             .or(enabled.first());
-        self.slots(a, &p, y + 7.);
-        y += 62.;
+        let warning = tab_pipeline::mux_warning(&rows);
+        self.text_styled(
+            12.,
+            y + 3.,
+            self.w - 24.,
+            "TRACK 1 · SLOT BUDGET / 6x cycles",
+            T::FG_BRIGHT,
+            true,
+        );
+        y += 18.;
+        self.slots(a, &p, y + 2.);
+        y += 60.;
         self.rule(y);
-        self.text(12.,y+5.,self.w-24.,"Dispatch stall cycles   ·   Independent rates, ordered by queue pressure    /    shaded range = upper bound",T::FG_DIM);
-        y += 29.;
-        let step = ((end - y - 160.) / enabled.len().max(1) as f32).clamp(20., 34.);
+        let tx = 12.;
+        let track_hdr = "TRACK 2 · STALL CYCLES / cycles";
+        self.text_styled(tx, y + 5., 34. * self.cw, track_hdr, T::FG_BRIGHT, true);
+        let note_x = tx + track_hdr.chars().count() as f32 * self.cw + 16.;
+        if warning {
+            self.text_styled(
+                note_x,
+                y + 5.,
+                (self.w - note_x - 12.).max(0.),
+                "Warning: 6Q exceeds BE hi (mux/scope mismatch)",
+                T::YELLOW,
+                false,
+            );
+        } else {
+            self.text(
+                note_x,
+                y + 5.,
+                (self.w - note_x - 12.).max(0.),
+                "Independent rates, BE range = shaded band (overlap possible)",
+                T::FG_DIM,
+            );
+        }
+        y += 24.;
+        // Percentage ruler aligned directly over the cycle bars.
+        let bar_x = 389.;
+        let bar_w = (self.w - 405.).max(60.);
+        self.h_line(bar_x, y + 12., bar_w, T::BORDER);
+        for tick in [0u16, 25, 50, 75, 100] {
+            let tx_pos = bar_x + bar_w * (tick as f32 / 100.);
+            let lbl = format!("{tick}%");
+            let lw = lbl.len() as f32 * self.cw;
+            let lx = (tx_pos - lw * 0.5).clamp(bar_x, bar_x + bar_w - lw);
+            self.text_small(lx, y - 2., lw + 4., lbl, T::FG_DIM, gpui::TextAlign::Left);
+            self.fill(Box2(tx_pos, y + 10., 1., 4.), T::BORDER);
+        }
+        y += 18.;
+        let step = ((end - y - 160.) / enabled.len().max(1) as f32).clamp(22., 32.);
         for r in &enabled {
             let rect = Box2(5., y, self.w - 10., step);
-            if selected.is_some_and(|s| s.id == r.id) {
+            let is_sel = selected.is_some_and(|s| s.id == r.id);
+            if is_sel {
                 self.fill(rect, T::BG_SELECT);
+                self.fill(Box2(5., y, 2.5, step), T::CYAN);
                 self.selected = format!("{} {}", r.name, tab_pipeline::format_reading(**r));
             }
-            self.text(12., y + 1., 240., r.short, T::FG);
-            self.text(
-                250.,
-                y + 1.,
-                135.,
-                tab_pipeline::format_reading(**r),
-                r.color,
+            let bar_color = if r.id == 0 {
+                pipeline_bars::FE
+            } else if r.id == tab_pipeline::BE_ID {
+                T::RED
+            } else {
+                match r.value {
+                    Some(v) if v >= 45. => T::RED,
+                    Some(v) if v >= 20. => T::ORANGE,
+                    Some(v) if v >= 12. => T::YELLOW,
+                    _ => Color::Rgb(0x48, 0x51, 0x63),
+                }
+            };
+            let reading_txt = tab_pipeline::format_reading(**r).replace('–', "-");
+            self.text_styled(
+                14.,
+                y + 3.,
+                230.,
+                r.short,
+                if is_sel { T::FG_BRIGHT } else { T::FG },
+                is_sel,
             );
-            let bar = Box2(389., y + 5., self.w - 405., 10.);
-            self.meter(bar, r.upper, T::FG_MUTED);
+            self.text_styled(248., y + 3., 130., reading_txt.clone(), bar_color, true);
+            let bar = Box2(bar_x, y + (step - 13.) * 0.5, bar_w, 13.);
+            self.fill(bar, pipeline_bars::TRACK);
+            self.outline_box(bar, Color::Rgb(0x22, 0x27, 0x32), 2.);
+            if let Some(hi) = r.upper.filter(|u| r.value.is_none_or(|lo| *u >= lo)) {
+                let lo_w = r
+                    .value
+                    .map_or(0., |lo| bar.2 * (lo / 100.).clamp(0., 1.) as f32);
+                let hi_w = bar.2 * (hi / 100.).clamp(0., 1.) as f32;
+                if hi_w > lo_w {
+                    self.hatch(
+                        Box2(bar.0 + lo_w, bar.1, hi_w - lo_w, bar.3),
+                        pipeline_bars::BE_HI,
+                        T::RED,
+                    );
+                }
+            }
             if let Some(v) = r.value {
-                self.fill(Box2(bar.0, bar.1, bar.2 * v as f32 / 100., bar.3), r.color)
+                self.fill(
+                    Box2(bar.0, bar.1, bar.2 * (v / 100.).clamp(0., 1.) as f32, bar.3),
+                    bar_color,
+                );
             }
             self.hit(
                 rect,
                 Action::Pipeline(r.id),
-                format!(
-                    "{}   {}    {}",
-                    r.name,
-                    tab_pipeline::format_reading(**r),
-                    r.note
-                ),
+                format!("{}   {}    {}", r.name, reading_txt, r.note),
             );
             y += step;
         }
@@ -1722,7 +2043,7 @@ impl Scene {
                 row.note.replace("hatched", "shaded"),
                 T::FG_DIM,
             );
-            y += 25.;
+            y += 24.;
             self.rule(y);
             self.pipeline_plot(a, row, y, end);
         } else {
@@ -1738,14 +2059,45 @@ impl Scene {
     }
 
     fn pipeline_plot(&mut self, a: &App, row: &tab_pipeline::Reading, y: f32, end: f32) {
-        let mut traces = vec![Series("%", a.history.overview(row.name), row.color)];
+        let color = if row.id == 0 {
+            pipeline_bars::FE
+        } else {
+            row.color
+        };
         if row.id == tab_pipeline::BE_ID {
-            traces.push(Series(
-                "Upper",
-                a.history.overview("Backend token stalls (upper)"),
-                T::ORANGE,
-            ));
+            self.plot_with_bands(
+                Box2(0., y, self.w, end - y),
+                row.name,
+                &[],
+                &[Band {
+                    label: "BE",
+                    lower: a.history.overview(row.name),
+                    upper: a.history.overview("Backend token stalls (upper)"),
+                    fill: rgba_alpha(T::RED, 0.24),
+                    stroke: T::RED,
+                }],
+                PlotOptions {
+                    baseline: None,
+                    floor: 100.,
+                    unit_suffix: "%",
+                    axis_decimals: 0,
+                    fixed_max: Some(100.),
+                },
+            );
+        } else {
+            self.plot_with_bands(
+                Box2(0., y, self.w, end - y),
+                row.name,
+                &[Series("%", a.history.overview(row.name), color)],
+                &[],
+                PlotOptions {
+                    baseline: None,
+                    floor: 100.,
+                    unit_suffix: "%",
+                    axis_decimals: 0,
+                    fixed_max: Some(100.),
+                },
+            );
         }
-        self.plot(Box2(0., y, self.w, end - y), row.name, &traces, None, 100.);
     }
 }

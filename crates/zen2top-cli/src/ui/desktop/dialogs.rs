@@ -26,8 +26,13 @@ impl Scene {
                 } else {
                     self.cw
                 };
-                for _ in text.chars() {
-                    self.fill(Box2(x + 0.5, y + 3., step - 1., 13.), fg);
+                for ch in text.chars() {
+                    let cell = Box2(x + 0.5, y + 3., step - 1., 13.);
+                    match ch {
+                        '█' => self.fill(cell, fg),
+                        '▓' => self.hatch(cell, T::BG_ELEV, fg),
+                        _ => self.fill(cell, T::BG_ROW_HI),
+                    }
                     x += step;
                 }
             } else {
@@ -166,11 +171,23 @@ impl Scene {
             (left, width)
         };
         self.fill(Box2(0., 0., w, h), T::BG);
-        self.fill(
+        self.fill_rgba(
+            Box2(0., 0., w, h),
+            rgba_alpha(Color::Rgb(0x09, 0x0b, 0x0f), 0.78),
+        );
+        self.panel(
             Box2(left, top - 12., width, popup.height as f32 * 20. + 48.),
             T::BG_ELEV,
+            Color::Rgb(0x3b, 0x44, 0x56),
+            4.,
         );
-        self.text(left + 10., top, width - 150., title, T::FG_BRIGHT);
+        self.text_styled(left + 12., top, width - 150., title, T::FG_BRIGHT, true);
+        self.h_line(
+            left + 1.,
+            top + 24.,
+            width - 2.,
+            Color::Rgb(0x2c, 0x32, 0x3f),
+        );
         self.begin_dialog();
         self.button(
             left + width - 115.,
@@ -331,16 +348,18 @@ impl Scene {
                     ],
                 );
             }
-            ModalKind::Help => self.buttons(
-                x,
-                y,
-                &[
-                    ('1', "Keys"),
-                    ('2', "PMCs"),
-                    ('3', "Glossary"),
-                    ('4', "Config"),
-                ],
-            ),
+            ModalKind::Help => {
+                self.buttons(
+                    x,
+                    y,
+                    &[
+                        ('1', "Keys"),
+                        ('2', "PMCs"),
+                        ('3', "Glossary"),
+                        ('4', "Config"),
+                    ],
+                );
+            }
             _ => {}
         }
     }
